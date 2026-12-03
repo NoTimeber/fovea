@@ -1,17 +1,7 @@
-# Rust / Cargo / Tauri
+# Rust / Cargo
 # Note: Cargo.lock is intentionally tracked because Fovea is a binary desktop application.
 target/
 **/*.rs.bk
-src-tauri/gen/schemas/
-
-# Node / pnpm / Vite / Vue 3
-node_modules/
-dist/
-dist-ssr/
-*.local
-.vite/
-coverage/
-*.tsbuildinfo
 
 # SQLite local runtime & test databases
 *.db
@@ -32,18 +22,12 @@ coverage/
 # Logs
 logs/
 *.log
-npm-debug.log*
-pnpm-debug.log*
-yarn-debug.log*
-yarn-error.log*
 
 # Editor & IDE
 .vscode/*
 !.vscode/extensions.json
 .idea/
 *.suo
-*.ntvs*
-*.njsproj
 *.sln
 *.sw?
 
@@ -51,3 +35,7 @@ yarn-error.log*
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Legacy frontend caches (kept temporarily until Phase 2 removes the old frontend)
+node_modules/
+dist/
