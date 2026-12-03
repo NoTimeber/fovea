@@ -65,6 +65,7 @@ pub enum InspectorDirtySkip {
     TaskEstimate(Uuid),
     TaskNote(Uuid),
     TaskPendingTag(Uuid),
+    TaskPendingTagAttach(Uuid, Uuid),
     ProjectTitle(Uuid),
     ProjectDefer(Uuid),
     ProjectDue(Uuid),
@@ -195,6 +196,10 @@ pub struct TaskInspectorDrafts {
     /// Non-empty tag title explicitly submitted by the user (Enter or create button) that has not
     /// yet persisted to SQLite (e.g. transient write lock) and must be retried on flush.
     pub pending_tag_attach: Option<String>,
+    /// Existing tag IDs explicitly clicked to attach to `task_id` that failed to persist due to a
+    /// recoverable storage error (e.g. transient write lock) and must block navigation/close until
+    /// retried and persisted on flush.
+    pub pending_attach_tag_ids: Vec<Uuid>,
     /// Deferred close flag set strictly after `CreateAndAttachTag` persists cleanly to SQLite.
     pub close_tag_popover_requested: bool,
 }
@@ -246,6 +251,22 @@ impl TaskInspectorDrafts {
             || self.estimate_text != synced_est_str
             || self.note != self.last_synced_note
             || self.pending_tag_attach.is_some()
+            || !self.pending_attach_tag_ids.is_empty()
+    }
+
+    /// Records an existing tag ID whose attachment to `task_id` failed due to a transient storage
+    /// error so subsequent flushes retry it and block leaving/closing until it succeeds.
+    pub fn record_pending_attach_tag(&mut self, task_id: Uuid, tag_id: Uuid) {
+        if self.task_id == Some(task_id) && !self.pending_attach_tag_ids.contains(&tag_id) {
+            self.pending_attach_tag_ids.push(tag_id);
+        }
+    }
+
+    /// Removes `tag_id` from the pending existing-tag attachment queue for `task_id`.
+    pub fn remove_pending_attach_tag(&mut self, task_id: Uuid, tag_id: Uuid) {
+        if self.task_id == Some(task_id) {
+            self.pending_attach_tag_ids.retain(|&id| id != tag_id);
+        }
     }
 
     /// Marks `pending_tag_attach` as cleanly persisted to SQLite, clearing the popover input and
@@ -297,6 +318,7 @@ impl TaskInspectorDrafts {
             self.new_tag_draft.clear();
             self.tag_input_was_focused = false;
             self.pending_tag_attach = None;
+            self.pending_attach_tag_ids.clear();
             self.close_tag_popover_requested = false;
             return;
         }
@@ -547,6 +569,12 @@ impl TaskInspectorDrafts {
                     task_id,
                     title: trimmed,
                 });
+            }
+        }
+
+        for tag_id in self.pending_attach_tag_ids.clone() {
+            if skip != InspectorDirtySkip::TaskPendingTagAttach(task_id, tag_id) {
+                actions.push(InspectorAction::AddTaskTag { task_id, tag_id });
             }
         }
 
@@ -1943,8 +1971,11 @@ fn render_tag_picker_popover(
     drafts.tag_input_was_focused = input_out.focused;
 
     let trimmed = drafts.new_tag_draft.trim().to_string();
-    if input_out.changed && drafts.pending_tag_attach.is_some() {
-        drafts.pending_tag_attach = (!trimmed.is_empty()).then_some(trimmed.clone());
+    // Modifying the tag search/filter text abandons any previously failed create submission so a
+    // search prefix (e.g. "研" typed to locate an existing tag) is never mistaken for a submitted
+    // new-tag creation request.
+    if input_out.changed && !input_out.submitted {
+        drafts.pending_tag_attach = None;
     }
 
     let needle = trimmed.to_lowercase();
@@ -2087,6 +2118,7 @@ fn render_tag_picker_popover(
                 }
                 if canvas_activated(ui, &resp, false) {
                     if attached {
+                        drafts.remove_pending_attach_tag(task_id, tag.id);
                         actions.push(InspectorAction::RemoveTaskTag {
                             task_id,
                             tag_id: tag.id,

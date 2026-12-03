@@ -119,6 +119,7 @@ enum FlushSkip {
     TaskEstimate(Uuid),
     TaskNote(Uuid),
     TaskPendingTag(Uuid),
+    TaskPendingTagAttach(Uuid, Uuid),
     ProjectTitle(Uuid),
     ProjectDefer(Uuid),
     ProjectDue(Uuid),
@@ -136,6 +137,9 @@ impl FlushSkip {
             Self::TaskEstimate(id) => InspectorDirtySkip::TaskEstimate(id),
             Self::TaskNote(id) => InspectorDirtySkip::TaskNote(id),
             Self::TaskPendingTag(id) => InspectorDirtySkip::TaskPendingTag(id),
+            Self::TaskPendingTagAttach(task_id, tag_id) => {
+                InspectorDirtySkip::TaskPendingTagAttach(task_id, tag_id)
+            }
             Self::ProjectTitle(id) => InspectorDirtySkip::ProjectTitle(id),
             Self::ProjectDefer(id) => InspectorDirtySkip::ProjectDefer(id),
             Self::ProjectDue(id) => InspectorDirtySkip::ProjectDue(id),
@@ -2420,26 +2424,59 @@ impl FoveaApp {
         self.reload_current_view_recording_error();
     }
 
-    /// Attaches an existing active tag to `task_id` and refreshes counts and hydrated tasks.
-    pub fn add_task_tag(&mut self, task_id: Uuid, tag_id: Uuid) -> bool {
-        if !self.flush_pending_edits() {
-            return false;
-        }
+    fn save_task_pending_tag_attach(&mut self, task_id: Uuid, tag_id: Uuid) -> DraftSaveOutcome {
         match self.storage.add_task_tag(task_id, tag_id) {
             Ok(_) => {
+                self.inspector
+                    .task_drafts
+                    .remove_pending_attach_tag(task_id, tag_id);
                 self.reload_all_recording_error();
-                true
+                DraftSaveOutcome::Saved
             }
             Err(err) => {
+                let is_not_found = matches!(err, CoreError::NotFound(_));
+                if is_not_found {
+                    self.inspector
+                        .task_drafts
+                        .remove_pending_attach_tag(task_id, tag_id);
+                    if self.storage.get_task(task_id).ok().flatten().is_none() {
+                        self.discard_deleted_task_drafts(task_id);
+                    }
+                } else {
+                    self.inspector
+                        .task_drafts
+                        .record_pending_attach_tag(task_id, tag_id);
+                }
                 self.handle_mutation_error(err);
-                false
+                if is_not_found {
+                    DraftSaveOutcome::EntityDeleted
+                } else {
+                    DraftSaveOutcome::Failed
+                }
             }
         }
+    }
+
+    /// Attaches an existing active tag to `task_id` and refreshes counts and hydrated tasks.
+    pub fn add_task_tag(&mut self, task_id: Uuid, tag_id: Uuid) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TaskPendingTagAttach(task_id, tag_id)) {
+            self.inspector
+                .task_drafts
+                .record_pending_attach_tag(task_id, tag_id);
+            return false;
+        }
+        matches!(
+            self.save_task_pending_tag_attach(task_id, tag_id),
+            DraftSaveOutcome::Saved
+        )
     }
 
     /// Removes an attached tag from `task_id` (soft-deleting the `task_tags` link) and refreshes
     /// counts and hydrated tasks.
     pub fn remove_task_tag(&mut self, task_id: Uuid, tag_id: Uuid) -> bool {
+        self.inspector
+            .task_drafts
+            .remove_pending_attach_tag(task_id, tag_id);
         if !self.flush_pending_edits() {
             return false;
         }
@@ -3142,8 +3179,22 @@ impl FoveaApp {
                     needs_repaint = true;
                 }
                 InspectorAction::AddTaskTag { task_id, tag_id } => {
-                    if !self.add_task_tag(task_id, tag_id) {
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::TaskPendingTagAttach(
+                            task_id, tag_id,
+                        ))
+                    {
+                        self.inspector
+                            .task_drafts
+                            .record_pending_attach_tag(task_id, tag_id);
                         all_persisted = false;
+                    } else {
+                        match self.save_task_pending_tag_attach(task_id, tag_id) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
+                        }
                     }
                     needs_repaint = true;
                 }
@@ -7098,29 +7149,20 @@ fn compute_stage_width(available_width: f32, inspector_width: f32) -> f32 {
 
 impl FoveaApp {
     fn handle_close_requested(&mut self, window_minimized: bool) -> bool {
-        let keep_focused_inline_editors = !window_minimized && !self.pending_close_window;
-        if !self.flush_pending_edits_internal(FlushSkip::None, keep_focused_inline_editors) {
-            self.pending_close_window = false;
-            return false;
-        }
-        if self.pending_close_window {
-            self.pending_close_window = false;
-            return true;
-        }
-        if window_minimized {
-            self.pending_close_window = false;
-            return true;
-        }
-        if self.has_live_focused_text_input() {
+        if !window_minimized && self.has_live_focused_text_input() {
             // CPUI 0.1.3 (`src/app/runner.rs:356-365`) invokes `close_requested` before
             // `RedrawRequested` drains `view.ctx.input.text` (where `src/app/view.rs:683` queues
-            // IME commits). Returning `false` triggers `view.redraw()` (`runner.rs:360`) so the
-            // next frame consumes any queued text/IME commit, flushes to SQLite, and closes via
-            // `Ui::close_window` (`window.rs:167` -> `runner.rs:209-213`).
+            // IME/key commits). Do NOT pre-flush here:
+            // 1. A partially typed schedule (e.g. `"2028-01-0"` with `'8'` still queued) would
+            //    fail parsing and roll back to empty/`NULL` before the redraw frame runs.
+            // 2. Win32 dispatches repeated `WM_CLOSE` messages before `WM_PAINT`, so repeat calls
+            //    while `pending_close_window` is already `true` must keep returning `false` until
+            //    the redraw frame drains all queued input and flushes via `Ui::close_window`.
             self.pending_close_window = true;
             return false;
         }
-        true
+        self.pending_close_window = false;
+        self.flush_pending_edits()
     }
 }
 
@@ -7229,10 +7271,12 @@ impl App for FoveaApp {
         self.handle_commands(ui);
 
         // Complete a deferred window close once all queued text/key input on this frame has been
-        // drained into the focused editor and flushed to SQLite.
+        // drained into the focused editor and flushed to SQLite. Only wait for a follow-up pass or
+        // frame when a non-Space key is on this pass, since CPUI's `Input::hold_later()` can hold
+        // trailing text only behind a non-Space key.
         if self.pending_close_window {
-            let has_frame_input = !ui.input().text.is_empty() || !ui.input().keys.is_empty();
-            if has_frame_input {
+            let has_held_key_risk = ui.input().keys.iter().any(|&k| k != Key::Space);
+            if has_held_key_risk {
                 ui.request_repaint();
             } else {
                 self.pending_close_window = false;
@@ -7348,7 +7392,7 @@ mod tests {
 
     /// Simulates CPUI 0.1.3's native `Runner::window_event(CloseRequested)` (`runner.rs:356-365`)
     /// and `Runner::frame` (`runner.rs:209-213`): if `App::close_requested` returns `false` to
-    /// request a redraw frame, drives one frame and returns `FrameOutput::close_window`.
+    /// request a redraw frame, drives redraw frames while requested and returns `close_window`.
     fn simulate_window_close(
         ctx: &mut Context,
         target: &mut Offscreen,
@@ -7357,9 +7401,17 @@ mod tests {
         if cpui::App::close_requested(app, cpui::Window::MAIN) {
             return true;
         }
-        let out = ctx.frame(target, app);
-        assert!(out.drawn);
-        out.close_window
+        for _ in 0..4 {
+            let out = ctx.frame(target, app);
+            assert!(out.drawn);
+            if out.close_window {
+                return true;
+            }
+            if !app.pending_close_window || !out.repaint {
+                return false;
+            }
+        }
+        false
     }
 
     #[test]
@@ -12758,8 +12810,8 @@ mod tests {
         );
         assert!(app.tags().is_empty());
         assert!(
-            !cpui::App::close_requested(&mut app, cpui::Window::MAIN),
-            "close_requested must be refused while submitted pending tag cannot flush"
+            !simulate_window_close(&mut ctx, &mut target, &mut app),
+            "close_requested + redraw must be refused while submitted pending tag cannot flush"
         );
         assert!(!app.pending_close_window);
 
@@ -13202,10 +13254,11 @@ mod tests {
         assert_eq!(app.quick_capture_draft(), "");
     }
 
-    /// Round-4 Item 3 (P2): `close_requested` must always flush pending drafts immediately on the
-    /// first call, approve immediate close when the window is minimized (`0×0`), never deadlock on
-    /// repeated `close_requested` without an intermediate `ui()` pass, and never leak
-    /// `pending_close_window` when blocked by a SQLite write lock.
+    /// Round-4/Round-5 close contract: minimized `close_requested` flushes immediately on the
+    /// first `WM_CLOSE` (and clears `pending_close_window` under write lock), while non-minimized
+    /// `close_requested` with a live focused input keeps deferring across repeated `WM_CLOSE` calls
+    /// until the redraw frame drains queued input, flushes, and closes (or refuses under lock and
+    /// clears `pending_close_window`).
     #[test]
     fn offscreen_minimized_and_reentrant_close_requested_flushes_immediately_without_stalling() {
         let dir = std::env::temp_dir().join(format!("fovea-r4-min-close-{}", Uuid::new_v4()));
@@ -13252,8 +13305,11 @@ mod tests {
             "prefixtail"
         );
 
-        // 2. Under write lock: both minimized and non-minimized close_requested must return false
-        //    AND leave `pending_close_window == false` so restoring the window never auto-closes!
+        // 2. Under write lock:
+        //    - Minimized `handle_close_requested(true)` fails immediately with `!pending_close_window`.
+        //    - Non-minimized `handle_close_requested(false)` defers to the redraw frame, where
+        //      `flush_pending_edits()` fails under lock, resets `pending_close_window = false`,
+        //      and keeps the window open with error preserved.
         ctx.input.push_key(Key::SelectAll);
         assert!(ctx.frame(&mut target, &mut app).drawn);
         ctx.input.text.push_str("locked_tail");
@@ -13265,29 +13321,700 @@ mod tests {
         assert!(!app.handle_close_requested(true));
         assert!(!app.pending_close_window);
         assert!(app.last_error().is_some());
+
         assert!(!app.handle_close_requested(false));
+        assert!(app.pending_close_window);
+        let locked_redraw = ctx.frame(&mut target, &mut app);
+        assert!(locked_redraw.drawn);
+        assert!(!locked_redraw.close_window);
         assert!(!app.pending_close_window);
         assert!(app.last_error().is_some());
 
-        // 3. After releasing lock, non-minimized first close_requested flushes immediately to SQLite
-        //    and defers one frame; a second close_requested with NO intermediate `ui()` pass must
-        //    approve close immediately instead of deadlocking!
+        // 3. After releasing lock, repeated non-minimized `WM_CLOSE` before `WM_PAINT` must keep
+        //    returning `false` so queued tail text is drained on the redraw frame before closing.
         second_conn.connection().execute_batch("ROLLBACK;").unwrap();
-        assert!(
-            !app.handle_close_requested(false),
-            "first non-minimized close_requested with focused input defers one redraw frame"
-        );
+        assert!(!app.handle_close_requested(false));
         assert!(app.pending_close_window);
+        assert!(!app.handle_close_requested(false));
+        assert!(app.pending_close_window);
+        let close_frame = ctx.frame(&mut target, &mut app);
+        assert!(close_frame.drawn);
+        assert!(close_frame.close_window);
+        assert!(!app.pending_close_window);
         assert_eq!(
             app.storage().get_task(task_id).unwrap().unwrap().title,
-            "locked_tail",
-            "first close_requested must already have flushed the current draft to SQLite"
+            "locked_tail"
         );
+
+        drop(app);
+        drop(second_conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn measure_ui_text_width(target: &mut Offscreen, theme: Theme, small: bool, text: &str) -> f32 {
+        struct Probe {
+            small: bool,
+            text: String,
+            width: f32,
+        }
+        impl cpui::App for Probe {
+            fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+                let t = ui.theme();
+                let size = if self.small {
+                    t.font_size_sm
+                } else {
+                    t.font_size
+                };
+                self.width = ui.font_system().measure(cpui::Font::ui(size), &self.text);
+            }
+        }
+        let mut probe_ctx = headless_context(theme);
+        let mut probe = Probe {
+            small,
+            text: text.to_string(),
+            width: 0.0,
+        };
+        let _ = probe_ctx.frame(target, &mut probe);
+        probe.width
+    }
+
+    /// Round-5 Item 1 (P2): Non-minimized `close_requested` with a focused editor must never
+    /// pre-flush a partial date (e.g. `"2028-01-0"` + queued `'8'`) into rollback/`NULL`, and
+    /// repeated `WM_CLOSE` messages arriving before `WM_PAINT` must keep deferring so queued
+    /// `"8"` / `"tail"` characters are fully consumed and persisted on the redraw frame.
+    #[test]
+    fn offscreen_round5_deferred_close_preserves_partial_due_date_and_repeat_wm_close_tail() {
+        let dir = std::env::temp_dir().join(format!("fovea-r5-close-drain-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let (due_task_id, title_task_id) = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            let t1 = init
+                .create_task(CreateTaskInput {
+                    title: "日期尾字任务".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+            let t2 = init
+                .create_task(CreateTaskInput {
+                    title: "初始标题".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+            (t1.id, t2.id)
+        };
+
+        // Case A: Due input has "2028-01-0" focused; '8' is queued in input.text; two WM_CLOSE
+        // calls arrive before WM_PAINT -> single redraw frame saves "2028-01-08T23:59" & closes!
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app case A");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.selected_task_id = Some(due_task_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let due_box = find_node_bounds(&ctx, Role::TextInput, "检查器截止日期").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, due_box);
+            ctx.input.pointer = None;
+            ctx.input.text.push_str("2028-01-0");
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Queue trailing '8', then deliver two WM_CLOSE calls with NO redraw between them.
+            ctx.input.text.push('8');
+            assert!(
+                !app.handle_close_requested(false),
+                "first WM_CLOSE must defer without pre-flushing partial '2028-01-0'"
+            );
+            assert!(
+                !app.handle_close_requested(false),
+                "second WM_CLOSE before WM_PAINT must still defer"
+            );
+            assert_eq!(app.inspector.task_drafts.due_text, "2028-01-0");
+
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                out.close_window,
+                "single redraw frame must consume '8', persist 2028-01-08, and close window"
+            );
+        }
+
+        // Case B: Title input has "prefix" focused; "tail" is queued; two WM_CLOSE calls arrive
+        // before WM_PAINT -> single redraw frame saves "prefixtail" & closes!
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app case B");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.selected_task_id = Some(title_task_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str("prefix");
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            ctx.input.text.push_str("tail");
+            assert!(!app.handle_close_requested(false));
+            assert!(!app.handle_close_requested(false));
+
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(out.close_window);
+        }
+
+        // Reopen DB from disk and verify both durable values!
+        {
+            let reopened = Storage::open(&db_path).expect("reopen storage");
+            let t1 = reopened.get_task(due_task_id).unwrap().unwrap();
+            assert_eq!(
+                t1.due_at.as_ref().map(|d| d.as_str()),
+                Some("2028-01-08T23:59"),
+                "queued '8' before WM_CLOSE must persist 2028-01-08T23:59 instead of NULL"
+            );
+            let t2 = reopened.get_task(title_task_id).unwrap().unwrap();
+            assert_eq!(
+                t2.title, "prefixtail",
+                "repeat WM_CLOSE before WM_PAINT must preserve queued 'tail'"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-5 Item 2 (P2): Pointer click caret placement, mouse drag selection replacement, CJK
+    /// word boundaries, and combining-mark backspace on same-frame blur replay must match CPUI's
+    /// native split-frame `Editor` results identically.
+    #[test]
+    fn offscreen_round5_pointer_click_drag_cjk_word_and_combining_grapheme_blur_replay() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "ABCD".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let theme = Theme::light();
+        let pad_x = theme.spacing * 1.75 * 10.0 / 14.0;
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(theme);
+
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let w_a = measure_ui_text_width(&mut target, theme, false, "A");
+        let w_ab = measure_ui_text_width(&mut target, theme, false, "AB");
+        let w_abc = measure_ui_text_width(&mut target, theme, false, "ABC");
+
+        let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        let qc_center = (
+            ((qc_box.x0 + qc_box.x1) / 2.0) as f32,
+            ((qc_box.y0 + qc_box.y1) / 2.0) as f32,
+        );
+        let title_y = ((title_box.y0 + title_box.y1) / 2.0) as f32;
+
+        // 1. Click between 'B' and 'C' in "ABCD", then same-frame type "x" + click QuickCapture
+        //    -> Title persists as "ABxCD", QuickCapture stays empty!
+        let click_bc = (title_box.x0 as f32 + pad_x + w_ab, title_y);
+        ctx.input.pointer = Some(click_bc);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.text.push('x');
+        ctx.input.pointer = Some(qc_center);
+        ctx.input.pressed = true;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "ABxCD",
+            "same-frame blur replay after pointer click between B and C must insert at B|C"
+        );
+        assert_eq!(app.quick_capture_draft(), "");
+
+        // 2. Reset to "ABCD", drag-select "BC" (press at A|B, drag to C|D, release), then
+        //    same-frame type "x" + click QuickCapture -> Title persists as "AxD"!
+        assert!(app.update_task_title(task.id, "ABCD".to_string()));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let pos_ab = (title_box.x0 as f32 + pad_x + w_a, title_y);
+        let pos_cd = (title_box.x0 as f32 + pad_x + w_abc, title_y);
+        ctx.input.pointer = Some(pos_ab);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = Some(pos_cd);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = Some(pos_cd);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.text.push('x');
+        ctx.input.pointer = Some(qc_center);
+        ctx.input.pressed = true;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "AxD",
+            "same-frame blur replay after drag-selecting BC must replace BC with x"
+        );
+        assert_eq!(app.quick_capture_draft(), "");
+
+        // 3. CJK word boundary: compare native split-frame CPUI Editor vs same-frame blur replay
+        //    on "管理软件测试" and mixed "项目ABC123测试".
+        for (initial, word_lefts, insert_str) in [
+            ("管理软件测试", 1usize, "X"),
+            ("项目ABC123测试", 3usize, "Z"),
+        ] {
+            // Split-frame native CPUI Editor ground truth:
+            assert!(app.update_task_title(task.id, initial.to_string()));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            for _ in 0..word_lefts {
+                ctx.input.push_key(Key::WordLeft);
+            }
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str(insert_str);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            click_bounds(&mut ctx, &mut target, &mut app, qc_box);
+            ctx.input.pointer = None;
+            let expected = app.storage().get_task(task.id).unwrap().unwrap().title;
+
+            // Same-frame blur replay:
+            assert!(app.update_task_title(task.id, initial.to_string()));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            for _ in 0..word_lefts {
+                ctx.input.push_key(Key::WordLeft);
+            }
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str(insert_str);
+            ctx.input.pointer = Some(qc_center);
+            ctx.input.pressed = true;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.pointer = None;
+            let actual = app.storage().get_task(task.id).unwrap().unwrap().title;
+
+            assert_eq!(
+                actual, expected,
+                "CJK/mixed WordLeft blur replay must match native CPUI Editor for '{initial}'"
+            );
+            assert_eq!(app.quick_capture_draft(), "");
+        }
+
+        // 4. Combining mark backspace ("Cafe\u{0301}"): compare native split-frame vs same-frame
+        //    blur replay -> both must delete the entire "e\u{0301}" grapheme leaving "Caf"!
+        let combining = "Cafe\u{0301}";
+        assert!(app.update_task_title(task.id, combining.to_string()));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        click_bounds(&mut ctx, &mut target, &mut app, title_box);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::End);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Backspace);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        click_bounds(&mut ctx, &mut target, &mut app, qc_box);
+        ctx.input.pointer = None;
+        let expected_combining = app.storage().get_task(task.id).unwrap().unwrap().title;
+        assert_eq!(expected_combining, "Caf");
+
+        assert!(app.update_task_title(task.id, combining.to_string()));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        click_bounds(&mut ctx, &mut target, &mut app, title_box);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::End);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Backspace);
+        ctx.input.pointer = Some(qc_center);
+        ctx.input.pressed = true;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+        let actual_combining = app.storage().get_task(task.id).unwrap().unwrap().title;
+        assert_eq!(
+            actual_combining, expected_combining,
+            "combining character backspace blur replay must delete whole grapheme cluster"
+        );
+    }
+
+    /// Round-5 Item 3 (P2): Same-frame "click blank note (press+release) BEFORE typing 'x'",
+    /// followed by 'z' on the next frame, must keep title `"BASE"` and deliver `"xz"` to the note;
+    /// conversely, typing 'x' BEFORE clicking the blank note must keep `"BASEx"` in title and `""`
+    /// in note.
+    #[test]
+    fn offscreen_round5_same_frame_press_before_edits_routes_first_char_to_clicked_input() {
+        use crate::text_edit::FramePressInputOrder;
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "BASE".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+        let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+        let note_center = (
+            ((note_box.x0 + note_box.x1) / 2.0) as f32,
+            ((note_box.y0 + note_box.y1) / 2.0) as f32,
+        );
+
+        // Case A: Click Note FIRST (press + release), THEN type 'x' in the same frame, then 'z'
+        // on the next frame -> Title stays "BASE", Note becomes "xz"!
+        click_bounds(&mut ctx, &mut target, &mut app, title_box);
+        ctx.input.pointer = None;
+        app.text_edit
+            .set_next_press_order_for_test(FramePressInputOrder::PressBeforeEdits);
+        ctx.input.pointer = Some(note_center);
+        ctx.input.pressed = true;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.input.text.push('x');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+
+        ctx.input.text.push('z');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let saved_a = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(
+            saved_a.title, "BASE",
+            "post-click 'x' must NOT leak back into previously focused title"
+        );
+        assert_eq!(
+            saved_a.note.as_deref(),
+            Some("xz"),
+            "post-click 'x' followed by 'z' must land intact in newly clicked note"
+        );
+
+        // Case B (converse): Type 'x' FIRST, THEN click blank Note in the same frame -> Title
+        // becomes "BASEx", Note stays empty!
+        assert!(app.update_task_note(task.id, String::new()));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        click_bounds(&mut ctx, &mut target, &mut app, title_box);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::End);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        app.text_edit
+            .set_next_press_order_for_test(FramePressInputOrder::EditsBeforePress);
+        ctx.input.pointer = Some(note_center);
+        ctx.input.pressed = true;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.input.text.push('x');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+
+        let saved_b = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(saved_b.title, "BASEx");
+        assert_eq!(saved_b.note.as_deref().unwrap_or(""), "");
+    }
+
+    /// Round-5 Item 4 (P2): After a failed tag creation under a write lock, editing the tag
+    /// popover search text to a filter prefix (e.g. "研") without submitting must abandon the old
+    /// `pending_tag_attach` so unlocking and clicking an existing tag ("研发项目") attaches ONLY
+    /// "研发项目" and never creates "研" or the abandoned failed tag.
+    #[test]
+    fn offscreen_round5_tag_search_prefix_after_lock_failure_never_creates_prefix_tag() {
+        let dir = std::env::temp_dir().join(format!("fovea-r5-tag-prefix-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let task_id = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            init.create_tag(CreateTagInput {
+                title: "研发项目".to_string(),
+                ..CreateTagInput::default()
+            })
+            .unwrap();
+            init.create_task(CreateTaskInput {
+                title: "标签筛选测试任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap()
+            .id
+        };
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app");
+            app.storage()
+                .connection()
+                .busy_timeout(Duration::from_millis(0))
+                .unwrap();
+            let second_conn = Storage::open(&db_path).expect("second conn");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.selected_task_id = Some(task_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Open tag popover and fail submitting "待建标签" under write lock.
+            let add_btn = find_node_bounds(&ctx, Role::Button, "添加任务标签").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, add_btn);
+            let tag_input = find_node_bounds(&ctx, Role::TextInput, "检查器标签输入").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, tag_input);
+            ctx.input.pointer = None;
+            ctx.input.text.push_str("待建标签");
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            second_conn
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE;")
+                .unwrap();
+            ctx.input.push_key(Key::Enter);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(app.last_error().is_some());
+            assert_eq!(
+                app.inspector.task_drafts.pending_tag_attach.as_deref(),
+                Some("待建标签")
+            );
+
+            // Now change the popover text to "研" (without Enter) to filter for "研发项目".
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push('研');
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(
+                app.inspector.task_drafts.pending_tag_attach, None,
+                "editing search text without submitting must clear failed pending_tag_attach"
+            );
+
+            // Unlock and click the existing matching row "研发项目", then close window.
+            second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+            let existing_row = find_node_bounds(&ctx, Role::Button, "选择标签：研发项目")
+                .expect("filtered existing tag row should be visible");
+            click_bounds(&mut ctx, &mut target, &mut app, existing_row);
+            ctx.input.pointer = None;
+            assert!(app.last_error().is_none());
+            assert!(simulate_window_close(&mut ctx, &mut target, &mut app));
+
+            drop(app);
+            drop(second_conn);
+        }
+
+        // Reopen database and verify ONLY "研发项目" exists and is attached!
+        {
+            let reopened = Storage::open(&db_path).expect("reopen storage");
+            let all_tags = reopened.list_tags(true).unwrap();
+            let tag_titles: Vec<&str> = all_tags.iter().map(|s| s.tag.title.as_str()).collect();
+            assert_eq!(
+                tag_titles,
+                vec!["研发项目"],
+                "neither filter prefix '研' nor abandoned '待建标签' may be created"
+            );
+            let hydrated = reopened
+                .list_inbox_tasks(true)
+                .unwrap()
+                .into_iter()
+                .find(|i| i.task.id == task_id)
+                .unwrap();
+            let attached: Vec<&str> = hydrated.tags.iter().map(|t| t.title.as_str()).collect();
+            assert_eq!(attached, vec!["研发项目"]);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-5 Item 5 (P2): Clicking an existing matching tag row while SQLite holds a write lock
+    /// must record a pending tag attachment that blocks task switch, `Ctrl+2`, `Ctrl+N`, and window
+    /// close while locked, and automatically attaches the tag to the original task once unlocked.
+    #[test]
+    fn offscreen_round5_locked_existing_tag_click_blocks_leaving_and_retries_after_unlock() {
+        let dir =
+            std::env::temp_dir().join(format!("fovea-r5-existing-tag-lock-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let (task_a_id, task_b_id, tag_id) = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            let tag = init
+                .create_tag(CreateTagInput {
+                    title: "研发项目".to_string(),
+                    ..CreateTagInput::default()
+                })
+                .unwrap();
+            let t1 = init
+                .create_task(CreateTaskInput {
+                    title: "任务甲".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+            let t2 = init
+                .create_task(CreateTaskInput {
+                    title: "任务乙".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+            (t1.id, t2.id, tag.id)
+        };
+
+        let mut app = FoveaApp::open(&db_path).expect("open app");
+        app.storage()
+            .connection()
+            .busy_timeout(Duration::from_millis(0))
+            .unwrap();
+        let mut second_conn = Storage::open(&db_path).expect("second conn");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // Case 1: Lock -> click existing tag "研发项目" on 任务甲 -> task switch, Ctrl+2, Ctrl+N,
+        // and close are ALL blocked; Unlock -> close flushes attachment to 任务甲!
+        app.selected_task_id = Some(task_a_id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let add_btn = find_node_bounds(&ctx, Role::Button, "添加任务标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, add_btn);
+        ctx.input.pointer = None;
+
+        second_conn
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE;")
+            .unwrap();
+        let tag_row = find_node_bounds(&ctx, Role::Button, "选择标签：研发项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, tag_row);
+        ctx.input.pointer = None;
+
+        assert!(app.last_error().is_some());
+        assert_eq!(
+            app.inspector.task_drafts.pending_attach_tag_ids,
+            vec![tag_id]
+        );
+
+        // Task switch blocked (dismiss popover on 1st click, click 任务乙 row on 2nd click):
+        let row_b = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, n)| n.label() == Some("任务乙") || n.value() == Some("任务乙"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("second task row text node should be rendered");
+        click_bounds(&mut ctx, &mut target, &mut app, row_b);
+        click_bounds(&mut ctx, &mut target, &mut app, row_b);
+        ctx.input.pointer = None;
+        assert_eq!(
+            app.selected_task_id(),
+            Some(task_a_id),
+            "clicking another task row must be blocked while pending existing-tag attach cannot flush"
+        );
+        // Ctrl+2 view switch blocked:
+        ctx.input.shortcuts.push(Shortcut::command('2'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        // Ctrl+N new task blocked:
+        let count_before = app.tasks().len();
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.tasks().len(), count_before);
+        // Window close blocked:
+        assert!(!simulate_window_close(&mut ctx, &mut target, &mut app));
+
+        // Unlock -> window close succeeds AND attaches "研发项目" to 任务甲!
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        assert!(simulate_window_close(&mut ctx, &mut target, &mut app));
+        let hydrated_a = app
+            .storage()
+            .list_inbox_tasks(true)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.task.id == task_a_id)
+            .unwrap();
+        assert_eq!(hydrated_a.tags.len(), 1);
+        assert_eq!(hydrated_a.tags[0].id, tag_id);
+
+        // Case 2: Lock -> click existing tag "研发项目" on 任务乙 -> Unlock -> direct Ctrl+2 view
+        // switch flushes attachment to 任务乙 and switches to Projects!
+        app.selected_task_id = Some(task_b_id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let add_btn = find_node_bounds(&ctx, Role::Button, "添加任务标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, add_btn);
+        ctx.input.pointer = None;
+
+        second_conn
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE;")
+            .unwrap();
+        let tag_row = find_node_bounds(&ctx, Role::Button, "选择标签：研发项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, tag_row);
+        ctx.input.pointer = None;
+        assert!(app.last_error().is_some());
+
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        ctx.input.shortcuts.push(Shortcut::command('2'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        let hydrated_b = app
+            .storage()
+            .list_inbox_tasks(true)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.task.id == task_b_id)
+            .unwrap();
+        assert_eq!(hydrated_b.tags.len(), 1);
+        assert_eq!(hydrated_b.tags[0].id, tag_id);
+
+        // Case 3: Pending tag deleted externally (`NotFound`) clears stale queue instead of
+        // deadlocking navigation/close.
+        app.set_active_view(BuiltInView::Inbox);
+        assert!(app.remove_task_tag(task_b_id, tag_id));
+        app.selected_task_id = Some(task_b_id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let add_btn = find_node_bounds(&ctx, Role::Button, "添加任务标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, add_btn);
+        ctx.input.pointer = None;
+        second_conn
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE;")
+            .unwrap();
+        let tag_row = find_node_bounds(&ctx, Role::Button, "选择标签：研发项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, tag_row);
+        ctx.input.pointer = None;
+        assert_eq!(
+            app.inspector.task_drafts.pending_attach_tag_ids,
+            vec![tag_id]
+        );
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+
+        // External connection soft-deletes the tag before flush.
+        second_conn.soft_delete_tag(tag_id).unwrap();
         assert!(
-            app.handle_close_requested(false),
-            "reentrant second close_requested without an intervening ui() pass must approve close"
+            simulate_window_close(&mut ctx, &mut target, &mut app),
+            "externally deleted pending tag must clear cleanly instead of deadlocking close"
         );
-        assert!(!app.pending_close_window);
+        assert!(app.inspector.task_drafts.pending_attach_tag_ids.is_empty());
 
         drop(app);
         drop(second_conn);
