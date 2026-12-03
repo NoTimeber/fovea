@@ -23,6 +23,7 @@ use crate::domain::WorkspaceCounts;
 use crate::error::{CoreError, CoreResult};
 
 pub use folders::{CreateFolderInput, UpdateFolderInput};
+pub use helpers::MAX_HIERARCHY_DEPTH;
 pub use projects::{CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, UpdateProjectInput};
 pub use tags::{CreateTagInput, UpdateTagInput};
 pub use tasks::{CreateTaskInput, UpdateTaskInput};
@@ -239,28 +240,28 @@ impl Storage {
 
         let flagged_tasks = query_count(
             &self.conn,
-            "WITH RECURSIVE flagged_subtrees(id, depth) AS (
-                 SELECT id, 0
+            "WITH RECURSIVE flagged_subtrees(id) AS (
+                 SELECT id
                  FROM tasks
                  WHERE deleted_at IS NULL AND flagged = 1
-                 UNION ALL
-                 SELECT child.id, fs.depth + 1
+                 UNION
+                 SELECT child.id
                  FROM tasks child
                  JOIN flagged_subtrees fs ON child.parent_task_id = fs.id
-                 WHERE child.deleted_at IS NULL AND fs.depth < 256
+                 WHERE child.deleted_at IS NULL
              )
              SELECT COUNT(*)
              FROM tasks t
              LEFT JOIN projects p
                ON t.project_id = p.id
               AND p.deleted_at IS NULL
-              AND p.status IN ('active', 'on_hold')
              WHERE t.deleted_at IS NULL
                AND t.completed_at IS NULL
                AND t.dropped_at IS NULL
+               AND (p.id IS NULL OR p.status IN ('active', 'on_hold'))
                AND (
                    t.flagged = 1
-                   OR COALESCE(p.flagged, 0) = 1
+                   OR (p.id IS NOT NULL AND p.status IN ('active', 'on_hold') AND p.flagged = 1)
                    OR t.id IN (SELECT id FROM flagged_subtrees)
                )",
         )?;

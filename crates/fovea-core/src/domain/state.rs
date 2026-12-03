@@ -10,23 +10,33 @@
 //! `v0.1` uses effective due/flag inheritance from projects; full defer inheritance,
 //! action-group propagation, and availability/next-action rules activate in `v0.2`.
 
+use chrono::{NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
 
+use crate::domain::models::{ProjectStatus, TaskLifecycleStatus};
 use crate::domain::time::FloatingLocalDateTime;
+
+/// Default threshold in days (2 days = 48 hours) for the [`TaskUrgency::DueSoon`] window
+/// per requirements spec F-41 / F-80.
+pub const DEFAULT_DUE_SOON_DAYS: u32 = 2;
 
 /// Effective attributes resolved along `Project -> Ancestor Tasks -> Task`.
 ///
 /// Rules (per specification):
 /// - `effective_defer_at`: latest non-empty `defer_at` along the chain.
 /// - `effective_due_at`: earliest non-empty `due_at` along the chain.
-/// - `effective_flagged`: logical OR of `flagged` along the chain, while distinguishing
-///   whether the flag originates from the task itself (`own_flagged`) or an ancestor/project
-///   (`inherited_flagged`).
+/// - `due_inherited`: `true` when `effective_due_at` is strictly determined by an ancestor task
+///   or project rather than the task's own `due_at`.
+/// - `effective_flagged`: logical OR of `flagged` along the chain (excluding terminal
+///   `Completed` / `Dropped` projects), while distinguishing whether the flag originates from
+///   the task itself (`own_flagged`) or an ancestor/project (`inherited_flagged`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveTaskAttributes {
     pub effective_defer_at: Option<FloatingLocalDateTime>,
     pub effective_due_at: Option<FloatingLocalDateTime>,
+    #[serde(default)]
+    pub due_inherited: bool,
     pub own_flagged: bool,
     pub inherited_flagged: bool,
     pub effective_flagged: bool,
@@ -49,6 +59,7 @@ impl EffectiveTaskAttributes {
     ) -> Self {
         let mut effective_defer_at = own.defer_at.cloned();
         let mut effective_due_at = own.due_at.cloned();
+        let mut due_inherited = false;
         let mut inherited_flagged = false;
 
         for ancestor in ancestors {
@@ -59,10 +70,14 @@ impl EffectiveTaskAttributes {
                 };
             }
             if let Some(due) = ancestor.due_at {
-                effective_due_at = match effective_due_at {
-                    Some(current) if current <= *due => Some(current),
-                    _ => Some(due.clone()),
+                let ancestor_is_stricter = match &effective_due_at {
+                    Some(current) => *due < *current,
+                    None => true,
                 };
+                if ancestor_is_stricter {
+                    effective_due_at = Some(due.clone());
+                    due_inherited = true;
+                }
             }
             if ancestor.flagged {
                 inherited_flagged = true;
@@ -72,6 +87,7 @@ impl EffectiveTaskAttributes {
         Self {
             effective_defer_at,
             effective_due_at,
+            due_inherited,
             own_flagged: own.flagged,
             inherited_flagged,
             effective_flagged: own.flagged || inherited_flagged,
@@ -115,6 +131,52 @@ pub struct ComputedTaskState {
     pub is_next: bool,
     pub urgency: TaskUrgency,
     pub effective: EffectiveTaskAttributes,
+}
+
+/// Computes the orthogonal time urgency ([`TaskUrgency`]) for a task relative to `now_local`
+/// and a configurable `due_soon_days` threshold (default: [`DEFAULT_DUE_SOON_DAYS`] = 2 days).
+///
+/// Exclusion rules (per requirements spec):
+/// - If the task itself is `Completed` or `Dropped`, returns [`TaskUrgency::None`].
+/// - If the owning project is `Completed` or `Dropped`, returns [`TaskUrgency::None`].
+/// - If any ancestor task is `Completed` or `Dropped`, returns [`TaskUrgency::None`].
+/// - Otherwise:
+///   - `effective_due_at < now_local` => [`TaskUrgency::Overdue`]
+///   - `now_local <= effective_due_at <= now_local + due_soon_days` (when `due_soon_days > 0`) => [`TaskUrgency::DueSoon`]
+///   - otherwise => [`TaskUrgency::None`]
+pub fn compute_task_urgency(
+    task_status: TaskLifecycleStatus,
+    project_status: Option<ProjectStatus>,
+    has_closed_ancestor: bool,
+    effective_due_at: Option<&FloatingLocalDateTime>,
+    now_local: NaiveDateTime,
+    due_soon_days: u32,
+) -> TaskUrgency {
+    if task_status.is_closed()
+        || project_status.is_some_and(ProjectStatus::is_closed)
+        || has_closed_ancestor
+    {
+        return TaskUrgency::None;
+    }
+
+    let Some(due) = effective_due_at else {
+        return TaskUrgency::None;
+    };
+
+    let due_naive = due.to_naive();
+    if due_naive < now_local {
+        return TaskUrgency::Overdue;
+    }
+
+    if due_soon_days > 0
+        && let Some(window_end) =
+            now_local.checked_add_signed(TimeDelta::days(i64::from(due_soon_days)))
+        && due_naive <= window_end
+    {
+        return TaskUrgency::DueSoon;
+    }
+
+    TaskUrgency::None
 }
 
 #[cfg(test)]
@@ -358,6 +420,7 @@ mod tests {
             effective: EffectiveTaskAttributes {
                 effective_defer_at: task.defer_at,
                 effective_due_at: task.due_at,
+                due_inherited: false,
                 own_flagged: true,
                 inherited_flagged: false,
                 effective_flagged: true,
@@ -368,5 +431,217 @@ mod tests {
         assert_eq!(state_json["isNext"], true);
         assert_eq!(state_json["urgency"], "due_soon");
         assert_eq!(state_json["effective"]["effectiveFlagged"], true);
+        assert_eq!(state_json["effective"]["dueInherited"], false);
+    }
+
+    #[test]
+    fn compute_task_urgency_enforces_closed_exclusions_and_due_soon_window() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let overdue_due = normalize_due_at("2026-12-03T09:59").unwrap();
+        let exact_now_due = normalize_due_at("2026-12-03T10:00").unwrap();
+        let due_within_2d = normalize_due_at("2026-12-05T10:00").unwrap();
+        let due_after_2d = normalize_due_at("2026-12-05T10:01").unwrap();
+
+        // Active task in active / on-hold / Inbox project: Overdue, DueSoon (<= 48h), None (> 48h).
+        for proj_status in [
+            None,
+            Some(ProjectStatus::Active),
+            Some(ProjectStatus::OnHold),
+        ] {
+            assert_eq!(
+                compute_task_urgency(
+                    TaskLifecycleStatus::Active,
+                    proj_status,
+                    false,
+                    Some(&overdue_due),
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::Overdue
+            );
+            assert_eq!(
+                compute_task_urgency(
+                    TaskLifecycleStatus::Active,
+                    proj_status,
+                    false,
+                    Some(&exact_now_due),
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::DueSoon
+            );
+            assert_eq!(
+                compute_task_urgency(
+                    TaskLifecycleStatus::Active,
+                    proj_status,
+                    false,
+                    Some(&due_within_2d),
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::DueSoon
+            );
+            assert_eq!(
+                compute_task_urgency(
+                    TaskLifecycleStatus::Active,
+                    proj_status,
+                    false,
+                    Some(&due_after_2d),
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::None
+            );
+            assert_eq!(
+                compute_task_urgency(
+                    TaskLifecycleStatus::Active,
+                    proj_status,
+                    false,
+                    None,
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::None
+            );
+        }
+
+        // Closed task (Completed / Dropped) -> always None even if past due.
+        for closed_task in [TaskLifecycleStatus::Completed, TaskLifecycleStatus::Dropped] {
+            assert_eq!(
+                compute_task_urgency(
+                    closed_task,
+                    Some(ProjectStatus::Active),
+                    false,
+                    Some(&overdue_due),
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::None
+            );
+        }
+
+        // Closed project (Completed / Dropped) -> always None for active child task.
+        for closed_proj in [ProjectStatus::Completed, ProjectStatus::Dropped] {
+            assert_eq!(
+                compute_task_urgency(
+                    TaskLifecycleStatus::Active,
+                    Some(closed_proj),
+                    false,
+                    Some(&overdue_due),
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::None
+            );
+            assert_eq!(
+                compute_task_urgency(
+                    TaskLifecycleStatus::Active,
+                    Some(closed_proj),
+                    false,
+                    Some(&due_within_2d),
+                    now,
+                    DEFAULT_DUE_SOON_DAYS,
+                ),
+                TaskUrgency::None
+            );
+        }
+
+        // Closed ancestor task -> always None.
+        assert_eq!(
+            compute_task_urgency(
+                TaskLifecycleStatus::Active,
+                Some(ProjectStatus::Active),
+                true,
+                Some(&overdue_due),
+                now,
+                DEFAULT_DUE_SOON_DAYS,
+            ),
+            TaskUrgency::None
+        );
+
+        // due_soon_days == 0 disables DueSoon while keeping Overdue.
+        assert_eq!(
+            compute_task_urgency(
+                TaskLifecycleStatus::Active,
+                None,
+                false,
+                Some(&due_within_2d),
+                now,
+                0,
+            ),
+            TaskUrgency::None
+        );
+        assert_eq!(
+            compute_task_urgency(
+                TaskLifecycleStatus::Active,
+                None,
+                false,
+                Some(&overdue_due),
+                now,
+                0,
+            ),
+            TaskUrgency::Overdue
+        );
+    }
+
+    #[test]
+    fn effective_attributes_track_due_inherited_accurately() {
+        let earlier = normalize_due_at("2026-12-10").unwrap();
+        let later = normalize_due_at("2026-12-20").unwrap();
+
+        // Inherited when task has no own due_at.
+        let from_proj_only = EffectiveTaskAttributes::resolve(
+            InheritableAttributes::default(),
+            [InheritableAttributes {
+                due_at: Some(&earlier),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(from_proj_only.effective_due_at, Some(earlier.clone()));
+        assert!(from_proj_only.due_inherited);
+
+        // Inherited when project due_at is strictly earlier than task own due_at.
+        let proj_stricter = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                due_at: Some(&later),
+                ..Default::default()
+            },
+            [InheritableAttributes {
+                due_at: Some(&earlier),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(proj_stricter.effective_due_at, Some(earlier.clone()));
+        assert!(proj_stricter.due_inherited);
+
+        // Not inherited when task own due_at is earlier or equal.
+        let own_earlier = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                due_at: Some(&earlier),
+                ..Default::default()
+            },
+            [InheritableAttributes {
+                due_at: Some(&later),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(own_earlier.effective_due_at, Some(earlier.clone()));
+        assert!(!own_earlier.due_inherited);
+
+        let equal_due = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                due_at: Some(&earlier),
+                ..Default::default()
+            },
+            [InheritableAttributes {
+                due_at: Some(&earlier),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(equal_due.effective_due_at, Some(earlier));
+        assert!(!equal_due.due_inherited);
     }
 }

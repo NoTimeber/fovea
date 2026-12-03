@@ -7,10 +7,10 @@ use uuid::Uuid;
 use crate::domain::{Folder, UtcTimestamp, generate_n_sort_keys_between};
 use crate::error::{CoreError, CoreResult};
 use crate::storage::helpers::{
-    advance_from_max, apply_reorder_plan, check_no_parent_cycle, compute_insert_sort_key,
-    decode_folder, extract_raw_folder_row, load_single_parent_siblings, normalize_title,
-    parse_opt_uuid_col, parse_utc_col, parse_uuid_col, plan_sibling_reorder,
-    query_active_entity_exists,
+    advance_from_max, apply_reorder_plan, compute_active_subtree_height, compute_insert_sort_key,
+    decode_folder, ensure_hierarchy_depth_within_limit, extract_raw_folder_row,
+    load_single_parent_siblings, measure_ancestor_chain_depth, normalize_title, parse_opt_uuid_col,
+    parse_utc_col, parse_uuid_col, plan_sibling_reorder, query_active_entity_exists,
 };
 use crate::storage::{EntityId, InsertPosition, Storage};
 
@@ -39,10 +39,15 @@ impl Storage {
         let title = normalize_title(&input.title, "folder")?;
         let tx = self.conn.transaction()?;
 
-        if let Some(parent_id) = input.parent_folder_id
-            && !query_active_entity_exists(&tx, "folders", parent_id)?
-        {
-            return Err(CoreError::NotFound(format!("folder '{parent_id}'")));
+        if let Some(parent_id) = input.parent_folder_id {
+            if !query_active_entity_exists(&tx, "folders", parent_id)? {
+                return Err(CoreError::NotFound(format!("folder '{parent_id}'")));
+            }
+            let parent_depth =
+                measure_ancestor_chain_depth("folder", None, parent_id, |node_id| {
+                    fetch_active_folder_parent(&tx, node_id)
+                })?;
+            ensure_hierarchy_depth_within_limit("folder", parent_depth, 1)?;
         }
 
         let siblings = load_single_parent_siblings(
@@ -122,19 +127,13 @@ impl Storage {
                 if !query_active_entity_exists(&tx, "folders", pid)? {
                     return Err(CoreError::NotFound(format!("folder '{pid}'")));
                 }
-                check_no_parent_cycle("folder", uuid, pid, |node_id| {
-                    let parent_raw: Option<Option<String>> = tx
-                        .query_row(
-                            "SELECT parent_folder_id FROM folders WHERE id = ?1 AND deleted_at IS NULL",
-                            [node_id.to_string()],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    match parent_raw {
-                        Some(opt) => parse_opt_uuid_col(opt, "folders.parent_folder_id"),
-                        None => Ok(None),
-                    }
-                })?;
+                let parent_depth =
+                    measure_ancestor_chain_depth("folder", Some(uuid), pid, |node_id| {
+                        fetch_active_folder_parent(&tx, node_id)
+                    })?;
+                let subtree_height =
+                    compute_active_subtree_height(&tx, "folders", "parent_folder_id", uuid)?;
+                ensure_hierarchy_depth_within_limit("folder", parent_depth, subtree_height)?;
             }
 
             let target_siblings =
@@ -350,4 +349,18 @@ fn load_active_folder(conn: &Connection, id: Uuid) -> CoreResult<Option<Folder>>
         )
         .optional()?;
     raw.map(decode_folder).transpose()
+}
+
+fn fetch_active_folder_parent(conn: &Connection, node_id: Uuid) -> CoreResult<Option<Uuid>> {
+    let parent_raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT parent_folder_id FROM folders WHERE id = ?1 AND deleted_at IS NULL",
+            [node_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match parent_raw {
+        Some(opt) => parse_opt_uuid_col(opt, "folders.parent_folder_id"),
+        None => Ok(None),
+    }
 }

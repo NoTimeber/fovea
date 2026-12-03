@@ -3,7 +3,8 @@
 use chrono::{Datelike, NaiveDateTime};
 use cpui::{Color, IconName, Theme};
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, Task, TaskLifecycleStatus,
+    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency,
 };
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
@@ -297,18 +298,11 @@ pub const fn tag_status_label(status: TagStatus) -> &'static str {
     }
 }
 
-/// Returns whether a task's effective due date is overdue relative to `now_local`.
-///
-/// Completed and dropped tasks are never marked overdue.
-pub fn is_task_overdue(
-    task: &Task,
-    effective_due_at: Option<&FloatingLocalDateTime>,
-    now_local: NaiveDateTime,
-) -> bool {
-    if task.lifecycle_status() != TaskLifecycleStatus::Active {
-        return false;
-    }
-    effective_due_at.is_some_and(|due| due.to_naive() < now_local)
+/// Returns whether a hydrated task is overdue relative to `now_local`, delegating directly
+/// to `fovea-core`'s [`TaskItemView::urgency`] rules (excluding completed/dropped tasks,
+/// completed/dropped projects, and tasks with completed/dropped ancestor tasks).
+pub fn is_task_overdue(item: &TaskItemView, now_local: NaiveDateTime) -> bool {
+    item.urgency(now_local) == TaskUrgency::Overdue
 }
 
 /// Formats a floating local schedule timestamp concisely for compact task metadata rows.

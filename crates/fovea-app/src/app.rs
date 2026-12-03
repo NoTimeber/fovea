@@ -1487,38 +1487,47 @@ impl FoveaApp {
     }
 
     /// Creates a new root tag with `title` (or reuses an existing exact-match tag) and attaches it
-    /// to `task_id` in one seamless inspector interaction.
+    /// to `task_id` atomically in one seamless inspector interaction.
     pub fn create_and_attach_tag(&mut self, task_id: Uuid, title: String) -> Option<Uuid> {
         let trimmed = title.trim().to_string();
         if trimmed.is_empty() {
             return None;
         }
-        let (tag_id, newly_created) =
-            if let Some(existing) = self.tags.iter().find(|s| s.tag.title == trimmed) {
-                (existing.tag.id, false)
-            } else {
-                match self.storage.create_tag(CreateTagInput {
+        if let Some(existing) = self.tags.iter().find(|s| s.tag.title == trimmed) {
+            let tag_id = existing.tag.id;
+            match self.storage.add_task_tag(task_id, tag_id) {
+                Ok(_) => {
+                    self.reload_all_recording_error();
+                    Some(tag_id)
+                }
+                Err(err) => {
+                    let err_msg = format_core_error(&err);
+                    let _ = self.reload_all();
+                    self.last_error = Some(err_msg);
+                    None
+                }
+            }
+        } else {
+            match self.storage.create_and_attach_tag_to_task(
+                task_id,
+                CreateTagInput {
                     title: trimmed,
                     ..CreateTagInput::default()
-                }) {
-                    Ok(tag) => (tag.id, true),
-                    Err(err) => {
-                        self.last_error = Some(format_core_error(&err));
-                        return None;
+                },
+            ) {
+                Ok(tag) => {
+                    if self.active_view == BuiltInView::Tags {
+                        self.appear.mark_new(AppearEntity::Tag(tag.id));
                     }
+                    self.reload_all_recording_error();
+                    Some(tag.id)
                 }
-            };
-        if newly_created && self.active_view == BuiltInView::Tags {
-            self.appear.mark_new(AppearEntity::Tag(tag_id));
-        }
-        match self.storage.add_task_tag(task_id, tag_id) {
-            Ok(_) => {
-                self.reload_all_recording_error();
-                Some(tag_id)
-            }
-            Err(err) => {
-                self.last_error = Some(format_core_error(&err));
-                None
+                Err(err) => {
+                    let err_msg = format_core_error(&err);
+                    let _ = self.reload_all();
+                    self.last_error = Some(err_msg);
+                    None
+                }
             }
         }
     }
@@ -1675,7 +1684,8 @@ impl FoveaApp {
                     needs_repaint |= self.remove_task_tag(task_id, tag_id);
                 }
                 InspectorAction::CreateAndAttachTag { task_id, title } => {
-                    needs_repaint |= self.create_and_attach_tag(task_id, title).is_some();
+                    let created = self.create_and_attach_tag(task_id, title).is_some();
+                    needs_repaint |= created || self.last_error.is_some();
                 }
                 InspectorAction::SetTaskDefer { task_id, defer_at } => {
                     needs_repaint |= self.set_task_defer_at(task_id, defer_at);
@@ -4343,7 +4353,7 @@ fn render_task_row(
     let task = &item.task;
     let status = task.lifecycle_status();
     let is_closed = status != TaskLifecycleStatus::Active;
-    let overdue = is_task_overdue(task, item.effective.effective_due_at.as_ref(), now_local);
+    let overdue = is_task_overdue(item, now_local);
     let has_note = first_note_line(task.note.as_deref()).is_some();
 
     let spec = if selected {
@@ -7568,5 +7578,95 @@ mod tests {
         assert_eq!(app.active_view(), BuiltInView::Inbox);
         assert_eq!(app.appear.active_count(), 0);
         assert!(!inbox_frame.repaint);
+    }
+
+    #[test]
+    fn create_and_attach_tag_rolls_back_and_refreshes_cache_when_external_conn_deletes_task() {
+        let dir = std::env::temp_dir().join(format!("fovea-app-atomic-tag-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let mut app = FoveaApp::open(&db_path).expect("open FoveaApp on WAL db");
+        app.quick_capture_draft = "将被外部删除的任务".to_string();
+        let task_id = app.submit_quick_capture().expect("task created");
+        assert_eq!(app.selected_task_id(), Some(task_id));
+
+        // Second SQLite connection soft-deletes the selected task behind the app's cached view.
+        let mut second_conn = Storage::open(&db_path).expect("open second WAL connection");
+        second_conn.soft_delete_task(task_id).unwrap();
+
+        // App attempts inspector "create and attach new tag" -> fails atomically with 0 orphan tags
+        // AND reloads UI caches so the deleted task is cleared from the list and selection.
+        let res = app.create_and_attach_tag(task_id, "孤立标签".to_string());
+        assert_eq!(res, None);
+        assert!(
+            app.last_error().is_some(),
+            "user-visible error must be recorded after failed atomic attach"
+        );
+        assert!(
+            app.tasks().is_empty(),
+            "UI task cache should refresh and drop externally soft-deleted task"
+        );
+        assert_eq!(app.selected_task_id(), None);
+        assert!(app.tags().is_empty());
+
+        let db_tag_count: i64 = second_conn
+            .connection()
+            .query_row("SELECT COUNT(*) FROM tags", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(db_tag_count, 0, "database must have 0 orphan tags");
+
+        drop(second_conn);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closed_project_subtask_is_not_marked_overdue_when_include_closed_is_enabled() {
+        let mut app = FoveaApp::with_storage(Storage::open_in_memory().expect("in-memory storage"))
+            .expect("in-memory app");
+        let proj = app
+            .storage
+            .create_project(CreateProjectInput {
+                title: "已结束逾期项目".to_string(),
+                flagged: true,
+                due_at: Some(normalize_due_at("2026-12-01").unwrap()),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let task = app
+            .storage
+            .create_task(CreateTaskInput {
+                title: "项目子任务".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        app.storage
+            .update_project(
+                proj.id,
+                fovea_core::UpdateProjectInput {
+                    status: Some(ProjectStatus::Completed),
+                    ..fovea_core::UpdateProjectInput::default()
+                },
+            )
+            .unwrap();
+
+        app.toggle_include_closed();
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj.id);
+
+        let now_local = chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let view = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.id == task.id)
+            .expect("task present in project view");
+        assert!(!crate::theme::is_task_overdue(view, now_local));
+        assert!(!view.effective.effective_flagged);
+        assert!(!view.effective.inherited_flagged);
     }
 }

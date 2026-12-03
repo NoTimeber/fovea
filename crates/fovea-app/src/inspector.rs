@@ -745,7 +745,7 @@ fn render_task_inspector(
     let task_id = task.id;
     let status = task.lifecycle_status();
     let today = now_local.date();
-    let overdue = is_task_overdue(task, item.effective.effective_due_at.as_ref(), now_local);
+    let overdue = is_task_overdue(item, now_local);
 
     // -----------------------------------------------------------------------
     // 1. Top white rounded title editing card

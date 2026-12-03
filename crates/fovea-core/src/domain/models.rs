@@ -6,10 +6,13 @@
 use std::fmt;
 use std::str::FromStr;
 
+use chrono::NaiveDateTime;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::state::EffectiveTaskAttributes;
+use crate::domain::state::{
+    DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, TaskUrgency, compute_task_urgency,
+};
 use crate::domain::time::{FloatingLocalDateTime, UtcTimestamp};
 use crate::error::CoreError;
 
@@ -77,6 +80,11 @@ impl ProjectStatus {
             Self::Completed => "completed",
             Self::Dropped => "dropped",
         }
+    }
+
+    /// Returns `true` when the project is in a terminal (`Completed` or `Dropped`) state.
+    pub const fn is_closed(self) -> bool {
+        matches!(self, Self::Completed | Self::Dropped)
     }
 }
 
@@ -274,6 +282,11 @@ impl TaskLifecycleStatus {
             Self::Dropped => "dropped",
         }
     }
+
+    /// Returns `true` when the task is in a terminal (`Completed` or `Dropped`) state.
+    pub const fn is_closed(self) -> bool {
+        matches!(self, Self::Completed | Self::Dropped)
+    }
 }
 
 impl fmt::Display for TaskLifecycleStatus {
@@ -427,8 +440,47 @@ pub struct TaskItemView {
     pub task: Task,
     /// Title of the task's non-deleted project, or `None` when in Inbox.
     pub project_title: Option<String>,
+    /// Lifecycle status of the task's non-deleted project, or `None` when in Inbox.
+    #[serde(default)]
+    pub project_status: Option<ProjectStatus>,
+    /// Whether any non-deleted ancestor task along `parent_task_id` is completed or dropped.
+    #[serde(default)]
+    pub has_closed_ancestor: bool,
     /// Active tags currently attached to this task, ordered deterministically by `task_tags.sort_key`.
     pub tags: Vec<Tag>,
     /// Effective schedule and flag attributes resolved along `Project -> Ancestor Tasks -> Task`.
     pub effective: EffectiveTaskAttributes,
+}
+
+impl TaskItemView {
+    /// Returns `true` when the task itself, its owning project, or any ancestor task is in a
+    /// terminal (`Completed` or `Dropped`) state.
+    pub fn is_effectively_closed(&self) -> bool {
+        self.task.lifecycle_status().is_closed()
+            || self.project_status.is_some_and(ProjectStatus::is_closed)
+            || self.has_closed_ancestor
+    }
+
+    /// Computes this task's [`TaskUrgency`] relative to `now_local` with a custom due-soon
+    /// threshold in days.
+    pub fn urgency_with_threshold(
+        &self,
+        now_local: NaiveDateTime,
+        due_soon_days: u32,
+    ) -> TaskUrgency {
+        compute_task_urgency(
+            self.task.lifecycle_status(),
+            self.project_status,
+            self.has_closed_ancestor,
+            self.effective.effective_due_at.as_ref(),
+            now_local,
+            due_soon_days,
+        )
+    }
+
+    /// Computes this task's [`TaskUrgency`] relative to `now_local` using the default
+    /// [`DEFAULT_DUE_SOON_DAYS`] (2 days / 48 hours) due-soon threshold.
+    pub fn urgency(&self, now_local: NaiveDateTime) -> TaskUrgency {
+        self.urgency_with_threshold(now_local, DEFAULT_DUE_SOON_DAYS)
+    }
 }

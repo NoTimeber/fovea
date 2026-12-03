@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{Connection, OptionalExtension, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -12,11 +12,11 @@ use crate::domain::{
 };
 use crate::error::{CoreError, CoreResult};
 use crate::storage::helpers::{
-    advance_from_max, apply_reorder_plan, check_no_parent_cycle, compute_insert_sort_key,
-    decode_tag, decode_task_tag, extract_raw_tag_row, extract_raw_task_tag_row,
-    is_unique_constraint_violation, load_single_parent_siblings, normalize_title,
-    parse_opt_uuid_col, parse_u64_col, parse_utc_col, parse_uuid_col, plan_sibling_reorder,
-    query_active_entity_exists,
+    advance_from_max, apply_reorder_plan, compute_active_subtree_height, compute_insert_sort_key,
+    decode_tag, decode_task_tag, ensure_hierarchy_depth_within_limit, extract_raw_tag_row,
+    extract_raw_task_tag_row, is_unique_constraint_violation, load_single_parent_siblings,
+    measure_ancestor_chain_depth, normalize_title, parse_opt_uuid_col, parse_u64_col,
+    parse_utc_col, parse_uuid_col, plan_sibling_reorder, query_active_entity_exists,
 };
 use crate::storage::{EntityId, InsertPosition, Storage};
 
@@ -47,58 +47,43 @@ impl Storage {
     /// tags can be recreated with the same title while active duplicates return a friendly
     /// [`CoreError::Validation`] error.
     pub fn create_tag(&mut self, input: CreateTagInput) -> CoreResult<Tag> {
-        let title = normalize_title(&input.title, "tag")?;
         let tx = self.conn.transaction()?;
+        let tag = create_tag_in_tx(&tx, input)?;
+        tx.commit()?;
+        Ok(tag)
+    }
 
-        if let Some(parent_id) = input.parent_tag_id
-            && !query_active_entity_exists(&tx, "tags", parent_id)?
-        {
-            return Err(CoreError::NotFound(format!("tag '{parent_id}'")));
+    /// Atomically creates a new active tag and attaches it to an active task inside a single
+    /// `IMMEDIATE` SQLite transaction.
+    ///
+    /// Verifies the target task exists and is not soft-deleted before inserting the tag, runs the
+    /// exact same normalization, uniqueness, parent existence, [`MAX_HIERARCHY_DEPTH`], and
+    /// fractional `sort_key` rules as [`Storage::create_tag`], and creates the `task_tags` link.
+    /// Any failure rolls back the entire transaction so zero orphan tags remain in SQLite.
+    ///
+    /// [`MAX_HIERARCHY_DEPTH`]: crate::storage::MAX_HIERARCHY_DEPTH
+    pub fn create_and_attach_tag_to_task(
+        &mut self,
+        task_id: impl EntityId,
+        input: CreateTagInput,
+    ) -> CoreResult<Tag> {
+        let task_uuid = task_id.parse_uuid()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if !query_active_entity_exists(&tx, "tasks", task_uuid)? {
+            return Err(CoreError::NotFound(format!("task '{task_uuid}'")));
         }
 
-        let siblings =
-            load_single_parent_siblings(&tx, "tags", "parent_tag_id", input.parent_tag_id)?;
-        let sort_key = compute_insert_sort_key(&siblings, input.position)?;
+        let tag = create_tag_in_tx(&tx, input)?;
 
-        let id = Uuid::new_v4();
-        let now = UtcTimestamp::now();
-        let parent_str = input.parent_tag_id.map(|pid| pid.to_string());
-
-        let insert_res = tx.execute(
-            "INSERT INTO tags (id, title, sort_key, parent_tag_id, status, created_at, modified_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            (
-                id.to_string(),
-                &title,
-                &sort_key,
-                parent_str.as_deref(),
-                input.status.as_str(),
-                now.as_str(),
-                now.as_str(),
-            ),
-        );
-
-        if let Err(err) = insert_res {
-            if is_unique_constraint_violation(&err) {
-                return Err(CoreError::Validation(format!(
-                    "tag '{title}' already exists"
-                )));
-            }
-            return Err(CoreError::Database(err));
-        }
+        let last_sort_key = load_last_task_tag_sort_key(&tx, task_uuid)?;
+        let link_sort_key = sort_key_between(last_sort_key.as_deref(), None)?;
+        let _ = attach_or_restore_task_tag(&tx, task_uuid, tag.id, &link_sort_key)?;
 
         tx.commit()?;
-
-        Ok(Tag {
-            id,
-            title,
-            sort_key,
-            parent_tag_id: input.parent_tag_id,
-            status: input.status,
-            created_at: now.clone(),
-            modified_at: now,
-            deleted_at: None,
-        })
+        Ok(tag)
     }
 
     /// Retrieves a non-soft-deleted tag by ID.
@@ -136,19 +121,13 @@ impl Storage {
                 if !query_active_entity_exists(&tx, "tags", pid)? {
                     return Err(CoreError::NotFound(format!("tag '{pid}'")));
                 }
-                check_no_parent_cycle("tag", uuid, pid, |node_id| {
-                    let parent_raw: Option<Option<String>> = tx
-                        .query_row(
-                            "SELECT parent_tag_id FROM tags WHERE id = ?1 AND deleted_at IS NULL",
-                            [node_id.to_string()],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    match parent_raw {
-                        Some(opt) => parse_opt_uuid_col(opt, "tags.parent_tag_id"),
-                        None => Ok(None),
-                    }
-                })?;
+                let parent_depth =
+                    measure_ancestor_chain_depth("tag", Some(uuid), pid, |node_id| {
+                        fetch_active_tag_parent(&tx, node_id)
+                    })?;
+                let subtree_height =
+                    compute_active_subtree_height(&tx, "tags", "parent_tag_id", uuid)?;
+                ensure_hierarchy_depth_within_limit("tag", parent_depth, subtree_height)?;
             }
 
             let target_siblings =
@@ -508,6 +487,76 @@ impl Storage {
             .into_iter()
             .filter_map(|tid| tag_map.remove(&tid))
             .collect())
+    }
+}
+
+/// Shared transactional implementation for creating a new active tag.
+fn create_tag_in_tx(tx: &Transaction<'_>, input: CreateTagInput) -> CoreResult<Tag> {
+    let title = normalize_title(&input.title, "tag")?;
+
+    if let Some(parent_id) = input.parent_tag_id {
+        if !query_active_entity_exists(tx, "tags", parent_id)? {
+            return Err(CoreError::NotFound(format!("tag '{parent_id}'")));
+        }
+        let parent_depth = measure_ancestor_chain_depth("tag", None, parent_id, |node_id| {
+            fetch_active_tag_parent(tx, node_id)
+        })?;
+        ensure_hierarchy_depth_within_limit("tag", parent_depth, 1)?;
+    }
+
+    let siblings = load_single_parent_siblings(tx, "tags", "parent_tag_id", input.parent_tag_id)?;
+    let sort_key = compute_insert_sort_key(&siblings, input.position)?;
+
+    let id = Uuid::new_v4();
+    let now = UtcTimestamp::now();
+    let parent_str = input.parent_tag_id.map(|pid| pid.to_string());
+
+    let insert_res = tx.execute(
+        "INSERT INTO tags (id, title, sort_key, parent_tag_id, status, created_at, modified_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        (
+            id.to_string(),
+            &title,
+            &sort_key,
+            parent_str.as_deref(),
+            input.status.as_str(),
+            now.as_str(),
+            now.as_str(),
+        ),
+    );
+
+    if let Err(err) = insert_res {
+        if is_unique_constraint_violation(&err) {
+            return Err(CoreError::Validation(format!(
+                "tag '{title}' already exists"
+            )));
+        }
+        return Err(CoreError::Database(err));
+    }
+
+    Ok(Tag {
+        id,
+        title,
+        sort_key,
+        parent_tag_id: input.parent_tag_id,
+        status: input.status,
+        created_at: now.clone(),
+        modified_at: now,
+        deleted_at: None,
+    })
+}
+
+fn fetch_active_tag_parent(conn: &Connection, node_id: Uuid) -> CoreResult<Option<Uuid>> {
+    let parent_raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT parent_tag_id FROM tags WHERE id = ?1 AND deleted_at IS NULL",
+            [node_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match parent_raw {
+        Some(opt) => parse_opt_uuid_col(opt, "tags.parent_tag_id"),
+        None => Ok(None),
     }
 }
 

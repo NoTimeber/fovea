@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::str::FromStr;
 
-use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, ffi};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, ffi, params_from_iter};
 use uuid::Uuid;
 
 use crate::domain::{
@@ -16,8 +16,9 @@ use crate::storage::InsertPosition;
 /// Safe chunk size for SQLite `IN (?1, ?2, ...)` parameter lists.
 pub(crate) const SQL_IN_CHUNK_SIZE: usize = 500;
 
-/// Maximum ancestor walk depth as a safety net against malformed external database cycles.
-pub(crate) const MAX_HIERARCHY_DEPTH: usize = 256;
+/// Maximum permitted nesting depth (1-based: root is level 1, deepest allowed node is level 32)
+/// across folders, tags, and subtasks.
+pub const MAX_HIERARCHY_DEPTH: usize = 32;
 
 /// Minimal sibling metadata needed for deterministic fractional sort-key calculation.
 #[derive(Debug, Clone)]
@@ -182,42 +183,104 @@ pub(crate) fn plan_sibling_reorder(
     ))
 }
 
-/// Validates that setting `entity_id`'s parent to `candidate_parent_id` does not form a cycle.
-pub(crate) fn check_no_parent_cycle<F>(
+/// Walks upward from `candidate_parent_id` using cycle-safe visited tracking (with no
+/// artificial depth truncation), verifying no cycle is formed with `moving_entity_id` and
+/// returning the 1-based chain depth of `candidate_parent_id` (a root node has depth `1`).
+pub(crate) fn measure_ancestor_chain_depth<F>(
     entity_name: &str,
-    entity_id: Uuid,
+    moving_entity_id: Option<Uuid>,
     candidate_parent_id: Uuid,
     mut fetch_parent: F,
-) -> CoreResult<()>
+) -> CoreResult<usize>
 where
     F: FnMut(Uuid) -> CoreResult<Option<Uuid>>,
 {
-    if candidate_parent_id == entity_id {
+    if moving_entity_id == Some(candidate_parent_id) {
         return Err(CoreError::Validation(format!(
             "{entity_name} cannot be its own parent"
         )));
     }
 
     let mut visited = HashSet::new();
-    visited.insert(entity_id);
+    if let Some(id) = moving_entity_id {
+        visited.insert(id);
+    }
     let mut current = Some(candidate_parent_id);
-    let mut depth = 0usize;
+    let mut chain_depth = 0usize;
 
     while let Some(node_id) = current {
-        if node_id == entity_id {
+        if moving_entity_id == Some(node_id) {
             return Err(CoreError::Validation(format!(
                 "cannot move {entity_name} under one of its descendants (cycle detected)"
             )));
         }
-        if !visited.insert(node_id) || depth >= MAX_HIERARCHY_DEPTH {
+        if !visited.insert(node_id) {
             return Err(CoreError::Storage(format!(
                 "corrupted {entity_name} parent hierarchy cycle detected near '{node_id}'"
             )));
         }
+        chain_depth += 1;
         current = fetch_parent(node_id)?;
-        depth += 1;
     }
 
+    Ok(chain_depth)
+}
+
+/// Computes the 1-based height of the active (non-soft-deleted) subtree rooted at `root_id`
+/// via unbounded iterative BFS with cycle protection (`1` for a leaf node).
+pub(crate) fn compute_active_subtree_height(
+    tx: &Transaction<'_>,
+    table: &str,
+    parent_col: &str,
+    root_id: Uuid,
+) -> CoreResult<usize> {
+    let mut visited: HashSet<Uuid> = HashSet::from([root_id]);
+    let mut frontier: Vec<Uuid> = vec![root_id];
+    let mut height = 1usize;
+
+    while !frontier.is_empty() {
+        let mut next_frontier = Vec::new();
+        for chunk in frontier.chunks(SQL_IN_CHUNK_SIZE) {
+            let placeholders = sql_placeholders(chunk.len(), 1);
+            let sql = format!(
+                "SELECT id
+                 FROM {table}
+                 WHERE deleted_at IS NULL AND {parent_col} IN ({placeholders})"
+            );
+            let mut stmt = tx.prepare(&sql)?;
+            let params: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
+            let raw_ids: Vec<String> = stmt
+                .query_map(params_from_iter(params.iter()), |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+
+            for raw_id in raw_ids {
+                let child_uuid = parse_uuid_col(raw_id, &format!("{table}.id"))?;
+                if visited.insert(child_uuid) {
+                    next_frontier.push(child_uuid);
+                }
+            }
+        }
+        if !next_frontier.is_empty() {
+            height += 1;
+        }
+        frontier = next_frontier;
+    }
+
+    Ok(height)
+}
+
+/// Validates that attaching a subtree of height `subtree_height` under a parent at
+/// `parent_chain_depth` does not exceed [`MAX_HIERARCHY_DEPTH`].
+pub(crate) fn ensure_hierarchy_depth_within_limit(
+    entity_name: &str,
+    parent_chain_depth: usize,
+    subtree_height: usize,
+) -> CoreResult<()> {
+    if parent_chain_depth.saturating_add(subtree_height) > MAX_HIERARCHY_DEPTH {
+        return Err(CoreError::Validation(format!(
+            "{entity_name} hierarchy depth exceeds maximum of {MAX_HIERARCHY_DEPTH} levels"
+        )));
+    }
     Ok(())
 }
 

@@ -1,10 +1,37 @@
+use std::fs;
+use std::path::PathBuf;
+
+use chrono::NaiveDate;
 use fovea_core::{
     CoreError, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
-    DEFAULT_REVIEW_INTERVAL_DAYS, InsertPosition, OrderMode, ProjectStatus, ProjectType, Storage,
-    TagStatus, TaskLifecycleStatus, UpdateFolderInput, UpdateProjectInput, UpdateTagInput,
-    UpdateTaskInput, UtcTimestamp, normalize_defer_at, normalize_due_at,
+    DEFAULT_REVIEW_INTERVAL_DAYS, InsertPosition, MAX_HIERARCHY_DEPTH, OrderMode, ProjectStatus,
+    ProjectType, Storage, TagStatus, TaskLifecycleStatus, TaskUrgency, UpdateFolderInput,
+    UpdateProjectInput, UpdateTagInput, UpdateTaskInput, UtcTimestamp, normalize_defer_at,
+    normalize_due_at,
 };
 use uuid::Uuid;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("fovea-{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("temp dir should be created");
+        Self { path }
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 fn raw_row_timestamps(storage: &Storage, table: &str, id: Uuid) -> (String, Option<String>) {
     let sql = format!("SELECT modified_at, deleted_at FROM {table} WHERE id = ?1");
@@ -1364,4 +1391,642 @@ fn batch_hydration_scales_across_sql_in_chunk_boundaries() {
             && v.effective.inherited_flagged
             && v.effective.effective_due_at.as_ref().map(|d| d.as_str()) == Some("2026-12-31T23:59")
     }));
+}
+
+#[test]
+fn closed_project_excludes_inherited_flag_and_urgency_consistently_across_all_views() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+
+    let now_local = NaiveDate::from_ymd_opt(2026, 12, 3)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+
+    // Flagged & overdue project that will be transitioned to Completed.
+    let completed_proj = storage
+        .create_project(CreateProjectInput {
+            title: "完工项目".to_string(),
+            flagged: true,
+            due_at: Some(normalize_due_at("2026-12-01").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    let inherited_only = storage
+        .create_task(CreateTaskInput {
+            title: "仅继承旗标子任务".to_string(),
+            project_id: Some(completed_proj.id),
+            flagged: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let own_flagged = storage
+        .create_task(CreateTaskInput {
+            title: "自身标注子任务".to_string(),
+            project_id: Some(completed_proj.id),
+            flagged: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Flagged & overdue project that will be transitioned to Dropped.
+    let dropped_proj = storage
+        .create_project(CreateProjectInput {
+            title: "放弃项目".to_string(),
+            flagged: true,
+            due_at: Some(normalize_due_at("2026-12-02").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    let dropped_proj_child = storage
+        .create_task(CreateTaskInput {
+            title: "放弃项目中的任务".to_string(),
+            project_id: Some(dropped_proj.id),
+            flagged: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Active project with a due-soon task (within default 2 days / 48 hours) and a closed parent task.
+    let active_proj = storage
+        .create_project(CreateProjectInput {
+            title: "进行中项目".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let due_soon_task = storage
+        .create_task(CreateTaskInput {
+            title: "即将到期任务".to_string(),
+            project_id: Some(active_proj.id),
+            due_at: Some(normalize_due_at("2026-12-05T12:00").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    let far_future_task = storage
+        .create_task(CreateTaskInput {
+            title: "远期任务".to_string(),
+            project_id: Some(active_proj.id),
+            due_at: Some(normalize_due_at("2026-12-05T12:01").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    let closed_parent = storage
+        .create_task(CreateTaskInput {
+            title: "已完成父任务".to_string(),
+            project_id: Some(active_proj.id),
+            due_at: Some(normalize_due_at("2026-12-01").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+    let child_of_closed_parent = storage
+        .create_task(CreateTaskInput {
+            title: "已完成父任务的子任务".to_string(),
+            parent_task_id: Some(closed_parent.id),
+            ..Default::default()
+        })
+        .unwrap();
+    storage
+        .set_task_status(closed_parent.id, TaskLifecycleStatus::Completed)
+        .unwrap();
+
+    // Before closing projects: inherited_only & own_flagged are both flagged and overdue.
+    let detail_before = storage
+        .get_task_detail(inherited_only.id)
+        .unwrap()
+        .expect("detail before close");
+    assert!(detail_before.effective.inherited_flagged);
+    assert!(detail_before.effective.effective_flagged);
+    assert!(detail_before.effective.due_inherited);
+    assert_eq!(detail_before.project_status, Some(ProjectStatus::Active));
+    assert_eq!(detail_before.urgency(now_local), TaskUrgency::Overdue);
+
+    // Transition projects to Completed / Dropped.
+    storage
+        .update_project(
+            completed_proj.id,
+            UpdateProjectInput {
+                status: Some(ProjectStatus::Completed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    storage
+        .update_project(
+            dropped_proj.id,
+            UpdateProjectInput {
+                status: Some(ProjectStatus::Dropped),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // 1. Inherited-only child in completed project: NO flag, NO urgency across every query.
+    let inherited_detail = storage
+        .get_task_detail(inherited_only.id)
+        .unwrap()
+        .expect("inherited detail");
+    assert!(!inherited_detail.effective.own_flagged);
+    assert!(!inherited_detail.effective.inherited_flagged);
+    assert!(!inherited_detail.effective.effective_flagged);
+    assert_eq!(
+        inherited_detail.project_status,
+        Some(ProjectStatus::Completed)
+    );
+    assert!(inherited_detail.is_effectively_closed());
+    assert_eq!(inherited_detail.urgency(now_local), TaskUrgency::None);
+
+    // 2. Own-flagged child in completed project: own flag retained, inherited_flagged false, NO urgency.
+    let own_detail = storage
+        .get_task_detail(own_flagged.id)
+        .unwrap()
+        .expect("own detail");
+    assert!(own_detail.effective.own_flagged);
+    assert!(!own_detail.effective.inherited_flagged);
+    assert!(own_detail.effective.effective_flagged);
+    assert_eq!(own_detail.project_status, Some(ProjectStatus::Completed));
+    assert!(own_detail.is_effectively_closed());
+    assert_eq!(own_detail.urgency(now_local), TaskUrgency::None);
+
+    // 3. list_project_tasks(true) matches get_task_detail 100%.
+    let completed_proj_tasks = storage.list_project_tasks(completed_proj.id, true).unwrap();
+    assert_eq!(completed_proj_tasks.len(), 2);
+    for view in &completed_proj_tasks {
+        let detail = storage.get_task_detail(view.task.id).unwrap().unwrap();
+        assert_eq!(*view, detail);
+        assert_eq!(view.urgency(now_local), TaskUrgency::None);
+    }
+
+    // 4. Dropped project child: NO flag, NO urgency.
+    let dropped_detail = storage
+        .get_task_detail(dropped_proj_child.id)
+        .unwrap()
+        .expect("dropped project child detail");
+    assert!(!dropped_detail.effective.effective_flagged);
+    assert_eq!(dropped_detail.project_status, Some(ProjectStatus::Dropped));
+    assert_eq!(dropped_detail.urgency(now_local), TaskUrgency::None);
+
+    // 5. list_flagged_tasks(false) & get_workspace_counts() exclude both closed-project tasks.
+    let flagged_open = storage.list_flagged_tasks(false).unwrap();
+    assert!(flagged_open.is_empty());
+    let counts = storage.get_workspace_counts().unwrap();
+    assert_eq!(counts.flagged_tasks, flagged_open.len() as u64);
+
+    // 6. list_flagged_tasks(true) includes own_flagged and excludes inherited_only / dropped_proj_child,
+    //    matching effective.effective_flagged on get_task_detail with zero contradiction.
+    let flagged_all = storage.list_flagged_tasks(true).unwrap();
+    let flagged_all_ids: Vec<Uuid> = flagged_all.iter().map(|v| v.task.id).collect();
+    assert_eq!(flagged_all_ids, vec![own_flagged.id]);
+    assert!(flagged_all[0].effective.effective_flagged);
+    assert_eq!(flagged_all[0].urgency(now_local), TaskUrgency::None);
+
+    // 7. Active task due within 2 days -> DueSoon; > 2 days -> None; closed ancestor -> None.
+    let due_soon_detail = storage.get_task_detail(due_soon_task.id).unwrap().unwrap();
+    assert_eq!(due_soon_detail.urgency(now_local), TaskUrgency::DueSoon);
+    assert!(!due_soon_detail.effective.due_inherited);
+
+    let far_future_detail = storage
+        .get_task_detail(far_future_task.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(far_future_detail.urgency(now_local), TaskUrgency::None);
+
+    let closed_anc_child_detail = storage
+        .get_task_detail(child_of_closed_parent.id)
+        .unwrap()
+        .unwrap();
+    assert!(closed_anc_child_detail.has_closed_ancestor);
+    assert_eq!(
+        closed_anc_child_detail.urgency(now_local),
+        TaskUrgency::None
+    );
+}
+
+#[test]
+fn hierarchy_depth_limit_32_enforced_for_folders_tags_and_tasks_including_reparenting() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+    assert_eq!(MAX_HIERARCHY_DEPTH, 32);
+
+    // --- 1. Folders: 32 levels allowed, 33rd rejected, subtree reparent exceeding 32 rejected ---
+    let mut folder_chain = Vec::with_capacity(MAX_HIERARCHY_DEPTH);
+    let mut parent_folder = None;
+    for level in 1..=MAX_HIERARCHY_DEPTH {
+        let folder = storage
+            .create_folder(CreateFolderInput {
+                title: format!("文件夹 L{level}"),
+                parent_folder_id: parent_folder,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("folder level {level} should succeed: {e}"));
+        parent_folder = Some(folder.id);
+        folder_chain.push(folder.id);
+    }
+    let folder_33 = storage.create_folder(CreateFolderInput {
+        title: "文件夹 L33".to_string(),
+        parent_folder_id: parent_folder,
+        ..Default::default()
+    });
+    assert!(matches!(folder_33, Err(CoreError::Validation(_))));
+
+    // Build a 3-level folder subtree (height = 3).
+    let sub_f1 = storage
+        .create_folder(CreateFolderInput {
+            title: "子树根文件夹".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let sub_f2 = storage
+        .create_folder(CreateFolderInput {
+            title: "子树中文件夹".to_string(),
+            parent_folder_id: Some(sub_f1.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let _sub_f3 = storage
+        .create_folder(CreateFolderInput {
+            title: "子树叶文件夹".to_string(),
+            parent_folder_id: Some(sub_f2.id),
+            ..Default::default()
+        })
+        .unwrap();
+    // Under L30 (index 29): 30 + 3 = 33 > 32 -> rejected!
+    assert!(matches!(
+        storage.update_folder(
+            sub_f1.id,
+            UpdateFolderInput {
+                parent_folder_id: Some(Some(folder_chain[29])),
+                ..Default::default()
+            },
+        ),
+        Err(CoreError::Validation(_))
+    ));
+    // Under L29 (index 28): 29 + 3 = 32 <= 32 -> allowed!
+    storage
+        .update_folder(
+            sub_f1.id,
+            UpdateFolderInput {
+                parent_folder_id: Some(Some(folder_chain[28])),
+                ..Default::default()
+            },
+        )
+        .expect("reparenting height-3 folder subtree under L29 should succeed");
+
+    // --- 2. Tags: 32 levels allowed, 33rd rejected (both create_tag & create_and_attach_tag_to_task) ---
+    let mut tag_chain = Vec::with_capacity(MAX_HIERARCHY_DEPTH);
+    let mut parent_tag = None;
+    for level in 1..=MAX_HIERARCHY_DEPTH {
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: format!("标签 L{level}"),
+                parent_tag_id: parent_tag,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("tag level {level} should succeed: {e}"));
+        parent_tag = Some(tag.id);
+        tag_chain.push(tag.id);
+    }
+    assert!(matches!(
+        storage.create_tag(CreateTagInput {
+            title: "标签 L33".to_string(),
+            parent_tag_id: parent_tag,
+            ..Default::default()
+        }),
+        Err(CoreError::Validation(_))
+    ));
+
+    let anchor_task = storage
+        .create_task(CreateTaskInput {
+            title: "深度校验挂载任务".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        storage.create_and_attach_tag_to_task(
+            anchor_task.id,
+            CreateTagInput {
+                title: "原子标签 L33".to_string(),
+                parent_tag_id: parent_tag,
+                ..Default::default()
+            },
+        ),
+        Err(CoreError::Validation(_))
+    ));
+
+    // Build a 3-level tag subtree (height = 3).
+    let sub_tg1 = storage
+        .create_tag(CreateTagInput {
+            title: "子树根标签".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let sub_tg2 = storage
+        .create_tag(CreateTagInput {
+            title: "子树中标签".to_string(),
+            parent_tag_id: Some(sub_tg1.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let _sub_tg3 = storage
+        .create_tag(CreateTagInput {
+            title: "子树叶标签".to_string(),
+            parent_tag_id: Some(sub_tg2.id),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        storage.update_tag(
+            sub_tg1.id,
+            UpdateTagInput {
+                parent_tag_id: Some(Some(tag_chain[29])),
+                ..Default::default()
+            },
+        ),
+        Err(CoreError::Validation(_))
+    ));
+    storage
+        .update_tag(
+            sub_tg1.id,
+            UpdateTagInput {
+                parent_tag_id: Some(Some(tag_chain[28])),
+                ..Default::default()
+            },
+        )
+        .expect("reparenting height-3 tag subtree under L29 should succeed");
+
+    // --- 3. Tasks: 32 levels allowed, 33rd rejected, subtree reparent exceeding 32 rejected ---
+    let mut task_chain = Vec::with_capacity(MAX_HIERARCHY_DEPTH);
+    let mut parent_task = None;
+    for level in 1..=MAX_HIERARCHY_DEPTH {
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: format!("任务 L{level}"),
+                parent_task_id: parent_task,
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("task level {level} should succeed: {e}"));
+        parent_task = Some(task.id);
+        task_chain.push(task.id);
+    }
+    assert!(matches!(
+        storage.create_task(CreateTaskInput {
+            title: "任务 L33".to_string(),
+            parent_task_id: parent_task,
+            ..Default::default()
+        }),
+        Err(CoreError::Validation(_))
+    ));
+
+    // Build a 3-level task subtree (height = 3).
+    let sub_t1 = storage
+        .create_task(CreateTaskInput {
+            title: "子树根任务".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let sub_t2 = storage
+        .create_task(CreateTaskInput {
+            title: "子树中任务".to_string(),
+            parent_task_id: Some(sub_t1.id),
+            ..Default::default()
+        })
+        .unwrap();
+    let _sub_t3 = storage
+        .create_task(CreateTaskInput {
+            title: "子树叶任务".to_string(),
+            parent_task_id: Some(sub_t2.id),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(matches!(
+        storage.update_task(
+            sub_t1.id,
+            UpdateTaskInput {
+                parent_task_id: Some(Some(task_chain[29])),
+                ..Default::default()
+            },
+        ),
+        Err(CoreError::Validation(_))
+    ));
+    storage
+        .update_task(
+            sub_t1.id,
+            UpdateTaskInput {
+                parent_task_id: Some(Some(task_chain[28])),
+                ..Default::default()
+            },
+        )
+        .expect("reparenting height-3 task subtree under L29 should succeed");
+}
+
+#[test]
+fn deep_legacy_task_chain_over_256_levels_migrates_and_soft_deletes_without_truncation() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+
+    let proj_a = storage
+        .create_project(CreateProjectInput {
+            title: "源项目 A".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let proj_b = storage
+        .create_project(CreateProjectInput {
+            title: "目标项目 B".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let tag = storage
+        .create_tag(CreateTagInput {
+            title: "深层标签".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Construct a 270-level task chain (> 256) directly via raw SQL to simulate legacy data.
+    const DEEP_CHAIN_LEN: usize = 270;
+    let t0 = UtcTimestamp::parse("2026-12-03T08:00:00.000Z").unwrap();
+    let mut chain_ids = Vec::with_capacity(DEEP_CHAIN_LEN);
+    let mut prev_id: Option<Uuid> = None;
+    for level in 1..=DEEP_CHAIN_LEN {
+        let id = Uuid::new_v4();
+        let flagged_i64 = i64::from(level == 1);
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO tasks (
+                    id, title, project_id, parent_task_id, order_mode, sort_key,
+                    flagged, created_at, modified_at
+                 ) VALUES (?1, ?2, ?3, ?4, 'parallel', 'a0', ?5, ?6, ?6)",
+                (
+                    id.to_string(),
+                    format!("深层任务 #{level}"),
+                    proj_a.id.to_string(),
+                    prev_id.map(|p| p.to_string()),
+                    flagged_i64,
+                    t0.as_str(),
+                ),
+            )
+            .unwrap();
+        prev_id = Some(id);
+        chain_ids.push(id);
+    }
+
+    let root_id = chain_ids[0];
+    let deepest_id = *chain_ids.last().unwrap();
+    storage.add_task_tag(deepest_id, tag.id).unwrap();
+
+    // Flag inheritance & flagged list / counts work past 256 levels with zero truncation.
+    let deepest_detail = storage
+        .get_task_detail(deepest_id)
+        .unwrap()
+        .expect("deepest task detail");
+    assert!(deepest_detail.effective.inherited_flagged);
+    assert!(deepest_detail.effective.effective_flagged);
+    assert_eq!(
+        storage.list_flagged_tasks(false).unwrap().len(),
+        DEEP_CHAIN_LEN
+    );
+    assert_eq!(
+        storage.get_workspace_counts().unwrap().flagged_tasks,
+        DEEP_CHAIN_LEN as u64
+    );
+
+    // 1. Cross-project move of root migrates ALL 270 tasks (including level 257..=270) to proj_b.
+    storage
+        .update_task(
+            root_id,
+            UpdateTaskInput {
+                project_id: Some(Some(proj_b.id)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    assert!(
+        storage
+            .list_project_tasks(proj_a.id, true)
+            .unwrap()
+            .is_empty()
+    );
+    let proj_b_tasks = storage.list_project_tasks(proj_b.id, true).unwrap();
+    assert_eq!(proj_b_tasks.len(), DEEP_CHAIN_LEN);
+    let migrated_deepest = storage.get_task(deepest_id).unwrap().unwrap();
+    assert_eq!(migrated_deepest.project_id, Some(proj_b.id));
+    assert!(migrated_deepest.modified_at > t0);
+
+    // 2. Soft-deleting root cascades to ALL 270 tasks and soft-deletes deepest task's task_tags link.
+    storage.soft_delete_task(root_id).unwrap();
+
+    assert!(
+        storage
+            .list_project_tasks(proj_b.id, true)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(storage.list_inbox_tasks(true).unwrap().is_empty());
+    assert!(storage.list_flagged_tasks(true).unwrap().is_empty());
+    assert_eq!(storage.get_task(deepest_id).unwrap(), None);
+
+    let active_remaining: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_remaining, 0);
+
+    let active_links: i64 = storage
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM task_tags WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_links, 0);
+}
+
+#[test]
+fn create_and_attach_tag_to_task_is_atomic_under_concurrent_two_connection_delete() {
+    let dir = TempDirGuard::new("atomic-tag-attach");
+    let db_path = dir.path().join("fovea.db");
+
+    let mut conn_a = Storage::open(&db_path).expect("open connection A");
+    let mut conn_b = Storage::open(&db_path).expect("open connection B");
+
+    let task = conn_a
+        .create_task(CreateTaskInput {
+            title: "跨连接待删除任务".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Connection A reads the task before Connection B soft-deletes it.
+    assert!(conn_a.get_task_detail(task.id).unwrap().is_some());
+
+    // Connection B soft-deletes the task in SQLite WAL.
+    conn_b.soft_delete_task(task.id).unwrap();
+
+    // Connection A attempts atomic create-and-attach on the soft-deleted task -> NotFound + full rollback!
+    let res = conn_a.create_and_attach_tag_to_task(
+        task.id,
+        CreateTagInput {
+            title: "绝不能残留的标签".to_string(),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(res, Err(CoreError::NotFound(_))));
+
+    // Verify ZERO tags and ZERO task_tags exist in SQLite on both connections.
+    for conn in [&conn_a, &conn_b] {
+        let tag_count: i64 = conn
+            .connection()
+            .query_row("SELECT COUNT(*) FROM tags", [], |row| row.get(0))
+            .unwrap();
+        let link_count: i64 = conn
+            .connection()
+            .query_row("SELECT COUNT(*) FROM task_tags", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(tag_count, 0, "no orphan tag may be left after rollback");
+        assert_eq!(link_count, 0, "no task_tag may be left after rollback");
+    }
+
+    // Happy path: creating and attaching a tag to an active task succeeds atomically.
+    let active_task = conn_a
+        .create_task(CreateTaskInput {
+            title: "活跃任务".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let created_tag = conn_a
+        .create_and_attach_tag_to_task(
+            active_task.id,
+            CreateTagInput {
+                title: "  原子标签  ".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(created_tag.title, "原子标签");
+
+    let hydrated = conn_b
+        .get_task_detail(active_task.id)
+        .unwrap()
+        .expect("active task visible on conn B");
+    assert_eq!(hydrated.tags.len(), 1);
+    assert_eq!(hydrated.tags[0].id, created_tag.id);
+
+    // Duplicate tag title fails validation cleanly without adding extra rows.
+    let dup = conn_a.create_and_attach_tag_to_task(
+        active_task.id,
+        CreateTagInput {
+            title: "原子标签".to_string(),
+            ..Default::default()
+        },
+    );
+    assert!(matches!(dup, Err(CoreError::Validation(_))));
+    let total_tags: i64 = conn_a
+        .connection()
+        .query_row("SELECT COUNT(*) FROM tags", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(total_tags, 1);
 }

@@ -1,19 +1,22 @@
 //! Task repository operations and zero-N+1 view queries (`tasks` table).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params_from_iter};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    EffectiveTaskAttributes, FloatingLocalDateTime, InheritableAttributes, OrderMode, Tag, Task,
-    TaskItemView, TaskLifecycleStatus, UtcTimestamp, generate_n_sort_keys_between,
+    EffectiveTaskAttributes, FloatingLocalDateTime, InheritableAttributes, OrderMode,
+    ProjectStatus, Tag, Task, TaskItemView, TaskLifecycleStatus, UtcTimestamp,
+    generate_n_sort_keys_between,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::storage::helpers::{
-    MAX_HIERARCHY_DEPTH, SQL_IN_CHUNK_SIZE, SiblingEntry, advance_from_max, apply_reorder_plan,
-    check_no_parent_cycle, compute_insert_sort_key, decode_tag, decode_task, extract_raw_task_row,
+    SQL_IN_CHUNK_SIZE, SiblingEntry, advance_from_max, apply_reorder_plan,
+    compute_active_subtree_height, compute_insert_sort_key, decode_tag, decode_task,
+    ensure_hierarchy_depth_within_limit, extract_raw_task_row, measure_ancestor_chain_depth,
     normalize_optional_note, normalize_optional_trimmed, normalize_title, parse_bool_col,
     parse_opt_local_dt_col, parse_opt_uuid_col, parse_utc_col, parse_uuid_col,
     plan_sibling_reorder, query_active_entity_exists, sql_placeholders,
@@ -69,6 +72,7 @@ pub struct UpdateTaskInput {
 
 struct ProjectInheritInfo {
     title: String,
+    status: ProjectStatus,
     defer_at: Option<FloatingLocalDateTime>,
     due_at: Option<FloatingLocalDateTime>,
     flagged: bool,
@@ -79,6 +83,7 @@ struct TaskInheritInfo {
     defer_at: Option<FloatingLocalDateTime>,
     due_at: Option<FloatingLocalDateTime>,
     flagged: bool,
+    is_closed: bool,
 }
 
 const TASK_SELECT_COLUMNS: &str = "
@@ -98,10 +103,14 @@ impl Storage {
 
         let tx = self.conn.transaction()?;
 
-        // Validate parent task & project consistency (subtasks always share parent's project).
+        // Validate parent task, hierarchy depth, & project consistency (subtasks always share parent's project).
         let resolved_project_id = if let Some(parent_id) = input.parent_task_id {
             let parent = load_active_task(&tx, parent_id)?
                 .ok_or_else(|| CoreError::NotFound(format!("task '{parent_id}'")))?;
+            let parent_depth = measure_ancestor_chain_depth("task", None, parent_id, |node_id| {
+                fetch_active_task_parent(&tx, node_id)
+            })?;
+            ensure_hierarchy_depth_within_limit("task", parent_depth, 1)?;
             match (input.project_id, parent.project_id) {
                 (None, parent_proj) => parent_proj,
                 (Some(req_proj), Some(parent_proj)) if req_proj == parent_proj => Some(parent_proj),
@@ -252,19 +261,17 @@ impl Storage {
                 }
                 let parent = load_active_task(&tx, req_parent_id)?
                     .ok_or_else(|| CoreError::NotFound(format!("task '{req_parent_id}'")))?;
-                check_no_parent_cycle("task", uuid, req_parent_id, |node_id| {
-                    let parent_raw: Option<Option<String>> = tx
-                        .query_row(
-                            "SELECT parent_task_id FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
-                            [node_id.to_string()],
-                            |row| row.get(0),
-                        )
-                        .optional()?;
-                    match parent_raw {
-                        Some(opt) => parse_opt_uuid_col(opt, "tasks.parent_task_id"),
-                        None => Ok(None),
-                    }
-                })?;
+                if Some(req_parent_id) != existing.parent_task_id {
+                    let parent_depth = measure_ancestor_chain_depth(
+                        "task",
+                        Some(uuid),
+                        req_parent_id,
+                        |node_id| fetch_active_task_parent(&tx, node_id),
+                    )?;
+                    let subtree_height =
+                        compute_active_subtree_height(&tx, "tasks", "parent_task_id", uuid)?;
+                    ensure_hierarchy_depth_within_limit("task", parent_depth, subtree_height)?;
+                }
 
                 if let Some(req_proj) = input.project_id
                     && req_proj != parent.project_id
@@ -648,29 +655,41 @@ impl Storage {
 
     /// Lists tasks that are flagged directly, inherit a flag from an `active` or `on_hold`
     /// parent project, or inherit a flag from a non-deleted ancestor task.
+    ///
+    /// - When `include_closed` is `false`, excludes completed/dropped tasks and tasks belonging
+    ///   to `completed` / `dropped` projects (matching [`Storage::get_workspace_counts`]).
+    /// - When `include_closed` is `true`, returns every non-deleted task whose
+    ///   `effective.effective_flagged` is `true` (projects in `completed` / `dropped` status do
+    ///   not propagate their flag downward).
     pub fn list_flagged_tasks(&self, include_closed: bool) -> CoreResult<Vec<TaskItemView>> {
         let sql = format!(
-            "WITH RECURSIVE flagged_subtrees(id, depth) AS (
-                SELECT id, 0
+            "WITH RECURSIVE flagged_subtrees(id) AS (
+                SELECT id
                 FROM tasks
                 WHERE deleted_at IS NULL AND flagged = 1
-                UNION ALL
-                SELECT child.id, fs.depth + 1
+                UNION
+                SELECT child.id
                 FROM tasks child
                 JOIN flagged_subtrees fs ON child.parent_task_id = fs.id
-                WHERE child.deleted_at IS NULL AND fs.depth < {MAX_HIERARCHY_DEPTH}
+                WHERE child.deleted_at IS NULL
              )
              SELECT {TASK_SELECT_COLUMNS}
              FROM tasks t
              LEFT JOIN projects p
                ON t.project_id = p.id
               AND p.deleted_at IS NULL
-              AND p.status IN ('active', 'on_hold')
              WHERE t.deleted_at IS NULL
-               AND (?1 = 1 OR (t.completed_at IS NULL AND t.dropped_at IS NULL))
+               AND (
+                   ?1 = 1
+                   OR (
+                       t.completed_at IS NULL
+                       AND t.dropped_at IS NULL
+                       AND (p.id IS NULL OR p.status IN ('active', 'on_hold'))
+                   )
+               )
                AND (
                    t.flagged = 1
-                   OR COALESCE(p.flagged, 0) = 1
+                   OR (p.id IS NOT NULL AND p.status IN ('active', 'on_hold') AND p.flagged = 1)
                    OR t.id IN (SELECT id FROM flagged_subtrees)
                )
              ORDER BY t.sort_key ASC, t.created_at ASC, t.id ASC"
@@ -737,6 +756,20 @@ fn load_active_task(conn: &Connection, id: Uuid) -> CoreResult<Option<Task>> {
     raw.map(decode_task).transpose()
 }
 
+fn fetch_active_task_parent(conn: &Connection, node_id: Uuid) -> CoreResult<Option<Uuid>> {
+    let parent_raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT parent_task_id FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            [node_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match parent_raw {
+        Some(opt) => parse_opt_uuid_col(opt, "tasks.parent_task_id"),
+        None => Ok(None),
+    }
+}
+
 fn query_tasks_with_flag(
     conn: &Connection,
     sql: &str,
@@ -782,7 +815,8 @@ fn load_task_siblings(
         .collect()
 }
 
-/// BFS traversal collecting all non-deleted descendant tasks of `root_id` (excluding `root_id`).
+/// Unbounded cycle-safe BFS traversal collecting all non-deleted descendant tasks of `root_id`
+/// (excluding `root_id`).
 fn collect_active_descendant_tasks(
     tx: &Transaction<'_>,
     root_id: Uuid,
@@ -790,9 +824,8 @@ fn collect_active_descendant_tasks(
     let mut visited: HashSet<Uuid> = HashSet::from([root_id]);
     let mut frontier: Vec<Uuid> = vec![root_id];
     let mut descendants: Vec<(Uuid, UtcTimestamp)> = Vec::new();
-    let mut depth = 0usize;
 
-    while !frontier.is_empty() && depth < MAX_HIERARCHY_DEPTH {
+    while !frontier.is_empty() {
         let mut next_frontier = Vec::new();
         for chunk in frontier.chunks(SQL_IN_CHUNK_SIZE) {
             let placeholders = sql_placeholders(chunk.len(), 1);
@@ -819,7 +852,6 @@ fn collect_active_descendant_tasks(
             }
         }
         frontier = next_frontier;
-        depth += 1;
     }
 
     Ok(descendants)
@@ -843,7 +875,7 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
     let projects_by_id = load_batch_project_inherit_info(conn, &project_ids)?;
 
     // Build initial task inheritance map from already-loaded tasks, then batch-fetch
-    // any missing ancestor tasks level-by-level.
+    // any missing ancestor tasks level-by-level (unbounded, cycle-safe via `queued_parents`).
     let mut task_inherit_map: HashMap<Uuid, TaskInheritInfo> = HashMap::with_capacity(tasks.len());
     let mut missing_parents: VecDeque<Uuid> = VecDeque::new();
     let mut queued_parents: HashSet<Uuid> = HashSet::new();
@@ -856,6 +888,7 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
                 defer_at: task.defer_at.clone(),
                 due_at: task.due_at.clone(),
                 flagged: task.flagged,
+                is_closed: task.lifecycle_status().is_closed(),
             },
         );
     }
@@ -868,8 +901,7 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
         }
     }
 
-    let mut depth = 0usize;
-    while !missing_parents.is_empty() && depth < MAX_HIERARCHY_DEPTH {
+    while !missing_parents.is_empty() {
         let frontier: Vec<Uuid> = missing_parents.drain(..).collect();
         let fetched = load_batch_task_inherit_info(conn, &frontier)?;
         for (aid, info) in fetched {
@@ -881,31 +913,35 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
             }
             task_inherit_map.insert(aid, info);
         }
-        depth += 1;
     }
 
     let mut views = Vec::with_capacity(tasks.len());
     for task in tasks {
         let project_info = task.project_id.and_then(|pid| projects_by_id.get(&pid));
         let project_title = project_info.map(|p| p.title.clone());
+        let project_status = project_info.map(|p| p.status);
 
         let mut ancestors: Vec<InheritableAttributes<'_>> = Vec::new();
         if let Some(proj) = project_info {
             ancestors.push(InheritableAttributes {
                 defer_at: proj.defer_at.as_ref(),
                 due_at: proj.due_at.as_ref(),
-                flagged: proj.flagged,
+                flagged: !proj.status.is_closed() && proj.flagged,
             });
         }
 
         // Walk ancestor task chain with cycle guard.
         let mut visited_ancestors: HashSet<Uuid> = HashSet::from([task.id]);
+        let mut has_closed_ancestor = false;
         let mut cursor = task.parent_task_id;
         while let Some(anc_id) = cursor {
             if !visited_ancestors.insert(anc_id) {
                 break;
             }
             if let Some(anc) = task_inherit_map.get(&anc_id) {
+                if anc.is_closed {
+                    has_closed_ancestor = true;
+                }
                 ancestors.push(InheritableAttributes {
                     defer_at: anc.defer_at.as_ref(),
                     due_at: anc.due_at.as_ref(),
@@ -930,6 +966,8 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
         views.push(TaskItemView {
             task,
             project_title,
+            project_status,
+            has_closed_ancestor,
             tags,
             effective,
         });
@@ -986,8 +1024,15 @@ fn load_batch_tags_for_tasks(
     Ok(map)
 }
 
-type RawProjectInheritRow = (String, String, Option<String>, Option<String>, i64);
-type RawTaskInheritRow = (String, Option<String>, Option<String>, Option<String>, i64);
+type RawProjectInheritRow = (String, String, String, Option<String>, Option<String>, i64);
+type RawTaskInheritRow = (
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    i64,
+);
 
 fn load_batch_project_inherit_info(
     conn: &Connection,
@@ -997,7 +1042,7 @@ fn load_batch_project_inherit_info(
     for chunk in project_ids.chunks(SQL_IN_CHUNK_SIZE) {
         let placeholders = sql_placeholders(chunk.len(), 1);
         let sql = format!(
-            "SELECT id, title, defer_at, due_at, flagged
+            "SELECT id, title, status, defer_at, due_at, flagged
              FROM projects
              WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
@@ -1011,16 +1056,20 @@ fn load_batch_project_inherit_info(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
 
-        for (id_str, title, defer_raw, due_raw, flagged_i64) in raw_rows {
+        for (id_str, title, status_raw, defer_raw, due_raw, flagged_i64) in raw_rows {
             let pid = parse_uuid_col(id_str, "projects.id")?;
+            let status = ProjectStatus::from_str(&status_raw)
+                .map_err(|err| CoreError::Storage(err.to_string()))?;
             map.insert(
                 pid,
                 ProjectInheritInfo {
                     title,
+                    status,
                     defer_at: parse_opt_local_dt_col(defer_raw, "projects.defer_at")?,
                     due_at: parse_opt_local_dt_col(due_raw, "projects.due_at")?,
                     flagged: parse_bool_col(flagged_i64, "projects.flagged")?,
@@ -1039,7 +1088,8 @@ fn load_batch_task_inherit_info(
     for chunk in task_ids.chunks(SQL_IN_CHUNK_SIZE) {
         let placeholders = sql_placeholders(chunk.len(), 1);
         let sql = format!(
-            "SELECT id, parent_task_id, defer_at, due_at, flagged
+            "SELECT id, parent_task_id, defer_at, due_at, flagged,
+                    CASE WHEN completed_at IS NOT NULL OR dropped_at IS NOT NULL THEN 1 ELSE 0 END
              FROM tasks
              WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
@@ -1053,11 +1103,12 @@ fn load_batch_task_inherit_info(
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
 
-        for (id_str, parent_raw, defer_raw, due_raw, flagged_i64) in raw_rows {
+        for (id_str, parent_raw, defer_raw, due_raw, flagged_i64, is_closed_i64) in raw_rows {
             let tid = parse_uuid_col(id_str, "tasks.id")?;
             map.insert(
                 tid,
@@ -1066,6 +1117,7 @@ fn load_batch_task_inherit_info(
                     defer_at: parse_opt_local_dt_col(defer_raw, "tasks.defer_at")?,
                     due_at: parse_opt_local_dt_col(due_raw, "tasks.due_at")?,
                     flagged: parse_bool_col(flagged_i64, "tasks.flagged")?,
+                    is_closed: parse_bool_col(is_closed_i64, "tasks.is_closed")?,
                 },
             );
         }

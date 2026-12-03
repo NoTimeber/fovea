@@ -5,11 +5,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fovea_core::{CoreError, Folder, ProjectSummary, TagSummary};
+use fovea_core::{CoreError, Folder, MAX_HIERARCHY_DEPTH, ProjectSummary, TagSummary};
 use uuid::Uuid;
 
-/// Maximum recursion guard when rendering nested folder or tag trees.
-const MAX_TREE_DEPTH: usize = 32;
+/// Maximum recursion guard when rendering nested folder or tag trees, aligned with `fovea-core`.
+const MAX_TREE_DEPTH: usize = MAX_HIERARCHY_DEPTH;
 
 /// Visual row discriminant in the Projects & Folders secondary outline tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,6 +369,9 @@ pub fn format_core_error(err: &CoreError) -> String {
             }
             if msg.contains("cannot be its own parent") || msg.contains("cycle detected") {
                 return "层级关系无效：不能将节点移动到自身或其子节点下。".to_string();
+            }
+            if msg.contains("hierarchy depth exceeds maximum") {
+                return format!("层级深度超出上限（最多支持 {MAX_TREE_DEPTH} 层）。");
             }
             msg.clone()
         }

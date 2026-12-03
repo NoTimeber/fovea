@@ -10,19 +10,20 @@ pub mod error;
 pub mod storage;
 
 pub use domain::{
-    ComputedTaskState, CoreHealth, EffectiveTaskAttributes, FloatingLocalDateTime, Folder,
-    INITIAL_SORT_KEY, InheritableAttributes, LocalDateTimeSpec, OrderMode, Perspective, Project,
-    ProjectStatus, ProjectSummary, ProjectType, ScheduleKind, ScheduleQuickOffset, Setting,
-    SortOrder, Tag, TagStatus, TagSummary, Task, TaskAvailability, TaskItemView,
-    TaskLifecycleStatus, TaskTag, TaskUrgency, UtcTimestamp, WorkspaceCounts, apply_quick_offset,
-    generate_n_sort_keys_between, is_valid_sort_key, normalize_defer_at, normalize_due_at,
-    normalize_schedule_time, sort_key_between,
+    ComputedTaskState, CoreHealth, DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes,
+    FloatingLocalDateTime, Folder, INITIAL_SORT_KEY, InheritableAttributes, LocalDateTimeSpec,
+    OrderMode, Perspective, Project, ProjectStatus, ProjectSummary, ProjectType, ScheduleKind,
+    ScheduleQuickOffset, Setting, SortOrder, Tag, TagStatus, TagSummary, Task, TaskAvailability,
+    TaskItemView, TaskLifecycleStatus, TaskTag, TaskUrgency, UtcTimestamp, WorkspaceCounts,
+    apply_quick_offset, compute_task_urgency, generate_n_sort_keys_between, is_valid_sort_key,
+    normalize_defer_at, normalize_due_at, normalize_schedule_time, sort_key_between,
 };
 pub use error::{CoreError, CoreResult};
 pub use storage::{
     CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
-    DEFAULT_REVIEW_INTERVAL_DAYS, Database, EntityId, InsertPosition, SCHEMA_VERSION, Storage,
-    UpdateFolderInput, UpdateProjectInput, UpdateTagInput, UpdateTaskInput,
+    DEFAULT_REVIEW_INTERVAL_DAYS, Database, EntityId, InsertPosition, MAX_HIERARCHY_DEPTH,
+    SCHEMA_VERSION, Storage, UpdateFolderInput, UpdateProjectInput, UpdateTagInput,
+    UpdateTaskInput,
 };
 
 /// Crate name exposed for health checks and diagnostics.

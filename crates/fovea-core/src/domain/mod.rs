@@ -20,8 +20,8 @@ pub use sort_key::{
     INITIAL_SORT_KEY, generate_n_sort_keys_between, is_valid_sort_key, sort_key_between,
 };
 pub use state::{
-    ComputedTaskState, EffectiveTaskAttributes, InheritableAttributes, TaskAvailability,
-    TaskUrgency,
+    ComputedTaskState, DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, InheritableAttributes,
+    TaskAvailability, TaskUrgency, compute_task_urgency,
 };
 pub use time::{
     FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, ScheduleQuickOffset, UtcTimestamp,
