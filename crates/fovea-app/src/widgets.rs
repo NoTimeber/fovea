@@ -2,7 +2,7 @@
 
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Painter, Rect, Response, Ui};
-use fovea_core::{EffectiveTaskAttributes, Task, TaskLifecycleStatus};
+use fovea_core::{EffectiveTaskAttributes, Task, TaskLifecycleStatus, TaskUrgency};
 
 use crate::theme::Palette;
 use crate::views::BuiltInView;
@@ -108,7 +108,12 @@ pub fn toolbar_button(
 }
 
 /// Top toolbar Quick Entry (`快速入口`) button matching the reference box-with-plus icon.
-pub fn toolbar_quick_entry_button(ui: &mut Ui<'_>, palette: &Palette, tooltip: &str) -> bool {
+pub fn toolbar_quick_entry_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    active: bool,
+    tooltip: &str,
+) -> bool {
     const WIDTH: f32 = 58.0;
     const HEIGHT: f32 = 44.0;
     const LABEL: &str = "快速入口";
@@ -123,7 +128,19 @@ pub fn toolbar_quick_entry_button(ui: &mut Ui<'_>, palette: &Palette, tooltip: &
         .paint(|p| {
             let hovered = p.response().hovered();
             let pressed = p.response().pressed();
-            let bg: Option<Color> = if pressed {
+            let bg: Option<Color> = if active {
+                Some(if pressed {
+                    palette
+                        .toolbar_active_bg
+                        .mix(palette.toolbar_active_fg, 0.16)
+                } else if hovered {
+                    palette
+                        .toolbar_active_bg
+                        .mix(palette.toolbar_active_fg, 0.08)
+                } else {
+                    palette.toolbar_active_bg
+                })
+            } else if pressed {
                 Some(palette.toolbar_pressed)
             } else if hovered {
                 Some(palette.toolbar_hover)
@@ -135,7 +152,11 @@ pub fn toolbar_quick_entry_button(ui: &mut Ui<'_>, palette: &Palette, tooltip: &
             }
 
             // Crisp rounded box + inner plus sign matching OmniFocus Quick Entry icon.
-            let c = palette.toolbar_icon;
+            let c = if active {
+                palette.toolbar_active_fg
+            } else {
+                palette.toolbar_icon
+            };
             let cx = WIDTH / 2.0;
             let top = 6.0;
             let box_w = 16.0;
@@ -153,10 +174,19 @@ pub fn toolbar_quick_entry_button(ui: &mut Ui<'_>, palette: &Palette, tooltip: &
             p.line((cx - 3.5, mid_y), (cx + 3.5, mid_y), 1.5, c);
             p.line((cx, mid_y - 3.5), (cx, mid_y + 3.5), 1.5, c);
 
-            let font = Font::ui(11.0);
+            let font = if active {
+                Font::ui(11.0).weight(FontWeight::MEDIUM)
+            } else {
+                Font::ui(11.0)
+            };
+            let label_color = if active {
+                palette.toolbar_active_fg
+            } else {
+                palette.toolbar_label
+            };
             let text_w = p.measure(font, LABEL);
             let text_x = ((WIDTH - text_w) / 2.0).max(2.0);
-            p.text(font, (text_x, 28.0), LABEL, palette.toolbar_label);
+            p.text(font, (text_x, 28.0), LABEL, label_color);
         });
 
     if resp.hovered() {
@@ -393,7 +423,7 @@ pub fn completion_circle_button(
     palette: &Palette,
     task: &Task,
     effective_flagged: bool,
-    overdue: bool,
+    urgency: TaskUrgency,
 ) -> bool {
     const SIZE: f32 = 22.0;
     let status = task.lifecycle_status();
@@ -450,14 +480,18 @@ pub fn completion_circle_button(
                             palette.circle_hover_fill,
                         );
                     }
-                    let ring_color = if overdue {
-                        palette.overdue
-                    } else if effective_flagged {
-                        palette.flag_active
-                    } else if hovered {
-                        palette.toolbar_active_fg
-                    } else {
-                        palette.circle_stroke
+                    let ring_color = match urgency {
+                        TaskUrgency::Overdue => palette.overdue,
+                        TaskUrgency::DueSoon => palette.due_soon,
+                        TaskUrgency::None => {
+                            if effective_flagged {
+                                palette.flag_active
+                            } else if hovered {
+                                palette.toolbar_active_fg
+                            } else {
+                                palette.circle_stroke
+                            }
+                        }
                     };
                     p.circle(center, 7.5, 1.6, ring_color);
                 }
@@ -867,6 +901,57 @@ pub fn meta_inline_item(
             .truncate();
         icon_resp.clicked()
     });
+    icon_clicked || row_resp.clicked()
+}
+
+/// Warm amber capsule pill used to highlight `DueSoon` (within 2 days) due dates on task rows
+/// and selected blue cards with high contrast in both Light and Dark themes.
+pub fn due_soon_schedule_chip(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    date_text: &str,
+    selected: bool,
+    show_icon: bool,
+) -> bool {
+    let bg = if selected {
+        palette.due_soon_selected_bg
+    } else {
+        palette.due_soon_bg
+    };
+    let (icon_clicked, row_resp) = ui
+        .row()
+        .px(6)
+        .py(1)
+        .gap(4)
+        .items_center()
+        .bg(bg)
+        .border(1, palette.due_soon_border)
+        .rounded(999)
+        .children_with_response(|ui| {
+            let icon_clicked = if show_icon {
+                ui.canvas(12, 12)
+                    .paint(|p| {
+                        p.icon(
+                            IconName::Calendar,
+                            Rect::new(0.0, 0.0, 12.0, 12.0),
+                            palette.due_soon,
+                        );
+                    })
+                    .clicked()
+            } else {
+                false
+            };
+            ui.text("即将到期")
+                .text_size(11)
+                .font_semibold()
+                .text_color(palette.due_soon);
+            ui.text(date_text)
+                .text_size(11)
+                .font_semibold()
+                .text_color(palette.due_soon);
+            icon_clicked
+        });
+    ui.tooltip(&row_resp, "即将到期（未来 2 天内截止）");
     icon_clicked || row_resp.clicked()
 }
 

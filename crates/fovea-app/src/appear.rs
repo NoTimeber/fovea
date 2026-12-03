@@ -5,6 +5,7 @@
 //! completely (`progress == 1.0`) so idle frames perform zero repaints and zero allocations.
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use cpui::{Motion, Ui};
 use uuid::Uuid;
@@ -12,9 +13,9 @@ use uuid::Uuid;
 /// Duration (in seconds) of the entrance transition for newly created items (`220 ms`).
 pub const APPEAR_DURATION_SECS: f32 = 0.22;
 
-/// Number of build passes a `Pending` entrance entry may wait before expiring when its target
-/// pane is hidden (e.g., narrow viewport without a secondary outline sidebar).
-const PENDING_PASS_TTL: u64 = 4;
+/// Maximum elapsed frame-clock time a `Pending` entrance entry may wait before expiring when its
+/// target pane or virtualized row is not rendered (e.g., hidden sidebar or scrolled off-screen).
+const PENDING_TIME_TTL: Duration = Duration::from_millis(250);
 
 /// Smooth standard deceleration curve (`cubic-bezier(0.2, 0.0, 0.0, 1.0)`) for newly created items.
 pub fn appear_motion() -> Motion {
@@ -164,6 +165,7 @@ enum AppearPhase {
 #[derive(Debug, Clone, Copy)]
 struct AppearEntry {
     phase: AppearPhase,
+    created_at: Duration,
     last_seen_pass: u64,
     last_progress: f32,
 }
@@ -173,19 +175,33 @@ struct AppearEntry {
 pub struct AppearTracker {
     entries: HashMap<AppearEntity, AppearEntry>,
     pass_seq: u64,
+    now_elapsed: Duration,
 }
 
 impl AppearTracker {
-    /// Advances the internal render-pass generation counter at the start of [`cpui::App::ui`].
-    pub fn begin_pass(&mut self) {
+    /// Advances the internal render-pass generation counter and synchronizes with CPUI's frame
+    /// clock (`ui.elapsed()`) at the start of [`cpui::App::ui`].
+    ///
+    /// Immediately prunes any `Pending` entries whose age exceeds [`PENDING_TIME_TTL`] so stale
+    /// items never replay their entrance transition when a hidden pane reopens or a virtualized
+    /// row scrolls back into view after idle time.
+    pub fn begin_pass(&mut self, now_elapsed: Duration) {
         self.pass_seq = self.pass_seq.wrapping_add(1);
+        self.now_elapsed = now_elapsed;
+        self.entries.retain(|_, entry| match entry.phase {
+            AppearPhase::Pending => {
+                now_elapsed.saturating_sub(entry.created_at) <= PENDING_TIME_TTL
+            }
+            AppearPhase::Animating => true,
+        });
     }
 
-    /// Prunes animating entries that left the rendered tree (and stale hidden pending entries).
+    /// Prunes animating entries that left the rendered tree and any expired pending entries.
     pub fn end_pass(&mut self) {
         let pass = self.pass_seq;
+        let now = self.now_elapsed;
         self.entries.retain(|_, entry| match entry.phase {
-            AppearPhase::Pending => pass.wrapping_sub(entry.last_seen_pass) <= PENDING_PASS_TTL,
+            AppearPhase::Pending => now.saturating_sub(entry.created_at) <= PENDING_TIME_TTL,
             AppearPhase::Animating => entry.last_seen_pass == pass,
         });
     }
@@ -197,6 +213,7 @@ impl AppearTracker {
             entity,
             AppearEntry {
                 phase: AppearPhase::Pending,
+                created_at: self.now_elapsed,
                 last_seen_pass: self.pass_seq,
                 last_progress: 0.0,
             },
@@ -306,9 +323,14 @@ pub fn appear_reveal<R>(
 
 #[cfg(test)]
 mod tests {
-    use cpui::Easing;
+    use std::time::Duration;
 
-    use super::{APPEAR_DURATION_SECS, AppearLayout, AppearSpec, appear_motion};
+    use cpui::Easing;
+    use uuid::Uuid;
+
+    use super::{
+        APPEAR_DURATION_SECS, AppearEntity, AppearLayout, AppearSpec, AppearTracker, appear_motion,
+    };
 
     #[test]
     fn motion_uses_220ms_standard_deceleration_bezier() {
@@ -378,5 +400,27 @@ mod tests {
                 "t={t}: expected {expected_settled_h}, got {reconstructed}"
             );
         }
+    }
+
+    #[test]
+    fn pending_entries_expire_by_frame_clock_even_across_idle_gap() {
+        let mut tracker = AppearTracker::default();
+        let tag = AppearEntity::Tag(Uuid::new_v4());
+
+        tracker.begin_pass(Duration::from_secs(10));
+        tracker.mark_new(tag);
+        tracker.end_pass();
+        assert_eq!(tracker.active_count(), 1);
+
+        // Within TTL (100 ms later) -> still pending.
+        tracker.begin_pass(Duration::from_millis(10_100));
+        assert_eq!(tracker.active_count(), 1);
+        tracker.end_pass();
+        assert_eq!(tracker.active_count(), 1);
+
+        // After 60 s idle with zero intermediate passes -> pruned immediately in begin_pass.
+        tracker.begin_pass(Duration::from_secs(70));
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(tracker.current_progress(tag), None);
     }
 }

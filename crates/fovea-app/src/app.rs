@@ -8,12 +8,12 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::{Datelike, Local, NaiveDateTime};
-use cpui::{App, Color, CursorIcon, IconName, Key, Response, Style, Ui};
+use cpui::{App, Color, CursorIcon, IconName, Key, Rect, Response, Style, Ui, Window};
 use fovea_core::{
     CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
     FloatingLocalDateTime, Folder, ProjectStatus, ProjectSummary, ProjectType, Storage, TagStatus,
-    TagSummary, TaskItemView, TaskLifecycleStatus, UpdateFolderInput, UpdateProjectInput,
-    UpdateTagInput, UpdateTaskInput, WorkspaceCounts,
+    TagSummary, TaskItemView, TaskLifecycleStatus, TaskUrgency, UpdateFolderInput,
+    UpdateProjectInput, UpdateTagInput, UpdateTaskInput, WorkspaceCounts,
 };
 use uuid::Uuid;
 
@@ -30,15 +30,15 @@ use crate::outline::{
 };
 use crate::theme::{
     COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
-    is_task_overdue, project_status_icon, project_status_label, tag_status_label,
+    project_status_icon, project_status_label, project_urgency, tag_status_label, task_urgency,
 };
 use crate::views::{AppCommand, BuiltInView};
 use crate::widgets::{
     ICON_RAIL_WIDTH, TOP_TOOLBAR_HEIGHT, canvas_activated, chevron_toggle_button,
-    clickable_meta_inline_item, completion_circle_button, flag_button, inherited_flag_chip,
-    meta_inline_item, mini_solid_flag_indicator, note_indicator_icon, outline_icon_button,
-    project_flag_button, rail_nav_item, stage_action_icon_button, toolbar_button,
-    toolbar_history_control, toolbar_quick_entry_button,
+    clickable_meta_inline_item, completion_circle_button, due_soon_schedule_chip, flag_button,
+    inherited_flag_chip, meta_inline_item, mini_solid_flag_indicator, note_indicator_icon,
+    outline_icon_button, project_flag_button, rail_nav_item, stage_action_icon_button,
+    toolbar_button, toolbar_history_control, toolbar_quick_entry_button,
 };
 
 /// Logical pixel width of CPUI's resizable divider handle (`HANDLE` in `cpui::ui::resizable`).
@@ -65,6 +65,15 @@ const INSPECTOR_MIN_WIDTH: f32 = 260.0;
 
 /// Default title assigned when creating a task via `+ 新建动作` with an empty quick-capture draft.
 const DEFAULT_NEW_ACTION_TITLE: &str = "新建动作";
+
+/// Default estimated logical height of one compact unselected task row slot (row + divider/spacing).
+const DEFAULT_UNSELECTED_TASK_SLOT_H: f32 = 45.0;
+
+/// Default estimated logical height of one expanded selected blue task card slot.
+const DEFAULT_SELECTED_TASK_SLOT_H: f32 = 92.0;
+
+/// Extra off-screen task rows rendered above and below the scroll viewport for smooth scrolling.
+const TASK_LIST_OVERSCAN_ROWS: usize = 4;
 
 /// All selectable project lifecycle statuses in display order.
 const PROJECT_STATUSES: [ProjectStatus; 4] = [
@@ -157,9 +166,20 @@ pub struct FoveaApp {
     focus_project_note_requested: bool,
 
     quick_capture_draft: String,
+    inbox_quick_entry_mode: bool,
     focus_quick_capture_requested: bool,
     focus_search_requested: bool,
     last_error: Option<String>,
+    /// Tracks the most recently observed logical window width for outline visibility checks.
+    last_window_w: f32,
+    /// Virtualized main-stage task list viewport & inner content rects from the last layout pass.
+    task_list_viewport_rect: Rect,
+    task_list_content_rect: Rect,
+    task_list_unselected_h: f32,
+    task_list_selected_h: f32,
+    pending_scroll_to_task: Option<Uuid>,
+    pending_scroll_to_project_outline: Option<AppearEntity>,
+    pending_scroll_to_tag_outline: Option<Uuid>,
     /// Tracks newly created tasks, projects, folders, and tags currently playing their smooth
     /// CPUI entrance transition (startup items and view switches bypass animation completely).
     appear: AppearTracker,
@@ -220,9 +240,18 @@ impl FoveaApp {
             project_note_draft: String::new(),
             focus_project_note_requested: false,
             quick_capture_draft: String::new(),
+            inbox_quick_entry_mode: false,
             focus_quick_capture_requested: false,
             focus_search_requested: false,
             last_error: None,
+            last_window_w: 1120.0,
+            task_list_viewport_rect: Rect::default(),
+            task_list_content_rect: Rect::default(),
+            task_list_unselected_h: DEFAULT_UNSELECTED_TASK_SLOT_H,
+            task_list_selected_h: DEFAULT_SELECTED_TASK_SLOT_H,
+            pending_scroll_to_task: None,
+            pending_scroll_to_project_outline: None,
+            pending_scroll_to_tag_outline: None,
             appear: AppearTracker::default(),
             sqlite_io_count: 1,
         };
@@ -278,8 +307,10 @@ impl FoveaApp {
 
     /// Updates the search query and reloads matching tasks from SQLite immediately.
     pub fn set_search_query(&mut self, query: impl Into<String>) {
+        self.flush_pending_edits();
         self.search_query = query.into();
         self.last_synced_search_query = self.search_query.clone();
+        self.reset_task_list_scroll_cache();
         self.appear.clear_tasks();
         self.reload_current_view_recording_error();
     }
@@ -289,8 +320,10 @@ impl FoveaApp {
         if self.search_query.is_empty() && self.last_synced_search_query.is_empty() {
             return;
         }
+        self.flush_pending_edits();
         self.search_query.clear();
         self.last_synced_search_query.clear();
+        self.reset_task_list_scroll_cache();
         self.appear.clear_tasks();
         self.reload_current_view_recording_error();
     }
@@ -381,6 +414,11 @@ impl FoveaApp {
         &self.quick_capture_draft
     }
 
+    /// Returns whether the top toolbar `快速入口` (`F-01`) Inbox-capture mode is currently active.
+    pub const fn is_inbox_quick_entry_mode(&self) -> bool {
+        self.inbox_quick_entry_mode
+    }
+
     /// Returns a shared reference to the underlying [`Storage`].
     pub fn storage(&self) -> &Storage {
         &self.storage
@@ -405,6 +443,7 @@ impl FoveaApp {
 
     /// Re-queries [`WorkspaceCounts`], SQLite `journal_mode`, and the current view from [`Storage`].
     pub fn refresh(&mut self) -> CoreResult<()> {
+        self.flush_pending_edits();
         self.appear.clear();
         match self.reload_all() {
             Ok(()) => {
@@ -426,15 +465,16 @@ impl FoveaApp {
     /// Toggles visibility of the right-hand inspector panel.
     pub fn toggle_inspector(&mut self) {
         if self.show_inspector {
-            self.flush_inspector_drafts();
+            self.flush_pending_edits();
         }
         self.show_inspector = !self.show_inspector;
     }
 
     /// Toggles `include_closed` (whether completed/dropped items are shown) and reloads the view.
     pub fn toggle_include_closed(&mut self) {
-        self.flush_inspector_drafts();
+        self.flush_pending_edits();
         self.include_closed = !self.include_closed;
+        self.reset_task_list_scroll_cache();
         self.appear.clear();
         self.reload_current_view_recording_error();
     }
@@ -442,10 +482,12 @@ impl FoveaApp {
     /// Navigates backward in view history if possible.
     pub fn go_back(&mut self) {
         if self.history_index > 0 {
-            self.flush_inspector_drafts();
+            self.flush_pending_edits();
             self.history_index -= 1;
             self.active_view = self.view_history[self.history_index];
             self.inspector.inspect_project_override = false;
+            self.inbox_quick_entry_mode = false;
+            self.reset_task_list_scroll_cache();
             self.appear.clear();
             self.clear_search_buffers();
             self.cancel_all_inline_editors();
@@ -456,10 +498,12 @@ impl FoveaApp {
     /// Navigates forward in view history if possible.
     pub fn go_forward(&mut self) {
         if self.history_index + 1 < self.view_history.len() {
-            self.flush_inspector_drafts();
+            self.flush_pending_edits();
             self.history_index += 1;
             self.active_view = self.view_history[self.history_index];
             self.inspector.inspect_project_override = false;
+            self.inbox_quick_entry_mode = false;
+            self.reset_task_list_scroll_cache();
             self.appear.clear();
             self.clear_search_buffers();
             self.cancel_all_inline_editors();
@@ -470,22 +514,40 @@ impl FoveaApp {
     /// Navigates to `view`, pushing onto view history when changing view, exiting active search,
     /// and reloading the view cache from SQLite.
     fn navigate_to_view(&mut self, view: BuiltInView) {
-        self.flush_inspector_drafts();
+        self.flush_pending_edits();
         let was_searching = self.is_searching();
         self.clear_search_buffers();
+        self.inbox_quick_entry_mode = false;
         if self.active_view != view {
             self.view_history.truncate(self.history_index + 1);
             self.view_history.push(view);
             self.history_index = self.view_history.len() - 1;
             self.active_view = view;
             self.inspector.inspect_project_override = false;
+            self.reset_task_list_scroll_cache();
             self.appear.clear();
             self.cancel_all_inline_editors();
             self.reload_current_view_recording_error();
         } else if was_searching {
+            self.reset_task_list_scroll_cache();
             self.appear.clear_tasks();
             self.reload_current_view_recording_error();
         }
+    }
+
+    fn reset_task_list_scroll_cache(&mut self) {
+        self.task_list_content_rect = Rect::default();
+        self.pending_scroll_to_task = None;
+    }
+
+    fn is_projects_outline_visible(&self) -> bool {
+        self.active_view == BuiltInView::Projects
+            && self.active_outline_width(self.last_window_w).is_some()
+    }
+
+    fn is_tags_outline_visible(&self) -> bool {
+        self.active_view == BuiltInView::Tags
+            && self.active_outline_width(self.last_window_w).is_some()
     }
 
     fn clear_search_buffers(&mut self) {
@@ -628,21 +690,24 @@ impl FoveaApp {
 
     /// Selects `folder_id` in the Projects outline sidebar (clearing any active project selection).
     pub fn select_folder(&mut self, folder_id: Uuid) {
-        self.flush_inspector_drafts();
+        self.flush_pending_edits();
         self.clear_search_buffers();
+        self.inbox_quick_entry_mode = false;
         self.cancel_project_inline_editors();
         self.selected_folder_id = Some(folder_id);
         self.selected_project_id = None;
         self.selected_task_id = None;
         self.inspector.inspect_project_override = false;
+        self.reset_task_list_scroll_cache();
         self.appear.clear_tasks();
         self.reload_current_view_recording_error();
     }
 
     /// Selects `project_id` in the Projects outline sidebar and loads its task list from SQLite.
     pub fn select_project(&mut self, project_id: Uuid) {
-        self.flush_inspector_drafts();
+        self.flush_pending_edits();
         self.clear_search_buffers();
+        self.inbox_quick_entry_mode = false;
         if self.selected_project_id != Some(project_id) {
             self.cancel_project_inline_editors();
         }
@@ -650,16 +715,19 @@ impl FoveaApp {
         self.selected_project_id = Some(project_id);
         self.selected_task_id = None;
         self.inspector.inspect_project_override = false;
+        self.reset_task_list_scroll_cache();
         self.appear.clear_tasks();
         self.reload_current_view_recording_error();
     }
 
     /// Selects `tag_id` in the Tags outline sidebar and loads its associated tasks from SQLite.
     pub fn select_tag(&mut self, tag_id: Uuid) {
-        self.flush_inspector_drafts();
+        self.flush_pending_edits();
         self.clear_search_buffers();
+        self.inbox_quick_entry_mode = false;
         self.selected_tag_id = Some(tag_id);
         self.inspector.inspect_project_override = false;
+        self.reset_task_list_scroll_cache();
         self.appear.clear_tasks();
         self.reload_current_view_recording_error();
     }
@@ -731,6 +799,7 @@ impl FoveaApp {
     /// Creates a new folder in SQLite (root or nested under `parent_folder_id`), expands its
     /// ancestors, selects the newly created folder, and refreshes cached view data.
     pub fn create_folder(&mut self, title: String, parent_folder_id: Option<Uuid>) -> Option<Uuid> {
+        self.flush_pending_edits();
         match self.storage.create_folder(CreateFolderInput {
             title,
             parent_folder_id,
@@ -742,7 +811,11 @@ impl FoveaApp {
                 self.selected_folder_id = Some(folder.id);
                 self.selected_project_id = None;
                 self.selected_task_id = None;
-                self.appear.mark_new(AppearEntity::Folder(folder.id));
+                self.reset_task_list_scroll_cache();
+                if self.is_projects_outline_visible() {
+                    self.appear.mark_new(AppearEntity::Folder(folder.id));
+                    self.pending_scroll_to_project_outline = Some(AppearEntity::Folder(folder.id));
+                }
                 self.reload_all_recording_error();
                 Some(folder.id)
             }
@@ -811,6 +884,7 @@ impl FoveaApp {
 
     /// Soft-deletes `folder_id` in SQLite (promoting child folders and projects per `fovea-core`).
     pub fn soft_delete_folder(&mut self, folder_id: Uuid) -> bool {
+        self.flush_pending_edits();
         match self.storage.soft_delete_folder(folder_id) {
             Ok(_) => {
                 self.collapsed_folder_ids.remove(&folder_id);
@@ -831,6 +905,7 @@ impl FoveaApp {
     /// Creates a new project in SQLite (root or inside `folder_id`), expands its ancestors,
     /// selects the newly created project, and refreshes cached view data.
     pub fn create_project(&mut self, title: String, folder_id: Option<Uuid>) -> Option<Uuid> {
+        self.flush_pending_edits();
         match self.storage.create_project(CreateProjectInput {
             title,
             folder_id,
@@ -842,7 +917,12 @@ impl FoveaApp {
                 self.selected_folder_id = None;
                 self.selected_project_id = Some(project.id);
                 self.selected_task_id = None;
-                self.appear.mark_new(AppearEntity::Project(project.id));
+                self.reset_task_list_scroll_cache();
+                if self.is_projects_outline_visible() {
+                    self.appear.mark_new(AppearEntity::Project(project.id));
+                    self.pending_scroll_to_project_outline =
+                        Some(AppearEntity::Project(project.id));
+                }
                 self.reload_all_recording_error();
                 Some(project.id)
             }
@@ -1078,6 +1158,7 @@ impl FoveaApp {
 
     /// Soft-deletes `project_id` in SQLite (cascading its tasks) and reconciles selection.
     pub fn soft_delete_project(&mut self, project_id: Uuid) -> bool {
+        self.flush_pending_edits();
         match self.storage.soft_delete_project(project_id) {
             Ok(_) => {
                 self.appear.remove(AppearEntity::Project(project_id));
@@ -1085,6 +1166,7 @@ impl FoveaApp {
                     self.selected_project_id = None;
                     self.cancel_project_inline_editors();
                 }
+                self.reset_task_list_scroll_cache();
                 self.reload_all_recording_error();
                 true
             }
@@ -1098,6 +1180,7 @@ impl FoveaApp {
     /// Creates a new root or child tag in SQLite, handling duplicate-name validation cleanly
     /// via `last_error` without crashing.
     pub fn create_tag(&mut self, title: String, parent_tag_id: Option<Uuid>) -> Option<Uuid> {
+        self.flush_pending_edits();
         match self.storage.create_tag(CreateTagInput {
             title,
             parent_tag_id,
@@ -1107,7 +1190,11 @@ impl FoveaApp {
                 self.expand_tag_ancestors(parent_tag_id);
                 self.selected_tag_id = Some(tag.id);
                 self.selected_task_id = None;
-                self.appear.mark_new(AppearEntity::Tag(tag.id));
+                self.reset_task_list_scroll_cache();
+                if self.is_tags_outline_visible() {
+                    self.appear.mark_new(AppearEntity::Tag(tag.id));
+                    self.pending_scroll_to_tag_outline = Some(tag.id);
+                }
                 self.reload_all_recording_error();
                 Some(tag.id)
             }
@@ -1208,6 +1295,7 @@ impl FoveaApp {
 
     /// Soft-deletes `tag_id` in SQLite (promoting child tags and soft-deleting `task_tags` links).
     pub fn soft_delete_tag(&mut self, tag_id: Uuid) -> bool {
+        self.flush_pending_edits();
         match self.storage.soft_delete_tag(tag_id) {
             Ok(_) => {
                 self.collapsed_tag_ids.remove(&tag_id);
@@ -1215,6 +1303,7 @@ impl FoveaApp {
                 if self.selected_tag_id == Some(tag_id) {
                     self.selected_tag_id = None;
                 }
+                self.reset_task_list_scroll_cache();
                 self.reload_all_recording_error();
                 true
             }
@@ -1257,15 +1346,22 @@ impl FoveaApp {
     }
 
     /// Creates a real SQLite task from `quick_capture_draft`, clears the draft, reloads counts &
-    /// list cache, and selects the newly created task.
+    /// list cache, and selects the newly created task (or silently adds to Inbox in `F-01` Quick
+    /// Entry mode when viewing another perspective).
     pub fn submit_quick_capture(&mut self) -> Option<Uuid> {
+        self.flush_pending_edits();
         let trimmed = self.quick_capture_draft.trim().to_string();
         if trimmed.is_empty() {
             return None;
         }
-        let created = self.create_task_in_context(trimmed);
+        let created = if self.inbox_quick_entry_mode {
+            self.create_inbox_task_via_quick_entry(trimmed)
+        } else {
+            self.create_task_in_context(trimmed)
+        };
         if created.is_some() {
             self.quick_capture_draft.clear();
+            self.inbox_quick_entry_mode = false;
         }
         created
     }
@@ -1273,13 +1369,46 @@ impl FoveaApp {
     /// Creates a new task in the current view context (using `quick_capture_draft` if non-empty,
     /// otherwise `"新建动作"`) and automatically selects it.
     pub fn create_new_action(&mut self) -> Option<Uuid> {
+        self.flush_pending_edits();
         if !self.quick_capture_draft.trim().is_empty() {
             return self.submit_quick_capture();
         }
+        self.inbox_quick_entry_mode = false;
         self.create_task_in_context(DEFAULT_NEW_ACTION_TITLE.to_string())
     }
 
+    /// `F-01` Quick Entry capture: always creates an unassigned Inbox task (`project_id = None`,
+    /// no view tags, unflagged) without switching away from the currently active view.
+    fn create_inbox_task_via_quick_entry(&mut self, title: String) -> Option<Uuid> {
+        let input = CreateTaskInput {
+            title,
+            ..CreateTaskInput::default()
+        };
+        match self.storage.create_task(input) {
+            Ok(task) => {
+                let id = task.id;
+                let viewing_inbox = self.active_view == BuiltInView::Inbox && !self.is_searching();
+                if viewing_inbox {
+                    self.selected_task_id = Some(id);
+                    self.inspector.inspect_project_override = false;
+                    self.appear.mark_new(AppearEntity::Task(id));
+                    self.pending_scroll_to_task = Some(id);
+                }
+                self.reload_all_recording_error();
+                if viewing_inbox && self.tasks.iter().any(|item| item.task.id == id) {
+                    self.selected_task_id = Some(id);
+                }
+                Some(id)
+            }
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                None
+            }
+        }
+    }
+
     fn create_task_in_context(&mut self, title: String) -> Option<Uuid> {
+        self.flush_pending_edits();
         let mut input = CreateTaskInput {
             title,
             ..CreateTaskInput::default()
@@ -1318,10 +1447,11 @@ impl FoveaApp {
                 let id = task.id;
                 self.selected_task_id = Some(id);
                 self.inspector.inspect_project_override = false;
-                self.appear.mark_new(AppearEntity::Task(id));
                 self.reload_all_recording_error();
                 if self.tasks.iter().any(|item| item.task.id == id) {
                     self.selected_task_id = Some(id);
+                    self.appear.mark_new(AppearEntity::Task(id));
+                    self.pending_scroll_to_task = Some(id);
                 }
                 Some(id)
             }
@@ -1411,8 +1541,9 @@ impl FoveaApp {
     /// Navigates to the `Projects` view, expands ancestor folders, selects `project_id`, and
     /// focuses `task_id`.
     pub fn jump_to_task_project(&mut self, project_id: Uuid, task_id: Uuid) {
-        self.flush_inspector_drafts();
+        self.flush_pending_edits();
         self.clear_search_buffers();
+        self.inbox_quick_entry_mode = false;
         self.cancel_all_inline_editors();
 
         let project_is_closed = self
@@ -1445,9 +1576,12 @@ impl FoveaApp {
 
         self.push_view_history(BuiltInView::Projects);
         self.appear.clear();
+        self.reset_task_list_scroll_cache();
         self.selected_folder_id = None;
         self.selected_project_id = Some(project_id);
         self.selected_task_id = Some(task_id);
+        self.pending_scroll_to_task = Some(task_id);
+        self.pending_scroll_to_project_outline = Some(AppearEntity::Project(project_id));
         self.inspector.inspect_project_override = false;
         self.reload_current_view_recording_error();
     }
@@ -1516,8 +1650,9 @@ impl FoveaApp {
                 },
             ) {
                 Ok(tag) => {
-                    if self.active_view == BuiltInView::Tags {
+                    if self.is_tags_outline_visible() {
                         self.appear.mark_new(AppearEntity::Tag(tag.id));
+                        self.pending_scroll_to_tag_outline = Some(tag.id);
                     }
                     self.reload_all_recording_error();
                     Some(tag.id)
@@ -1626,12 +1761,102 @@ impl FoveaApp {
         }
     }
 
-    /// Flushes any dirty unsaved inspector drafts to SQLite before switching selection or views.
-    /// Does zero SQLite I/O when all inspector drafts match their last synced values.
-    fn flush_inspector_drafts(&mut self) {
+    /// Flushes all dirty unsaved drafts (task/project inspector fields, inline project title &
+    /// note editors, and inline outline rename editors) to SQLite using each draft's own bound
+    /// entity ID before switching selection, creating new items, navigating views, or closing the
+    /// window.
+    ///
+    /// Performs zero SQLite I/O when no draft differs from its persisted value. Invalid drafts
+    /// (such as whitespace-only titles or unparseable dates) revert cleanly without corrupting
+    /// persisted data or blocking subsequent actions.
+    pub fn flush_pending_edits(&mut self) {
         let pending = self.inspector.collect_all_dirty_actions();
         if !pending.is_empty() {
             let _ = self.apply_inspector_actions(pending);
+        }
+
+        if let Some(pid) = self.editing_project_title.take() {
+            let draft = std::mem::take(&mut self.project_title_draft);
+            self.focus_project_title_requested = false;
+            let trimmed = draft.trim().to_string();
+            let persisted = self
+                .all_projects
+                .iter()
+                .find(|s| s.project.id == pid)
+                .map(|s| s.project.title.as_str());
+            if trimmed.is_empty() {
+                self.last_error = Some("项目标题不能为空，已恢复原标题。".to_string());
+            } else if persisted != Some(trimmed.as_str()) {
+                let _ = self.rename_project(pid, trimmed);
+            }
+        }
+
+        if let Some(pid) = self.editing_project_note.take() {
+            let draft = std::mem::take(&mut self.project_note_draft);
+            self.focus_project_note_requested = false;
+            let normalized = (!draft.trim().is_empty()).then_some(draft.as_str());
+            let persisted = self
+                .all_projects
+                .iter()
+                .find(|s| s.project.id == pid)
+                .and_then(|s| s.project.note.as_deref());
+            if persisted != normalized {
+                let _ = self.update_project_note(pid, draft);
+            }
+        }
+
+        if self.outline_editor.as_ref().is_some_and(|e| {
+            matches!(
+                e.mode,
+                OutlineEditorMode::RenameFolder { .. }
+                    | OutlineEditorMode::RenameProject { .. }
+                    | OutlineEditorMode::RenameTag { .. }
+            )
+        }) {
+            let editor = self.outline_editor.take().unwrap();
+            self.focus_outline_editor_requested = false;
+            let trimmed = editor.draft.trim().to_string();
+            match editor.mode {
+                OutlineEditorMode::RenameFolder { folder_id } => {
+                    let persisted = self
+                        .folders
+                        .iter()
+                        .find(|f| f.id == folder_id)
+                        .map(|f| f.title.as_str());
+                    if trimmed.is_empty() {
+                        self.last_error = Some("名称不能为空，已恢复原名称。".to_string());
+                    } else if persisted != Some(trimmed.as_str()) {
+                        let _ = self.rename_folder(folder_id, trimmed);
+                    }
+                }
+                OutlineEditorMode::RenameProject { project_id } => {
+                    let persisted = self
+                        .all_projects
+                        .iter()
+                        .find(|s| s.project.id == project_id)
+                        .map(|s| s.project.title.as_str());
+                    if trimmed.is_empty() {
+                        self.last_error = Some("项目标题不能为空，已恢复原标题。".to_string());
+                    } else if persisted != Some(trimmed.as_str()) {
+                        let _ = self.rename_project(project_id, trimmed);
+                    }
+                }
+                OutlineEditorMode::RenameTag { tag_id } => {
+                    let persisted = self
+                        .tags
+                        .iter()
+                        .find(|s| s.tag.id == tag_id)
+                        .map(|s| s.tag.title.as_str());
+                    if trimmed.is_empty() {
+                        self.last_error = Some("名称不能为空，已恢复原名称。".to_string());
+                    } else if persisted != Some(trimmed.as_str()) {
+                        let _ = self.rename_tag(tag_id, trimmed);
+                    }
+                }
+                OutlineEditorMode::CreateFolder { .. }
+                | OutlineEditorMode::CreateProject { .. }
+                | OutlineEditorMode::CreateTag { .. } => {}
+            }
         }
     }
 
@@ -1642,12 +1867,12 @@ impl FoveaApp {
         for action in actions {
             match action {
                 InspectorAction::SwitchToTaskMode => {
-                    self.flush_inspector_drafts();
+                    self.flush_pending_edits();
                     self.inspector.inspect_project_override = false;
                     needs_repaint = true;
                 }
                 InspectorAction::SwitchToProjectMode => {
-                    self.flush_inspector_drafts();
+                    self.flush_pending_edits();
                     self.inspector.inspect_project_override = true;
                     needs_repaint = true;
                 }
@@ -1747,6 +1972,7 @@ impl FoveaApp {
 
     /// Toggles `Completed` / `Active` status for `task_id` in SQLite and refreshes caches.
     pub fn toggle_task_completion(&mut self, task_id: Uuid) -> bool {
+        self.flush_pending_edits();
         let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
         let current_status = current_idx
             .map(|idx| self.tasks[idx].task.lifecycle_status())
@@ -1762,6 +1988,7 @@ impl FoveaApp {
 
     /// Toggles `flagged` for `task_id` in SQLite and refreshes caches.
     pub fn toggle_task_flagged(&mut self, task_id: Uuid) -> bool {
+        self.flush_pending_edits();
         let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
         let was_selected = self.selected_task_id == Some(task_id);
         match self.storage.toggle_task_flagged(task_id) {
@@ -1809,6 +2036,7 @@ impl FoveaApp {
 
     /// Moves the currently selected task up one slot among its visible same-container siblings.
     pub fn move_selected_task_up(&mut self) -> bool {
+        self.flush_pending_edits();
         let Some(id) = self.selected_task_id else {
             return false;
         };
@@ -1823,6 +2051,7 @@ impl FoveaApp {
             Ok(_) => {
                 self.reload_current_view_recording_error();
                 self.selected_task_id = Some(id);
+                self.pending_scroll_to_task = Some(id);
                 true
             }
             Err(err) => {
@@ -1834,6 +2063,7 @@ impl FoveaApp {
 
     /// Moves the currently selected task down one slot among its visible same-container siblings.
     pub fn move_selected_task_down(&mut self) -> bool {
+        self.flush_pending_edits();
         let Some(id) = self.selected_task_id else {
             return false;
         };
@@ -1850,6 +2080,7 @@ impl FoveaApp {
             Ok(_) => {
                 self.reload_current_view_recording_error();
                 self.selected_task_id = Some(id);
+                self.pending_scroll_to_task = Some(id);
                 true
             }
             Err(err) => {
@@ -1862,6 +2093,7 @@ impl FoveaApp {
     /// Soft-deletes the currently selected task in SQLite, selects an adjacent remaining task,
     /// and refreshes cached workspace counts and task rows.
     pub fn soft_delete_selected_task(&mut self) -> bool {
+        self.flush_pending_edits();
         let Some(id) = self.selected_task_id else {
             return false;
         };
@@ -1891,7 +2123,7 @@ impl FoveaApp {
     }
 
     fn select_adjacent_task(&mut self, delta: isize) {
-        self.flush_inspector_drafts();
+        self.flush_pending_edits();
         if self.tasks.is_empty() {
             self.selected_task_id = None;
             return;
@@ -1912,7 +2144,9 @@ impl FoveaApp {
                 }
             }
         };
-        self.selected_task_id = Some(self.tasks[next_idx].task.id);
+        let next_id = self.tasks[next_idx].task.id;
+        self.selected_task_id = Some(next_id);
+        self.pending_scroll_to_task = Some(next_id);
         self.inspector.inspect_project_override = false;
     }
 
@@ -1980,7 +2214,9 @@ impl FoveaApp {
         } else if ui.key_pressed(Key::Up) && !self.tasks.is_empty() {
             self.select_adjacent_task(-1);
         } else if ui.key_pressed(Key::Escape) {
-            if self.outline_editor.is_some()
+            if self.inbox_quick_entry_mode {
+                self.inbox_quick_entry_mode = false;
+            } else if self.outline_editor.is_some()
                 || self.editing_project_title.is_some()
                 || self.editing_project_note.is_some()
             {
@@ -1994,14 +2230,8 @@ impl FoveaApp {
     }
 
     fn request_focus_quick_entry(&mut self) {
-        if self.is_searching() {
-            self.clear_search();
-        }
-        if matches!(self.active_view, BuiltInView::Projects) && self.selected_project_id.is_none()
-            || matches!(self.active_view, BuiltInView::Tags) && self.selected_tag_id.is_none()
-        {
-            self.navigate_to_view(BuiltInView::Inbox);
-        }
+        self.flush_pending_edits();
+        self.inbox_quick_entry_mode = true;
         self.focus_quick_capture_requested = true;
     }
 
@@ -2090,8 +2320,12 @@ impl FoveaApp {
                         ui.request_repaint();
                     }
 
-                    if toolbar_quick_entry_button(ui, palette, "聚焦快速收集输入框 (Ctrl+Shift+N)")
-                    {
+                    if toolbar_quick_entry_button(
+                        ui,
+                        palette,
+                        self.inbox_quick_entry_mode,
+                        "快速入口：直接收集新任务到收件箱 (Ctrl+Shift+N)",
+                    ) {
                         self.request_focus_quick_entry();
                     }
                 });
@@ -2144,7 +2378,9 @@ impl FoveaApp {
         // Sync live search query changes (typing or clicking clearable X) immediately on the
         // same frame before rendering the stage so search results appear with zero frame lag.
         if self.search_query != self.last_synced_search_query {
+            self.flush_pending_edits();
             self.last_synced_search_query = self.search_query.clone();
+            self.reset_task_list_scroll_cache();
             self.appear.clear_tasks();
             self.reload_current_view_recording_error();
         }
@@ -2474,6 +2710,19 @@ impl FoveaApp {
                                     if resp.hovered() {
                                         ui.set_cursor(CursorIcon::Pointer);
                                     }
+                                    if self.pending_scroll_to_project_outline
+                                        == Some(AppearEntity::Folder(folder_id))
+                                    {
+                                        ui.scroll_into_view(&resp);
+                                        if self
+                                            .appear
+                                            .current_progress(AppearEntity::Folder(folder_id))
+                                            .is_none()
+                                            && resp.rect().h > 0.0
+                                        {
+                                            self.pending_scroll_to_project_outline = None;
+                                        }
+                                    }
                                     if chevron_clicked {
                                         row_action = Some(
                                             ProjectOutlineAction::ToggleFolderCollapsed(folder_id),
@@ -2579,6 +2828,19 @@ impl FoveaApp {
                                     });
                                     if resp.hovered() {
                                         ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if self.pending_scroll_to_project_outline
+                                        == Some(AppearEntity::Project(project_id))
+                                    {
+                                        ui.scroll_into_view(&resp);
+                                        if self
+                                            .appear
+                                            .current_progress(AppearEntity::Project(project_id))
+                                            .is_none()
+                                            && resp.rect().h > 0.0
+                                        {
+                                            self.pending_scroll_to_project_outline = None;
+                                        }
                                     }
                                     if resp.clicked() || flag_icon_clicked {
                                         row_action =
@@ -3001,6 +3263,17 @@ impl FoveaApp {
                             if resp.hovered() {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
+                            if self.pending_scroll_to_tag_outline == Some(tag_id) {
+                                ui.scroll_into_view(&resp);
+                                if self
+                                    .appear
+                                    .current_progress(AppearEntity::Tag(tag_id))
+                                    .is_none()
+                                    && resp.rect().h > 0.0
+                                {
+                                    self.pending_scroll_to_tag_outline = None;
+                                }
+                            }
                             if chevron_clicked {
                                 row_action = Some(TagOutlineAction::ToggleTagCollapsed(tag_id));
                             } else if resp.clicked() {
@@ -3368,7 +3641,8 @@ impl FoveaApp {
             .then(|| self.selected_tag().cloned())
             .flatten();
 
-        let show_quick_capture = searching
+        let show_quick_capture = self.inbox_quick_entry_mode
+            || searching
             || matches!(view, BuiltInView::Inbox | BuiltInView::Flagged)
             || selected_project.is_some()
             || selected_tag.is_some();
@@ -3594,25 +3868,35 @@ impl FoveaApp {
                                     );
                                 }
                                 if let Some(due) = &project.due_at {
-                                    let overdue = matches!(
-                                        project.status,
-                                        ProjectStatus::Active | ProjectStatus::OnHold
-                                    ) && due.to_naive() < now_local;
-                                    let text = format!(
-                                        "截止 {}",
-                                        format_compact_schedule(due, "23:59", ref_year)
-                                    );
-                                    let _ = meta_inline_item(
-                                        ui,
-                                        IconName::Calendar,
-                                        &text,
-                                        if overdue {
-                                            palette.overdue
-                                        } else {
-                                            palette.text_secondary
-                                        },
-                                        overdue,
-                                    );
+                                    let due_urgency =
+                                        project_urgency(project.status, Some(due), now_local);
+                                    let compact = format_compact_schedule(due, "23:59", ref_year);
+                                    let text = format!("截止 {compact}");
+                                    match due_urgency {
+                                        TaskUrgency::Overdue => {
+                                            let _ = meta_inline_item(
+                                                ui,
+                                                IconName::Calendar,
+                                                &text,
+                                                palette.overdue,
+                                                true,
+                                            );
+                                        }
+                                        TaskUrgency::DueSoon => {
+                                            let _ = due_soon_schedule_chip(
+                                                ui, palette, &compact, false, true,
+                                            );
+                                        }
+                                        TaskUrgency::None => {
+                                            let _ = meta_inline_item(
+                                                ui,
+                                                IconName::Calendar,
+                                                &text,
+                                                palette.text_secondary,
+                                                false,
+                                            );
+                                        }
+                                    }
                                 }
 
                                 let count_label = if self.include_closed {
@@ -3928,7 +4212,10 @@ impl FoveaApp {
             // 2. Context-aware inline quick-capture bar & friendly error banner
             // ---------------------------------------------------------------
             if show_quick_capture || self.last_error.is_some() {
-                let quick_placeholder = if searching {
+                let inbox_mode = self.inbox_quick_entry_mode;
+                let quick_placeholder = if inbox_mode {
+                    "快速收集到收件箱，回车保存（Esc 退出快速入口）…".to_string()
+                } else if searching {
                     "快速收集新任务到收件箱… 按 Enter 创建".to_string()
                 } else if let Some(summary) = &selected_project {
                     format!(
@@ -3954,22 +4241,74 @@ impl FoveaApp {
                     }
                 };
 
+                let mut exit_inbox_quick_entry = false;
                 ui.column().w_fill().px(24).pb(10).gap(8).children(|ui| {
                     if show_quick_capture {
-                        let qc_resp = ui
-                            .text_input(&mut self.quick_capture_draft)
-                            .icon(IconName::Plus)
-                            .placeholder(&quick_placeholder)
-                            .clearable()
-                            .aria_label("快速收集任务标题")
-                            .response();
+                        let inbox_accent = BuiltInView::Inbox.accent_color(palette.is_dark);
+                        ui.row()
+                            .w_fill()
+                            .gap(6)
+                            .items_center()
+                            .when(inbox_mode, |r| {
+                                r.p(3)
+                                    .rounded(8)
+                                    .bg(inbox_accent.alpha(0.08))
+                                    .border(1, inbox_accent.alpha(0.35))
+                            })
+                            .children(|ui| {
+                                if inbox_mode {
+                                    ui.row()
+                                        .px(7)
+                                        .py(3)
+                                        .gap(4)
+                                        .items_center()
+                                        .bg(inbox_accent.alpha(0.16))
+                                        .rounded(6)
+                                        .children(|ui| {
+                                            ui.icon(IconName::Inbox)
+                                                .size(12)
+                                                .text_color(inbox_accent);
+                                            ui.text("收件箱快速入口")
+                                                .text_size(11)
+                                                .font_semibold()
+                                                .text_color(inbox_accent);
+                                        });
+                                }
 
-                        if std::mem::take(&mut self.focus_quick_capture_requested) {
-                            ui.focus(&qc_resp);
-                        }
-                        if qc_resp.submitted() {
-                            quick_submitted = true;
-                        }
+                                let qc_resp = ui
+                                    .text_input(&mut self.quick_capture_draft)
+                                    .icon(if inbox_mode {
+                                        IconName::Inbox
+                                    } else {
+                                        IconName::Plus
+                                    })
+                                    .placeholder(&quick_placeholder)
+                                    .clearable()
+                                    .aria_label("快速收集任务标题")
+                                    .w_fill()
+                                    .response();
+
+                                if std::mem::take(&mut self.focus_quick_capture_requested) {
+                                    ui.focus(&qc_resp);
+                                }
+                                if qc_resp.submitted() {
+                                    quick_submitted = true;
+                                }
+                                if inbox_mode && ui.key_pressed_on(&qc_resp, Key::Escape) {
+                                    exit_inbox_quick_entry = true;
+                                }
+
+                                if inbox_mode
+                                    && ui
+                                        .button("退出")
+                                        .ghost()
+                                        .small()
+                                        .aria_label("退出收件箱快速入口")
+                                        .clicked()
+                                {
+                                    exit_inbox_quick_entry = true;
+                                }
+                            });
                     }
 
                     if let Some(err) = &self.last_error {
@@ -3992,6 +4331,9 @@ impl FoveaApp {
                         });
                     }
                 });
+                if exit_inbox_quick_entry {
+                    self.inbox_quick_entry_mode = false;
+                }
             }
 
             if quick_submitted && self.submit_quick_capture().is_some() {
@@ -3999,173 +4341,326 @@ impl FoveaApp {
             }
 
             // ---------------------------------------------------------------
-            // 3. Scrollable task list or contextual empty-state card
+            // 3. Virtualized scrollable task list or contextual empty-state card
             // ---------------------------------------------------------------
             let mut row_action: Option<TaskRowAction> = None;
             let mut empty_clear_search = false;
+            let mut measured_unselected_h: Option<f32> = None;
+            let mut measured_selected_h: Option<f32> = None;
 
-            ui.scroll().fill().children(|ui| {
-                if !searching && view == BuiltInView::Projects && selected_project.is_none() {
-                    if let Some(folder) = &selected_folder {
-                        ui.empty(format!("文件夹「{}」", folder.title))
-                            .icon(IconName::FolderOpen)
-                            .description(
-                                "在左侧项目大纲中选择子项目查看任务，或直接在此文件夹下创建新项目或子文件夹。",
-                            )
-                            .children(|ui| {
-                                ui.flow().gap(8).items_center().children(|ui| {
-                                    if ui
-                                        .button("在此文件夹新建项目")
-                                        .primary()
-                                        .small()
-                                        .aria_label("在此文件夹新建项目")
-                                        .clicked()
-                                    {
-                                        cta_create_project_in = Some(Some(folder.id));
-                                    }
-                                    if ui
-                                        .button("新建子文件夹")
-                                        .outline()
-                                        .small()
-                                        .aria_label("在此文件夹新建子文件夹")
-                                        .clicked()
-                                    {
-                                        cta_create_folder_in = Some(Some(folder.id));
-                                    }
-                                });
-                            });
-                    } else {
-                        ui.empty("开始创建你的首个项目")
-                            .icon(IconName::Folders)
-                            .description(
-                                "项目按文件夹组织多步骤目标，项目的截止日期与旗标会自动向下继承至子任务。",
-                            )
-                            .children(|ui| {
-                                ui.flow().gap(8).items_center().children(|ui| {
-                                    if ui
-                                        .button("新建首个项目")
-                                        .primary()
-                                        .small()
-                                        .aria_label("新建首个项目")
-                                        .clicked()
-                                    {
-                                        cta_create_project_in = Some(None);
-                                    }
-                                    if ui
-                                        .button("新建文件夹")
-                                        .outline()
-                                        .small()
-                                        .aria_label("新建首个文件夹")
-                                        .clicked()
-                                    {
-                                        cta_create_folder_in = Some(None);
-                                    }
-                                });
-                            });
-                    }
-                    return;
-                }
+            let total = self.tasks.len();
+            let selected_idx = self
+                .selected_task_id
+                .and_then(|id| self.tasks.iter().position(|item| item.task.id == id));
+            let unit_h = self.task_list_unselected_h.max(24.0);
+            let selected_h = self.task_list_selected_h.max(48.0);
+            let (_, window_h) = ui.window_size();
+            let prev_viewport = self.task_list_viewport_rect;
+            let prev_content = self.task_list_content_rect;
+            let viewport_h = if prev_viewport.h > 1.0 {
+                prev_viewport.h
+            } else {
+                window_h
+            };
+            let total_h = total_content_height(total, selected_idx, unit_h, selected_h);
+            let max_scroll = (total_h - viewport_h).max(0.0);
 
-                if !searching && view == BuiltInView::Tags && selected_tag.is_none() {
-                    ui.empty("创建你的首个标签")
-                        .icon(IconName::Tag)
-                        .description(
-                            "标签支持层级树结构，可用于按场景、人物或精力横向归类与筛选任务。",
-                        )
-                        .children(|ui| {
-                            if ui
-                                .button("新建首个标签")
-                                .primary()
-                                .small()
-                                .aria_label("新建首个标签")
-                                .clicked()
-                            {
-                                cta_create_root_tag = true;
-                            }
-                        });
-                    return;
-                }
+            let pointer_in_viewport = ui
+                .pointer()
+                .is_some_and(|(px, py)| prev_viewport.h > 1.0 && prev_viewport.contains(px, py));
+            let wheel_dy = if pointer_in_viewport {
+                ui.input().scroll
+            } else {
+                0.0
+            };
+            if wheel_dy.abs() > f32::EPSILON {
+                self.pending_scroll_to_task = None;
+            }
 
-                if self.tasks.is_empty() {
-                    if searching {
-                        ui.empty("未找到匹配任务")
-                            .icon(IconName::Search)
-                            .description(
-                                "尝试更换关键词，或点击顶部「显示」按钮包含已完成/已放弃任务。",
-                            )
-                            .children(|ui| {
-                                if ui.button("清除搜索").outline().small().clicked() {
-                                    empty_clear_search = true;
-                                }
-                            });
-                    } else if let Some(summary) = &selected_project {
-                        ui.empty(format!("「{}」暂无动作", summary.project.title))
-                            .icon(IconName::Folders)
-                            .description(
-                                "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动归属到本项目。",
-                            );
-                    } else if let Some(summary) = &selected_tag {
-                        ui.empty(format!("标签「{}」暂无关联任务", summary.tag.title))
-                            .icon(IconName::Tag)
-                            .description(
-                                "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动打上该标签。",
-                            );
-                    } else {
-                        ui.empty(view.empty_title())
-                            .icon(view.icon())
-                            .description(view.empty_description());
-                    }
-                    return;
-                }
+            let raw_scroll_y = if prev_viewport.h > 1.0 && prev_content.h > 1.0 {
+                (prev_viewport.y - prev_content.y).max(0.0)
+            } else {
+                0.0
+            };
+            let mut effective_scroll_y = (raw_scroll_y + wheel_dy).clamp(0.0, max_scroll);
 
-                ui.column()
-                    .w_fill()
-                    .px(16)
-                    .pt(2)
-                    .pb(20)
-                    .gap(2)
-                    .children(|ui| {
-                        let total = self.tasks.len();
-                        for idx in 0..total {
-                            let task_id = self.tasks[idx].task.id;
-                            let selected = self.selected_task_id == Some(task_id);
-                            let next_task_id =
-                                (idx + 1 < total).then(|| self.tasks[idx + 1].task.id);
-                            let next_selected =
-                                next_task_id.is_some() && self.selected_task_id == next_task_id;
-
-                            let (action, progress) = ui.key(task_id, |ui| {
-                                let progress =
-                                    self.appear.progress(ui, AppearEntity::Task(task_id));
-                                let item = &self.tasks[idx];
-                                let action = render_task_row(
-                                    ui, palette, item, selected, now_local, progress,
-                                );
-                                (action, progress)
-                            });
-                            if row_action.is_none() && action.is_some() {
-                                row_action = action;
-                            }
-
-                            if !selected
-                                && !next_selected
-                                && let Some(next_id) = next_task_id
-                            {
-                                let next_progress = self
-                                    .appear
-                                    .current_progress(AppearEntity::Task(next_id))
-                                    .unwrap_or(1.0);
-                                let divider_alpha = progress.min(next_progress).clamp(0.0, 1.0);
-                                let divider_color = palette
-                                    .row_divider
-                                    .alpha(palette.row_divider.a * divider_alpha);
-                                ui.row().w_fill().px(14).children(|ui| {
-                                    ui.container(Style::default().w_fill().h(1).bg(divider_color));
-                                });
-                            }
-                        }
-                    });
+            let pending_target_idx = self.pending_scroll_to_task.and_then(|target_id| {
+                self.tasks.iter().position(|item| item.task.id == target_id)
             });
+            if let Some(target_idx) = pending_target_idx {
+                let target_top = row_top_y(target_idx, selected_idx, unit_h, selected_h);
+                let target_h = row_slot_height(target_idx, selected_idx, unit_h, selected_h);
+                let target_bot = target_top + target_h;
+                if target_top < effective_scroll_y {
+                    effective_scroll_y = (target_top - 8.0).clamp(0.0, max_scroll);
+                } else if target_bot > effective_scroll_y + viewport_h {
+                    effective_scroll_y = (target_bot - viewport_h + 24.0).clamp(0.0, max_scroll);
+                }
+            } else if self.pending_scroll_to_task.is_some() {
+                self.pending_scroll_to_task = None;
+            }
+
+            let virtual_window = compute_virtual_window(
+                total,
+                selected_idx,
+                effective_scroll_y,
+                viewport_h,
+                unit_h,
+                selected_h,
+                TASK_LIST_OVERSCAN_ROWS,
+            );
+
+            let ((content_rect, target_slot, scroll_resp), viewport_resp) =
+                ui.column().fill().children_with_response(|ui| {
+                    let ((content_rect, target_slot), scroll_resp) =
+                        ui.scroll().fill().children_with_response(|ui| {
+                            if !searching
+                                && view == BuiltInView::Projects
+                                && selected_project.is_none()
+                            {
+                                if let Some(folder) = &selected_folder {
+                                    ui.empty(format!("文件夹「{}」", folder.title))
+                                        .icon(IconName::FolderOpen)
+                                        .description(
+                                            "在左侧项目大纲中选择子项目查看任务，或直接在此文件夹下创建新项目或子文件夹。",
+                                        )
+                                        .children(|ui| {
+                                            ui.flow().gap(8).items_center().children(|ui| {
+                                                if ui
+                                                    .button("在此文件夹新建项目")
+                                                    .primary()
+                                                    .small()
+                                                    .aria_label("在此文件夹新建项目")
+                                                    .clicked()
+                                                {
+                                                    cta_create_project_in = Some(Some(folder.id));
+                                                }
+                                                if ui
+                                                    .button("新建子文件夹")
+                                                    .outline()
+                                                    .small()
+                                                    .aria_label("在此文件夹新建子文件夹")
+                                                    .clicked()
+                                                {
+                                                    cta_create_folder_in = Some(Some(folder.id));
+                                                }
+                                            });
+                                        });
+                                } else {
+                                    ui.empty("开始创建你的首个项目")
+                                        .icon(IconName::Folders)
+                                        .description(
+                                            "项目按文件夹组织多步骤目标，项目的截止日期与旗标会自动向下继承至子任务。",
+                                        )
+                                        .children(|ui| {
+                                            ui.flow().gap(8).items_center().children(|ui| {
+                                                if ui
+                                                    .button("新建首个项目")
+                                                    .primary()
+                                                    .small()
+                                                    .aria_label("新建首个项目")
+                                                    .clicked()
+                                                {
+                                                    cta_create_project_in = Some(None);
+                                                }
+                                                if ui
+                                                    .button("新建文件夹")
+                                                    .outline()
+                                                    .small()
+                                                    .aria_label("新建首个文件夹")
+                                                    .clicked()
+                                                {
+                                                    cta_create_folder_in = Some(None);
+                                                }
+                                            });
+                                        });
+                                }
+                                return (Rect::default(), None);
+                            }
+
+                            if !searching && view == BuiltInView::Tags && selected_tag.is_none() {
+                                ui.empty("创建你的首个标签")
+                                    .icon(IconName::Tag)
+                                    .description(
+                                        "标签支持层级树结构，可用于按场景、人物或精力横向归类与筛选任务。",
+                                    )
+                                    .children(|ui| {
+                                        if ui
+                                            .button("新建首个标签")
+                                            .primary()
+                                            .small()
+                                            .aria_label("新建首个标签")
+                                            .clicked()
+                                        {
+                                            cta_create_root_tag = true;
+                                        }
+                                    });
+                                return (Rect::default(), None);
+                            }
+
+                            if self.tasks.is_empty() {
+                                if searching {
+                                    ui.empty("未找到匹配任务")
+                                        .icon(IconName::Search)
+                                        .description(
+                                            "尝试更换关键词，或点击顶部「显示」按钮包含已完成/已放弃任务。",
+                                        )
+                                        .children(|ui| {
+                                            if ui.button("清除搜索").outline().small().clicked() {
+                                                empty_clear_search = true;
+                                            }
+                                        });
+                                } else if let Some(summary) = &selected_project {
+                                    ui.empty(format!("「{}」暂无动作", summary.project.title))
+                                        .icon(IconName::Folders)
+                                        .description(
+                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动归属到本项目。",
+                                        );
+                                } else if let Some(summary) = &selected_tag {
+                                    ui.empty(format!("标签「{}」暂无关联任务", summary.tag.title))
+                                        .icon(IconName::Tag)
+                                        .description(
+                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动打上该标签。",
+                                        );
+                                } else {
+                                    ui.empty(view.empty_title())
+                                        .icon(view.icon())
+                                        .description(view.empty_description());
+                                }
+                                return (Rect::default(), None);
+                            }
+
+                            let mut target_slot: Option<(Response, f32)> = None;
+                            let (_, content_resp) = ui
+                                .column()
+                                .w_fill()
+                                .px(16)
+                                .pt(2)
+                                .pb(20)
+                                .children_with_response(|ui| {
+                                    if virtual_window.top_spacer_h > 0.0 {
+                                        ui.container(
+                                            Style::default()
+                                                .w_fill()
+                                                .h(virtual_window.top_spacer_h),
+                                        );
+                                    }
+
+                                    for idx in virtual_window.start_idx..virtual_window.end_idx {
+                                        let task_id = self.tasks[idx].task.id;
+                                        let selected = self.selected_task_id == Some(task_id);
+                                        let next_task_id =
+                                            (idx + 1 < total).then(|| self.tasks[idx + 1].task.id);
+                                        let next_selected = next_task_id.is_some()
+                                            && self.selected_task_id == next_task_id;
+
+                                        let (action, progress, slot_resp) = ui.key(task_id, |ui| {
+                                            let progress = self
+                                                .appear
+                                                .progress(ui, AppearEntity::Task(task_id));
+                                            let item = &self.tasks[idx];
+                                            let (action, slot_resp) =
+                                                ui.column().w_fill().children_with_response(|ui| {
+                                                    let action = render_task_row(
+                                                        ui, palette, item, selected, now_local,
+                                                        progress,
+                                                    );
+                                                    if !selected
+                                                        && !next_selected
+                                                        && let Some(next_id) = next_task_id
+                                                    {
+                                                        let next_progress = self
+                                                            .appear
+                                                            .current_progress(AppearEntity::Task(
+                                                                next_id,
+                                                            ))
+                                                            .unwrap_or(1.0);
+                                                        let divider_alpha = progress
+                                                            .min(next_progress)
+                                                            .clamp(0.0, 1.0);
+                                                        let divider_color =
+                                                            palette.row_divider.alpha(
+                                                                palette.row_divider.a
+                                                                    * divider_alpha,
+                                                            );
+                                                        ui.row().w_fill().px(14).py(1).children(
+                                                            |ui| {
+                                                                ui.container(
+                                                                    Style::default()
+                                                                        .w_fill()
+                                                                        .h(1)
+                                                                        .bg(divider_color),
+                                                                );
+                                                            },
+                                                        );
+                                                    } else if next_task_id.is_some() {
+                                                        ui.container(
+                                                            Style::default().w_fill().h(2),
+                                                        );
+                                                    }
+                                                    action
+                                                });
+                                            (action, progress, slot_resp)
+                                        });
+                                        if row_action.is_none() && action.is_some() {
+                                            row_action = action;
+                                        }
+
+                                        let h = slot_resp.rect().h;
+                                        if progress >= 1.0 && h.is_finite() && h > 10.0 {
+                                            if selected && (50.0..=240.0).contains(&h) {
+                                                measured_selected_h = Some(h);
+                                            } else if !selected && (24.0..=120.0).contains(&h) {
+                                                measured_unselected_h = Some(h);
+                                            }
+                                        }
+
+                                        if pending_target_idx == Some(idx) {
+                                            target_slot = Some((slot_resp, progress));
+                                        }
+                                    }
+
+                                    if virtual_window.bottom_spacer_h > 0.0 {
+                                        ui.container(
+                                            Style::default()
+                                                .w_fill()
+                                                .h(virtual_window.bottom_spacer_h),
+                                        );
+                                    }
+                                });
+                            (content_resp.rect(), target_slot)
+                        });
+                    (content_rect, target_slot, scroll_resp)
+                });
+
+            self.task_list_viewport_rect = viewport_resp.rect();
+            self.task_list_content_rect = content_rect;
+            if let Some(h) = measured_unselected_h
+                && (h - self.task_list_unselected_h).abs() > 1.0
+            {
+                self.task_list_unselected_h = h;
+            }
+            if let Some(h) = measured_selected_h
+                && (h - self.task_list_selected_h).abs() > 1.0
+            {
+                self.task_list_selected_h = h;
+            }
+
+            if let Some((slot_resp, progress)) = target_slot {
+                let r = slot_resp.rect();
+                let vp = viewport_resp.rect();
+                let visible_now = vp.h > 1.0
+                    && r.h > 1.0
+                    && r.y >= vp.y - 1.0
+                    && r.y + r.h <= vp.y + vp.h + 1.0;
+                if visible_now && progress >= 1.0 {
+                    self.pending_scroll_to_task = None;
+                } else if pending_target_idx.is_some_and(|i| i + 1 == total) {
+                    ui.scroll_to_end(&scroll_resp);
+                } else {
+                    ui.scroll_into_view(&slot_resp);
+                }
+            }
 
             if empty_clear_search {
                 clear_search_clicked = true;
@@ -4176,14 +4671,14 @@ impl FoveaApp {
                 match action {
                     TaskRowAction::Select(id) => {
                         if self.selected_task_id != Some(id) {
-                            self.flush_inspector_drafts();
+                            self.flush_pending_edits();
                             self.selected_task_id = Some(id);
                         }
                         self.inspector.inspect_project_override = false;
                     }
                     TaskRowAction::OpenInspectorField(id, field) => {
                         if self.selected_task_id != Some(id) {
-                            self.flush_inspector_drafts();
+                            self.flush_pending_edits();
                             self.selected_task_id = Some(id);
                         }
                         self.show_inspector = true;
@@ -4213,7 +4708,7 @@ impl FoveaApp {
             self.clear_search();
         }
         if inspect_project_req {
-            self.flush_inspector_drafts();
+            self.flush_pending_edits();
             self.show_inspector = true;
             self.inspector.inspect_project_override = true;
             ui.request_repaint();
@@ -4353,7 +4848,7 @@ fn render_task_row(
     let task = &item.task;
     let status = task.lifecycle_status();
     let is_closed = status != TaskLifecycleStatus::Active;
-    let overdue = is_task_overdue(item, now_local);
+    let urgency = task_urgency(item, now_local);
     let has_note = first_note_line(task.note.as_deref()).is_some();
 
     let spec = if selected {
@@ -4385,7 +4880,7 @@ fn render_task_row(
                             palette,
                             task,
                             item.effective.effective_flagged,
-                            overdue,
+                            urgency,
                         ) {
                             action = Some(TaskRowAction::ToggleComplete(task.id));
                         }
@@ -4493,18 +4988,31 @@ fn render_task_row(
                             let ref_year = now_local.year();
                             if let Some(due) = &item.effective.effective_due_at {
                                 let formatted = format_compact_schedule(due, "23:59", ref_year);
-                                let (due_color, due_bold) = if overdue {
-                                    (palette.overdue, true)
-                                } else {
-                                    (palette.selected_meta_fg, false)
-                                };
-                                bubble |= meta_inline_item(
-                                    ui,
-                                    IconName::Calendar,
-                                    &formatted,
-                                    due_color,
-                                    due_bold,
-                                );
+                                match urgency {
+                                    TaskUrgency::Overdue => {
+                                        bubble |= meta_inline_item(
+                                            ui,
+                                            IconName::Calendar,
+                                            &formatted,
+                                            palette.overdue,
+                                            true,
+                                        );
+                                    }
+                                    TaskUrgency::DueSoon => {
+                                        bubble |= due_soon_schedule_chip(
+                                            ui, palette, &formatted, true, true,
+                                        );
+                                    }
+                                    TaskUrgency::None => {
+                                        bubble |= meta_inline_item(
+                                            ui,
+                                            IconName::Calendar,
+                                            &formatted,
+                                            palette.selected_meta_fg,
+                                            false,
+                                        );
+                                    }
+                                }
                             }
                             if let Some(defer) = &item.effective.effective_defer_at {
                                 let formatted = format!(
@@ -4590,7 +5098,7 @@ fn render_task_row(
                             palette,
                             task,
                             item.effective.effective_flagged,
-                            overdue,
+                            urgency,
                         ) {
                             action = Some(TaskRowAction::ToggleComplete(task.id));
                         }
@@ -4617,15 +5125,24 @@ fn render_task_row(
                                 .text_color(palette.text_muted);
                         } else if let Some(due) = &item.effective.effective_due_at {
                             let formatted = format_compact_schedule(due, "23:59", now_local.year());
-                            let due_color = if overdue {
-                                palette.overdue
-                            } else {
-                                palette.text_muted
-                            };
-                            ui.text(&formatted)
-                                .text_size(12)
-                                .text_color(due_color)
-                                .when(overdue, |t| t.font_semibold());
+                            match urgency {
+                                TaskUrgency::Overdue => {
+                                    ui.text(&formatted)
+                                        .text_size(12)
+                                        .font_semibold()
+                                        .text_color(palette.overdue);
+                                }
+                                TaskUrgency::DueSoon => {
+                                    bubble |= due_soon_schedule_chip(
+                                        ui, palette, &formatted, false, false,
+                                    );
+                                }
+                                TaskUrgency::None => {
+                                    ui.text(&formatted)
+                                        .text_size(12)
+                                        .text_color(palette.text_muted);
+                                }
+                            }
                         }
 
                         if !task.flagged && item.effective.inherited_flagged {
@@ -4653,6 +5170,116 @@ fn render_task_row(
             (action, row_h)
         }
     })
+}
+
+/// Virtualized slice geometry for the main-stage task list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct VirtualWindow {
+    start_idx: usize,
+    end_idx: usize,
+    top_spacer_h: f32,
+    bottom_spacer_h: f32,
+}
+
+fn row_slot_height(idx: usize, selected_idx: Option<usize>, unit_h: f32, selected_h: f32) -> f32 {
+    if selected_idx == Some(idx) {
+        selected_h
+    } else {
+        unit_h
+    }
+}
+
+fn row_top_y(idx: usize, selected_idx: Option<usize>, unit_h: f32, selected_h: f32) -> f32 {
+    match selected_idx {
+        Some(s) if idx > s => (idx - 1) as f32 * unit_h + selected_h,
+        _ => idx as f32 * unit_h,
+    }
+}
+
+fn total_content_height(
+    total: usize,
+    selected_idx: Option<usize>,
+    unit_h: f32,
+    selected_h: f32,
+) -> f32 {
+    if total == 0 {
+        return 0.0;
+    }
+    row_top_y(total, selected_idx, unit_h, selected_h)
+}
+
+fn index_at_y(
+    y: f32,
+    total: usize,
+    selected_idx: Option<usize>,
+    unit_h: f32,
+    selected_h: f32,
+) -> usize {
+    if total == 0 || y <= 0.0 {
+        return 0;
+    }
+    let unit_h = unit_h.max(1.0);
+    let selected_h = selected_h.max(1.0);
+    match selected_idx {
+        Some(s) => {
+            let sel_top = s as f32 * unit_h;
+            let sel_bot = sel_top + selected_h;
+            if y < sel_top {
+                ((y / unit_h).floor() as usize).min(s)
+            } else if y < sel_bot {
+                s
+            } else {
+                let after = ((y - sel_bot) / unit_h).floor() as usize;
+                (s + 1 + after).min(total.saturating_sub(1))
+            }
+        }
+        None => ((y / unit_h).floor() as usize).min(total.saturating_sub(1)),
+    }
+}
+
+fn compute_virtual_window(
+    total: usize,
+    selected_idx: Option<usize>,
+    scroll_y: f32,
+    viewport_h: f32,
+    unit_h: f32,
+    selected_h: f32,
+    overscan: usize,
+) -> VirtualWindow {
+    if total == 0 {
+        return VirtualWindow {
+            start_idx: 0,
+            end_idx: 0,
+            top_spacer_h: 0.0,
+            bottom_spacer_h: 0.0,
+        };
+    }
+    let unit_h = unit_h.max(1.0);
+    let selected_h = selected_h.max(1.0);
+    let viewport_h = viewport_h.max(unit_h);
+    let total_h = total_content_height(total, selected_idx, unit_h, selected_h);
+    let clamped_scroll = scroll_y.clamp(0.0, (total_h - viewport_h).max(0.0));
+
+    let first_vis = index_at_y(clamped_scroll, total, selected_idx, unit_h, selected_h);
+    let last_vis = index_at_y(
+        clamped_scroll + viewport_h,
+        total,
+        selected_idx,
+        unit_h,
+        selected_h,
+    );
+
+    let start_idx = first_vis.saturating_sub(overscan);
+    let end_idx = (last_vis + 1 + overscan).min(total);
+    let top_spacer_h = row_top_y(start_idx, selected_idx, unit_h, selected_h);
+    let bottom_spacer_h = (total_h - row_top_y(end_idx, selected_idx, unit_h, selected_h)).max(0.0);
+
+    VirtualWindow {
+        start_idx,
+        end_idx,
+        top_spacer_h,
+        bottom_spacer_h,
+    }
 }
 
 fn same_task_container(a: &TaskItemView, b: &TaskItemView) -> bool {
@@ -4699,11 +5326,12 @@ fn compute_stage_width(available_width: f32, inspector_width: f32) -> f32 {
 
 impl App for FoveaApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.appear.begin_pass();
+        self.appear.begin_pass(ui.elapsed());
+        let (window_w, _) = ui.window_size();
+        self.last_window_w = window_w;
         let view_switched = self.handle_commands(ui);
         let theme = ui.theme();
         let palette = Palette::from_theme(&theme);
-        let (window_w, _) = ui.window_size();
         let now_local = Local::now().naive_local();
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
@@ -4740,6 +5368,11 @@ impl App for FoveaApp {
         });
 
         self.appear.end_pass();
+    }
+
+    fn close_requested(&mut self, _window: Window) -> bool {
+        self.flush_pending_edits();
+        true
     }
 }
 
@@ -7668,5 +8301,598 @@ mod tests {
         assert!(!crate::theme::is_task_overdue(view, now_local));
         assert!(!view.effective.effective_flagged);
         assert!(!view.effective.inherited_flagged);
+    }
+
+    fn all_access_texts(ctx: &Context) -> Vec<String> {
+        let tree = ctx.accessibility();
+        let mut texts = Vec::new();
+        for (_, node) in &tree.nodes {
+            if let Some(label) = node.label() {
+                texts.push(label.to_string());
+            }
+            if let Some(value) = node.value() {
+                texts.push(value.to_string());
+            }
+        }
+        texts
+    }
+
+    #[test]
+    fn offscreen_inspector_title_draft_flushes_on_ctrl_n_without_blur() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let original = storage
+            .create_task(CreateTaskInput {
+                title: "原任务标题".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create original task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        app.selected_task_id = Some(original.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Focus the inspector task title input, select-all + type a new title WITHOUT pressing Enter or blurring.
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("已编辑未失焦标题");
+        let after_typing = ctx.frame(&mut target, &mut app);
+        assert!(after_typing.drawn);
+        assert!(
+            after_typing.ime,
+            "inspector title input must remain focused before Ctrl+N"
+        );
+
+        // Trigger Ctrl+N while focus is still inside the inspector title input.
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let new_id = app.selected_task_id().expect("new task should be selected");
+        assert_ne!(new_id, original.id);
+
+        // Both SQLite and cached view must reflect the flushed title on the original task.
+        let persisted = app
+            .storage()
+            .list_inbox_tasks(false)
+            .expect("query inbox tasks");
+        let saved_original = persisted
+            .iter()
+            .find(|item| item.task.id == original.id)
+            .expect("original task must still exist in SQLite");
+        assert_eq!(saved_original.task.title, "已编辑未失焦标题");
+        assert_eq!(
+            app.tasks()
+                .iter()
+                .find(|item| item.task.id == original.id)
+                .map(|item| item.task.title.as_str()),
+            Some("已编辑未失焦标题")
+        );
+
+        // Whitespace-only draft before Ctrl+N must revert cleanly and never overwrite persisted title.
+        let title_input2 = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector title input for second task");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input2);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("   ");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let after_invalid = app
+            .storage()
+            .list_inbox_tasks(false)
+            .expect("query inbox tasks");
+        let second_task = after_invalid
+            .iter()
+            .find(|item| item.task.id == new_id)
+            .expect("second task must remain valid");
+        assert_eq!(second_task.task.title, "新建动作");
+    }
+
+    #[test]
+    fn offscreen_close_requested_flushes_focused_inspector_draft_to_sqlite() {
+        let dir = std::env::temp_dir().join(format!("fovea-close-flush-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let task_id;
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open file-backed FoveaApp");
+            app.quick_capture_draft = "关窗前原标题".to_string();
+            task_id = app.submit_quick_capture().expect("create task");
+
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Edit inspector title and keep focus (no Enter, no blur).
+            let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+                .expect("inspector title input");
+            click_bounds(&mut ctx, &mut target, &mut app, title_input);
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str("关窗自动落盘新标题");
+            let typed = ctx.frame(&mut target, &mut app);
+            assert!(typed.drawn);
+            assert!(typed.ime, "input should still hold focus prior to close");
+
+            // Invoke native CPUI window close callback directly.
+            assert!(
+                cpui::App::close_requested(&mut app, cpui::Window::MAIN),
+                "close_requested should flush drafts and allow closing"
+            );
+        }
+
+        // Reopen the same SQLite database and verify the draft was durably persisted.
+        let reopened = FoveaApp::open(&db_path).expect("reopen FoveaApp");
+        let persisted = reopened
+            .tasks()
+            .iter()
+            .find(|item| item.task.id == task_id)
+            .expect("task should exist after reopen");
+        assert_eq!(persisted.task.title, "关窗自动落盘新标题");
+
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_due_soon_highlight_inherited_due_badge_and_closed_project_exclusion() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let now_local = Local::now().naive_local();
+        let tomorrow = (now_local.date() + chrono::TimeDelta::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let far_future = (now_local.date() + chrono::TimeDelta::days(30))
+            .format("%Y-%m-%d")
+            .to_string();
+
+        let due_soon_task = storage
+            .create_task(CreateTaskInput {
+                title: "明天截止任务".to_string(),
+                due_at: Some(normalize_due_at(&tomorrow).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create due-soon task");
+        let future_task = storage
+            .create_task(CreateTaskInput {
+                title: "远期任务".to_string(),
+                due_at: Some(normalize_due_at(&far_future).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create future task");
+
+        let overdue_project = storage
+            .create_project(CreateProjectInput {
+                title: "历史逾期项目".to_string(),
+                due_at: Some(normalize_due_at("2020-01-01").unwrap()),
+                ..CreateProjectInput::default()
+            })
+            .expect("create overdue project");
+        let inherited_task = storage
+            .create_task(CreateTaskInput {
+                title: "子任务自身2030截止".to_string(),
+                project_id: Some(overdue_project.id),
+                due_at: Some(normalize_due_at("2030-01-01").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create subtask with later own due");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // 1. DueSoon (tomorrow) shows amber warning badge in both selected card and inspector.
+        app.selected_task_id = Some(due_soon_task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let due_soon_view = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.id == due_soon_task.id)
+            .unwrap();
+        let future_view = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.id == future_task.id)
+            .unwrap();
+        assert_eq!(
+            crate::theme::task_urgency(due_soon_view, now_local),
+            fovea_core::TaskUrgency::DueSoon
+        );
+        assert_eq!(
+            crate::theme::task_urgency(future_view, now_local),
+            fovea_core::TaskUrgency::None
+        );
+
+        let texts = all_access_texts(&ctx);
+        assert!(
+            texts.iter().any(|t| t == "即将到期"),
+            "selected due-soon card should render 即将到期 badge; texts={texts:?}"
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("即将到期 · ") && t.contains(&tomorrow)),
+            "inspector should render 即将到期 badge with tomorrow's date; texts={texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("已逾期")),
+            "due-soon task must not show overdue text"
+        );
+
+        // Select the far-future task: inspector no longer shows 即将到期, while the unselected
+        // tomorrow row still displays its compact 即将到期 highlight capsule!
+        app.selected_task_id = Some(future_task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let texts_future = all_access_texts(&ctx);
+        assert!(
+            texts_future.iter().any(|t| t == "即将到期"),
+            "unselected due-soon row should retain 即将到期 capsule"
+        );
+        assert!(
+            !texts_future.iter().any(|t| t.starts_with("即将到期 · ")),
+            "far-future task inspector must not display 即将到期 badge"
+        );
+
+        // 2. Project due 2020-01-01 + subtask own due 2030-01-01:
+        //    Inspector badge MUST show effective inherited due (2020-01-01), NEVER "已逾期 · 2030-01-01".
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(overdue_project.id);
+        app.selected_task_id = Some(inherited_task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let inherited_texts = all_access_texts(&ctx);
+        assert!(
+            inherited_texts
+                .iter()
+                .any(|t| t == "已逾期 · 继承截止 2020-01-01 23:59"),
+            "inspector must display inherited overdue date 2020-01-01; texts={inherited_texts:?}"
+        );
+        assert!(
+            !inherited_texts
+                .iter()
+                .any(|t| t.contains("已逾期 · 2030-01-01")),
+            "inspector must NEVER display mismatched '已逾期 · 2030-01-01'"
+        );
+        assert_eq!(
+            find_node_value(&ctx, Role::TextInput, "检查器截止日期").as_deref(),
+            Some("2030-01-01 23:59"),
+            "task's own due date input should remain independently editable"
+        );
+
+        // 3. Complete the owning project and turn on include_closed:
+        //    Neither stage nor inspector may show 已逾期 or 即将到期 for the subtask.
+        assert!(app.set_project_status(overdue_project.id, ProjectStatus::Completed));
+        app.toggle_include_closed();
+        app.select_project(overdue_project.id);
+        app.selected_task_id = Some(inherited_task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let closed_texts = all_access_texts(&ctx);
+        assert!(
+            !closed_texts.iter().any(|t| t.contains("已逾期")),
+            "subtask of completed project must not display 已逾期; texts={closed_texts:?}"
+        );
+        assert!(
+            !closed_texts.iter().any(|t| t.contains("即将到期")),
+            "subtask of completed project must not display 即将到期; texts={closed_texts:?}"
+        );
+    }
+
+    #[test]
+    fn offscreen_toolbar_quick_entry_always_captures_to_inbox_while_stage_capture_is_contextual() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "敏捷迭代".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 0);
+        assert!(app.tasks().is_empty());
+
+        // 1. Click top toolbar `快速入口` -> type title -> Enter (no extra clicks).
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口")
+            .expect("toolbar 快速入口 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_inbox_quick_entry_mode());
+
+        ctx.input.text.push_str("直入收件箱事项");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(
+            app.active_view(),
+            BuiltInView::Projects,
+            "toolbar Quick Entry must not hijack the currently browsed view"
+        );
+        assert_eq!(app.selected_project_id(), Some(project.id));
+        assert_eq!(
+            app.counts().inbox_tasks,
+            1,
+            "Inbox counter must immediately increment to 1"
+        );
+        assert!(
+            app.tasks().is_empty(),
+            "current project task count must remain 0"
+        );
+        assert!(
+            !app.is_inbox_quick_entry_mode(),
+            "inbox quick entry mode should reset after submit"
+        );
+        assert_eq!(
+            app.appear.active_count(),
+            0,
+            "silent off-view Inbox capture must not queue stale appear animations"
+        );
+
+        let inbox_tasks = app
+            .storage()
+            .list_inbox_tasks(false)
+            .expect("list inbox tasks");
+        assert_eq!(inbox_tasks.len(), 1);
+        assert_eq!(inbox_tasks[0].task.title, "直入收件箱事项");
+        assert_eq!(inbox_tasks[0].task.project_id, None);
+
+        // 2. Default stage quick-capture (without toolbar 快速入口) still assigns to the active project.
+        let qc_input = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
+            .expect("stage quick-capture input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qc_input);
+        ctx.input.text.push_str("项目上下文事项");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.title, "项目上下文事项");
+        assert_eq!(app.tasks()[0].task.project_id, Some(project.id));
+        assert_eq!(
+            app.counts().inbox_tasks,
+            1,
+            "contextual project task must not alter Inbox count"
+        );
+    }
+
+    #[test]
+    fn offscreen_virtualized_task_list_handles_5000_tasks_with_constant_a11y_nodes_and_scrolling() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        {
+            let conn = storage.connection_mut();
+            let tx = conn.transaction().expect("begin bulk insert tx");
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO tasks (id, title, order_mode, sort_key, flagged, created_at, modified_at)
+                         VALUES (?1, ?2, 'parallel', ?3, 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+                    )
+                    .expect("prepare bulk insert");
+                for i in 1..=5_000_usize {
+                    let id = Uuid::new_v4().to_string();
+                    let title = format!("大列表任务 #{i:04}");
+                    let sort_key = format!("a{i:06}");
+                    stmt.execute([&id, &title, &sort_key])
+                        .expect("insert bulk task");
+                }
+            }
+            tx.commit().expect("commit 5000 tasks");
+        }
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app with 5000 tasks");
+        assert_eq!(app.tasks().len(), 5_000);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // First frame + 3 hot frames.
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let top_node_count = ctx.accessibility().nodes.len();
+        assert!(
+            top_node_count < 600,
+            "virtualized 5,000-task viewport must stay O(viewport) nodes, got {top_node_count}"
+        );
+        assert!(
+            find_text_bounds(&ctx, "大列表任务 #0001").is_some(),
+            "top row should be rendered at scroll=0"
+        );
+        assert!(
+            find_text_bounds(&ctx, "大列表任务 #5000").is_none(),
+            "off-screen row #5000 must not be built while scrolled at top"
+        );
+
+        let hot_start = Instant::now();
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+        let avg_hot_ms = hot_start.elapsed().as_secs_f64() * 1000.0 / 3.0;
+        eprintln!(
+            "[virtual-list-5000] top_a11y_nodes={top_node_count}, avg_hot_frame_ms={avg_hot_ms:.2}"
+        );
+
+        // Scroll all the way to the bottom via wheel input -> bottom task #5000 renders in view.
+        ctx.input.pointer = Some((400.0, 400.0));
+        ctx.input.scroll = 300_000.0;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let bottom_node_count = ctx.accessibility().nodes.len();
+        assert!(
+            bottom_node_count < 600,
+            "scrolled 5,000-task viewport must stay O(viewport) nodes, got {bottom_node_count}"
+        );
+        let last_bounds = find_text_bounds(&ctx, "大列表任务 #5000")
+            .expect("row #5000 must be rendered after scrolling to bottom");
+        assert!(
+            last_bounds.y0 >= 0.0 && last_bounds.y1 <= 740.0,
+            "row #5000 should be visible inside the 740px window, got bounds={last_bounds:?}"
+        );
+        assert!(
+            find_text_bounds(&ctx, "大列表任务 #0001").is_none(),
+            "top row #0001 should be culled after scrolling to the bottom"
+        );
+    }
+
+    #[test]
+    fn offscreen_ctrl_n_on_long_list_scrolls_new_task_into_view_and_animates() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        for i in 1..=35 {
+            storage
+                .create_task(CreateTaskInput {
+                    title: format!("既有任务 #{i:02}"),
+                    ..CreateTaskInput::default()
+                })
+                .expect("create existing task");
+        }
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        let warmup = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!warmup.repaint);
+        assert!(
+            find_text_bounds(&ctx, "既有任务 #01").is_some(),
+            "list should start at top showing #01"
+        );
+        assert!(
+            find_text_bounds(&ctx, "既有任务 #35").is_none(),
+            "item #35 should start below the viewport"
+        );
+
+        // Press Ctrl+N while scrolled at the top -> new task appended at end MUST auto-scroll into view.
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        let created_frame = frame_at(&mut ctx, &mut target, &mut app, now);
+        let new_id = app.selected_task_id().expect("new task selected");
+
+        assert!(
+            created_frame.repaint,
+            "new task should animate its 220ms entrance transition"
+        );
+        assert!(
+            app.appear
+                .current_progress(AppearEntity::Task(new_id))
+                .is_some_and(|t| t < 1.0),
+            "new task should be mid-appear on creation frame"
+        );
+
+        let new_bounds = find_label_bounds(&ctx, "新建动作")
+            .expect("newly created task title label must be rendered inside viewport");
+        assert!(
+            new_bounds.y0 >= 100.0 && new_bounds.y1 <= 740.0,
+            "newly created task must auto-scroll into the 740px visible viewport, got y=[{}, {}]",
+            new_bounds.y0,
+            new_bounds.y1
+        );
+
+        // Advance virtual time > 300ms -> animation settles to repaint == false, still visible in viewport.
+        let tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 340);
+        assert_eq!(app.appear.active_count(), 0);
+        assert!(
+            !tail.last().unwrap().repaint,
+            "animation must converge to repaint == false after >300ms"
+        );
+        let settled_bounds = find_label_bounds(&ctx, "新建动作")
+            .expect("settled new task title label must remain visible");
+        assert!(
+            settled_bounds.y0 >= 100.0 && settled_bounds.y1 <= 740.0,
+            "settled new task must remain inside viewport, got y=[{}, {}]",
+            settled_bounds.y0,
+            settled_bounds.y1
+        );
+    }
+
+    #[test]
+    fn offscreen_hidden_sidebar_new_tag_does_not_replay_appear_after_60s() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let existing_tag = storage
+            .create_tag(CreateTagInput {
+                title: "初始标签".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create initial tag");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "标签视图测试任务".to_string(),
+                tag_ids: vec![existing_tag.id],
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        app.set_active_view(BuiltInView::Tags);
+        app.select_tag(existing_tag.id);
+        app.selected_task_id = Some(task.id);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        // Hide sidebar with Ctrl+B and settle.
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('b'));
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!app.show_sidebar());
+        let _ = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 200);
+
+        // Create and attach a new tag via the inspector '+' popover while the sidebar is hidden.
+        let add_tag_btn = find_node_bounds(&ctx, Role::Button, "添加任务标签")
+            .expect("inspector '+' add tag button should exist");
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, add_tag_btn, &mut now);
+        let tag_input = find_node_bounds(&ctx, Role::TextInput, "检查器标签输入")
+            .expect("tag picker input should open");
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, tag_input, &mut now);
+        ctx.input.pointer = None;
+
+        now += Duration::from_millis(16);
+        ctx.input.text.push_str("隐藏时新建标签");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        assert!(
+            app.tags().iter().any(|s| s.tag.title == "隐藏时新建标签"),
+            "new tag must be persisted and loaded"
+        );
+        assert_eq!(
+            app.appear.active_count(),
+            0,
+            "creating a tag while sidebar is hidden must not enqueue an outline appear entry"
+        );
+
+        // Wait until settled (repaint == false).
+        let settled_tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert!(!settled_tail.last().unwrap().repaint);
+
+        // Advance virtual clock by 60 seconds and reopen sidebar with Ctrl+B -> MUST be static!
+        now += Duration::from_secs(60);
+        ctx.input.shortcuts.push(Shortcut::command('b'));
+        let reopen_frame = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(app.show_sidebar());
+        assert!(
+            find_text_bounds(&ctx, "隐藏时新建标签").is_some(),
+            "reopened Tags outline must render the tag created 60s ago"
+        );
+        assert_eq!(app.appear.active_count(), 0);
+        assert!(
+            !reopen_frame.repaint,
+            "reopening sidebar 60s later must NOT replay stale appear animation (repaint must be false)"
+        );
     }
 }

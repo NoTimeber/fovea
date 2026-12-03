@@ -13,15 +13,15 @@ use cpui::{
 use fovea_core::{
     CoreError, CoreResult, FloatingLocalDateTime, Folder, Project, ProjectStatus, ProjectSummary,
     ProjectType, ScheduleKind, ScheduleQuickOffset, TagSummary, Task, TaskItemView,
-    TaskLifecycleStatus, WorkspaceCounts, apply_quick_offset, normalize_schedule_time,
+    TaskLifecycleStatus, TaskUrgency, WorkspaceCounts, apply_quick_offset, normalize_schedule_time,
 };
 use uuid::Uuid;
 
 use crate::outline::{flatten_project_outline, folder_breadcrumb_path};
 use crate::theme::{
-    Palette, format_duration_long, format_inspector_schedule, is_project_overdue, is_task_overdue,
-    project_status_label, project_type_label, project_type_short_label, tag_status_label,
-    task_status_label,
+    Palette, format_duration_long, format_inspector_schedule, project_status_label,
+    project_type_label, project_type_short_label, project_urgency, tag_status_label,
+    task_status_label, task_urgency,
 };
 use crate::widgets::{canvas_activated, paint_solid_flag};
 
@@ -745,7 +745,7 @@ fn render_task_inspector(
     let task_id = task.id;
     let status = task.lifecycle_status();
     let today = now_local.date();
-    let overdue = is_task_overdue(item, now_local);
+    let due_urgency = task_urgency(item, now_local);
 
     // -----------------------------------------------------------------------
     // 1. Top white rounded title editing card
@@ -957,8 +957,10 @@ fn render_task_inspector(
         &mut drafts.defer_text,
         &mut drafts.defer_was_focused,
         task.defer_at.as_ref(),
-        defer_inherited_hint.as_deref(),
+        item.effective.effective_defer_at.as_ref(),
         false,
+        defer_inherited_hint.as_deref(),
+        TaskUrgency::None,
         today,
         actions,
     ) {
@@ -972,20 +974,22 @@ fn render_task_inspector(
     inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
-    // 6. `截止` (Due) section: input + calendar + overdue red highlight + quick bar
+    // 6. `截止` (Due) section: input + calendar + overdue/due-soon highlight + quick bar
     // -----------------------------------------------------------------------
-    let due_inherited_hint = (item.effective.effective_due_at != task.due_at)
+    let due_inherited_hint = item
+        .effective
+        .due_inherited
         .then_some(item.effective.effective_due_at.as_ref())
         .flatten()
         .map(|eff| {
             if task.due_at.is_none() {
                 format!(
-                    "有效继承截止：{}（来自所属项目）",
+                    "有效继承截止：{}（来自所属项目或父任务）",
                     format_inspector_schedule(eff)
                 )
             } else {
                 format!(
-                    "有效继承截止：{}（项目截止更早）",
+                    "有效继承截止：{}（早于任务自身截止）",
                     format_inspector_schedule(eff)
                 )
             }
@@ -1010,8 +1014,10 @@ fn render_task_inspector(
         &mut drafts.due_text,
         &mut drafts.due_was_focused,
         task.due_at.as_ref(),
+        item.effective.effective_due_at.as_ref(),
+        item.effective.due_inherited,
         due_inherited_hint.as_deref(),
-        overdue,
+        due_urgency,
         today,
         actions,
     ) {
@@ -1129,7 +1135,7 @@ fn render_project_inspector(
     let project = &summary.project;
     let project_id = project.id;
     let today = now_local.date();
-    let overdue = is_project_overdue(project.status, project.due_at.as_ref(), now_local);
+    let due_urgency = project_urgency(project.status, project.due_at.as_ref(), now_local);
 
     // -----------------------------------------------------------------------
     // 1. Top white rounded project title card
@@ -1282,8 +1288,10 @@ fn render_project_inspector(
         &mut drafts.defer_text,
         &mut drafts.defer_was_focused,
         project.defer_at.as_ref(),
-        Some("项目推迟日期会自动向下继承至所有子任务"),
+        project.defer_at.as_ref(),
         false,
+        Some("项目推迟日期会自动向下继承至所有子任务"),
+        TaskUrgency::None,
         today,
         actions,
     ) {
@@ -1318,8 +1326,10 @@ fn render_project_inspector(
         &mut drafts.due_text,
         &mut drafts.due_was_focused,
         project.due_at.as_ref(),
+        project.due_at.as_ref(),
+        false,
         Some("项目截止日期与旗标会自动向下继承至所有子任务"),
-        overdue,
+        due_urgency,
         today,
         actions,
     ) {
@@ -2329,39 +2339,77 @@ fn render_schedule_section(
     draft: &mut String,
     was_focused: &mut bool,
     own_value: Option<&FloatingLocalDateTime>,
+    effective_value: Option<&FloatingLocalDateTime>,
+    inherited: bool,
     hint: Option<&str>,
-    overdue: bool,
+    urgency: TaskUrgency,
     today: NaiveDate,
     actions: &mut Vec<InspectorAction>,
 ) -> Option<Option<FloatingLocalDateTime>> {
     let mut result: Option<Option<FloatingLocalDateTime>> = None;
 
     ui.column().w_fill().gap(4).children(|ui| {
-        // Section header (with red overdue highlight for overdue Due dates)
+        // Section header (with red overdue or warm amber due-soon highlight aligned to effective due)
         ui.row()
             .w_fill()
             .justify_between()
             .items_center()
+            .gap(6)
             .children(|ui| {
                 section_heading(ui, palette, labels.heading);
-                if overdue {
-                    let badge = own_value
-                        .map(|dt| format!("已逾期 · {}", format_inspector_schedule(dt)))
-                        .unwrap_or_else(|| "已逾期".to_string());
-                    ui.text(&badge)
-                        .text_size(11)
-                        .font_semibold()
-                        .text_color(palette.overdue)
-                        .truncate();
-                } else if let Some(dt) = own_value {
-                    let default_time = match kind {
-                        ScheduleKind::Defer => "00:00",
-                        ScheduleKind::Due => "23:59",
-                    };
-                    if dt.time_part() != default_time {
-                        ui.text(dt.time_part())
+                match urgency {
+                    TaskUrgency::Overdue => {
+                        let badge = match (effective_value, inherited) {
+                            (Some(dt), true) => {
+                                format!("已逾期 · 继承截止 {}", format_inspector_schedule(dt))
+                            }
+                            (Some(dt), false) => {
+                                format!("已逾期 · {}", format_inspector_schedule(dt))
+                            }
+                            (None, _) => "已逾期".to_string(),
+                        };
+                        ui.text(&badge)
                             .text_size(11)
-                            .text_color(palette.text_muted);
+                            .font_semibold()
+                            .text_color(palette.overdue)
+                            .truncate();
+                    }
+                    TaskUrgency::DueSoon => {
+                        let badge = match (effective_value, inherited) {
+                            (Some(dt), true) => {
+                                format!("即将到期 · 继承截止 {}", format_inspector_schedule(dt))
+                            }
+                            (Some(dt), false) => {
+                                format!("即将到期 · {}", format_inspector_schedule(dt))
+                            }
+                            (None, _) => "即将到期".to_string(),
+                        };
+                        ui.row()
+                            .px(6)
+                            .py(1)
+                            .bg(palette.due_soon_bg)
+                            .border(1, palette.due_soon_border)
+                            .rounded(999)
+                            .children(|ui| {
+                                ui.text(&badge)
+                                    .text_size(11)
+                                    .font_semibold()
+                                    .text_color(palette.due_soon)
+                                    .truncate();
+                            });
+                    }
+                    TaskUrgency::None => {
+                        if let Some(dt) = own_value {
+                            let default_time = match kind {
+                                ScheduleKind::Defer => "00:00",
+                                ScheduleKind::Due => "23:59",
+                            };
+                            if dt.time_part() != default_time {
+                                ui.text(dt.time_part())
+                                    .text_size(11)
+                                    .text_color(palette.text_muted);
+                            }
+                        }
                     }
                 }
             });
@@ -2371,11 +2419,17 @@ fn render_schedule_section(
             .w_fill()
             .gap(6)
             .items_center()
-            .when(overdue, |r| {
+            .when(urgency == TaskUrgency::Overdue, |r| {
                 r.p(1)
                     .rounded(6)
                     .border(1, palette.overdue.alpha(0.65))
                     .bg(palette.overdue.alpha(0.06))
+            })
+            .when(urgency == TaskUrgency::DueSoon, |r| {
+                r.p(1)
+                    .rounded(6)
+                    .border(1, palette.due_soon_border)
+                    .bg(palette.due_soon_bg.alpha(0.55))
             })
             .children(|ui| {
                 let input_resp = ui
@@ -2436,13 +2490,14 @@ fn render_schedule_section(
 
         // Optional inherited schedule or propagation micro-hint
         if let Some(hint_text) = hint {
+            let hint_color = match urgency {
+                TaskUrgency::Overdue => palette.overdue,
+                TaskUrgency::DueSoon => palette.due_soon,
+                TaskUrgency::None => palette.text_muted,
+            };
             ui.text(hint_text)
                 .text_size(11)
-                .text_color(if overdue {
-                    palette.overdue
-                } else {
-                    palette.text_muted
-                })
+                .text_color(hint_color)
                 .truncate();
         }
 

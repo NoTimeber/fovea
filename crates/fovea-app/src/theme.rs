@@ -1,10 +1,10 @@
 //! OmniFocus 4-inspired visual palette and compact schedule formatting helpers.
 
-use chrono::{Datelike, NaiveDateTime};
+use chrono::{Datelike, NaiveDateTime, TimeDelta};
 use cpui::{Color, IconName, Theme};
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency,
+    DEFAULT_DUE_SOON_DAYS, FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus,
+    TaskItemView, TaskLifecycleStatus, TaskUrgency,
 };
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
@@ -12,6 +12,7 @@ pub const COLOR_INBOX: Color = Color::hex(0x5E6AD2);
 pub const COLOR_PROJECTS: Color = Color::hex(0x2E90FA);
 pub const COLOR_TAGS: Color = Color::hex(0x875BF7);
 pub const COLOR_FLAGGED: Color = Color::hex(0xF79009);
+pub const COLOR_DUE_SOON: Color = Color::hex(0xB54708);
 pub const COLOR_OVERDUE: Color = Color::hex(0xD92D20);
 
 /// Resolved surface and ink tokens for the current CPUI [`Theme`] (Light or Dark).
@@ -62,6 +63,10 @@ pub struct Palette {
     pub flag_inherited: Color,
     pub flag_inherited_bg: Color,
     pub flag_inherited_border: Color,
+    pub due_soon: Color,
+    pub due_soon_bg: Color,
+    pub due_soon_border: Color,
+    pub due_soon_selected_bg: Color,
     pub overdue: Color,
 
     pub status_active: Color,
@@ -136,6 +141,10 @@ impl Palette {
                 flag_inherited: Color::hex(0xFB9E28).alpha(0.75),
                 flag_inherited_bg: Color::hex(0xFB9E28).alpha(0.14),
                 flag_inherited_border: Color::hex(0xFB9E28).alpha(0.45),
+                due_soon: Color::hex(0xFDB022),
+                due_soon_bg: Color::hex(0xF79009).alpha(0.18),
+                due_soon_border: Color::hex(0xFDB022).alpha(0.48),
+                due_soon_selected_bg: Color::hex(0xF79009).alpha(0.24),
                 overdue: Color::hex(0xF97066),
 
                 status_active: Color::hex(0x53A8FF),
@@ -206,6 +215,10 @@ impl Palette {
                 flag_inherited: Color::hex(0xF79009).alpha(0.72),
                 flag_inherited_bg: COLOR_FLAGGED.alpha(0.11),
                 flag_inherited_border: COLOR_FLAGGED.alpha(0.42),
+                due_soon: COLOR_DUE_SOON,
+                due_soon_bg: Color::hex(0xFEF0C7),
+                due_soon_border: Color::hex(0xF59E0B).alpha(0.55),
+                due_soon_selected_bg: Color::hex(0xFEF3C7),
                 overdue: COLOR_OVERDUE,
 
                 status_active: COLOR_PROJECTS,
@@ -298,11 +311,20 @@ pub const fn tag_status_label(status: TagStatus) -> &'static str {
     }
 }
 
+/// Returns the orthogonal time urgency (`None`, `DueSoon`, `Overdue`) for a hydrated task
+/// relative to `now_local`, delegating directly to `fovea-core`'s [`TaskItemView::urgency`] rules
+/// (default 2-day due-soon window; excludes completed/dropped tasks, completed/dropped projects,
+/// and tasks with completed/dropped ancestor tasks).
+pub fn task_urgency(item: &TaskItemView, now_local: NaiveDateTime) -> TaskUrgency {
+    item.urgency(now_local)
+}
+
 /// Returns whether a hydrated task is overdue relative to `now_local`, delegating directly
 /// to `fovea-core`'s [`TaskItemView::urgency`] rules (excluding completed/dropped tasks,
 /// completed/dropped projects, and tasks with completed/dropped ancestor tasks).
+#[cfg(test)]
 pub fn is_task_overdue(item: &TaskItemView, now_local: NaiveDateTime) -> bool {
-    item.urgency(now_local) == TaskUrgency::Overdue
+    task_urgency(item, now_local) == TaskUrgency::Overdue
 }
 
 /// Formats a floating local schedule timestamp concisely for compact task metadata rows.
@@ -329,18 +351,32 @@ pub fn format_compact_schedule(
     }
 }
 
-/// Returns whether a project's own due date is overdue relative to `now_local`.
+/// Returns the time urgency (`None`, `DueSoon`, `Overdue`) for a project's own due date relative
+/// to `now_local`, matching `fovea-core`'s default 2-day due-soon window.
 ///
-/// Completed and dropped projects are never marked overdue.
-pub fn is_project_overdue(
+/// Completed and dropped projects always return [`TaskUrgency::None`].
+pub fn project_urgency(
     status: ProjectStatus,
     due_at: Option<&FloatingLocalDateTime>,
     now_local: NaiveDateTime,
-) -> bool {
+) -> TaskUrgency {
     if !matches!(status, ProjectStatus::Active | ProjectStatus::OnHold) {
-        return false;
+        return TaskUrgency::None;
     }
-    due_at.is_some_and(|due| due.to_naive() < now_local)
+    let Some(due) = due_at else {
+        return TaskUrgency::None;
+    };
+    let due_naive = due.to_naive();
+    if due_naive < now_local {
+        return TaskUrgency::Overdue;
+    }
+    if let Some(window_end) =
+        now_local.checked_add_signed(TimeDelta::days(i64::from(DEFAULT_DUE_SOON_DAYS)))
+        && due_naive <= window_end
+    {
+        return TaskUrgency::DueSoon;
+    }
+    TaskUrgency::None
 }
 
 /// Formats a floating local schedule timestamp for inspector input fields (`YYYY-MM-DD HH:MM`).

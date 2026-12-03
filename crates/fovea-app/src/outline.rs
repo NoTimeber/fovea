@@ -75,17 +75,13 @@ pub fn flatten_project_outline(
 
     let mut project_counts: HashMap<Uuid, usize> = HashMap::with_capacity(folders.len());
     for folder in folders {
-        let mut visited = HashSet::new();
-        let count =
-            count_descendant_projects(folder.id, &child_folders, &child_projects, &mut visited, 0);
+        let count = count_descendant_projects(folder.id, &child_folders, &child_projects);
         project_counts.insert(folder.id, count);
     }
 
     let mut rows = Vec::with_capacity(folders.len() + projects.len());
     let mut visited_folders = HashSet::with_capacity(folders.len());
-    emit_project_level(
-        None,
-        0,
+    emit_project_tree_iterative(
         &child_folders,
         &child_projects,
         &project_counts,
@@ -97,34 +93,34 @@ pub fn flatten_project_outline(
 }
 
 fn count_descendant_projects(
-    folder_id: Uuid,
+    root_folder_id: Uuid,
     child_folders: &HashMap<Option<Uuid>, Vec<Uuid>>,
     child_projects: &HashMap<Option<Uuid>, Vec<Uuid>>,
-    visited: &mut HashSet<Uuid>,
-    depth: usize,
 ) -> usize {
-    if depth >= MAX_TREE_DEPTH || !visited.insert(folder_id) {
-        return 0;
-    }
-    let mut total = child_projects.get(&Some(folder_id)).map_or(0, Vec::len);
-    if let Some(subfolders) = child_folders.get(&Some(folder_id)) {
-        for &sub_id in subfolders {
-            total += count_descendant_projects(
-                sub_id,
-                child_folders,
-                child_projects,
-                visited,
-                depth + 1,
-            );
+    let mut visited = HashSet::new();
+    let mut stack = vec![root_folder_id];
+    let mut total = 0;
+
+    while let Some(folder_id) = stack.pop() {
+        if !visited.insert(folder_id) {
+            continue;
+        }
+        total += child_projects.get(&Some(folder_id)).map_or(0, Vec::len);
+        if let Some(subfolders) = child_folders.get(&Some(folder_id)) {
+            for &sub_id in subfolders {
+                stack.push(sub_id);
+            }
         }
     }
     total
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_project_level(
-    parent_folder_id: Option<Uuid>,
-    depth: usize,
+enum ProjectStackEntry {
+    Folder { folder_id: Uuid, depth: usize },
+    Project { project_id: Uuid, depth: usize },
+}
+
+fn emit_project_tree_iterative(
     child_folders: &HashMap<Option<Uuid>, Vec<Uuid>>,
     child_projects: &HashMap<Option<Uuid>, Vec<Uuid>>,
     project_counts: &HashMap<Uuid, usize>,
@@ -132,56 +128,72 @@ fn emit_project_level(
     visited_folders: &mut HashSet<Uuid>,
     rows: &mut Vec<ProjectOutlineRow>,
 ) {
-    if depth >= MAX_TREE_DEPTH {
-        return;
-    }
+    let mut stack: Vec<ProjectStackEntry> = Vec::new();
+    push_project_level_children(&mut stack, None, 0, child_folders, child_projects);
 
-    if let Some(folder_ids) = child_folders.get(&parent_folder_id) {
-        for &fid in folder_ids {
-            if !visited_folders.insert(fid) {
-                continue;
+    while let Some(entry) = stack.pop() {
+        match entry {
+            ProjectStackEntry::Folder { folder_id, depth } => {
+                if !visited_folders.insert(folder_id) {
+                    continue;
+                }
+                let has_subfolders = child_folders
+                    .get(&Some(folder_id))
+                    .is_some_and(|list| !list.is_empty());
+                let has_subprojects = child_projects
+                    .get(&Some(folder_id))
+                    .is_some_and(|list| !list.is_empty());
+                let has_children = has_subfolders || has_subprojects;
+                let collapsed = collapsed_folders.contains(&folder_id);
+                let project_count = project_counts.get(&folder_id).copied().unwrap_or(0);
+
+                rows.push(ProjectOutlineRow {
+                    depth,
+                    kind: ProjectOutlineRowKind::Folder {
+                        folder_id,
+                        has_children,
+                        collapsed,
+                        project_count,
+                    },
+                });
+
+                if !collapsed {
+                    push_project_level_children(
+                        &mut stack,
+                        Some(folder_id),
+                        depth + 1,
+                        child_folders,
+                        child_projects,
+                    );
+                }
             }
-            let has_subfolders = child_folders
-                .get(&Some(fid))
-                .is_some_and(|list| !list.is_empty());
-            let has_subprojects = child_projects
-                .get(&Some(fid))
-                .is_some_and(|list| !list.is_empty());
-            let has_children = has_subfolders || has_subprojects;
-            let collapsed = collapsed_folders.contains(&fid);
-            let project_count = project_counts.get(&fid).copied().unwrap_or(0);
-
-            rows.push(ProjectOutlineRow {
-                depth,
-                kind: ProjectOutlineRowKind::Folder {
-                    folder_id: fid,
-                    has_children,
-                    collapsed,
-                    project_count,
-                },
-            });
-
-            if !collapsed {
-                emit_project_level(
-                    Some(fid),
-                    depth + 1,
-                    child_folders,
-                    child_projects,
-                    project_counts,
-                    collapsed_folders,
-                    visited_folders,
-                    rows,
-                );
+            ProjectStackEntry::Project { project_id, depth } => {
+                rows.push(ProjectOutlineRow {
+                    depth,
+                    kind: ProjectOutlineRowKind::Project { project_id },
+                });
             }
         }
     }
+}
 
+fn push_project_level_children(
+    stack: &mut Vec<ProjectStackEntry>,
+    parent_folder_id: Option<Uuid>,
+    depth: usize,
+    child_folders: &HashMap<Option<Uuid>, Vec<Uuid>>,
+    child_projects: &HashMap<Option<Uuid>, Vec<Uuid>>,
+) {
+    // Push projects first (in reverse) and folders second (in reverse) so popping yields
+    // folders in original order followed by direct projects in original order.
     if let Some(project_ids) = child_projects.get(&parent_folder_id) {
-        for &pid in project_ids {
-            rows.push(ProjectOutlineRow {
-                depth,
-                kind: ProjectOutlineRowKind::Project { project_id: pid },
-            });
+        for &project_id in project_ids.iter().rev() {
+            stack.push(ProjectStackEntry::Project { project_id, depth });
+        }
+    }
+    if let Some(folder_ids) = child_folders.get(&parent_folder_id) {
+        for &folder_id in folder_ids.iter().rev() {
+            stack.push(ProjectStackEntry::Folder { folder_id, depth });
         }
     }
 }
@@ -206,55 +218,34 @@ pub fn flatten_tag_outline(
 
     let mut rows = Vec::with_capacity(tags.len());
     let mut visited = HashSet::with_capacity(tags.len());
-    emit_tag_level(
-        None,
-        0,
-        &children_map,
-        collapsed_tags,
-        &mut visited,
-        &mut rows,
-    );
-    rows
-}
-
-fn emit_tag_level(
-    parent_tag_id: Option<Uuid>,
-    depth: usize,
-    children_map: &HashMap<Option<Uuid>, Vec<Uuid>>,
-    collapsed_tags: &HashSet<Uuid>,
-    visited: &mut HashSet<Uuid>,
-    rows: &mut Vec<TagOutlineRow>,
-) {
-    if depth >= MAX_TREE_DEPTH {
-        return;
+    let mut stack: Vec<(Uuid, usize)> = Vec::new();
+    if let Some(root_ids) = children_map.get(&None) {
+        for &tid in root_ids.iter().rev() {
+            stack.push((tid, 0));
+        }
     }
-    if let Some(tag_ids) = children_map.get(&parent_tag_id) {
-        for &tid in tag_ids {
-            if !visited.insert(tid) {
-                continue;
-            }
-            let has_children = children_map
-                .get(&Some(tid))
-                .is_some_and(|list| !list.is_empty());
-            let collapsed = collapsed_tags.contains(&tid);
-            rows.push(TagOutlineRow {
-                tag_id: tid,
-                depth,
-                has_children,
-                collapsed,
-            });
-            if !collapsed {
-                emit_tag_level(
-                    Some(tid),
-                    depth + 1,
-                    children_map,
-                    collapsed_tags,
-                    visited,
-                    rows,
-                );
+
+    while let Some((tid, depth)) = stack.pop() {
+        if !visited.insert(tid) {
+            continue;
+        }
+        let has_children = children_map
+            .get(&Some(tid))
+            .is_some_and(|list| !list.is_empty());
+        let collapsed = collapsed_tags.contains(&tid);
+        rows.push(TagOutlineRow {
+            tag_id: tid,
+            depth,
+            has_children,
+            collapsed,
+        });
+        if !collapsed && let Some(children) = children_map.get(&Some(tid)) {
+            for &child_id in children.iter().rev() {
+                stack.push((child_id, depth + 1));
             }
         }
     }
+    rows
 }
 
 /// Resolves the root-to-leaf folder breadcrumb titles for `folder_id`.
@@ -267,7 +258,7 @@ pub fn folder_breadcrumb_path(folders: &[Folder], folder_id: Option<Uuid>) -> Ve
     let mut visited = HashSet::new();
     let mut cursor = Some(start_id);
     while let Some(id) = cursor {
-        if parts.len() >= MAX_TREE_DEPTH || !visited.insert(id) {
+        if !visited.insert(id) {
             break;
         }
         let Some(folder) = by_id.get(&id) else {
@@ -290,7 +281,7 @@ pub fn tag_ancestor_breadcrumb_path(tags: &[TagSummary], tag_id: Uuid) -> Vec<St
     let mut visited = HashSet::from([tag_id]);
     let mut cursor = start.tag.parent_tag_id;
     while let Some(id) = cursor {
-        if parts.len() >= MAX_TREE_DEPTH || !visited.insert(id) {
+        if !visited.insert(id) {
             break;
         }
         let Some(summary) = by_id.get(&id) else {
@@ -586,5 +577,60 @@ mod tests {
             format_core_error(&dup),
             "标签「办公室」已存在，请更换其他名称。"
         );
+    }
+
+    #[test]
+    fn flattens_max_depth_folders_with_nested_project_and_deep_legacy_chains_without_truncation() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut parent_id = None;
+        let mut root_folder_id = None;
+        for level in 0..fovea_core::MAX_HIERARCHY_DEPTH {
+            let f = storage
+                .create_folder(CreateFolderInput {
+                    title: format!("F{level}"),
+                    parent_folder_id: parent_id,
+                    ..CreateFolderInput::default()
+                })
+                .unwrap();
+            if level == 0 {
+                root_folder_id = Some(f.id);
+            }
+            parent_id = Some(f.id);
+        }
+        let root_folder_id = root_folder_id.unwrap();
+        let leaf_folder_id = parent_id.unwrap();
+        let deep_project = storage
+            .create_project(CreateProjectInput {
+                title: "第32层内项目".to_string(),
+                folder_id: Some(leaf_folder_id),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+
+        let folders = storage.list_active_folders().unwrap();
+        let projects = storage.list_projects(false).unwrap();
+        let rows = flatten_project_outline(&folders, &projects, &HashSet::new());
+
+        assert_eq!(rows.len(), fovea_core::MAX_HIERARCHY_DEPTH + 1);
+        let last = rows.last().unwrap();
+        assert_eq!(last.depth, fovea_core::MAX_HIERARCHY_DEPTH);
+        assert_eq!(
+            last.kind,
+            ProjectOutlineRowKind::Project {
+                project_id: deep_project.id
+            }
+        );
+        // Root folder's descendant project count includes the project inside folder #32.
+        assert_eq!(
+            rows[0].kind,
+            ProjectOutlineRowKind::Folder {
+                folder_id: root_folder_id,
+                has_children: true,
+                collapsed: false,
+                project_count: 1,
+            }
+        );
+        let path = folder_breadcrumb_path(&folders, Some(leaf_folder_id));
+        assert_eq!(path.len(), fovea_core::MAX_HIERARCHY_DEPTH);
     }
 }
