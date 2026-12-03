@@ -1,0 +1,11 @@
+# Statically link the MSVC C runtime (/MT) on Windows so release binaries
+# require zero external Visual C++ Redistributable (VCRUNTIME140*.dll / ucrtbase.dll)
+# prerequisites on clean Windows 10/11 installations.
+# `rusqlite` / `libsqlite3-sys` (`cc` crate) automatically detects `+crt-static`
+# and compiles bundled SQLite with `/MT` as well.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

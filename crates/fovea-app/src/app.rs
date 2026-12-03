@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use cpui::{App, IconName, Style, Ui};
+use cpui::{App, IconName, Key, Response, Style, Ui};
 use fovea_core::{CoreResult, Storage, WorkspaceCounts};
 
 use crate::error::AppResult;
@@ -19,7 +19,6 @@ const STAGE_MIN_WIDTH: f32 = 260.0;
 
 const INSPECTOR_DEFAULT_WIDTH: f32 = 320.0;
 const INSPECTOR_MIN_WIDTH: f32 = 260.0;
-const INSPECTOR_MAX_WIDTH: f32 = 460.0;
 
 struct RuleNote {
     icon: IconName,
@@ -140,20 +139,33 @@ impl FoveaApp {
         Ok(())
     }
 
-    fn handle_commands(&mut self, ui: &Ui<'_>) {
+    fn handle_commands(&mut self, ui: &Ui<'_>) -> bool {
+        let mut view_switched = false;
         if ui.action(AppCommand::ViewInbox) {
             self.active_view = BuiltInView::Inbox;
+            view_switched = true;
         } else if ui.action(AppCommand::ViewProjects) {
             self.active_view = BuiltInView::Projects;
+            view_switched = true;
         } else if ui.action(AppCommand::ViewTags) {
             self.active_view = BuiltInView::Tags;
+            view_switched = true;
         } else if ui.action(AppCommand::ViewFlagged) {
             self.active_view = BuiltInView::Flagged;
+            view_switched = true;
+        } else if ui.action(AppCommand::PrevView) {
+            self.active_view = self.active_view.prev();
+            view_switched = true;
+        } else if ui.action(AppCommand::NextView) {
+            self.active_view = self.active_view.next();
+            view_switched = true;
         }
 
         if ui.action(AppCommand::Refresh) {
             let _ = self.refresh();
         }
+
+        view_switched
     }
 
     fn handle_quick_capture_submit(&mut self) {
@@ -170,7 +182,7 @@ impl FoveaApp {
         self.quick_capture_draft.clear();
     }
 
-    fn render_sidebar(&mut self, ui: &mut Ui<'_>) {
+    fn render_sidebar(&mut self, ui: &mut Ui<'_>, view_switched_by_command: bool) {
         let t = ui.theme();
         ui.column().fill().bg(t.muted).p(12).gap(10).children(|ui| {
             // Brand header
@@ -190,15 +202,51 @@ impl FoveaApp {
             // Built-in navigation views (F-50)
             ui.column().w_fill().gap(2).children(|ui| {
                 ui.sidebar_label("内置视图");
-                for &view in BuiltInView::all() {
+                let mut focused_idx: Option<usize> = None;
+                let mut item_responses: Vec<Response> = Vec::with_capacity(BuiltInView::ALL.len());
+                for (idx, &view) in BuiltInView::all().iter().enumerate() {
                     let shortcut = ui.key_for(view.command());
                     let count = view.count(&self.counts);
-                    ui.sidebar_item(&mut self.active_view, view, view.label())
+                    let response = ui
+                        .sidebar_item(&mut self.active_view, view, view.label())
                         .icon(view.icon())
                         .badge(count)
                         .when_some(shortcut, |item, key| {
                             item.tooltip(format_args!("{} ({key})", view.label()))
-                        });
+                        })
+                        .response();
+                    if response.focused() {
+                        focused_idx = Some(idx);
+                    }
+                    item_responses.push(response);
+                }
+
+                // When a sidebar item has keyboard focus (never while TextInput is focused),
+                // support Up/Down/Home/End navigation across views, while avoiding double-stepping
+                // if Alt+Up/Alt+Down already switched the view via `handle_commands`.
+                if let Some(idx) = focused_idx {
+                    if view_switched_by_command {
+                        let active_idx = self.active_view.index();
+                        if active_idx != idx {
+                            ui.focus(&item_responses[active_idx]);
+                        }
+                    } else {
+                        let target_idx = if ui.key_pressed_on(&item_responses[idx], Key::Down) {
+                            Some((idx + 1) % BuiltInView::ALL.len())
+                        } else if ui.key_pressed_on(&item_responses[idx], Key::Up) {
+                            Some((idx + BuiltInView::ALL.len() - 1) % BuiltInView::ALL.len())
+                        } else if ui.key_pressed_on(&item_responses[idx], Key::Home) {
+                            Some(0)
+                        } else if ui.key_pressed_on(&item_responses[idx], Key::End) {
+                            Some(BuiltInView::ALL.len() - 1)
+                        } else {
+                            None
+                        };
+                        if let Some(target_idx) = target_idx {
+                            self.active_view = BuiltInView::ALL[target_idx];
+                            ui.focus(&item_responses[target_idx]);
+                        }
+                    }
                 }
             });
 
@@ -258,15 +306,27 @@ impl FoveaApp {
         let max_stage = compute_stage_max_width(available_width);
         let initial_stage_width = compute_stage_width(available_width, self.inspector_width);
         let mut stage_width = initial_stage_width;
+        // `cpui::Resizable` enforces symmetric minimum widths (`min` on both first and second
+        // panes, with `limit = max.min(extent - HANDLE - min).max(min)`). Because
+        // `STAGE_MIN_WIDTH == INSPECTOR_MIN_WIDTH`, the draggable stage range
+        // `[STAGE_MIN_WIDTH, max_stage]` is the exact dual of the inspector range
+        // `[INSPECTOR_MIN_WIDTH, compute_inspector_max_width(available_width)]`, ensuring zero
+        // snap-back jump on pointer release even on widescreen displays.
         ui.resizable(&mut stage_width)
             .min(STAGE_MIN_WIDTH)
             .max(max_stage)
-            .first(|ui| self.render_stage(ui, initial_stage_width))
+            .first(|ui| {
+                let live_stage_width = ui.available_width();
+                self.render_stage(ui, live_stage_width);
+            })
             .second(|ui| self.render_inspector(ui));
 
-        if (stage_width - initial_stage_width).abs() > 0.5 && available_width > 0.0 {
+        if (stage_width - initial_stage_width).abs() > f32::EPSILON
+            && available_width >= STAGE_MIN_WIDTH + DIVIDER_WIDTH + INSPECTOR_MIN_WIDTH
+        {
+            let max_inspector = compute_inspector_max_width(available_width);
             self.inspector_width = (available_width - DIVIDER_WIDTH - stage_width)
-                .clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH);
+                .clamp(INSPECTOR_MIN_WIDTH, max_inspector);
         }
     }
 
@@ -276,7 +336,7 @@ impl FoveaApp {
         let active_count = view.count(&self.counts);
 
         ui.column().fill().bg(t.background).children(|ui| {
-            // Stage header
+            // Stage header (pinned at top)
             ui.column()
                 .w_fill()
                 .px(24)
@@ -298,49 +358,54 @@ impl FoveaApp {
 
             ui.separator();
 
-            // Quick-capture bar (F-01 placeholder, ready for native CJK IME input testing)
-            ui.column().w_fill().px(24).py(14).gap(8).children(|ui| {
-                let submitted = ui.row().w_fill().gap(8).items_center().children(|ui| {
-                    let submitted = ui
-                        .text_input(&mut self.quick_capture_draft)
-                        .icon(IconName::Plus)
-                        .placeholder("快速收集到收件箱… 支持中文输入法，回车预览占位")
-                        .clearable()
-                        .aria_label("快速收集任务标题")
-                        .submitted();
-                    ui.badge("F-01 占位");
-                    ui.kbd("Enter").tooltip("按回车提交快速收集草稿");
-                    submitted
+            // Vertically scrollable stage body so minimum windows (840x560) with long
+            // quick-capture notices or narrow stage widths scroll cleanly without clipping
+            // action buttons or pushing the footer out of the viewport.
+            ui.scroll().fill().children(|ui| {
+                // Quick-capture bar (F-01 placeholder, ready for native CJK IME input testing)
+                ui.column().w_fill().px(24).py(14).gap(8).children(|ui| {
+                    let submitted = ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        let submitted = ui
+                            .text_input(&mut self.quick_capture_draft)
+                            .icon(IconName::Plus)
+                            .placeholder("快速收集到收件箱… 支持中文输入法，回车预览占位")
+                            .clearable()
+                            .aria_label("快速收集任务标题")
+                            .submitted();
+                        ui.badge("F-01 占位");
+                        ui.kbd("Enter").tooltip("按回车提交快速收集草稿");
+                        submitted
+                    });
+
+                    if submitted {
+                        self.handle_quick_capture_submit();
+                    }
+
+                    if let Some(notice) = &self.quick_capture_notice {
+                        ui.alert(notice).primary();
+                    }
+
+                    if let Some(err) = &self.last_error {
+                        ui.alert(err).danger().title("数据读取异常");
+                    }
                 });
 
-                if submitted {
-                    self.handle_quick_capture_submit();
-                }
+                ui.separator();
 
-                if let Some(notice) = &self.quick_capture_notice {
-                    ui.alert(notice).primary();
-                }
-
-                if let Some(err) = &self.last_error {
-                    ui.alert(err).danger().title("数据读取异常");
-                }
+                // Main empty stage area
+                ui.empty(view.empty_title())
+                    .icon(view.icon())
+                    .description(view.empty_description())
+                    .children(|ui| {
+                        ui.button("同步工作区数据")
+                            .icon(IconName::Refresh)
+                            .outline()
+                            .small()
+                            .action(AppCommand::Refresh);
+                    });
             });
 
-            ui.separator();
-
-            // Main empty stage area
-            ui.empty(view.empty_title())
-                .icon(view.icon())
-                .description(view.empty_description())
-                .children(|ui| {
-                    ui.button("同步工作区数据")
-                        .icon(IconName::Refresh)
-                        .outline()
-                        .small()
-                        .action(AppCommand::Refresh);
-                });
-
-            // Footer keyboard hint bar (flows onto multiple lines on narrow windows without clipping)
+            // Footer keyboard hint bar (pinned at bottom; wraps onto multiple lines on narrow windows)
             ui.separator();
             ui.flow()
                 .w_fill()
@@ -500,6 +565,10 @@ fn compute_stage_max_width(available_width: f32) -> f32 {
     (available_width - DIVIDER_WIDTH - INSPECTOR_MIN_WIDTH).max(STAGE_MIN_WIDTH)
 }
 
+fn compute_inspector_max_width(available_width: f32) -> f32 {
+    (available_width - DIVIDER_WIDTH - STAGE_MIN_WIDTH).max(INSPECTOR_MIN_WIDTH)
+}
+
 fn compute_stage_width(available_width: f32, inspector_width: f32) -> f32 {
     let max_stage = compute_stage_max_width(available_width);
     let desired = available_width - DIVIDER_WIDTH - inspector_width;
@@ -508,7 +577,7 @@ fn compute_stage_width(available_width: f32, inspector_width: f32) -> f32 {
 
 impl App for FoveaApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
-        self.handle_commands(ui);
+        let view_switched = self.handle_commands(ui);
 
         let (window_w, _) = ui.window_size();
         let sidebar_max = compute_sidebar_max_width(window_w);
@@ -521,7 +590,7 @@ impl App for FoveaApp {
         ui.resizable(&mut sidebar_width)
             .min(SIDEBAR_MIN_WIDTH)
             .max(sidebar_max)
-            .first(|ui| self.render_sidebar(ui))
+            .first(|ui| self.render_sidebar(ui, view_switched))
             .second(|ui| {
                 let rest_width = ui.available_width();
                 self.render_stage_and_inspector(ui, rest_width);
@@ -538,8 +607,8 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DIVIDER_WIDTH, FoveaApp, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH,
-        SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, STAGE_MIN_WIDTH, compute_sidebar_max_width,
+        DIVIDER_WIDTH, FoveaApp, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MIN_WIDTH, SIDEBAR_MAX_WIDTH,
+        SIDEBAR_MIN_WIDTH, STAGE_MIN_WIDTH, compute_inspector_max_width, compute_sidebar_max_width,
         compute_stage_max_width, compute_stage_width,
     };
     use crate::views::{BuiltInView, default_keymap};
@@ -859,12 +928,12 @@ mod tests {
             "2K widescreen should allocate excess width to central stage (>1800px), got {rendered_stage_w}"
         );
         assert!(
-            (INSPECTOR_MIN_WIDTH - 0.5..=INSPECTOR_MAX_WIDTH + 0.5).contains(&rendered_inspector_w),
-            "2K widescreen inspector width must stay within [{INSPECTOR_MIN_WIDTH}, {INSPECTOR_MAX_WIDTH}], got {rendered_inspector_w}"
+            (rendered_inspector_w - INSPECTOR_DEFAULT_WIDTH).abs() <= 1.0,
+            "2K widescreen default inspector width should remain compact at {INSPECTOR_DEFAULT_WIDTH}, got {rendered_inspector_w}"
         );
         assert!(
-            app.inspector_width <= INSPECTOR_MAX_WIDTH,
-            "stored inspector_width must not exceed {INSPECTOR_MAX_WIDTH}, got {}",
+            (app.inspector_width - INSPECTOR_DEFAULT_WIDTH).abs() <= 0.5,
+            "stored inspector_width should stay at default {INSPECTOR_DEFAULT_WIDTH}, got {}",
             app.inspector_width
         );
 
@@ -921,6 +990,334 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_widescreen_left_drag_inner_splitter_does_not_jump_on_release() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+        let mut target =
+            Offscreen::new(2560.0, 1440.0, 1.0).expect("2560x1440 offscreen should initialize");
+
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let initial_splitters = splitter_bounds(&ctx);
+        assert_eq!(initial_splitters.len(), 2);
+        let initial_inner = initial_splitters[1];
+        let grab_point = (
+            ((initial_inner.x0 + initial_inner.x1) / 2.0) as f32,
+            ((initial_inner.y0 + initial_inner.y1) / 2.0) as f32,
+        );
+
+        // Press and drag inner splitter 900px to the left on 2560x1440.
+        ctx.input.pointer = Some(grab_point);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let dragged_target_x = grab_point.0 - 900.0;
+        ctx.input.pointer = Some((dragged_target_x, grab_point.1));
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let held_splitters = splitter_bounds(&ctx);
+        let held_inner = held_splitters[1];
+        let held_stage_w = (held_inner.x0 - held_splitters[0].x1) as f32;
+        let held_inspector_w = (2560.0 - held_inner.x1) as f32;
+        assert!(
+            held_stage_w >= STAGE_MIN_WIDTH - 0.5,
+            "stage must respect minimum width during left drag, got {held_stage_w}"
+        );
+        assert!(
+            held_inspector_w > INSPECTOR_DEFAULT_WIDTH + 850.0,
+            "dragging left 900px should widen inspector smoothly, got {held_inspector_w}"
+        );
+
+        // Release mouse button without moving pointer: splitter must have zero snap-back jump.
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let released_inner = splitter_bounds(&ctx)[1];
+        assert!(
+            (released_inner.x0 - held_inner.x0).abs() <= 0.5,
+            "inner splitter jumped on release: held x0={}, released x0={}",
+            held_inner.x0,
+            released_inner.x0
+        );
+
+        // Render another idle frame after release to ensure layout stays completely steady.
+        let _ = ctx.frame(&mut target, &mut app);
+        let settled_inner = splitter_bounds(&ctx)[1];
+        assert!(
+            (settled_inner.x0 - held_inner.x0).abs() <= 0.5,
+            "inner splitter drifted on post-release frame: held x0={}, settled x0={}",
+            held_inner.x0,
+            settled_inner.x0
+        );
+
+        // Also drag far past the left limit (e.g. -2000px) and confirm stage clamps cleanly
+        // at STAGE_MIN_WIDTH with zero jump on release.
+        let grab2 = (
+            ((settled_inner.x0 + settled_inner.x1) / 2.0) as f32,
+            ((settled_inner.y0 + settled_inner.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(grab2);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.pointer = Some((grab2.0 - 2000.0, grab2.1));
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let clamped_held = splitter_bounds(&ctx);
+        let clamped_stage_w = (clamped_held[1].x0 - clamped_held[0].x1) as f32;
+        assert!(
+            (clamped_stage_w - STAGE_MIN_WIDTH).abs() <= 1.0,
+            "extreme left drag should clamp stage at STAGE_MIN_WIDTH={STAGE_MIN_WIDTH}, got {clamped_stage_w}"
+        );
+
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let clamped_released = splitter_bounds(&ctx)[1];
+        assert!(
+            (clamped_released.x0 - clamped_held[1].x0).abs() <= 0.5,
+            "clamped left drag jumped on release: held x0={}, released x0={}",
+            clamped_held[1].x0,
+            clamped_released.x0
+        );
+    }
+
+    #[test]
+    fn offscreen_min_window_long_capture_notice_scrolls_vertically_without_clipping_footer() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+
+        // Stretch sidebar to maximum so stage sits at its narrowest 260px width inside 840x560,
+        // then submit a long Chinese capture draft that creates a tall multi-line notice alert.
+        app.sidebar_width = SIDEBAR_MAX_WIDTH;
+        app.quick_capture_draft = "规划第三季度纯原生桌面版核心功能迭代、SQLite WAL 在线备份演练、无障碍快捷键核对、多分辨率三栏布局回归测试以及离线导入导出一致性校验清单".repeat(3);
+        app.handle_quick_capture_submit();
+
+        let mut target =
+            Offscreen::new(840.0, 560.0, 1.0).expect("840x560 offscreen should initialize");
+        let first = ctx.frame(&mut target, &mut app);
+        assert!(first.drawn && !first.quit);
+
+        let splitters = splitter_bounds(&ctx);
+        assert_eq!(splitters.len(), 2);
+        let (outer, inner) = (splitters[0], splitters[1]);
+        let tree = ctx.accessibility();
+
+        // Footer must remain fully inside the 840x560 window bounds (never pushed off bottom).
+        let footer_label = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("快捷键") || node.value() == Some("快捷键"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("footer shortcut hint should be present");
+        let footer_view = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.label() == Some("当前视图：收件箱") || node.value() == Some("当前视图：收件箱")
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("footer current view indicator should be present");
+        assert!(
+            footer_label.y1 <= 560.0 + 0.5 && footer_view.y1 <= 560.0 + 0.5,
+            "footer must stay visible inside 560px height, got label y1={}, view y1={}",
+            footer_label.y1,
+            footer_view.y1
+        );
+        assert!(
+            footer_label.x1 <= inner.x0 + 0.5 && footer_view.x1 <= inner.x0 + 0.5,
+            "footer must stay within stage right edge {}",
+            inner.x0
+        );
+
+        let sync_btn_before = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("同步工作区数据"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("stage empty-state refresh button should exist in accessibility tree");
+        assert!(
+            sync_btn_before.y1 > footer_label.y0,
+            "precondition: long notice on 840x560 should push empty-state button past scroll fold (btn y1={}, footer y0={})",
+            sync_btn_before.y1,
+            footer_label.y0
+        );
+
+        // Scroll downward inside the central stage scroll container.
+        let stage_mid = (
+            ((outer.x1 + inner.x0) / 2.0) as f32,
+            ((footer_label.y0 / 2.0) as f32).max(160.0),
+        );
+        ctx.input.pointer = Some(stage_mid);
+        ctx.input.scroll = 480.0;
+        let scrolled = ctx.frame(&mut target, &mut app);
+        assert!(scrolled.drawn);
+
+        let scrolled_tree = ctx.accessibility();
+        let sync_btn_after = scrolled_tree
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Button && node.label() == Some("同步工作区数据"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("stage empty-state refresh button should exist after scrolling");
+        assert!(
+            sync_btn_after.y0 < sync_btn_before.y0 - 20.0,
+            "vertical scroll should move stage content upward: before y0={}, after y0={}",
+            sync_btn_before.y0,
+            sync_btn_after.y0
+        );
+        assert!(
+            sync_btn_after.y1 <= footer_label.y0 + 0.5,
+            "scrolled button should be revealed above the footer: btn y1={}, footer y0={}",
+            sync_btn_after.y1,
+            footer_label.y0
+        );
+    }
+
+    #[test]
+    fn offscreen_alt_shortcuts_and_focused_sidebar_arrows_navigate_without_breaking_text_input() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        // 1. Alt+1..4 compatible aliases switch all four built-in views.
+        for (digit, expected) in [
+            ('2', BuiltInView::Projects),
+            ('3', BuiltInView::Tags),
+            ('4', BuiltInView::Flagged),
+            ('1', BuiltInView::Inbox),
+        ] {
+            ctx.input.shortcuts.push(Shortcut::new(digit).alt());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.active_view(), expected);
+        }
+
+        // 2. Alt+Down / Alt+Up cycle views with wrap-around.
+        ctx.input.shortcuts.push(Shortcut::new(Key::Down).alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+
+        ctx.input.shortcuts.push(Shortcut::new(Key::Up).alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        ctx.input.shortcuts.push(Shortcut::new(Key::Up).alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Flagged);
+
+        // 3. Alt+R refreshes workspace counts from SQLite.
+        let now = "2026-12-03T11:00:00.000Z";
+        app.storage_mut()
+            .connection_mut()
+            .execute(
+                "INSERT INTO tasks (
+                    id, title, project_id, order_mode, sort_key, flagged, created_at, modified_at
+                 ) VALUES (?1, ?2, NULL, 'parallel', 'a0', 0, ?3, ?3)",
+                [
+                    Uuid::new_v4().to_string().as_str(),
+                    "Alt+R 刷新测试任务",
+                    now,
+                ],
+            )
+            .expect("insert inbox task for Alt+R refresh test");
+        ctx.input.shortcuts.push(Shortcut::new('r').alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 1);
+
+        // 4. Focusing a sidebar item enables Up/Down/Home/End navigation across views.
+        let inbox_bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Link && node.label() == Some("收件箱"))
+            .and_then(|(_, node)| node.bounds())
+            .expect("Inbox sidebar item should exist in accessibility tree");
+        let inbox_center = (
+            ((inbox_bounds.x0 + inbox_bounds.x1) / 2.0) as f32,
+            ((inbox_bounds.y0 + inbox_bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(inbox_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+
+        ctx.input.push_key(Key::End);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Flagged);
+
+        ctx.input.push_key(Key::Home);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        ctx.input.push_key(Key::Up);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Flagged);
+
+        // Simulating a real winit Alt+Down press (which pushes both Shortcut(Alt+Down) and Key::Down)
+        // while a sidebar item is focused must step exactly once (Flagged -> Inbox, no double-step).
+        ctx.input.shortcuts.push(Shortcut::new(Key::Down).alt());
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        // 5. Focusing quick-capture TextInput keeps Up/Down/Home/End and Alt+Up/Alt+Down
+        //    from hijacking view selection or disturbing text entry.
+        let input_bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::TextInput && node.label() == Some("快速收集任务标题")
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("quick-capture TextInput should exist in accessibility tree");
+        let input_center = (
+            ((input_bounds.x0 + input_bounds.x1) / 2.0) as f32,
+            ((input_bounds.y0 + input_bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(input_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let focused_input = ctx.frame(&mut target, &mut app);
+        assert!(focused_input.ime);
+
+        ctx.input.text.push_str("输入测试");
+        ctx.input.push_key(Key::Home);
+        ctx.input.push_key(Key::End);
+        ctx.input.push_key(Key::Down);
+        ctx.input.push_key(Key::Up);
+        ctx.input.shortcuts.push(Shortcut::new(Key::Down).alt());
+        ctx.input.shortcuts.push(Shortcut::new(Key::Up).alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.active_view(),
+            BuiltInView::Inbox,
+            "arrow keys and Alt+Up/Down while TextInput is focused must not switch sidebar view"
+        );
+        assert_eq!(app.quick_capture_draft(), "输入测试");
+    }
+
+    #[test]
     fn three_pane_layout_math_handles_minimum_tiny_and_4k_windows() {
         assert_eq!(compute_sidebar_max_width(840.0), 310.0);
         assert_eq!(compute_sidebar_max_width(320.0), SIDEBAR_MIN_WIDTH);
@@ -929,6 +1326,8 @@ mod tests {
         let avail_4k = 3840.0 - super::SIDEBAR_DEFAULT_WIDTH - DIVIDER_WIDTH;
         let max_stage_4k = compute_stage_max_width(avail_4k);
         assert_eq!(max_stage_4k, avail_4k - DIVIDER_WIDTH - INSPECTOR_MIN_WIDTH);
+        let max_inspector_4k = compute_inspector_max_width(avail_4k);
+        assert_eq!(max_inspector_4k, avail_4k - DIVIDER_WIDTH - STAGE_MIN_WIDTH);
         let stage_4k = compute_stage_width(avail_4k, INSPECTOR_DEFAULT_WIDTH);
         let inspector_4k = avail_4k - DIVIDER_WIDTH - stage_4k;
         assert!((inspector_4k - INSPECTOR_DEFAULT_WIDTH).abs() < 0.01);

@@ -99,6 +99,26 @@ impl BuiltInView {
         }
     }
 
+    /// Zero-based position of this view in [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Inbox => 0,
+            Self::Projects => 1,
+            Self::Tags => 2,
+            Self::Flagged => 3,
+        }
+    }
+
+    /// Returns the previous built-in view in sidebar display order (wrapping around).
+    pub const fn prev(self) -> Self {
+        Self::ALL[(self.index() + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+
+    /// Returns the next built-in view in sidebar display order (wrapping around).
+    pub const fn next(self) -> Self {
+        Self::ALL[(self.index() + 1) % Self::ALL.len()]
+    }
+
     /// Keyboard action bound to switching directly to this view.
     pub const fn command(self) -> AppCommand {
         match self {
@@ -113,23 +133,28 @@ impl BuiltInView {
 cpui::actions! {
     /// Top-level keyboard and button commands for the Fovea desktop shell.
     pub enum AppCommand {
-        /// Switch to the Inbox view (`Ctrl+1` / `⌘1`).
+        /// Switch to the Inbox view (`Ctrl+1` / `⌘1` / `Alt+1`).
         ViewInbox = "view-inbox",
-        /// Switch to the Projects view (`Ctrl+2` / `⌘2`).
+        /// Switch to the Projects view (`Ctrl+2` / `⌘2` / `Alt+2`).
         ViewProjects = "view-projects",
-        /// Switch to the Tags view (`Ctrl+3` / `⌘3`).
+        /// Switch to the Tags view (`Ctrl+3` / `⌘3` / `Alt+3`).
         ViewTags = "view-tags",
-        /// Switch to the Flagged view (`Ctrl+4` / `⌘4`).
+        /// Switch to the Flagged view (`Ctrl+4` / `⌘4` / `Alt+4`).
         ViewFlagged = "view-flagged",
-        /// Re-query workspace counts and SQLite metadata (`F5` / `Ctrl+R` / `⌘R`).
+        /// Switch to the previous built-in view (`Alt+Up`).
+        PrevView = "prev-view",
+        /// Switch to the next built-in view (`Alt+Down`).
+        NextView = "next-view",
+        /// Re-query workspace counts and SQLite metadata (`F5` / `Ctrl+R` / `⌘R` / `Alt+R`).
         Refresh = "refresh",
     }
 }
 
 /// Builds Fovea's default cross-platform [`Keymap`].
 ///
-/// Uses `mod-1`..`mod-4` (`Ctrl+1..4` on Windows/Linux, `⌘1..4` on macOS) for built-in
-/// view switching, and binds both `mod-r` and `f5` to manual workspace refresh with the
+/// Uses `mod-1`..`mod-4` (`Ctrl+1..4` on Windows/Linux, `⌘1..4` on macOS) as primary built-in
+/// view shortcuts with `alt-1`..`alt-4` as compatible aliases, `alt-up` / `alt-down` for cycling
+/// views, and binds `f5`, `mod-r`, and `alt-r` to manual workspace refresh with the
 /// platform-idiomatic primary key listed first (`⌘R` on macOS, `F5` on Windows/Linux).
 pub fn default_keymap() -> Keymap {
     default_keymap_for(cfg!(target_os = "macos"))
@@ -138,18 +163,26 @@ pub fn default_keymap() -> Keymap {
 fn default_keymap_for(is_macos: bool) -> Keymap {
     let keymap = Keymap::new()
         .bind("mod-1", AppCommand::ViewInbox)
+        .bind("alt-1", AppCommand::ViewInbox)
         .bind("mod-2", AppCommand::ViewProjects)
+        .bind("alt-2", AppCommand::ViewProjects)
         .bind("mod-3", AppCommand::ViewTags)
-        .bind("mod-4", AppCommand::ViewFlagged);
+        .bind("alt-3", AppCommand::ViewTags)
+        .bind("mod-4", AppCommand::ViewFlagged)
+        .bind("alt-4", AppCommand::ViewFlagged)
+        .bind("alt-up", AppCommand::PrevView)
+        .bind("alt-down", AppCommand::NextView);
 
     if is_macos {
         keymap
             .bind("mod-r", AppCommand::Refresh)
             .bind("f5", AppCommand::Refresh)
+            .bind("alt-r", AppCommand::Refresh)
     } else {
         keymap
             .bind("f5", AppCommand::Refresh)
             .bind("mod-r", AppCommand::Refresh)
+            .bind("alt-r", AppCommand::Refresh)
     }
 }
 
@@ -157,14 +190,18 @@ fn default_keymap_for(is_macos: bool) -> Keymap {
 mod tests {
     use cpui::{Key, Shortcut};
 
-    use super::{AppCommand, default_keymap, default_keymap_for};
+    use super::{AppCommand, BuiltInView, default_keymap, default_keymap_for};
 
     #[test]
-    fn refresh_keymap_prefers_platform_primary_key_while_keeping_both_bindings() {
+    fn refresh_keymap_prefers_platform_primary_key_while_keeping_all_bindings() {
         let mac_keys: Vec<Shortcut> = default_keymap_for(true).keys(AppCommand::Refresh).collect();
         assert_eq!(
             mac_keys,
-            vec![Shortcut::command('r'), Shortcut::new(Key::F5)]
+            vec![
+                Shortcut::command('r'),
+                Shortcut::new(Key::F5),
+                Shortcut::new('r').alt(),
+            ]
         );
 
         let non_mac_keys: Vec<Shortcut> = default_keymap_for(false)
@@ -172,7 +209,11 @@ mod tests {
             .collect();
         assert_eq!(
             non_mac_keys,
-            vec![Shortcut::new(Key::F5), Shortcut::command('r')]
+            vec![
+                Shortcut::new(Key::F5),
+                Shortcut::command('r'),
+                Shortcut::new('r').alt(),
+            ]
         );
 
         let current_keys: Vec<Shortcut> = default_keymap().keys(AppCommand::Refresh).collect();
@@ -181,5 +222,36 @@ mod tests {
         } else {
             assert_eq!(current_keys, non_mac_keys);
         }
+    }
+
+    #[test]
+    fn view_keymap_binds_command_and_alt_aliases_plus_alt_arrow_cycling() {
+        let keymap = default_keymap();
+        for (digit, cmd) in [
+            ('1', AppCommand::ViewInbox),
+            ('2', AppCommand::ViewProjects),
+            ('3', AppCommand::ViewTags),
+            ('4', AppCommand::ViewFlagged),
+        ] {
+            let keys: Vec<Shortcut> = keymap.keys(cmd).collect();
+            assert_eq!(
+                keys,
+                vec![Shortcut::command(digit), Shortcut::new(digit).alt()]
+            );
+        }
+
+        assert_eq!(
+            keymap.keys(AppCommand::PrevView).collect::<Vec<_>>(),
+            vec![Shortcut::new(Key::Up).alt()]
+        );
+        assert_eq!(
+            keymap.keys(AppCommand::NextView).collect::<Vec<_>>(),
+            vec![Shortcut::new(Key::Down).alt()]
+        );
+
+        assert_eq!(BuiltInView::Inbox.prev(), BuiltInView::Flagged);
+        assert_eq!(BuiltInView::Flagged.next(), BuiltInView::Inbox);
+        assert_eq!(BuiltInView::Inbox.next(), BuiltInView::Projects);
+        assert_eq!(BuiltInView::Projects.prev(), BuiltInView::Inbox);
     }
 }

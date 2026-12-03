@@ -91,6 +91,17 @@ fn persist_startup_error_to(
     None
 }
 
+fn write_startup_stderr(writer: &mut impl Write, error_detail: &str, log_path: Option<&Path>) {
+    let _ = match log_path {
+        Some(path) => writeln!(
+            writer,
+            "Fovea 启动失败：{error_detail}\n诊断日志已写入：{}",
+            path.display()
+        ),
+        None => writeln!(writer, "Fovea 启动失败：{error_detail}"),
+    };
+}
+
 fn report_startup_failure(error_detail: &str) {
     let timestamp = Local::now().to_rfc3339_opts(SecondsFormat::Secs, false);
     let data_dir = fovea_app::default_data_dir().ok();
@@ -98,13 +109,9 @@ fn report_startup_failure(error_detail: &str) {
     let log_path =
         persist_startup_error_to(data_dir.as_deref(), &temp_dir, &timestamp, error_detail);
 
-    match &log_path {
-        Some(path) => eprintln!(
-            "Fovea 启动失败：{error_detail}\n诊断日志已写入：{}",
-            path.display()
-        ),
-        None => eprintln!("Fovea 启动失败：{error_detail}"),
-    }
+    // Ignore broken-pipe or missing-console stderr write errors so release builds
+    // (`panic = "abort"`) never abort before showing the Windows error dialog.
+    write_startup_stderr(&mut io::stderr(), error_detail, log_path.as_deref());
 
     #[cfg(windows)]
     {
@@ -144,6 +151,7 @@ fn show_startup_error_dialog(title: &str, message: &str) {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
     use uuid::Uuid;
@@ -151,6 +159,7 @@ mod tests {
     use super::{
         FALLBACK_STARTUP_LOG_FILENAME, STARTUP_ERROR_DIALOG_TITLE, STARTUP_LOG_FILENAME,
         format_startup_dialog_message, persist_startup_error_to, resolve_startup_log_path,
+        write_startup_stderr,
     };
 
     fn unique_test_dir(tag: &str) -> PathBuf {
@@ -250,6 +259,32 @@ mod tests {
         let without_log = format_startup_dialog_message("磁盘空间不足", None);
         assert!(without_log.contains("磁盘空间不足"));
         assert!(without_log.contains("未能写入诊断日志文件"));
+    }
+
+    #[test]
+    fn write_startup_stderr_ignores_broken_pipe_without_panicking() {
+        struct BrokenPipeWriter;
+
+        impl Write for BrokenPipeWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "pipe closed"))
+            }
+        }
+
+        let log_path = Path::new(r"C:\Users\Alice\AppData\Roaming\Fovea\startup-error.log");
+        let mut broken = BrokenPipeWriter;
+        write_startup_stderr(&mut broken, "数据库初始化失败", Some(log_path));
+        write_startup_stderr(&mut broken, "数据库初始化失败", None);
+
+        let mut buf = Vec::new();
+        write_startup_stderr(&mut buf, "数据库初始化失败", Some(log_path));
+        let rendered = String::from_utf8(buf).expect("stderr output should be valid UTF-8");
+        assert!(rendered.contains("数据库初始化失败"));
+        assert!(rendered.contains(&log_path.display().to_string()));
     }
 
     #[cfg(windows)]

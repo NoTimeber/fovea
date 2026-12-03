@@ -3,8 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use fovea_core::{
-    normalize_defer_at, normalize_due_at, CoreError, Storage, UtcTimestamp, WorkspaceCounts,
-    SCHEMA_VERSION,
+    CoreError, SCHEMA_VERSION, Storage, UtcTimestamp, WorkspaceCounts, normalize_defer_at,
+    normalize_due_at,
 };
 use uuid::Uuid;
 
@@ -46,7 +46,10 @@ fn list_user_tables(storage: &Storage) -> BTreeSet<String> {
 
 fn list_table_columns(storage: &Storage, table: &str) -> BTreeSet<String> {
     let sql = format!("PRAGMA table_info({table})");
-    let mut stmt = storage.connection().prepare(&sql).expect("pragma table_info");
+    let mut stmt = storage
+        .connection()
+        .prepare(&sql)
+        .expect("pragma table_info");
     stmt.query_map([], |row| row.get::<_, String>(1))
         .expect("map column names")
         .map(|res| res.expect("column name"))
@@ -87,7 +90,15 @@ fn migrations_create_seven_tables_enable_wal_and_are_idempotent() {
         assert!(task_cols.contains("estimated_minutes"));
 
         let task_tag_cols = list_table_columns(&storage, "task_tags");
-        for required in ["id", "task_id", "tag_id", "sort_key", "created_at", "modified_at", "deleted_at"] {
+        for required in [
+            "id",
+            "task_id",
+            "tag_id",
+            "sort_key",
+            "created_at",
+            "modified_at",
+            "deleted_at",
+        ] {
             assert!(
                 task_tag_cols.contains(required),
                 "task_tags missing required column '{required}'"

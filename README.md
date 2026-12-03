@@ -14,8 +14,11 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
 
 ```text
 .
+├── .cargo/config.toml                   # Windows MSVC 静态 CRT (+crt-static) 配置
 ├── Cargo.toml                           # Cargo Workspace 根配置与软渲染优化 Profile
 ├── Cargo.lock                           # 桌面二进制锁文件
+├── LICENSE                              # 本项目 MIT 开源许可证正文
+├── THIRD_PARTY_NOTICES.md               # 第三方开源组件许可证与 CPUI Apache-2.0 NOTICE 归属声明
 ├── 开源 GTD 任务管理软件 需求文档.md      # 产品与技术架构需求规格
 └── crates/
     ├── fovea/                           # 极薄可执行入口（fovea / fovea.exe）
@@ -24,10 +27,10 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
     ├── fovea-app/                       # CPUI 0.1.3 简体中文三栏桌面界面层
     │   ├── Cargo.toml
     │   └── src/
-    │       ├── lib.rs                   # 窗口配置（Options）与 run() 入口
+    │       ├── lib.rs                   # 窗口配置（Options）、旧库自动迁移与 run() 入口
     │       ├── app.rs                   # FoveaApp 三栏布局与 Offscreen 无头测试
     │       ├── views.rs                 # F-50 内置视图定义与默认 Keymap
-    │       ├── paths.rs                 # 跨平台本地 SQLite 路径解析
+    │       ├── paths.rs                 # 跨平台本地 SQLite 路径（含旧版路径）解析
     │       └── error.rs                 # 应用层统一错误类型
     └── fovea-core/                      # 纯 Rust 领域与 SQLite WAL 存储核心（零 UI 依赖）
         ├── Cargo.toml
@@ -45,24 +48,28 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
 - **macOS**：`~/Library/Application Support/Fovea/fovea.db`
 - **Linux**：`$XDG_DATA_HOME/fovea/fovea.db`（未设置时回退至 `~/.local/share/fovea/fovea.db`）
 
+若新路径下尚无 `fovea.db`，但同级数据根目录下存在旧版（`app.fovea.desktop/fovea.db`）数据库，启动时会自动通过 SQLite 在线备份 API 安全重放 `.db-wal` 并原子迁移至新路径（原旧目录文件完整保留作为安全兜底）。
+
 ## 常用开发与验证命令
 
-前置环境：Rust（Edition 2024）工具链与平台 C/C++ 链接器（Windows 为 MSVC Build Tools，无需 Node.js 或 WebView2）。
+前置环境：Rust（Edition 2024）工具链与平台 C/C++ 链接器（Windows 为 MSVC Build Tools，无需 Node.js 或 WebView2；仓库 `.cargo/config.toml` 已为 Windows MSVC 默认启用 `+crt-static` 静态链接 C 运行库，Release 产物不依赖 `VCRUNTIME140.dll`）。
 
 ```powershell
 # 启动桌面端应用（默认构建 crates/fovea；dev 依赖已启用 opt-level = 2 确保软渲染满帧）
 cargo run
 
 # 运行全工作区测试（包含 fovea-core 领域/SQLite 测试与 fovea-app Offscreen 无头 UI 测试）
-cargo test --workspace
+cargo test --workspace --locked
 
 # 静态检查（零 warning 门禁）
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
-# 构建 Release 轻量单可执行文件
-cargo build --release
+# 构建 Release 轻量单可执行文件（Windows 下静态链接 CRT，零 VC++ 运行库前置）
+cargo build --release --locked
 ```
 
-## 开源许可证
+## 开源许可证与分发合规
 
-本项目采用 [MIT](https://opensource.org/licenses/MIT) 许可证开源。界面层仅以独立依赖库形式使用 `Apache-2.0` 授权的 `cpui` 框架生态，无任何 `GPL` 依赖或外部 GPL 业务源码。
+本项目采用 [MIT](LICENSE) 许可证开源。界面层仅以独立依赖库形式使用 `Apache-2.0` 授权的 `cpui` 框架生态（`cpui`、`cpui-render`、`cpui-icons`），无任何 `GPL` 依赖或外部 GPL 业务源码。
+
+分发二进制产物（如 GitHub Releases 压缩包或安装包）时，**请务必随可执行文件一并附带仓库根目录下的 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`**，以满足 `MIT` 协议与 `Apache-2.0` 第 4 条（许可证副本与上游 `NOTICE` 归属声明）的合规要求。

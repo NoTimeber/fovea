@@ -121,7 +121,7 @@ pub struct ComputedTaskState {
 mod tests {
     use super::*;
     use crate::domain::models::{OrderMode, ProjectStatus, ProjectType, Task};
-    use crate::domain::time::{normalize_defer_at, normalize_due_at, UtcTimestamp};
+    use crate::domain::time::{UtcTimestamp, normalize_defer_at, normalize_due_at};
     use uuid::Uuid;
 
     #[test]
@@ -370,4 +370,3 @@ mod tests {
         assert_eq!(state_json["effective"]["effectiveFlagged"], true);
     }
 }
-

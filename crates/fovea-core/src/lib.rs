@@ -10,14 +10,14 @@ pub mod error;
 pub mod storage;
 
 pub use domain::{
-    normalize_defer_at, normalize_due_at, normalize_schedule_time, ComputedTaskState, CoreHealth,
-    EffectiveTaskAttributes, FloatingLocalDateTime, Folder, InheritableAttributes,
-    LocalDateTimeSpec, OrderMode, Perspective, Project, ProjectStatus, ProjectType, ScheduleKind,
-    Setting, SortOrder, Tag, TagStatus, Task, TaskAvailability, TaskTag, TaskUrgency, UtcTimestamp,
-    WorkspaceCounts,
+    ComputedTaskState, CoreHealth, EffectiveTaskAttributes, FloatingLocalDateTime, Folder,
+    InheritableAttributes, LocalDateTimeSpec, OrderMode, Perspective, Project, ProjectStatus,
+    ProjectType, ScheduleKind, Setting, SortOrder, Tag, TagStatus, Task, TaskAvailability, TaskTag,
+    TaskUrgency, UtcTimestamp, WorkspaceCounts, normalize_defer_at, normalize_due_at,
+    normalize_schedule_time,
 };
 pub use error::{CoreError, CoreResult};
-pub use storage::{Database, Storage, SCHEMA_VERSION};
+pub use storage::{Database, SCHEMA_VERSION, Storage};
 
 /// Crate name exposed for health checks and diagnostics.
 pub const CORE_NAME: &str = env!("CARGO_PKG_NAME");

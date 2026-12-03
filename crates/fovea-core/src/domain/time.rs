@@ -13,7 +13,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
-use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::error::{CoreError, CoreResult};
 
@@ -317,19 +317,18 @@ fn parse_strict_date(s: &str) -> CoreResult<NaiveDate> {
         )));
     }
 
-    let year: i32 = s[0..4].parse().map_err(|_| {
-        CoreError::Validation(format!("invalid year in calendar date '{s}'"))
-    })?;
-    let month: u32 = s[5..7].parse().map_err(|_| {
-        CoreError::Validation(format!("invalid month in calendar date '{s}'"))
-    })?;
-    let day: u32 = s[8..10].parse().map_err(|_| {
-        CoreError::Validation(format!("invalid day in calendar date '{s}'"))
-    })?;
+    let year: i32 = s[0..4]
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("invalid year in calendar date '{s}'")))?;
+    let month: u32 = s[5..7]
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("invalid month in calendar date '{s}'")))?;
+    let day: u32 = s[8..10]
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("invalid day in calendar date '{s}'")))?;
 
-    NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
-        CoreError::Validation(format!("non-existent calendar date '{s}'"))
-    })
+    NaiveDate::from_ymd_opt(year, month, day)
+        .ok_or_else(|| CoreError::Validation(format!("non-existent calendar date '{s}'")))
 }
 
 fn parse_strict_time(time_str: &str, full_input: &str) -> CoreResult<(u32, u32)> {
@@ -351,16 +350,16 @@ fn parse_strict_time(time_str: &str, full_input: &str) -> CoreResult<(u32, u32)>
         )));
     }
 
-    let hour: u32 = time_str[0..2].parse().map_err(|_| {
-        CoreError::Validation(format!("invalid hour in '{full_input}'"))
-    })?;
-    let minute: u32 = time_str[3..5].parse().map_err(|_| {
-        CoreError::Validation(format!("invalid minute in '{full_input}'"))
-    })?;
+    let hour: u32 = time_str[0..2]
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("invalid hour in '{full_input}'")))?;
+    let minute: u32 = time_str[3..5]
+        .parse()
+        .map_err(|_| CoreError::Validation(format!("invalid minute in '{full_input}'")))?;
     let second: u32 = if valid_hms {
-        time_str[6..8].parse().map_err(|_| {
-            CoreError::Validation(format!("invalid second in '{full_input}'"))
-        })?
+        time_str[6..8]
+            .parse()
+            .map_err(|_| CoreError::Validation(format!("invalid second in '{full_input}'")))?
     } else {
         0
     };
@@ -551,7 +550,10 @@ mod tests {
         assert_eq!(max_utc.advance_monotonically(), max_utc);
 
         // Out-of-range DateTime / epoch millis / timezone rollover are rejected.
-        let neg_utc_dt = neg_date.and_hms_milli_opt(23, 59, 59, 999).unwrap().and_utc();
+        let neg_utc_dt = neg_date
+            .and_hms_milli_opt(23, 59, 59, 999)
+            .unwrap()
+            .and_utc();
         let high_utc_dt = high_date.and_hms_opt(0, 0, 0).unwrap().and_utc();
         assert!(matches!(
             UtcTimestamp::from_datetime(neg_utc_dt),
@@ -579,4 +581,3 @@ mod tests {
         ));
     }
 }
-

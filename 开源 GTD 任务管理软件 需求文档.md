@@ -301,7 +301,7 @@ flowchart TD
 | 体积与占用 | 安装包 / 单可执行文件体积 ≤ 10 MB（Release 典型约 2~6 MB）；主窗口打开空闲内存 ≤ 50 MB（典型约 25~35 MB，CPUI 基线约 27 MB），空闲时零重绘、零 CPU 占用；窗口隐藏或被完全遮挡时自动释放画布缓冲进一步降低占用 |
 | 性能 | 5,000 条任务时虚拟列表流畅滚动；视图切换 ≤ 50 ms；本地中文搜索响应迅捷（≤ 50 ms）；冷启动至首帧 ≤ 200 ms（典型 < 100 ms） |
 | 离线 | 全部功能不依赖网络 |
-| 数据安全 | 本地 SQLite 单文件（启用 WAL 模式）；写操作都在事务里；桌面端启用单实例锁防多开冲突；应用崩溃不丢已保存的数据 |
+| 数据安全 | 本地 SQLite 单文件（启用 WAL 模式）；写操作都在事务里；桌面端单实例锁随 `v0.3` 系统托盘与全局热键阶段一并交付，防多开冲突（`v0.1` 单窗直接运行，依托 SQLite WAL 与事务保证崩溃一致性）；应用崩溃不丢已保存的数据 |
 | 备份 | 每日通过 SQLite 在线备份（`VACUUM INTO` / Backup API）生成一致性快照，保留最近 7 份；支持手动导出带 `schema_version` 的 JSON |
 | 隐私 | 没有账号系统，不收集任何使用数据 |
 | 可移植 | 导出格式公开并写入文档，数据随时带得走 |
@@ -318,7 +318,7 @@ flowchart TD
 | 界面与窗口层 | `CPUI 0.1.3`（[`DEEIX-AI/cpui`](https://github.com/DEEIX-AI/cpui)，`Apache-2.0`） | 底层基于 `winit` 原生窗口/事件循环 + `cpui-render` 纯 CPU 软渲染 + `swash` 字体排版 + `softbuffer` + `AccessKit` 无障碍；主窗口常驻约 27 MB、空闲 0 重绘 0 CPU、冷启动 `< 100 ms`；针对中文排版与系统输入法（CJK / IME）打磨，内置 40+ 组件（`Resizable`、`SidebarItem`、`Tree`、`List` 虚拟列表、`DatePicker`/`Calendar`、`Keymap`、`Offscreen` 无头测试）；已验证支持 Windows 10+ / macOS 13+ / Linux（iOS 16+ 实验支持） |
 | 图标与系统能力 | `cpui-icons`、`cpui-notify` 及纯 Rust 原生系统 crate | 图标与桌面通知原生集成；`v0.3` 起接入系统托盘 / 菜单栏常驻、全局快捷键与桌面端单实例锁，全程纯 Rust 实现 |
 | 核心领域逻辑 | 纯 Rust（`crates/fovea-core`） | 属性继承、正交状态推导、重复规则、透视筛选、5,000 任务规模中文内存搜索与导入合并修复均集中于此，零 UI 依赖，由 `fovea-app` 进程内直接调用 |
-| 本地存储 | SQLite（`rusqlite (bundled)`，WAL 模式） | 内嵌编译 SQLite，单文件零部署、跨平台行为一致；通过 `VACUUM INTO` / Backup API 实现原子在线备份，配合单实例锁防多开并发写库 |
+| 本地存储 | SQLite（`rusqlite (bundled)`，WAL 模式） | 内嵌编译 SQLite，单文件零部署、跨平台行为一致；通过 `VACUUM INTO` / Backup API 实现原子在线备份，并随 `v0.3` 桌面端单实例锁一并防多开并发写库 |
 | 构建发布 | Cargo Workspace + GitHub Actions | 自动编译并发布各平台轻量单可执行文件 / 安装包（Release 典型约 2~6 MB） |
 
 ### 架构分层与仓结构
@@ -331,7 +331,7 @@ flowchart LR
     App --> Core["crates/fovea-core (纯 Rust 领域层 + rusqlite SQLite WAL 数据层，零 UI 依赖)"]
 ```
 
-1. **程序入口包（`crates/fovea`）**：极薄的二进制可执行入口，仅负责运行时初始化、单实例检查（桌面端）并调用启动 `fovea-app`。
+1. **程序入口包（`crates/fovea`）**：极薄的二进制可执行入口，仅负责运行时初始化、启动错误诊断并调用启动 `fovea-app`（桌面端单实例锁随 `v0.3` 系统托盘与全局热键阶段一并交付）。
 2. **界面应用层（`crates/fovea-app`）**：基于 `CPUI` 立即模式的界面层，负责三栏布局（`Resizable`、`SidebarItem`、`Tree`、`List` 虚拟列表、检查器与 `DatePicker`/`Calendar`）、快捷键映射（`Keymap`）与内存视图状态；直接在进程内调用 `fovea-core` 提供的 Rust API，无需任何跨进程序列化桥接。
 3. **领域与数据层（`crates/fovea-core`）**：纯 Rust 领域模型与 `rusqlite (bundled)` SQLite WAL 数据层，涵盖属性向下继承、正交状态推导、重复规则、透视筛选引擎、5,000 任务规模中文内存搜索、7 张核心表迁移、JSON 导入导出（含 `schema_version` 与悬空引用修复）以及原子在线备份（`VACUUM INTO` / Backup API）。
 
@@ -348,7 +348,7 @@ flowchart LR
   ```
 
   （确保 `cpui-render`、`swash` 等渲染与排版依赖在开发模式下默认以 `opt-level = 2` 编译；必要时可对 `cpui-render` 单独指定 `opt-level = 3`。）
-- **WAL 原子在线备份与单实例锁**：SQLite 启用 WAL 模式提升读写稳定性，但直接复制主库文件容易遗漏 `-wal` 日志导致快照损坏，因此自动备份统一采用 `VACUUM INTO` 或 SQLite Backup API，并配合桌面端单实例锁避免多进程并发写库。
+- **WAL 原子在线备份与单实例锁**：SQLite 启用 WAL 模式提升读写稳定性，但直接复制主库文件容易遗漏 `-wal` 日志导致快照损坏，因此自动备份统一采用 `VACUUM INTO` 或 SQLite Backup API；桌面端单实例锁随 `v0.3` 系统托盘与全局热键阶段一并交付，避免多进程并发写库。
 - **中文搜索实现**：面向个人任务规模（≤ 5,000 条），`F-54` 优先由 `fovea-core` 在内存中对任务/项目标题、备注与标签做大小写不敏感子串匹配，天然支持任意中文片段检索，避免默认不含中文分词器的 SQLite FTS5 带来的漏检与维护成本。
 - **开源许可证合规边界**：Fovea 仅以独立 UI 框架库形式依赖 `Apache-2.0` 授权的 `cpui` 生态（含 `cpui`、`cpui-icons`、`cpui-notify`），与本项目 `MIT` 协议 100% 兼容；明确**不复制**采用 `GPL-3.0` 授权的 `Winc` 编辑器业务源码，保证项目整体维持纯 `MIT` 开源合规。
 

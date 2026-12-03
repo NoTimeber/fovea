@@ -19,8 +19,8 @@ pub use state::{
     TaskUrgency,
 };
 pub use time::{
-    normalize_defer_at, normalize_due_at, normalize_schedule_time, FloatingLocalDateTime,
-    LocalDateTimeSpec, ScheduleKind, UtcTimestamp,
+    FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, UtcTimestamp, normalize_defer_at,
+    normalize_due_at, normalize_schedule_time,
 };
 
 /// Health snapshot reported by the pure Rust core crate.
