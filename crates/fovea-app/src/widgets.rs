@@ -1,7 +1,9 @@
 //! Custom OmniFocus 4-styled immediate-mode widgets built on CPUI's `Canvas` and `Painter`.
 
 use cpui::accesskit::Role;
-use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Painter, Rect, Response, Ui};
+use cpui::{
+    Canvas, Color, CursorIcon, Font, FontWeight, IconName, Key, Painter, Rect, Response, Sizing, Ui,
+};
 use fovea_core::{
     EffectiveTaskAttributes, InheritanceSource, Task, TaskLifecycleStatus, TaskUrgency,
 };
@@ -23,6 +25,32 @@ pub fn canvas_activated(ui: &Ui<'_>, response: &Response, disabled: bool) -> boo
             || ui.key_pressed_on(response, Key::Enter))
 }
 
+/// Returns `true` when this pass carries both a pointer press and pending text/editing key
+/// input — in that case, shell buttons built before focused text inputs skip stealing focus on
+/// this pass so the focused `TextInput` consumes its trailing text/IME commit at the exact caret
+/// position before losing focus at the end of the pass.
+fn defer_button_focus_for_pending_text(ui: &Ui<'_>) -> bool {
+    let input = ui.input();
+    input.pressed && (!input.text.is_empty() || !input.keys.is_empty())
+}
+
+/// Creates a focusable canvas button that yields focus-stealing on passes carrying both a mouse
+/// press and queued text/editing keys so downstream text inputs never lose same-frame trailing input.
+fn focusable_button_canvas<'u, 'a>(
+    ui: &'u mut Ui<'a>,
+    width: impl Into<Sizing>,
+    height: impl Into<Sizing>,
+    keys: &[Key],
+) -> Canvas<'u, 'a> {
+    let defer_focus = defer_button_focus_for_pending_text(ui);
+    let canvas = ui.canvas(width, height).keys(keys);
+    if defer_focus {
+        canvas
+    } else {
+        canvas.focusable()
+    }
+}
+
 /// Top toolbar button featuring a crisp top icon and centered 11px micro-label underneath.
 #[allow(clippy::too_many_arguments)]
 pub fn toolbar_button(
@@ -36,10 +64,7 @@ pub fn toolbar_button(
     tooltip: &str,
 ) -> bool {
     const HEIGHT: f32 = 44.0;
-    let resp = ui
-        .canvas(width, HEIGHT)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, width, HEIGHT, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(label)
         .rounded(6)
@@ -120,10 +145,7 @@ pub fn toolbar_quick_entry_button(
     const HEIGHT: f32 = 44.0;
     const LABEL: &str = "快速入口";
 
-    let resp = ui
-        .canvas(WIDTH, HEIGHT)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, WIDTH, HEIGHT, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(LABEL)
         .rounded(6)
@@ -250,10 +272,7 @@ fn history_arrow_button(
 ) -> bool {
     const W: f32 = 30.0;
     const H: f32 = 22.0;
-    let resp = ui
-        .canvas(W, H)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, W, H, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(label)
         .rounded(5)
@@ -304,113 +323,115 @@ pub fn rail_nav_item(
         count.to_string()
     };
 
-    let resp = ui
-        .canvas(ITEM_W, ITEM_H)
-        .focusable()
-        .keys(&[
+    let resp = focusable_button_canvas(
+        ui,
+        ITEM_W,
+        ITEM_H,
+        &[
             Key::Space,
             Key::Enter,
             Key::Up,
             Key::Down,
             Key::Home,
             Key::End,
-        ])
-        .aria_role(Role::Link)
-        .aria_label(label)
-        .aria_value(&count_text)
-        .rounded(8)
-        .paint(|p| {
-            let hovered = p.response().hovered();
-            let pressed = p.response().pressed();
+        ],
+    )
+    .aria_role(Role::Link)
+    .aria_label(label)
+    .aria_value(&count_text)
+    .rounded(8)
+    .paint(|p| {
+        let hovered = p.response().hovered();
+        let pressed = p.response().pressed();
 
-            if selected {
-                p.rounded(
-                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
-                    8.0,
-                    palette.rail_active_bg,
-                );
-                // Signature OmniFocus right-edge vertical indicator bar on active perspective.
-                p.rounded(
-                    Rect::new(ITEM_W - 4.5, 9.0, 3.5, ITEM_H - 18.0),
-                    1.75,
-                    accent,
-                );
-            } else if pressed {
-                p.rounded(
-                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
-                    8.0,
-                    palette.rail_active_bg,
-                );
-            } else if hovered {
-                p.rounded(
-                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
-                    8.0,
-                    palette.rail_hover,
-                );
-            }
-
-            let icon_size = 22.0;
-            let icon_x = ((ITEM_W - icon_size) / 2.0).round();
-            let icon_y = 10.0;
-            p.icon(
-                view.icon(),
-                Rect::new(icon_x, icon_y, icon_size, icon_size),
+        if selected {
+            p.rounded(
+                Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                8.0,
+                palette.rail_active_bg,
+            );
+            // Signature OmniFocus right-edge vertical indicator bar on active perspective.
+            p.rounded(
+                Rect::new(ITEM_W - 4.5, 9.0, 3.5, ITEM_H - 18.0),
+                1.75,
                 accent,
             );
+        } else if pressed {
+            p.rounded(
+                Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                8.0,
+                palette.rail_active_bg,
+            );
+        } else if hovered {
+            p.rounded(
+                Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                8.0,
+                palette.rail_hover,
+            );
+        }
 
-            // Top-right overlapping capsule count bubble whenever count > 0.
-            if count > 0 {
-                let badge_font = Font::ui(10.0).bold();
-                let num_w = p.measure(badge_font, &count_text);
-                let pill_h = 16.0;
-                let pill_w = (num_w + 9.0).max(pill_h);
-                let pill_x = (icon_x + 14.0).min(ITEM_W - pill_w - 7.0);
-                let pill_y = 4.0;
+        let icon_size = 22.0;
+        let icon_x = ((ITEM_W - icon_size) / 2.0).round();
+        let icon_y = 10.0;
+        p.icon(
+            view.icon(),
+            Rect::new(icon_x, icon_y, icon_size, icon_size),
+            accent,
+        );
 
-                // Subtle halo separates the capsule cleanly from the underlying icon stroke.
-                let halo = if selected {
-                    palette.rail_active_bg
-                } else {
-                    palette.rail_bg
-                };
-                p.rounded(
-                    Rect::new(pill_x - 1.5, pill_y - 1.5, pill_w + 3.0, pill_h + 3.0),
-                    (pill_h + 3.0) / 2.0,
-                    halo,
-                );
-                let pill_color = if selected {
-                    accent.mix(palette.rail_badge_bg, 0.35)
-                } else {
-                    palette.rail_badge_bg
-                };
-                p.rounded(
-                    Rect::new(pill_x, pill_y, pill_w, pill_h),
-                    pill_h / 2.0,
-                    pill_color,
-                );
-                let tx = pill_x + (pill_w - num_w) / 2.0;
-                p.text(
-                    badge_font,
-                    (tx, pill_y + 2.8),
-                    &count_text,
-                    palette.rail_badge_fg,
-                );
-            }
+        // Top-right overlapping capsule count bubble whenever count > 0.
+        if count > 0 {
+            let badge_font = Font::ui(10.0).bold();
+            let num_w = p.measure(badge_font, &count_text);
+            let pill_h = 16.0;
+            let pill_w = (num_w + 9.0).max(pill_h);
+            let pill_x = (icon_x + 14.0).min(ITEM_W - pill_w - 7.0);
+            let pill_y = 4.0;
 
-            let label_font = if selected {
-                Font::ui(11.0).weight(FontWeight::SEMIBOLD)
+            // Subtle halo separates the capsule cleanly from the underlying icon stroke.
+            let halo = if selected {
+                palette.rail_active_bg
             } else {
-                Font::ui(11.0)
+                palette.rail_bg
             };
-            let label_color = if selected {
-                palette.rail_label_active
+            p.rounded(
+                Rect::new(pill_x - 1.5, pill_y - 1.5, pill_w + 3.0, pill_h + 3.0),
+                (pill_h + 3.0) / 2.0,
+                halo,
+            );
+            let pill_color = if selected {
+                accent.mix(palette.rail_badge_bg, 0.35)
             } else {
-                palette.rail_label
+                palette.rail_badge_bg
             };
-            let label_w = p.measure(label_font, label);
-            let label_x = ((ITEM_W - label_w) / 2.0).max(2.0);
-            p.text(label_font, (label_x, 38.0), label, label_color);
-        });
+            p.rounded(
+                Rect::new(pill_x, pill_y, pill_w, pill_h),
+                pill_h / 2.0,
+                pill_color,
+            );
+            let tx = pill_x + (pill_w - num_w) / 2.0;
+            p.text(
+                badge_font,
+                (tx, pill_y + 2.8),
+                &count_text,
+                palette.rail_badge_fg,
+            );
+        }
+
+        let label_font = if selected {
+            Font::ui(11.0).weight(FontWeight::SEMIBOLD)
+        } else {
+            Font::ui(11.0)
+        };
+        let label_color = if selected {
+            palette.rail_label_active
+        } else {
+            palette.rail_label
+        };
+        let label_w = p.measure(label_font, label);
+        let label_x = ((ITEM_W - label_w) / 2.0).max(2.0);
+        p.text(label_font, (label_x, 38.0), label, label_color);
+    });
 
     if resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
@@ -435,10 +456,7 @@ pub fn completion_circle_button(
         TaskLifecycleStatus::Dropped => "已放弃",
     };
 
-    let resp = ui
-        .canvas(SIZE, SIZE)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
         .aria_role(Role::CheckBox)
         .aria_label(format!("完成状态：{}", task.title))
         .aria_value(status_text)
@@ -554,10 +572,7 @@ pub fn flag_button(
         "未标注"
     };
 
-    let resp = ui
-        .canvas(SIZE, SIZE)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(format!("切换旗标：{}", task.title))
         .aria_value(value_label)
@@ -668,10 +683,7 @@ pub fn project_flag_button(
     aria_label: &str,
 ) -> bool {
     const SIZE: f32 = 24.0;
-    let resp = ui
-        .canvas(SIZE, SIZE)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(aria_label)
         .aria_value(if flagged { "已标注" } else { "未标注" })
@@ -736,10 +748,7 @@ pub fn outline_icon_button(
     danger: bool,
 ) -> bool {
     const SIZE: f32 = 24.0;
-    let resp = ui
-        .canvas(SIZE, SIZE)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(label)
         .rounded(5)
@@ -792,10 +801,7 @@ pub fn chevron_toggle_button(
     label: &str,
 ) -> bool {
     const SIZE: f32 = 18.0;
-    let resp = ui
-        .canvas(SIZE, SIZE)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(label)
         .aria_value(if collapsed { "已折叠" } else { "已展开" })
@@ -829,10 +835,7 @@ pub fn stage_action_icon_button(
     danger: bool,
 ) -> bool {
     const SIZE: f32 = 28.0;
-    let resp = ui
-        .canvas(SIZE, SIZE)
-        .focusable()
-        .keys(&[Key::Space, Key::Enter])
+    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(label)
         .rounded(6)

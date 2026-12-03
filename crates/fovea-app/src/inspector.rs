@@ -173,9 +173,29 @@ pub struct TaskInspectorDrafts {
     pub note_was_focused: bool,
 
     pub new_tag_draft: String,
+    /// Deferred close flag set strictly after `CreateAndAttachTag` persists cleanly to SQLite.
+    pub close_tag_popover_requested: bool,
 }
 
 impl TaskInspectorDrafts {
+    /// Returns whether any editable task inspector text input held focus on the previous pass.
+    pub const fn has_focused_input(&self) -> bool {
+        self.title_was_focused
+            || self.defer_was_focused
+            || self.due_was_focused
+            || self.estimate_was_focused
+            || self.note_was_focused
+    }
+
+    /// Clears all per-field focus tracking flags (e.g. when the task inspector is not rendered).
+    pub fn clear_focus_flags(&mut self) {
+        self.title_was_focused = false;
+        self.defer_was_focused = false;
+        self.due_was_focused = false;
+        self.estimate_was_focused = false;
+        self.note_was_focused = false;
+    }
+
     /// Synchronizes draft buffers with `task` without clobbering actively focused fields.
     pub fn sync_from(&mut self, task: &Task) {
         if self.task_id != Some(task.id) {
@@ -213,6 +233,7 @@ impl TaskInspectorDrafts {
             self.note_was_focused = false;
 
             self.new_tag_draft.clear();
+            self.close_tag_popover_requested = false;
             return;
         }
 
@@ -463,6 +484,7 @@ pub struct ProjectInspectorDrafts {
     pub title: String,
     pub last_synced_title: String,
     pub title_was_focused: bool,
+    pub title_edit_seq: u64,
 
     pub defer_text: String,
     pub last_synced_defer: Option<FloatingLocalDateTime>,
@@ -475,9 +497,49 @@ pub struct ProjectInspectorDrafts {
     pub note: String,
     pub last_synced_note: String,
     pub note_was_focused: bool,
+    pub note_edit_seq: u64,
 }
 
 impl ProjectInspectorDrafts {
+    /// Returns whether any editable project inspector text input held focus on the previous pass.
+    pub const fn has_focused_input(&self) -> bool {
+        self.title_was_focused
+            || self.defer_was_focused
+            || self.due_was_focused
+            || self.note_was_focused
+    }
+
+    /// Clears all per-field focus tracking flags (e.g. when the project inspector is not rendered).
+    pub fn clear_focus_flags(&mut self) {
+        self.title_was_focused = false;
+        self.defer_was_focused = false;
+        self.due_was_focused = false;
+        self.note_was_focused = false;
+    }
+
+    /// Clears cached project drafts when the bound project is removed or deleted.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Propagates a newer title draft edited in the main-stage or outline inline editor for the
+    /// same project so all editors share a single latest truth.
+    pub fn sync_external_title_draft(&mut self, project_id: Uuid, draft: &str, edit_seq: u64) {
+        if self.project_id == Some(project_id) && edit_seq >= self.title_edit_seq {
+            self.title = draft.to_string();
+            self.title_edit_seq = edit_seq;
+        }
+    }
+
+    /// Propagates a newer note draft edited in the main-stage inline editor for the same project
+    /// so all editors share a single latest truth.
+    pub fn sync_external_note_draft(&mut self, project_id: Uuid, draft: &str, edit_seq: u64) {
+        if self.project_id == Some(project_id) && edit_seq >= self.note_edit_seq {
+            self.note = draft.to_string();
+            self.note_edit_seq = edit_seq;
+        }
+    }
+
     /// Synchronizes draft buffers with `project` without clobbering actively focused fields.
     pub fn sync_from(&mut self, project: &Project) {
         if self.project_id != Some(project.id) {
@@ -485,6 +547,7 @@ impl ProjectInspectorDrafts {
             self.title = project.title.clone();
             self.last_synced_title = project.title.clone();
             self.title_was_focused = false;
+            self.title_edit_seq = 0;
 
             self.defer_text = project
                 .defer_at
@@ -506,6 +569,7 @@ impl ProjectInspectorDrafts {
             self.note = note.clone();
             self.last_synced_note = note;
             self.note_was_focused = false;
+            self.note_edit_seq = 0;
             return;
         }
 
@@ -721,6 +785,12 @@ impl InspectorState {
         actions.extend(self.project_drafts.collect_dirty_actions());
         actions
     }
+
+    /// Clears focus tracking flags across both task and project inspectors.
+    pub fn clear_focus_flags(&mut self) {
+        self.task_drafts.clear_focus_flags();
+        self.project_drafts.clear_focus_flags();
+    }
 }
 
 /// Read-only cached context passed into [`render_inspector_panel`] on every frame.
@@ -734,6 +804,7 @@ pub struct InspectorRenderContext<'a> {
     pub journal_mode: &'a str,
     pub now_local: NaiveDateTime,
     pub due_soon_days: u32,
+    pub frame_text_already_consumed: bool,
 }
 
 /// Resolves which entity should currently be inspected given the selected task, associated/selected
@@ -786,6 +857,7 @@ pub fn render_inspector_panel(
 
                 match target {
                     InspectorTarget::Task(_) => {
+                        state.project_drafts.clear_focus_flags();
                         if let Some(item) = ctx.selected_task {
                             state.task_drafts.sync_from(&item.task);
                             ui.key(("inspector_task", item.task.id), |ui| {
@@ -799,12 +871,14 @@ pub fn render_inspector_panel(
                                     ctx.tags,
                                     ctx.now_local,
                                     ctx.due_soon_days,
+                                    ctx.frame_text_already_consumed,
                                     &mut actions,
                                 );
                             });
                         }
                     }
                     InspectorTarget::Project(_) => {
+                        state.task_drafts.clear_focus_flags();
                         if let Some(summary) = ctx.context_project {
                             state.project_drafts.sync_from(&summary.project);
                             ui.key(("inspector_project", summary.project.id), |ui| {
@@ -816,12 +890,14 @@ pub fn render_inspector_panel(
                                     ctx.folders,
                                     ctx.now_local,
                                     ctx.due_soon_days,
+                                    ctx.frame_text_already_consumed,
                                     &mut actions,
                                 );
                             });
                         }
                     }
                     InspectorTarget::Empty => {
+                        state.clear_focus_flags();
                         render_empty_inspector(ui, palette, ctx.counts, ctx.journal_mode);
                     }
                 }
@@ -847,6 +923,7 @@ fn render_task_inspector(
     all_tags: &[TagSummary],
     now_local: NaiveDateTime,
     due_soon_days: u32,
+    frame_text_already_consumed: bool,
     actions: &mut Vec<InspectorAction>,
 ) {
     let task = &item.task;
@@ -854,6 +931,7 @@ fn render_task_inspector(
     let status = task.lifecycle_status();
     let today = now_local.date();
     let due_urgency = task_urgency(item, now_local, due_soon_days);
+    let mut text_consumed = frame_text_already_consumed;
 
     // -----------------------------------------------------------------------
     // 1. Top white rounded title editing card
@@ -865,18 +943,26 @@ fn render_task_inspector(
         .border(1, palette.inspector_border)
         .rounded(8)
         .children(|ui| {
+            let prev_title = drafts.title.clone();
             let resp = ui
                 .text_input(&mut drafts.title)
                 .placeholder("输入任务标题…")
                 .aria_label("检查器任务标题")
                 .w_fill()
                 .response();
+            if drafts.title != prev_title {
+                text_consumed = true;
+            }
             if *focus_request == Some(InspectorFocusRequest::Title) {
                 *focus_request = None;
                 ui.focus(&resp);
             }
             let blurred = drafts.title_was_focused && !resp.focused();
             drafts.title_was_focused = resp.focused();
+            if blurred && !text_consumed && ui.input().pressed && !ui.input().text.is_empty() {
+                drafts.title.push_str(&ui.input().text);
+                text_consumed = true;
+            }
 
             if resp.submitted() || blurred {
                 commit_task_title(task, drafts, actions);
@@ -1022,12 +1108,17 @@ fn render_task_inspector(
                     resp
                 });
 
-                ui.popover(&plus_resp)
+                let popover_open = ui
+                    .popover(&plus_resp)
                     .w(244)
                     .align(Align::Start)
                     .children(|ui| {
                         render_tag_picker_popover(ui, palette, drafts, item, all_tags, actions);
-                    });
+                    })
+                    .is_some();
+                if !popover_open {
+                    drafts.close_tag_popover_requested = false;
+                }
             });
     });
 
@@ -1081,6 +1172,7 @@ fn render_task_inspector(
         defer_inherited_hint.as_deref(),
         TaskUrgency::None,
         today,
+        &mut text_consumed,
         actions,
     ) {
         actions.push(InspectorAction::SetTaskDefer {
@@ -1141,6 +1233,7 @@ fn render_task_inspector(
         due_inherited_hint.as_deref(),
         due_urgency,
         today,
+        &mut text_consumed,
         actions,
     ) {
         actions.push(InspectorAction::SetTaskDue {
@@ -1175,6 +1268,7 @@ fn render_task_inspector(
             });
 
         ui.row().w_fill().gap(6).items_center().children(|ui| {
+            let prev_est = drafts.estimate_text.clone();
             let est_resp = ui
                 .text_input(&mut drafts.estimate_text)
                 .small()
@@ -1182,8 +1276,15 @@ fn render_task_inspector(
                 .aria_label("检查器预计时长分钟数")
                 .w_fill()
                 .response();
+            if drafts.estimate_text != prev_est {
+                text_consumed = true;
+            }
             let blurred = drafts.estimate_was_focused && !est_resp.focused();
             drafts.estimate_was_focused = est_resp.focused();
+            if blurred && !text_consumed && ui.input().pressed && !ui.input().text.is_empty() {
+                drafts.estimate_text.push_str(&ui.input().text);
+                text_consumed = true;
+            }
 
             if est_resp.submitted() || blurred {
                 commit_task_estimate(task, drafts, actions);
@@ -1214,6 +1315,7 @@ fn render_task_inspector(
             .border(1, palette.inspector_border)
             .rounded(8)
             .children(|ui| {
+                let prev_note = drafts.note.clone();
                 let note_resp = ui
                     .textarea(&mut drafts.note)
                     .multiline(3)
@@ -1221,12 +1323,18 @@ fn render_task_inspector(
                     .aria_label("检查器任务备注")
                     .w_fill()
                     .response();
+                if drafts.note != prev_note {
+                    text_consumed = true;
+                }
                 if *focus_request == Some(InspectorFocusRequest::Note) {
                     *focus_request = None;
                     ui.focus(&note_resp);
                 }
                 let blurred = drafts.note_was_focused && !note_resp.focused();
                 drafts.note_was_focused = note_resp.focused();
+                if blurred && !text_consumed && ui.input().pressed && !ui.input().text.is_empty() {
+                    drafts.note.push_str(&ui.input().text);
+                }
 
                 if note_resp.changed() || (blurred && drafts.note != drafts.last_synced_note) {
                     actions.push(InspectorAction::UpdateTaskNote {
@@ -1251,6 +1359,7 @@ fn render_project_inspector(
     folders: &[Folder],
     now_local: NaiveDateTime,
     due_soon_days: u32,
+    frame_text_already_consumed: bool,
     actions: &mut Vec<InspectorAction>,
 ) {
     let project = &summary.project;
@@ -1262,6 +1371,7 @@ fn render_project_inspector(
         now_local,
         due_soon_days,
     );
+    let mut text_consumed = frame_text_already_consumed;
 
     // -----------------------------------------------------------------------
     // 1. Top white rounded project title card
@@ -1293,14 +1403,22 @@ fn render_project_inspector(
                         .text_color(palette.text_muted);
                 });
 
+            let prev_title = drafts.title.clone();
             let resp = ui
                 .text_input(&mut drafts.title)
                 .placeholder("输入项目标题…")
                 .aria_label("检查器项目标题")
                 .w_fill()
                 .response();
+            if drafts.title != prev_title {
+                text_consumed = true;
+            }
             let blurred = drafts.title_was_focused && !resp.focused();
             drafts.title_was_focused = resp.focused();
+            if blurred && !text_consumed && ui.input().pressed && !ui.input().text.is_empty() {
+                drafts.title.push_str(&ui.input().text);
+                text_consumed = true;
+            }
 
             if resp.submitted() || blurred {
                 commit_project_title(project, drafts, actions);
@@ -1419,6 +1537,7 @@ fn render_project_inspector(
         Some("项目推迟日期会自动向下继承至所有子任务"),
         TaskUrgency::None,
         today,
+        &mut text_consumed,
         actions,
     ) {
         actions.push(InspectorAction::SetProjectDefer {
@@ -1456,6 +1575,7 @@ fn render_project_inspector(
         Some("项目截止日期与旗标会自动向下继承至所有子任务"),
         due_urgency,
         today,
+        &mut text_consumed,
         actions,
     ) {
         actions.push(InspectorAction::SetProjectDue {
@@ -1478,6 +1598,7 @@ fn render_project_inspector(
             .border(1, palette.inspector_border)
             .rounded(8)
             .children(|ui| {
+                let prev_note = drafts.note.clone();
                 let note_resp = ui
                     .textarea(&mut drafts.note)
                     .multiline(3)
@@ -1485,8 +1606,14 @@ fn render_project_inspector(
                     .aria_label("检查器项目备注")
                     .w_fill()
                     .response();
+                if drafts.note != prev_note {
+                    text_consumed = true;
+                }
                 let blurred = drafts.note_was_focused && !note_resp.focused();
                 drafts.note_was_focused = note_resp.focused();
+                if blurred && !text_consumed && ui.input().pressed && !ui.input().text.is_empty() {
+                    drafts.note.push_str(&ui.input().text);
+                }
 
                 if note_resp.changed() || (blurred && drafts.note != drafts.last_synced_note) {
                     actions.push(InspectorAction::UpdateProjectNote {
@@ -1698,6 +1825,11 @@ fn render_tag_picker_popover(
     all_tags: &[TagSummary],
     actions: &mut Vec<InspectorAction>,
 ) {
+    if std::mem::take(&mut drafts.close_tag_popover_requested) {
+        ui.close_popover();
+        return;
+    }
+
     let task_id = item.task.id;
     let input_resp = ui
         .text_input(&mut drafts.new_tag_draft)
@@ -1713,13 +1845,13 @@ fn render_tag_picker_popover(
 
     // Always route Enter submit through the single-transaction SQLite `ensure_and_attach_tag_to_task`
     // path so concurrent tag deletion or creation from another connection resolves atomically.
+    // Never clear `new_tag_draft` or close the popover until SQLite confirms persistence, so a
+    // transient write lock preserves the user's typed tag name for one-key retry.
     if input_resp.submitted() && !trimmed.is_empty() {
         actions.push(InspectorAction::CreateAndAttachTag {
             task_id,
             title: trimmed.clone(),
         });
-        drafts.new_tag_draft.clear();
-        ui.close_popover();
         return;
     }
 
@@ -1737,8 +1869,6 @@ fn render_tag_picker_popover(
             task_id,
             title: trimmed.clone(),
         });
-        drafts.new_tag_draft.clear();
-        ui.close_popover();
         return;
     }
 
@@ -2466,6 +2596,7 @@ fn render_schedule_section(
     hint: Option<&str>,
     urgency: TaskUrgency,
     today: NaiveDate,
+    text_consumed: &mut bool,
     actions: &mut Vec<InspectorAction>,
 ) -> Option<Option<FloatingLocalDateTime>> {
     let mut result: Option<Option<FloatingLocalDateTime>> = None;
@@ -2554,6 +2685,7 @@ fn render_schedule_section(
                     .bg(palette.due_soon_bg.alpha(0.55))
             })
             .children(|ui| {
+                let prev_draft = draft.clone();
                 let input_resp = ui
                     .text_input(draft)
                     .small()
@@ -2561,8 +2693,15 @@ fn render_schedule_section(
                     .aria_label(labels.input_aria)
                     .w_fill()
                     .response();
+                if *draft != prev_draft {
+                    *text_consumed = true;
+                }
                 let blurred = *was_focused && !input_resp.focused();
                 *was_focused = input_resp.focused();
+                if blurred && !*text_consumed && ui.input().pressed && !ui.input().text.is_empty() {
+                    draft.push_str(&ui.input().text);
+                    *text_consumed = true;
+                }
 
                 if input_resp.submitted() || blurred {
                     match parse_schedule_input(draft, kind) {

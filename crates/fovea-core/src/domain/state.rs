@@ -285,11 +285,7 @@ pub fn compute_task_urgency(
         return TaskUrgency::Overdue;
     }
 
-    if due_soon_days > 0
-        && let Some(window_end) =
-            now_local.checked_add_signed(TimeDelta::days(i64::from(due_soon_days)))
-        && due_naive <= window_end
-    {
+    if is_within_due_soon_window(due_naive, now_local, due_soon_days) {
         return TaskUrgency::DueSoon;
     }
 
@@ -319,15 +315,28 @@ pub fn compute_project_urgency(
         return TaskUrgency::Overdue;
     }
 
-    if due_soon_days > 0
-        && let Some(window_end) =
-            now_local.checked_add_signed(TimeDelta::days(i64::from(due_soon_days)))
-        && due_naive <= window_end
-    {
+    if is_within_due_soon_window(due_naive, now_local, due_soon_days) {
         return TaskUrgency::DueSoon;
     }
 
     TaskUrgency::None
+}
+
+/// Returns whether a non-overdue `due_naive` (`due_naive >= now_local`) falls within
+/// `due_soon_days` days of `now_local`, saturating at [`NaiveDateTime::MAX`] so arbitrarily
+/// large thresholds (such as `u32::MAX`) never overflow and drop highlights.
+fn is_within_due_soon_window(
+    due_naive: NaiveDateTime,
+    now_local: NaiveDateTime,
+    due_soon_days: u32,
+) -> bool {
+    if due_soon_days == 0 {
+        return false;
+    }
+    let window_end = TimeDelta::try_days(i64::from(due_soon_days))
+        .and_then(|delta| now_local.checked_add_signed(delta))
+        .unwrap_or(NaiveDateTime::MAX);
+    due_naive <= window_end
 }
 
 #[cfg(test)]
@@ -738,6 +747,40 @@ mod tests {
                 0,
             ),
             TaskUrgency::Overdue
+        );
+
+        // Extremely large due_soon_days thresholds (up to u32::MAX) must saturate cleanly instead
+        // of overflowing Chrono's date range and dropping DueSoon highlights.
+        let far_future = normalize_due_at("2030-01-01").unwrap();
+        assert_eq!(
+            compute_task_urgency(
+                TaskLifecycleStatus::Active,
+                None,
+                false,
+                Some(&far_future),
+                now,
+                u32::MAX,
+            ),
+            TaskUrgency::DueSoon
+        );
+        assert_eq!(
+            compute_project_urgency(ProjectStatus::Active, Some(&far_future), now, u32::MAX),
+            TaskUrgency::DueSoon
+        );
+        assert_eq!(
+            compute_task_urgency(
+                TaskLifecycleStatus::Active,
+                None,
+                false,
+                Some(&overdue_due),
+                now,
+                u32::MAX,
+            ),
+            TaskUrgency::Overdue
+        );
+        assert_eq!(
+            compute_project_urgency(ProjectStatus::Completed, Some(&far_future), now, u32::MAX),
+            TaskUrgency::None
         );
     }
 
