@@ -133,29 +133,31 @@ impl BuiltInView {
 cpui::actions! {
     /// Top-level keyboard and button commands for the Fovea desktop shell.
     pub enum AppCommand {
-        /// Switch to the Inbox view (`Ctrl+1` / `⌘1` / `Alt+1`).
+        /// Switch to the Inbox view (`Ctrl+1` / `⌘1`).
         ViewInbox = "view-inbox",
-        /// Switch to the Projects view (`Ctrl+2` / `⌘2` / `Alt+2`).
+        /// Switch to the Projects view (`Ctrl+2` / `⌘2`).
         ViewProjects = "view-projects",
-        /// Switch to the Tags view (`Ctrl+3` / `⌘3` / `Alt+3`).
+        /// Switch to the Tags view (`Ctrl+3` / `⌘3`).
         ViewTags = "view-tags",
-        /// Switch to the Flagged view (`Ctrl+4` / `⌘4` / `Alt+4`).
+        /// Switch to the Flagged view (`Ctrl+4` / `⌘4`).
         ViewFlagged = "view-flagged",
         /// Switch to the previous built-in view (`Alt+Up`).
         PrevView = "prev-view",
         /// Switch to the next built-in view (`Alt+Down`).
         NextView = "next-view",
-        /// Re-query workspace counts and SQLite metadata (`F5` / `Ctrl+R` / `⌘R` / `Alt+R`).
+        /// Re-query workspace counts and SQLite metadata (`F5` / `Ctrl+R` / `⌘R`).
         Refresh = "refresh",
     }
 }
 
 /// Builds Fovea's default cross-platform [`Keymap`].
 ///
-/// Uses `mod-1`..`mod-4` (`Ctrl+1..4` on Windows/Linux, `⌘1..4` on macOS) as primary built-in
-/// view shortcuts with `alt-1`..`alt-4` as compatible aliases, `alt-up` / `alt-down` for cycling
-/// views, and binds `f5`, `mod-r`, and `alt-r` to manual workspace refresh with the
-/// platform-idiomatic primary key listed first (`⌘R` on macOS, `F5` on Windows/Linux).
+/// Uses standard non-leaking desktop shortcuts: `mod-1`..`mod-4` (`Ctrl+1..4` on Windows/Linux,
+/// `⌘1..4` on macOS) for direct built-in view switching, `alt-up` / `alt-down` for cycling views,
+/// and `f5` / `mod-r` for manual workspace refresh with the platform-idiomatic primary key listed
+/// first (`⌘R` on macOS, `F5` on Windows/Linux). Printable `Alt+<char>` bindings (`alt-1`..`alt-4`,
+/// `alt-r`) are intentionally omitted because Windows `winit` emits printable text in the same
+/// frame when a `TextInput` is focused.
 pub fn default_keymap() -> Keymap {
     default_keymap_for(cfg!(target_os = "macos"))
 }
@@ -163,13 +165,9 @@ pub fn default_keymap() -> Keymap {
 fn default_keymap_for(is_macos: bool) -> Keymap {
     let keymap = Keymap::new()
         .bind("mod-1", AppCommand::ViewInbox)
-        .bind("alt-1", AppCommand::ViewInbox)
         .bind("mod-2", AppCommand::ViewProjects)
-        .bind("alt-2", AppCommand::ViewProjects)
         .bind("mod-3", AppCommand::ViewTags)
-        .bind("alt-3", AppCommand::ViewTags)
         .bind("mod-4", AppCommand::ViewFlagged)
-        .bind("alt-4", AppCommand::ViewFlagged)
         .bind("alt-up", AppCommand::PrevView)
         .bind("alt-down", AppCommand::NextView);
 
@@ -177,12 +175,10 @@ fn default_keymap_for(is_macos: bool) -> Keymap {
         keymap
             .bind("mod-r", AppCommand::Refresh)
             .bind("f5", AppCommand::Refresh)
-            .bind("alt-r", AppCommand::Refresh)
     } else {
         keymap
             .bind("f5", AppCommand::Refresh)
             .bind("mod-r", AppCommand::Refresh)
-            .bind("alt-r", AppCommand::Refresh)
     }
 }
 
@@ -193,15 +189,15 @@ mod tests {
     use super::{AppCommand, BuiltInView, default_keymap, default_keymap_for};
 
     #[test]
-    fn refresh_keymap_prefers_platform_primary_key_while_keeping_all_bindings() {
+    fn refresh_keymap_prefers_platform_primary_key_without_alt_char_alias() {
         let mac_keys: Vec<Shortcut> = default_keymap_for(true).keys(AppCommand::Refresh).collect();
         assert_eq!(
             mac_keys,
-            vec![
-                Shortcut::command('r'),
-                Shortcut::new(Key::F5),
-                Shortcut::new('r').alt(),
-            ]
+            vec![Shortcut::command('r'), Shortcut::new(Key::F5)]
+        );
+        assert!(
+            !mac_keys.contains(&Shortcut::new('r').alt()),
+            "Alt+R must not be bound to avoid Windows TextInput character leakage"
         );
 
         let non_mac_keys: Vec<Shortcut> = default_keymap_for(false)
@@ -209,11 +205,11 @@ mod tests {
             .collect();
         assert_eq!(
             non_mac_keys,
-            vec![
-                Shortcut::new(Key::F5),
-                Shortcut::command('r'),
-                Shortcut::new('r').alt(),
-            ]
+            vec![Shortcut::new(Key::F5), Shortcut::command('r')]
+        );
+        assert!(
+            !non_mac_keys.contains(&Shortcut::new('r').alt()),
+            "Alt+R must not be bound to avoid Windows TextInput character leakage"
         );
 
         let current_keys: Vec<Shortcut> = default_keymap().keys(AppCommand::Refresh).collect();
@@ -225,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn view_keymap_binds_command_and_alt_aliases_plus_alt_arrow_cycling() {
+    fn view_keymap_binds_command_digits_and_alt_arrow_cycling_without_alt_char_aliases() {
         let keymap = default_keymap();
         for (digit, cmd) in [
             ('1', AppCommand::ViewInbox),
@@ -234,9 +230,10 @@ mod tests {
             ('4', AppCommand::ViewFlagged),
         ] {
             let keys: Vec<Shortcut> = keymap.keys(cmd).collect();
-            assert_eq!(
-                keys,
-                vec![Shortcut::command(digit), Shortcut::new(digit).alt()]
+            assert_eq!(keys, vec![Shortcut::command(digit)]);
+            assert!(
+                !keys.contains(&Shortcut::new(digit).alt()),
+                "Alt+{digit} must not be bound to avoid Windows TextInput character leakage"
             );
         }
 

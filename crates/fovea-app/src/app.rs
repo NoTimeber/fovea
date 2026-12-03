@@ -1179,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn offscreen_alt_shortcuts_and_focused_sidebar_arrows_navigate_without_breaking_text_input() {
+    fn offscreen_shortcuts_and_focused_sidebar_arrows_navigate_without_breaking_text_input() {
         let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
         let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
         let mut ctx = headless_context(Theme::light());
@@ -1189,16 +1189,15 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.active_view(), BuiltInView::Inbox);
 
-        // 1. Alt+1..4 compatible aliases switch all four built-in views.
-        for (digit, expected) in [
-            ('2', BuiltInView::Projects),
-            ('3', BuiltInView::Tags),
-            ('4', BuiltInView::Flagged),
-            ('1', BuiltInView::Inbox),
-        ] {
+        // 1. Removed printable Alt+1..4 aliases must NOT trigger view switching.
+        for digit in ['2', '3', '4', '1'] {
             ctx.input.shortcuts.push(Shortcut::new(digit).alt());
-            assert!(ctx.frame(&mut target, &mut app).drawn);
-            assert_eq!(app.active_view(), expected);
+            let _ = ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                app.active_view(),
+                BuiltInView::Inbox,
+                "Alt+{digit} must no longer trigger view switching"
+            );
         }
 
         // 2. Alt+Down / Alt+Up cycle views with wrap-around.
@@ -1214,7 +1213,7 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.active_view(), BuiltInView::Flagged);
 
-        // 3. Alt+R refreshes workspace counts from SQLite.
+        // 3. Removed Alt+R must NOT refresh, while standard Mod+R refreshes workspace counts.
         let now = "2026-12-03T11:00:00.000Z";
         app.storage_mut()
             .connection_mut()
@@ -1224,12 +1223,20 @@ mod tests {
                  ) VALUES (?1, ?2, NULL, 'parallel', 'a0', 0, ?3, ?3)",
                 [
                     Uuid::new_v4().to_string().as_str(),
-                    "Alt+R 刷新测试任务",
+                    "Mod+R 刷新测试任务",
                     now,
                 ],
             )
-            .expect("insert inbox task for Alt+R refresh test");
+            .expect("insert inbox task for refresh shortcut test");
         ctx.input.shortcuts.push(Shortcut::new('r').alt());
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.counts().inbox_tasks,
+            0,
+            "removed Alt+R shortcut must not trigger workspace refresh"
+        );
+
+        ctx.input.shortcuts.push(Shortcut::command('r'));
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.counts().inbox_tasks, 1);
 
@@ -1315,6 +1322,103 @@ mod tests {
             "arrow keys and Alt+Up/Down while TextInput is focused must not switch sidebar view"
         );
         assert_eq!(app.quick_capture_draft(), "输入测试");
+    }
+
+    #[test]
+    fn focused_quick_capture_input_blocks_alt_char_actions_and_keeps_shortcuts_clean() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        // Focus quick-capture TextInput via real pointer click.
+        let input_bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::TextInput && node.label() == Some("快速收集任务标题")
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("quick-capture TextInput should exist in accessibility tree");
+        let input_center = (
+            ((input_bounds.x0 + input_bounds.x1) / 2.0) as f32,
+            ((input_bounds.y0 + input_bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(input_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).ime);
+
+        // Insert a pending DB row so we can distinguish whether Refresh fired.
+        app.storage_mut()
+            .connection_mut()
+            .execute(
+                "INSERT INTO tasks (
+                    id, title, project_id, order_mode, sort_key, flagged, created_at, modified_at
+                 ) VALUES (?1, ?2, NULL, 'parallel', 'a0', 0, ?3, ?3)",
+                [
+                    Uuid::new_v4().to_string().as_str(),
+                    "快捷键防泄漏任务",
+                    "2026-12-03T12:30:00.000Z",
+                ],
+            )
+            .expect("insert inbox task");
+
+        // 1. Simulate Windows winit delivering both `Alt+2` / `Alt+R` shortcuts and same-frame
+        //    printable text while TextInput is focused: neither view switching nor refresh may
+        //    fire, because Alt+<char> aliases have been removed.
+        ctx.input.text.push_str("草稿");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.shortcuts.push(Shortcut::new('2').alt());
+        ctx.input.text.push('2');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert_eq!(app.quick_capture_draft(), "草稿2");
+
+        ctx.input.shortcuts.push(Shortcut::new('r').alt());
+        ctx.input.text.push('r');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert_eq!(app.counts().inbox_tasks, 0);
+        assert_eq!(app.quick_capture_draft(), "草稿2r");
+
+        // 2. Standard desktop shortcuts (`Mod+1..4`, `F5`, `Mod+R`) emit no printable text in
+        //    CPUI/winit and switch views / refresh counts cleanly without mutating the draft.
+        app.quick_capture_draft = "无泄漏草稿".to_string();
+        for (digit, expected) in [
+            ('2', BuiltInView::Projects),
+            ('3', BuiltInView::Tags),
+            ('4', BuiltInView::Flagged),
+            ('1', BuiltInView::Inbox),
+        ] {
+            ctx.input.shortcuts.push(Shortcut::command(digit));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.active_view(), expected);
+            assert_eq!(
+                app.quick_capture_draft(),
+                "无泄漏草稿",
+                "Mod+{digit} must switch views without leaking characters into TextInput"
+            );
+        }
+
+        ctx.input.shortcuts.push(Shortcut::command('r'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert_eq!(app.quick_capture_draft(), "无泄漏草稿");
+
+        ctx.input.shortcuts.push(Shortcut::new(Key::F5));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert_eq!(app.quick_capture_draft(), "无泄漏草稿");
     }
 
     #[test]

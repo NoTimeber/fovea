@@ -91,7 +91,8 @@ impl Storage {
     /// Creates a consistent, WAL-safe online snapshot of the database at `destination`
     /// using SQLite's online Backup API (`rusqlite::backup::Backup`).
     ///
-    /// Writes to a same-directory temporary file first (`<filename>.<uuid>.tmp`),
+    /// Writes to a compact same-directory temporary file first (`.fovea-bak-<uuid>.tmp`,
+    /// avoiding compounding onto long destination filenames near Windows `MAX_PATH`),
     /// closes the destination handle, and atomically replaces `destination` via
     /// [`std::fs::rename`]. On any error, the temporary file is removed automatically.
     ///
@@ -103,7 +104,7 @@ impl Storage {
                 "backup destination path must not be empty".to_string(),
             ));
         }
-        let file_name = dest_path.file_name().ok_or_else(|| {
+        let _file_name = dest_path.file_name().ok_or_else(|| {
             CoreError::Validation(format!(
                 "backup destination path '{}' must include a file name",
                 dest_path.display()
@@ -115,8 +116,7 @@ impl Storage {
             fs::create_dir_all(parent)?;
         }
 
-        let mut tmp_name = file_name.to_os_string();
-        tmp_name.push(format!(".{}.tmp", Uuid::new_v4()));
+        let tmp_name = format!(".fovea-bak-{}.tmp", Uuid::new_v4().simple());
         let tmp_path = match dest_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
             _ => PathBuf::from(tmp_name),

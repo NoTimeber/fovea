@@ -48,7 +48,13 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
 - **macOS**：`~/Library/Application Support/Fovea/fovea.db`
 - **Linux**：`$XDG_DATA_HOME/fovea/fovea.db`（未设置时回退至 `~/.local/share/fovea/fovea.db`）
 
-若新路径下尚无 `fovea.db`，但同级数据根目录下存在旧版（`app.fovea.desktop/fovea.db`）数据库，启动时会自动通过 SQLite 在线备份 API 安全重放 `.db-wal` 并原子迁移至新路径（原旧目录文件完整保留作为安全兜底）。
+若新路径下尚无 `fovea.db`，但同级数据根目录下存在旧版（`app.fovea.desktop/fovea.db`）数据库，启动时会严格校验路径元数据（绝不吞没权限/I/O 错误），通过 SQLite 在线备份 API 安全重放 `.db-wal` 写入同目录暂存快照并执行启动查询校验与 WAL 检查点，最后通过非覆盖原子硬链接发布至新路径（并发启动不覆盖胜出进程新数据，原旧目录文件完整保留作为安全兜底）。
+
+## 桌面快捷键
+
+- **内置视图直达**：`Ctrl+1` ~ `Ctrl+4`（macOS 为 `⌘1` ~ `⌘4`）分别切换至收件箱、项目、标签、旗标
+- **视图循环切换**：`Alt+Up` / `Alt+Down`（或在侧边栏项获得焦点时使用 `Up` / `Down` / `Home` / `End`）
+- **手动刷新计数**：`F5` / `Ctrl+R`（macOS 为 `⌘R` / `F5`）
 
 ## 常用开发与验证命令
 
@@ -70,6 +76,6 @@ cargo build --release --locked
 
 ## 开源许可证与分发合规
 
-本项目采用 [MIT](LICENSE) 许可证开源。界面层仅以独立依赖库形式使用 `Apache-2.0` 授权的 `cpui` 框架生态（`cpui`、`cpui-render`、`cpui-icons`），无任何 `GPL` 依赖或外部 GPL 业务源码。
+本项目采用 [MIT](LICENSE) 许可证开源。界面层以独立依赖库形式使用 `Apache-2.0` 授权的 `cpui` 框架生态（`cpui`、`cpui-render`、`cpui-icons`），数据层使用 `MIT` 授权的 `rusqlite` / `libsqlite3-sys` 与 Public Domain 的 SQLite，全依赖链无任何 `GPL`、`LGPL` 或 `AGPL` 组件。
 
-分发二进制产物（如 GitHub Releases 压缩包或安装包）时，**请务必随可执行文件一并附带仓库根目录下的 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`**，以满足 `MIT` 协议与 `Apache-2.0` 第 4 条（许可证副本与上游 `NOTICE` 归属声明）的合规要求。
+分发二进制产物（如 GitHub Releases 压缩包或安装包）时，**请务必随可执行文件一并附带仓库根目录下的 `LICENSE` 与 `THIRD_PARTY_NOTICES.md`**（完整收录全部静态链接第三方组件的版权归属、上游 `NOTICE` 与 `Apache-2.0` / `MIT` / `Zlib` / `BSD-3-Clause` / `Unicode-3.0` / `Unlicense` / SQLite Public Domain 许可正文），以满足各开源协议的二进制再分发合规要求。

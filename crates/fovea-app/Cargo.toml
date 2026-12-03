@@ -10,6 +10,4 @@ description = "Pure Rust + CPUI immediate-mode 3-pane desktop UI layer for Fovea
 cpui = { workspace = true }
 fovea-core = { workspace = true }
 thiserror = { workspace = true }
-
-[dev-dependencies]
 uuid = { workspace = true }
