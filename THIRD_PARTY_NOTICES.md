@@ -6,7 +6,8 @@ When distributing Fovea in source or compiled binary form (such as standalone Wi
 `THIRD_PARTY_NOTICES.md` file alongside the distribution to satisfy the attribution,
 copyright-notice, and license-text requirements of the Apache License 2.0 (Section 4),
 the MIT License, the zlib License, the BSD 3-Clause License, the Unicode License v3,
-and other permissive open-source licenses.
+the W3C Software and Document Notice and License, and other permissive open-source
+licenses.
 
 Fovea contains **no** GPL, LGPL, or AGPL dependencies or source code.
 
@@ -76,7 +77,7 @@ https://github.com/DEEIX-AI/cpui/blob/main/TRADEMARKS.md.
 | `cpui` | `0.1.3` | `Apache-2.0` | Copyright 2026 Chenyme and DEEIX AI (see Section 1 `NOTICE`) | <https://github.com/DEEIX-AI/cpui> |
 | `cpui-icons` | `0.1.3` | `Apache-2.0` | Copyright 2026 Chenyme and DEEIX AI (see Section 1 `NOTICE`) | <https://github.com/DEEIX-AI/cpui> |
 | `cpui-render` | `0.1.3` | `Apache-2.0` | Copyright 2026 Chenyme and DEEIX AI (derived from `Winc`; see Section 1 `NOTICE`) | <https://github.com/DEEIX-AI/cpui> |
-| `cursor-icon` | `1.2.0` | `MIT OR Apache-2.0 OR Zlib` | Copyright (c) 2023 Kirill Chibisov | <https://github.com/rust-windowing/cursor-icon> |
+| `cursor-icon` | `1.2.0` | `MIT OR Apache-2.0 OR Zlib` | Copyright (c) 2023 Kirill Chibisov; `src/lib.rs` includes portions of W3C CSS Basic User Interface Module Level 3 (`#cursor`, `Copyright © 2018 W3C® (MIT, ERCIM, Keio, Beihang)`; `Copyright © 2023 World Wide Web Consortium`, W3C Software and Document Notice and License; see Sections 4.5 & 5.8) | <https://github.com/rust-windowing/cursor-icon> |
 | `dpi` | `0.1.2` | `Apache-2.0 AND MIT` | The winit contributors (`Apache-2.0`); includes `rust-lang/libm` math code (`MIT`: Copyright (c) 2018 Jorge Aparicio and upstream `musl libc` / CORE-MATH notices; see Section 4.1) | <https://github.com/rust-windowing/winit> |
 | `fallible-iterator` | `0.3.0` | `MIT/Apache-2.0` | Copyright (c) 2015 The rust-openssl-verify Developers | <https://github.com/sfackler/rust-fallible-iterator> |
 | `fallible-streaming-iterator` | `0.1.9` | `MIT/Apache-2.0` | Copyright (c) 2016 The fallible-streaming-iterator Developers | <https://github.com/sfackler/fallible-streaming-iterator> |
@@ -108,7 +109,7 @@ https://github.com/DEEIX-AI/cpui/blob/main/TRADEMARKS.md.
 | `thiserror` | `2.0.21` | `MIT OR Apache-2.0` | David Tolnay | <https://github.com/dtolnay/thiserror> |
 | `tracing` | `0.1.44` | `MIT` | Copyright (c) 2019 Tokio Contributors | <https://github.com/tokio-rs/tracing> |
 | `tracing-core` | `0.1.36` | `MIT` | Copyright (c) 2019 Tokio Contributors | <https://github.com/tokio-rs/tracing> |
-| `unicode-bidi` | `0.3.18` | `MIT OR Apache-2.0` | Copyright 2015 The Servo Project Developers; Copyright (c) 2015 The Rust Project Developers | <https://github.com/servo/unicode-bidi> |
+| `unicode-bidi` | `0.3.18` | `MIT OR Apache-2.0` | Copyright 2015, 2017 The Servo Project Developers; Copyright (c) 2015 The Rust Project Developers; Copyright 2023 The Mozilla Foundation | <https://github.com/servo/unicode-bidi> |
 | `unicode-segmentation` | `1.13.3` | `MIT OR Apache-2.0` | Copyright (c) 2015 The Rust Project Developers (`kwantam`, `Manish Goregaokar`) | <https://github.com/unicode-rs/unicode-segmentation> |
 | `uuid` | `1.29.3` | `Apache-2.0 OR MIT` | Copyright (c) 2014 The Rust Project Developers; Copyright (c) 2018 Ashley Mannix, Christopher Armstrong, Dylan DPC, Hunar Roop Kahlon | <https://github.com/uuid-rs/uuid> |
 | `windows` | `0.62.2` | `MIT OR Apache-2.0` | Copyright (c) Microsoft Corporation. | <https://github.com/microsoft/windows-rs> |
@@ -125,7 +126,7 @@ https://github.com/DEEIX-AI/cpui/blob/main/TRADEMARKS.md.
 | `windows-sys` | `0.61.2` | `MIT OR Apache-2.0` | Copyright (c) Microsoft Corporation. | <https://github.com/microsoft/windows-rs> |
 | `windows-targets` | `0.52.6` | `MIT OR Apache-2.0` | Copyright (c) Microsoft Corporation. | <https://github.com/microsoft/windows-rs> |
 | `windows-threading` | `0.2.1` | `MIT OR Apache-2.0` | Copyright (c) Microsoft Corporation. | <https://github.com/microsoft/windows-rs> |
-| `winit` | `0.30.13` | `Apache-2.0` | The winit contributors (including Pierre Krieger) | <https://github.com/rust-windowing/winit> |
+| `winit` | `0.30.13` | `Apache-2.0` | The winit contributors (including Pierre Krieger); `src/keyboard.rs` includes portions of W3C UI Events KeyboardEvent key & code Values (`Copyright © 2017 W3C® (MIT, ERCIM, Keio, Beihang)`; `Copyright © 2021 World Wide Web Consortium`, W3C Software and Document Notice and License; see Sections 4.4 & 5.8) | <https://github.com/rust-windowing/winit> |
 | `yazi` | `0.2.2` | `Apache-2.0 OR MIT` | Copyright (c) 2020 Chad Brokaw | <https://github.com/dfrg/yazi> |
 | `zeno` | `0.3.3` | `Apache-2.0 OR MIT` | Copyright (c) 2020 Chad Brokaw | <https://github.com/dfrg/zeno> |
 | `zmij` | `1.0.23` | `MIT` | David Tolnay (Rust port of Victor Zverovich's C++ Żmij implementation) | <https://github.com/dtolnay/zmij> |
@@ -202,6 +203,86 @@ have been licensed under extremely permissive terms.
 
 `This work is derived in part from the linked-hash-map crate, Copyright (c) 2015 The Rust Project Developers`
 (licensed under `MIT OR Apache-2.0`).
+
+### 4.4 `winit` v0.30.13 (`src/keyboard.rs`, W3C UI Events KeyboardEvent Specification Notices, Verbatim)
+
+Reproduced verbatim from the header of `winit` v0.30.13 `src/keyboard.rs` (governed by the W3C
+Software and Document Notice and License reproduced in full in Section 5.8):
+
+```text
+This file contains a substantial portion of the UI Events Specification by the W3C. In
+particular, the variant names within `Key` and `KeyCode` and their documentation are modified
+versions of contents of the aforementioned specification.
+
+The original documents are:
+
+### For `Key`
+UI Events KeyboardEvent key Values
+https://www.w3.org/TR/2017/CR-uievents-key-20170601/
+Copyright © 2017 W3C® (MIT, ERCIM, Keio, Beihang).
+
+### For `KeyCode`
+UI Events KeyboardEvent code Values
+https://www.w3.org/TR/2017/CR-uievents-code-20170601/
+Copyright © 2017 W3C® (MIT, ERCIM, Keio, Beihang).
+
+These documents were used under the terms of the following license. This W3C license as well as
+the W3C short notice apply to the `Key` and `KeyCode` enums and their variants and the
+documentation attached to their variants.
+```
+
+```text
+--------- BEGINNING OF W3C SHORT NOTICE ---------------------------------------------------------
+
+winit: https://github.com/rust-windowing/winit
+
+Copyright © 2021 World Wide Web Consortium, (Massachusetts Institute of Technology, European
+Research Consortium for Informatics and Mathematics, Keio University, Beihang). All Rights
+Reserved. This work is distributed under the W3C® Software License [1] in the hope that it will
+be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE.
+
+[1] http://www.w3.org/Consortium/Legal/copyright-software
+
+--------- END OF W3C SHORT NOTICE ---------------------------------------------------------------
+```
+
+### 4.5 `cursor-icon` v1.2.0 (`src/lib.rs`, W3C CSS Basic User Interface Module Level 3 Notice, Verbatim)
+
+Reproduced verbatim from the header of `cursor-icon` v1.2.0 `src/lib.rs` (governed by the W3C
+Software and Document Notice and License reproduced in full in Section 5.8):
+
+```text
+This file contains a portion of the CSS Basic User Interface Module Level 3
+specification. In particular, the names for the cursor from the #cursor
+section and documentation for some of the variants were taken.
+
+The original document is https://www.w3.org/TR/css-ui-3/#cursor.
+Copyright © 2018 W3C® (MIT, ERCIM, Keio, Beihang)
+
+These documents were used under the terms of the following license. This W3C
+license as well as the W3C short notice apply to the `CursorIcon` enum's
+variants and documentation attached to them.
+```
+
+```text
+--------- BEGINNING OF W3C SHORT NOTICE
+---------------------------------------------------------
+
+winit: https://github.com/rust-windowing/cursor-icon
+
+Copyright © 2023 World Wide Web Consortium, (Massachusetts Institute of
+Technology, European Research Consortium for Informatics and Mathematics,
+Keio University, Beihang). All Rights Reserved. This work is distributed
+under the W3C® Software License [1] in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+FITNESS FOR A PARTICULAR PURPOSE.
+
+[1] http://www.w3.org/Consortium/Legal/copyright-software
+
+--------- END OF W3C SHORT NOTICE
+--------------------------------------------------------------
+```
 
 ---
 
@@ -564,4 +645,48 @@ a legal notice, here is a blessing:
    May you do good and not evil.
    May you find forgiveness for yourself and forgive others.
    May you share freely, never taking more than you give.
+```
+
+### 5.8 W3C Software and Document Notice and License (`winit` & `cursor-icon`)
+
+Applies to the W3C UI Events KeyboardEvent key & code Values portions of `winit` v0.30.13
+(`src/keyboard.rs`, see Section 4.4) and the W3C CSS Basic User Interface Module Level 3
+(`#cursor`) portions of `cursor-icon` v1.2.0 (`src/lib.rs`, see Section 4.5). Reproduced verbatim
+from `winit` v0.30.13 `src/keyboard.rs`:
+
+```text
+--------- BEGINNING OF W3C LICENSE --------------------------------------------------------------
+
+License
+
+By obtaining and/or copying this work, you (the licensee) agree that you have read, understood,
+and will comply with the following terms and conditions.
+
+Permission to copy, modify, and distribute this work, with or without modification, for any
+purpose and without fee or royalty is hereby granted, provided that you include the following on
+ALL copies of the work or portions thereof, including modifications:
+
+- The full text of this NOTICE in a location viewable to users of the redistributed or derivative
+  work.
+- Any pre-existing intellectual property disclaimers, notices, or terms and conditions. If none
+  exist, the W3C Software and Document Short Notice should be included.
+- Notice of any changes or modifications, through a copyright statement on the new code or
+  document such as "This software or document includes material copied from or derived from
+  [title and URI of the W3C document]. Copyright © [YEAR] W3C® (MIT, ERCIM, Keio, Beihang)."
+
+Disclaimers
+
+THIS WORK IS PROVIDED "AS IS," AND COPYRIGHT HOLDERS MAKE NO REPRESENTATIONS OR WARRANTIES,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO, WARRANTIES OF MERCHANTABILITY OR FITNESS FOR
+ANY PARTICULAR PURPOSE OR THAT THE USE OF THE SOFTWARE OR DOCUMENT WILL NOT INFRINGE ANY THIRD
+PARTY PATENTS, COPYRIGHTS, TRADEMARKS OR OTHER RIGHTS.
+
+COPYRIGHT HOLDERS WILL NOT BE LIABLE FOR ANY DIRECT, INDIRECT, SPECIAL OR CONSEQUENTIAL DAMAGES
+ARISING OUT OF ANY USE OF THE SOFTWARE OR DOCUMENT.
+
+The name and trademarks of copyright holders may NOT be used in advertising or publicity
+pertaining to the work without specific, written prior permission. Title to copyright in this
+work will at all times remain with copyright holders.
+
+--------- END OF W3C LICENSE --------------------------------------------------------------------
 ```

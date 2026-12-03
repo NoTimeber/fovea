@@ -60,7 +60,12 @@ pub struct FoveaApp {
 impl FoveaApp {
     /// Opens a file-backed SQLite WAL database at `path` (creating parent directories if needed)
     /// and initializes [`FoveaApp`] with live workspace counts.
+    ///
+    /// Before opening or creating `path`, verifies that no orphaned `-wal` / `-shm` sidecars exist
+    /// alongside a missing main database file.
     pub fn open(path: impl AsRef<Path>) -> AppResult<Self> {
+        let path = path.as_ref();
+        let _ = crate::probe_target_database_without_orphan_sidecars(path)?;
         let storage = Storage::open(path)?;
         Ok(Self::with_storage(storage)?)
     }

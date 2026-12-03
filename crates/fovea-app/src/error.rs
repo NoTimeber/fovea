@@ -20,6 +20,19 @@ pub enum AppError {
         reason: String,
     },
 
+    /// Target database file is missing while orphaned SQLite `-wal` / `-shm` sidecars remain.
+    #[error(
+        "检测到孤立的 SQLite 事务文件（{}），但主数据库文件不存在（{}）；为防止残留 WAL 重放导致串库或数据污染，已停止启动以保护现场，请人工核查恢复或移走残留文件后重试",
+        format_path_list(sidecars),
+        db_path.display()
+    )]
+    OrphanDatabaseSidecar {
+        /// Missing main database path (for example, `.../Fovea/fovea.db`).
+        db_path: PathBuf,
+        /// Detected orphaned SQLite `-wal` / `-shm` sidecar paths left untouched on disk.
+        sidecars: Vec<PathBuf>,
+    },
+
     /// Filesystem I/O failure while probing or atomically publishing database files.
     #[error("本地数据库文件系统错误（{}）：{source}", path.display())]
     DatabaseIo {
@@ -41,3 +54,11 @@ pub enum AppError {
 
 /// Convenience result alias for `fovea-app` entry points and helpers.
 pub type AppResult<T> = Result<T, AppError>;
+
+fn format_path_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join("、")
+}
