@@ -106,6 +106,21 @@ pub enum TextEditEvent {
     Key { key: Key, shift: bool },
 }
 
+/// Ordered input item captured for minimized-close draining (both edits and left-button clicks).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CloseInputItem {
+    /// Committed text or editing/navigation key.
+    Edit(TextEditEvent),
+    /// Left-button press (`WM_LBUTTONDOWN` / `WM_LBUTTONDBLCLK`) with client-area coordinates.
+    /// When `is_logical` is `false`, `(x, y)` are physical pixels converted via `last_scale`.
+    LeftClick {
+        x: f32,
+        y: f32,
+        is_logical: bool,
+        shift: bool,
+    },
+}
+
 /// Ordered edit events observed during one frame, partitioned around the left-button press.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FrameEditSegments {
@@ -242,6 +257,16 @@ struct ShadowField {
     /// main UI widget's private caret out of sync with this shadow editor. While `true` and this
     /// field stays focused, this shadow editor is the sole authority for subsequent edits.
     authoritative: bool,
+    /// Sub-key epoch bumped on Pass 2 to reset CPUI's private `ctx.carets[id]` to a known byte
+    /// offset so the visible caret bar and `FrameOutput::ime_area` stay 100% aligned.
+    caret_epoch: u64,
+    /// When `Some(byte_offset)`, the next clean pass bumps `caret_epoch`, renders `&draft[..pos]`
+    /// to initialize `Cursor::at(pos)`, and requests focus so Pass 3 renders the full `draft` with
+    /// exact visible caret and IME coordinates in the same `Context::draw` call.
+    pending_caret_sync: Option<usize>,
+    /// Set on Pass 2 of caret resync so Pass 3 aligns this shadow's `Context` to the exact same
+    /// `(Cursor::at(pos), scroll)` state as the main UI and clears `authoritative`.
+    pending_post_sync_align: Option<usize>,
 }
 
 impl ShadowField {
@@ -258,6 +283,9 @@ impl ShadowField {
             focused: false,
             pointer_down: false,
             authoritative: false,
+            caret_epoch: 0,
+            pending_caret_sync: None,
+            pending_post_sync_align: None,
         }
     }
 
@@ -317,11 +345,10 @@ impl ShadowField {
     ) {
         let shadow_theme = shadow_theme_of(theme);
         let (w, h) = self.desired_dimensions(rect, &theme);
-        let needs_sync = !self.laid_out
+        let size_changed = !self.laid_out
             || (self.shadow_width - w).abs() > 0.25
-            || (self.shadow_height - h).abs() > 0.25
-            || self.theme != shadow_theme
-            || self.last_text != text;
+            || (self.shadow_height - h).abs() > 0.25;
+        let needs_sync = size_changed || self.theme != shadow_theme || self.last_text != text;
         if !needs_sync {
             return;
         }
@@ -349,6 +376,22 @@ impl ShadowField {
             focused: self.focused,
         };
         let _ = self.ctx.frame(target, &mut app);
+        // Whenever the input's width or height changes (e.g. a clearable `×` button appearing in
+        // Search or QuickCapture, or first layout from 0×0), CPUI's `TextInput::show` computes
+        // `scroll_to` and multiline wrapping from `response.last_rect` (the *previous* frame's
+        // width). Run a second layout-settle frame so `scroll` and wrap lines immediately match
+        // the new viewport dimensions.
+        if size_changed {
+            self.ctx.input.pointer = None;
+            self.ctx.input.pressed = false;
+            self.ctx.input.released = false;
+            self.ctx.input.down = self.pointer_down;
+            self.ctx.input.shift = false;
+            self.ctx.input.keys.clear();
+            self.ctx.input.text.clear();
+            self.ctx.input.time = Some(now);
+            let _ = self.ctx.frame(target, &mut app);
+        }
         self.laid_out = true;
         self.focused = app.focused;
         self.last_text = app.text;
@@ -539,6 +582,129 @@ impl ShadowField {
 
         outcome
     }
+
+    /// Probes the current collapsed caret byte offset in `draft` using CPUI's own editor without
+    /// permanently altering `self.ctx`. Returns `None` if an active selection exists (so the
+    /// caller preserves `authoritative = true` and never destroys the selection).
+    fn probe_collapsed_caret(
+        &mut self,
+        target: &mut Offscreen,
+        draft: &str,
+        now: Instant,
+    ) -> Option<usize> {
+        let mut probe = draft.to_string();
+        self.ensure_focused(target, &mut probe, now);
+
+        // 1. Non-destructive selection check via `Key::Copy`.
+        let copy_out = self.apply_events(
+            target,
+            &mut probe,
+            now,
+            &[TextEditEvent::Key {
+                key: Key::Copy,
+                shift: false,
+            }],
+            false,
+        );
+        if copy_out.clipboard.is_some() {
+            return None;
+        }
+
+        // 2. Pick a Private Use Area sentinel absent from `draft` (Grapheme_Cluster_Break = Other,
+        //    so it never merges with surrounding characters).
+        let sentinel = (0xE000u32..=0xE0FF)
+            .filter_map(char::from_u32)
+            .find(|&ch| !draft.contains(ch))?;
+        let mut sentinel_buf = [0u8; 4];
+        let sentinel_str = sentinel.encode_utf8(&mut sentinel_buf);
+
+        let _ = self.apply_events(
+            target,
+            &mut probe,
+            now,
+            &[TextEditEvent::Text(sentinel_str.to_string())],
+            false,
+        );
+        let caret_byte = probe.find(sentinel)?;
+        let expected_len = draft.len() + sentinel_str.len();
+        let valid = probe.len() == expected_len
+            && draft.is_char_boundary(caret_byte)
+            && probe[..caret_byte] == draft[..caret_byte]
+            && probe[caret_byte + sentinel_str.len()..] == draft[caret_byte..];
+
+        // 3. Immediately Backspace the sentinel to restore exact text and caret position.
+        let _ = self.apply_events(
+            target,
+            &mut probe,
+            now,
+            &[TextEditEvent::Key {
+                key: Key::Backspace,
+                shift: false,
+            }],
+            false,
+        );
+        if valid && probe == draft {
+            Some(caret_byte)
+        } else {
+            None
+        }
+    }
+
+    /// Rebuilds this shadow's private [`Context`] through the exact same two-pass prefix -> full
+    /// sequence used to resync the main UI widget's caret, leaving both editors with identical
+    /// `(Cursor::at(caret_byte), scroll)` state.
+    fn reset_to_collapsed_caret(
+        &mut self,
+        target: &mut Offscreen,
+        draft: &str,
+        caret_byte: usize,
+        rect: Rect,
+        theme: Theme,
+        now: Instant,
+    ) {
+        if caret_byte > draft.len() || !draft.is_char_boundary(caret_byte) {
+            return;
+        }
+        let shadow_theme = shadow_theme_of(theme);
+        let (w, h) = self.desired_dimensions(rect, &theme);
+        self.ctx = Context::new(shadow_theme);
+        self.theme = shadow_theme;
+        self.shadow_width = w;
+        self.shadow_height = h;
+        self.pointer_down = false;
+
+        // Pass A: fresh `Context` + prefix sets `Cursor::at(caret_byte)` and lays out `(w, h)`.
+        self.ctx.input.time = Some(now);
+        let mut prefix_app = ShadowApp {
+            spec: self.spec,
+            width: self.shadow_width.max(1.0),
+            text: draft[..caret_byte].to_string(),
+            request_focus: true,
+            changed: false,
+            submitted: false,
+            focused: false,
+        };
+        let _ = self.ctx.frame(target, &mut prefix_app);
+
+        // Pass B: full `draft` with `last_rect = (w, h)` keeps `Cursor::at(caret_byte)` and runs
+        // `scroll_to` identically to the main UI's Pass 3.
+        self.ctx.input.time = Some(now);
+        let mut full_app = ShadowApp {
+            spec: self.spec,
+            width: self.shadow_width.max(1.0),
+            text: draft.to_string(),
+            request_focus: false,
+            changed: false,
+            submitted: false,
+            focused: true,
+        };
+        let _ = self.ctx.frame(target, &mut full_app);
+
+        self.laid_out = true;
+        self.focused = full_app.focused;
+        self.last_text = full_app.text;
+        self.authoritative = false;
+    }
 }
 
 fn shadow_theme_of(mut theme: Theme) -> Theme {
@@ -563,7 +729,112 @@ enum FramePlan {
         pre_click: Vec<TextEditEvent>,
         post_click: Vec<TextEditEvent>,
     },
-    SuppressHeldTail,
+    /// Suppresses CPUI's raw `Input` edits and applies `events` (possibly empty) through the
+    /// focused field's `ShadowField` instead. Covers both Pass-2 `hold_later()` suppression and
+    /// post-minimize-restore deduplication when a lock-rejected minimized close already consumed a
+    /// buffered prefix.
+    OverrideEdits { events: Vec<TextEditEvent> },
+}
+
+/// Tracks text/keys/clicks already applied during a minimized `close_requested` drain that failed
+/// to close (e.g. SQLite write lock). When the window later restores and CPUI runs its first
+/// `App::ui` pass with that still-buffered `view.ctx.input` prefix, we strip the already-applied
+/// prefix once so characters are never double-written.
+#[derive(Debug, Default)]
+struct PredrainedCloseBuffer {
+    text: String,
+    keys: Vec<Key>,
+    clicks: usize,
+}
+
+impl PredrainedCloseBuffer {
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.keys.is_empty() && self.clicks == 0
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.keys.clear();
+        self.clicks = 0;
+    }
+
+    fn record_items(&mut self, items: &[CloseInputItem]) {
+        for item in items {
+            match item {
+                CloseInputItem::Edit(TextEditEvent::Text(s)) => self.text.push_str(s),
+                CloseInputItem::Edit(TextEditEvent::Key { key, .. }) if is_text_edit_key(*key) => {
+                    self.keys.push(*key);
+                }
+                CloseInputItem::Edit(TextEditEvent::Key { .. }) => {}
+                CloseInputItem::LeftClick { .. } => {
+                    self.clicks += 1;
+                }
+            }
+        }
+    }
+
+    /// Strips any matching already-applied prefix from `input`.
+    /// Returns `Some((remaining_events, consumed_click))` if at least one text char, edit key, or
+    /// click was deduplicated; otherwise clears the buffer and returns `None`.
+    fn strip_from_input(&mut self, input: &Input) -> Option<(Vec<TextEditEvent>, bool)> {
+        if self.is_empty() {
+            return None;
+        }
+        let input_keys: Vec<Key> = input
+            .keys
+            .iter()
+            .copied()
+            .filter(|&k| is_text_edit_key(k))
+            .collect();
+        if input.text.is_empty() && input_keys.is_empty() && !input.pressed {
+            // The restore frame carried no stale buffered input (e.g. Win32 messages were removed
+            // directly from the queue via `PeekMessageW` before winit saw them). Disarm cleanly.
+            self.clear();
+            return None;
+        }
+
+        let (rem_text, consumed_text) = if input.text.starts_with(&self.text) {
+            (&input.text[self.text.len()..], self.text.len())
+        } else if self.text.starts_with(&input.text) {
+            ("", input.text.len())
+        } else {
+            self.clear();
+            return None;
+        };
+
+        let (rem_keys, consumed_keys) = if input_keys.starts_with(&self.keys) {
+            (&input_keys[self.keys.len()..], self.keys.len())
+        } else if self.keys.starts_with(&input_keys) {
+            (&[][..], input_keys.len())
+        } else {
+            self.clear();
+            return None;
+        };
+
+        let consumed_click = input.pressed && self.clicks > 0;
+        if consumed_text == 0 && consumed_keys == 0 && !consumed_click {
+            self.clear();
+            return None;
+        }
+
+        self.text.drain(..consumed_text);
+        self.keys.drain(..consumed_keys);
+        if consumed_click {
+            self.clicks -= 1;
+        }
+
+        let mut remaining = Vec::new();
+        if !rem_text.is_empty() {
+            remaining.push(TextEditEvent::Text(rem_text.to_string()));
+        }
+        for &key in rem_keys {
+            remaining.push(TextEditEvent::Key {
+                key,
+                shift: input.shift,
+            });
+        }
+        Some((remaining, consumed_click))
+    }
 }
 
 /// Tracks text/keys already applied from Win32/test segments on Pass 1 of a split frame that
@@ -664,25 +935,43 @@ pub struct TextEditTracker {
     pass_had_press: bool,
     /// Which text field (if any) received a pointer press during the current pass.
     pass_pressed_field: Option<TextFieldKey>,
-    /// Last observed display scale factor (used if minimized close creates a shadow target).
+    /// Pointer position observed on the previous completed pass (used to distinguish a stationary
+    /// held button on Pass 2 from an actual drag on a later frame).
+    last_pass_pointer: Option<(f32, f32)>,
+    current_pass_pointer: Option<(f32, f32)>,
+    /// Last observed display scale factor (used for minimized-close coordinate conversion and
+    /// shadow target creation).
     last_scale: f32,
     /// Last observed UI theme (used if minimized close creates a shadow field).
     last_theme: Theme,
+    /// Tracked fields rendered during the current build pass, in render order.
+    pass_rendered_fields: Vec<(TextFieldKey, Rect)>,
+    /// Tracked fields rendered during the last completed visible UI pass, in render order.
+    /// Retained while minimized (when CPUI skips `App::ui`) for hit-testing cross-field clicks
+    /// during minimized-close draining.
+    last_rendered_fields: Vec<(TextFieldKey, Rect)>,
+    /// Tracks how many build passes have run with the same `ui.elapsed()` (i.e. inside one
+    /// `Context::draw` call, capped at `MAX_PASSES = 4`).
+    last_pass_elapsed: Option<std::time::Duration>,
+    same_elapsed_passes: u32,
     /// Current pass coordination plan.
     frame_plan: FramePlan,
     /// Ensures `prev_focused` consumes `pre_click` at most once per pass.
     prev_focused_consumed_edit: bool,
     /// Tracks held-back CPUI input already applied during Pass 1 of a split frame.
     pending_suppress: PendingHeldSuppression,
+    /// Tracks inputs already drained during a minimized `close_requested` that was rejected (e.g.
+    /// SQLite write lock), so restoring the window does not double-apply CPUI's buffered prefix.
+    predrained_close: PredrainedCloseBuffer,
     /// Tracks whether the previous pass carried `Key::Tab` so newly Tab-focused fields select all.
     prev_pass_had_tab: bool,
     current_pass_had_tab: bool,
     /// Test-only one-shot override for simulating Win32 ordering / mixed pre+post segments.
     #[cfg(test)]
     test_frame_override: Option<TestFrameOverride>,
-    /// Test-only one-shot unconsumed input buffer for simulating minimized `WM_CLOSE` draining.
+    /// Test-only one-shot unconsumed input stream for simulating minimized `WM_CLOSE` draining.
     #[cfg(test)]
-    test_unconsumed_close_events: Option<Vec<TextEditEvent>>,
+    test_unconsumed_close_items: Option<Vec<CloseInputItem>>,
     /// Reference-counted per-thread Win32 `WH_GETMESSAGE` hook guard.
     #[cfg(windows)]
     _win32_hook: Option<win32_hook::HookGuard>,
@@ -707,17 +996,24 @@ impl TextEditTracker {
             last_pressed_field: None,
             pass_had_press: false,
             pass_pressed_field: None,
+            last_pass_pointer: None,
+            current_pass_pointer: None,
             last_scale: 1.0,
             last_theme: Theme::light(),
+            pass_rendered_fields: Vec::new(),
+            last_rendered_fields: Vec::new(),
+            last_pass_elapsed: None,
+            same_elapsed_passes: 0,
             frame_plan: FramePlan::Normal,
             prev_focused_consumed_edit: false,
             pending_suppress: PendingHeldSuppression::default(),
+            predrained_close: PredrainedCloseBuffer::default(),
             prev_pass_had_tab: false,
             current_pass_had_tab: false,
             #[cfg(test)]
             test_frame_override: None,
             #[cfg(test)]
-            test_unconsumed_close_events: None,
+            test_unconsumed_close_items: None,
             #[cfg(windows)]
             _win32_hook: win32_hook::HookGuard::install(),
         }
@@ -726,6 +1022,43 @@ impl TextEditTracker {
     /// Returns the field that held focus at the end of the previous completed UI pass.
     pub fn focused_field(&self) -> Option<TextFieldKey> {
         self.prev_focused
+    }
+
+    /// Immediately evicts any cached shadow editors associated with a deleted task or project.
+    pub fn remove_entity(&mut self, id: Uuid) {
+        let matches_entity = |key: TextFieldKey| {
+            matches!(
+                key,
+                TextFieldKey::StageProjectTitle(eid)
+                    | TextFieldKey::StageProjectNote(eid)
+                    | TextFieldKey::InspectorTaskTitle(eid)
+                    | TextFieldKey::InspectorTaskDefer(eid)
+                    | TextFieldKey::InspectorTaskDue(eid)
+                    | TextFieldKey::InspectorTaskEstimate(eid)
+                    | TextFieldKey::InspectorTaskNote(eid)
+                    | TextFieldKey::InspectorTaskTagInput(eid)
+                    | TextFieldKey::InspectorProjectTitle(eid)
+                    | TextFieldKey::InspectorProjectDefer(eid)
+                    | TextFieldKey::InspectorProjectDue(eid)
+                    | TextFieldKey::InspectorProjectNote(eid)
+                    if eid == id
+            )
+        };
+        self.shadows.retain(|&key, _| !matches_entity(key));
+        self.last_rendered_fields
+            .retain(|&(key, _)| !matches_entity(key));
+        if self.prev_focused.is_some_and(matches_entity) {
+            self.prev_focused = None;
+        }
+        if self.shadows.capacity() > 16 && self.shadows.len() * 4 <= self.shadows.capacity() {
+            self.shadows.shrink_to_fit();
+        }
+    }
+
+    /// Number of live [`ShadowField`] instances currently retained in memory (for leak tests).
+    #[cfg(test)]
+    pub fn shadow_count(&self) -> usize {
+        self.shadows.len()
     }
 
     /// Overrides press-vs-edit ordering for the next frame that carries both `input.pressed` and
@@ -754,26 +1087,156 @@ impl TextEditTracker {
     /// `cpui::Offscreen` tests without a native Win32 message queue).
     #[cfg(test)]
     pub fn set_unconsumed_close_events_for_test(&mut self, events: Vec<TextEditEvent>) {
-        self.test_unconsumed_close_events = Some(events);
+        self.test_unconsumed_close_items =
+            Some(events.into_iter().map(CloseInputItem::Edit).collect());
     }
 
-    /// Drains any unconsumed pre-close edit events captured since the last rendered UI pass
-    /// (for use when the window is minimized and CPUI skips `App::ui` before `close_requested`).
-    pub fn take_unconsumed_events_for_close(&mut self) -> Vec<TextEditEvent> {
+    /// Injects a full ordered stream of unconsumed edit and left-click items that arrived before a
+    /// minimized `WM_CLOSE` (used by `cpui::Offscreen` tests).
+    #[cfg(test)]
+    pub fn set_unconsumed_close_items_for_test(&mut self, items: Vec<CloseInputItem>) {
+        self.test_unconsumed_close_items = Some(items);
+    }
+
+    /// Drains the full ordered stream of unconsumed edit and click events captured since the last
+    /// rendered UI pass (for use when the window is minimized and CPUI skips `App::ui` before
+    /// `close_requested`).
+    pub fn take_unconsumed_items_for_close(&mut self) -> Vec<CloseInputItem> {
         #[cfg(test)]
-        if let Some(events) = self.test_unconsumed_close_events.take() {
-            return events;
+        if let Some(items) = self.test_unconsumed_close_items.take() {
+            return items;
         }
         #[cfg(windows)]
         {
-            win32_hook::drain_pending_key_messages();
-            let segs = win32_hook::take_frame_segments();
-            segs.pre_click
+            win32_hook::drain_pending_input_messages();
+            win32_hook::take_close_timeline()
         }
         #[cfg(not(windows))]
         {
             Vec::new()
         }
+    }
+
+    /// Records the items drained during a minimized `close_requested` so that if closing is
+    /// rejected (e.g. by a SQLite write lock) and the window later restores, CPUI's buffered
+    /// `view.ctx.input` prefix is stripped once instead of being applied a second time.
+    pub fn record_predrained_close_items(
+        &mut self,
+        items: &[CloseInputItem],
+        final_focused: Option<TextFieldKey>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.predrained_close.record_items(items);
+        self.prev_focused = final_focused;
+    }
+
+    /// Clears any armed post-minimize-restore deduplication state (called once a minimized close
+    /// succeeds).
+    pub fn clear_predrained_close(&mut self) {
+        self.predrained_close.clear();
+    }
+
+    fn last_rendered_rect(&self, key: TextFieldKey) -> Option<Rect> {
+        self.last_rendered_fields
+            .iter()
+            .rev()
+            .find_map(|&(k, r)| (k == key && r.w > 0.0 && r.h > 0.0).then_some(r))
+    }
+
+    /// Hit-tests client coordinates from a minimized-close `WM_LBUTTONDOWN` against the text
+    /// inputs rendered on the last visible UI pass. Returns the matched [`TextFieldKey`] and the
+    /// converted logical `(x, y)` coordinates.
+    pub fn hit_test_rendered_field(
+        &self,
+        x: f32,
+        y: f32,
+        is_logical: bool,
+    ) -> Option<(TextFieldKey, (f32, f32))> {
+        let scale = if !is_logical && self.last_scale.is_finite() && self.last_scale > 0.0 {
+            self.last_scale
+        } else {
+            1.0
+        };
+        let lx = x / scale;
+        let ly = y / scale;
+        let contains = |r: Rect| {
+            r.w > 0.0 && r.h > 0.0 && lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h
+        };
+        if let Some((key, _)) = self
+            .last_rendered_fields
+            .iter()
+            .rev()
+            .find(|&&(_, r)| contains(r))
+        {
+            return Some((*key, (lx, ly)));
+        }
+        // Secondary pass for grouped inputs (`Search`, `QuickCapture`) whose outer frame includes
+        // horizontal padding and a leading icon to the left of the inner text leaf.
+        let theme = &self.last_theme;
+        for &(key, r) in self.last_rendered_fields.iter().rev() {
+            let spec = key.spec();
+            if !spec.grouped || r.w <= 0.0 || r.h <= 0.0 {
+                continue;
+            }
+            let pad_x = control_pad_x(theme, spec.small);
+            let font_size = if spec.small {
+                theme.font_size_sm
+            } else {
+                theme.font_size
+            };
+            let icon_extra = font_size + 2.0 + theme.spacing * 0.75;
+            let outer = Rect::new(
+                r.x - pad_x - icon_extra,
+                r.y,
+                r.w + 2.0 * pad_x + icon_extra,
+                r.h,
+            );
+            if contains(outer) {
+                return Some((key, (lx, ly)));
+            }
+        }
+        None
+    }
+
+    /// Applies an unconsumed left click directly to `key`'s [`ShadowField`] at `logical_pt`
+    /// without requiring a live [`Ui`] pass (used by minimized `WM_CLOSE`).
+    pub fn apply_unconsumed_click_to_field(
+        &mut self,
+        key: TextFieldKey,
+        draft: &mut String,
+        logical_pt: (f32, f32),
+        shift: bool,
+    ) {
+        let spec = key.spec();
+        let theme = self.last_theme;
+        let scale = self.last_scale;
+        let rect = self
+            .last_rendered_rect(key)
+            .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
+        let now = Instant::now() + self.shadow_click_break;
+        let shadow = self
+            .shadows
+            .entry(key)
+            .or_insert_with(|| ShadowField::new(spec, theme));
+        let (w, h) = shadow.desired_dimensions(rect, &theme);
+        let Some(target) = ShadowTarget::ensure(&mut self.shadow_target, w, h, scale) else {
+            return;
+        };
+        shadow.apply_pointer(
+            target,
+            draft,
+            rect,
+            theme,
+            now,
+            Some(logical_pt),
+            true,
+            true,
+            false,
+            shift,
+        );
+        shadow.authoritative = true;
     }
 
     /// Applies unconsumed edit events directly to `key`'s [`ShadowField`] and writes the resulting
@@ -790,17 +1253,20 @@ impl TextEditTracker {
         let spec = key.spec();
         let theme = self.last_theme;
         let scale = self.last_scale;
+        let rect = self
+            .last_rendered_rect(key)
+            .unwrap_or_else(|| Rect::new(0.0, 0.0, 0.0, 0.0));
         let now = Instant::now() + self.shadow_click_break;
         let shadow = self
             .shadows
             .entry(key)
             .or_insert_with(|| ShadowField::new(spec, theme));
-        let (w, h) = shadow.desired_dimensions(Rect::new(0.0, 0.0, 0.0, 0.0), &theme);
+        let (w, h) = shadow.desired_dimensions(rect, &theme);
         let Some(target) = ShadowTarget::ensure(&mut self.shadow_target, w, h, scale) else {
             return false;
         };
         let before = draft.clone();
-        shadow.sync_layout_and_text(target, draft, Rect::new(0.0, 0.0, 0.0, 0.0), theme, now);
+        shadow.sync_layout_and_text(target, draft, rect, theme, now);
         let outcome = shadow.apply_events(target, draft, now, events, true);
         shadow.authoritative = true;
         *draft != before || outcome.changed
@@ -810,6 +1276,13 @@ impl TextEditTracker {
     pub fn begin_pass(&mut self, ui: &Ui<'_>) {
         self.last_scale = ui.scale_factor();
         self.last_theme = ui.theme();
+        let elapsed = ui.elapsed();
+        if self.last_pass_elapsed == Some(elapsed) {
+            self.same_elapsed_passes = self.same_elapsed_passes.saturating_add(1);
+        } else {
+            self.last_pass_elapsed = Some(elapsed);
+            self.same_elapsed_passes = 1;
+        }
         let input = ui.input();
         let has_edit = has_text_edit_input(input);
 
@@ -826,12 +1299,36 @@ impl TextEditTracker {
         self.current_focused = None;
         self.pass_had_press = input.pressed;
         self.pass_pressed_field = None;
+        self.current_pass_pointer = input.pointer;
+        self.pass_rendered_fields.clear();
+
+        // If a prior minimized `close_requested` already drained buffered input into drafts and
+        // stayed open (e.g. due to a SQLite write lock), strip that already-applied prefix once
+        // when the window restores so CPUI's buffered `view.ctx.input` never double-writes it.
+        if !self.predrained_close.is_empty()
+            && let Some((remaining_events, consumed_click)) =
+                self.predrained_close.strip_from_input(input)
+        {
+            if input.pressed && !consumed_click {
+                // A brand-new click arrived on the restore frame alongside the stale prefix:
+                // keep CPUI's polluted `input` away from drafts via `Split`.
+                self.frame_plan = FramePlan::Split {
+                    pre_click: remaining_events,
+                    post_click: Vec::new(),
+                };
+            } else {
+                self.frame_plan = FramePlan::OverrideEdits {
+                    events: remaining_events,
+                };
+            }
+            return;
+        }
 
         // If Pass 1 of a split frame already applied events that CPUI's `hold_later()` released
         // onto Pass 2, suppress Pass 2's duplicate tail cleanly.
         if !self.pending_suppress.is_empty() {
             if !input.pressed && has_edit && self.pending_suppress.try_consume(input) {
-                self.frame_plan = FramePlan::SuppressHeldTail;
+                self.frame_plan = FramePlan::OverrideEdits { events: Vec::new() };
                 return;
             }
             self.pending_suppress.clear();
@@ -903,6 +1400,16 @@ impl TextEditTracker {
             }
             self.last_pressed_field = self.pass_pressed_field;
         }
+        self.last_pass_pointer = self.current_pass_pointer;
+        self.last_rendered_fields = std::mem::take(&mut self.pass_rendered_fields);
+        // Immediately evict any shadow editor for fields no longer rendered in this pass (e.g.
+        // deleted tasks/projects, switched inspector selection, or closed inline editors) so
+        // deleted entities never leak `ShadowField` contexts or note buffers.
+        self.shadows
+            .retain(|k, _| self.last_rendered_fields.iter().any(|(rk, _)| rk == k));
+        if self.shadows.capacity() > 16 && self.shadows.len() * 4 <= self.shadows.capacity() {
+            self.shadows.shrink_to_fit();
+        }
         self.pass_had_press = false;
         self.pass_pressed_field = None;
         self.prev_focused = self.current_focused;
@@ -914,13 +1421,46 @@ impl TextEditTracker {
         self.shadow_epoch + ui.elapsed() + self.shadow_click_break
     }
 
+    fn build_with_epoch<F>(
+        &mut self,
+        ui: &mut Ui<'_>,
+        key: TextFieldKey,
+        buf: &mut String,
+        build: F,
+    ) -> Response
+    where
+        F: FnOnce(&mut Ui<'_>, &mut String) -> Response,
+    {
+        let epoch = self.shadows.get(&key).map_or(0, |s| s.caret_epoch);
+        let response = ui.key(("fovea_text_edit", key, epoch), |ui| build(ui, buf));
+        let rect = response.rect();
+        let tracked_rect = if rect.w > 0.0 && rect.h > 0.0 {
+            rect
+        } else {
+            self.last_rendered_rect(key).unwrap_or(rect)
+        };
+        self.pass_rendered_fields.push((key, tracked_rect));
+        response
+    }
+
+    fn schedule_caret_sync(&mut self, key: TextFieldKey, draft: &str, scale: f32, now: Instant) {
+        let Some(shadow) = self.shadows.get_mut(&key) else {
+            return;
+        };
+        let (w, h) = (shadow.shadow_width.max(1.0), shadow.shadow_height.max(1.0));
+        let Some(target) = ShadowTarget::ensure(&mut self.shadow_target, w, h, scale) else {
+            return;
+        };
+        shadow.pending_caret_sync = shadow.probe_collapsed_caret(target, draft, now);
+    }
+
     /// Renders a tracked `TextInput` or `Textarea` through `build`, enforcing:
     /// 1. Exact pre-click vs post-click event splitting when clicks and edits share a frame.
     /// 2. Native CPUI [`ShadowField`] execution for 100% identical grapheme clusters, Unicode BiDi
     ///    navigation, CJK soft-wrapping, pointer hit-testing/drag, and `Cut`/`Copy` clipboard
     ///    output.
-    /// 3. Authoritative shadow-caret ownership after any same-frame click+edit split so subsequent
-    ///    frames insert at the exact true caret instead of CPUI's polluted private caret.
+    /// 3. Immediate same-frame visible caret and IME realignment after any same-frame click+edit
+    ///    split or post-minimize deduplication pass.
     pub fn show<F>(
         &mut self,
         ui: &mut Ui<'_>,
@@ -942,20 +1482,8 @@ impl TextEditTracker {
         let before = draft.clone();
 
         match self.frame_plan.clone() {
-            FramePlan::SuppressHeldTail => {
-                let mut scratch = before;
-                let response = build(ui, &mut scratch);
-                let focused = response.focused();
-                if focused {
-                    self.current_focused = Some(key);
-                }
-                TrackedInputOutcome {
-                    response,
-                    changed: false,
-                    submitted: false,
-                    blurred: was_focused && !focused,
-                    focused,
-                }
+            FramePlan::OverrideEdits { events } => {
+                self.show_override_edits(ui, key, spec, draft, &before, was_focused, &events, build)
             }
             FramePlan::Split {
                 pre_click,
@@ -978,6 +1506,63 @@ impl TextEditTracker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn show_override_edits<F>(
+        &mut self,
+        ui: &mut Ui<'_>,
+        key: TextFieldKey,
+        spec: TextFieldSpec,
+        draft: &mut String,
+        before: &str,
+        was_focused: bool,
+        events: &[TextEditEvent],
+        build: F,
+    ) -> TrackedInputOutcome
+    where
+        F: FnOnce(&mut Ui<'_>, &mut String) -> Response,
+    {
+        let mut scratch = before.to_string();
+        let response = self.build_with_epoch(ui, key, &mut scratch, build);
+        let focused = response.focused();
+        if focused {
+            let rect = response.rect();
+            let theme = ui.theme();
+            let scale = ui.scale_factor();
+            let now = self.shadow_now(ui);
+            let step = if !events.is_empty() {
+                let s =
+                    self.run_shadow_events(key, spec, draft, rect, theme, scale, now, events, true);
+                if let Some(clip) = s.clipboard.as_deref() {
+                    ui.copy_text(clip);
+                }
+                s
+            } else {
+                self.sync_shadow_state(key, spec, draft, rect, theme, scale, now);
+                ShadowStepOutcome::default()
+            };
+            if let Some(shadow) = self.shadows.get_mut(&key) {
+                shadow.authoritative = true;
+            }
+            // The scratch pass saw CPUI's raw polluted `Input`; resync visible caret & IME on Pass 2.
+            self.schedule_caret_sync(key, draft, scale, now);
+            self.current_focused = Some(key);
+            return TrackedInputOutcome {
+                response,
+                changed: *draft != before || step.changed,
+                submitted: step.submitted,
+                blurred: false,
+                focused: true,
+            };
+        }
+        TrackedInputOutcome {
+            response,
+            changed: false,
+            submitted: false,
+            blurred: was_focused && !focused,
+            focused,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn show_split<F>(
         &mut self,
         ui: &mut Ui<'_>,
@@ -996,7 +1581,7 @@ impl TextEditTracker {
         // Always run the real widget on a scratch buffer during a split frame so CPUI lays it out,
         // computes `hovered()`/`rect()`, and updates `ctx.focus`, without corrupting `draft`.
         let mut scratch = before.to_string();
-        let response = build(ui, &mut scratch);
+        let response = self.build_with_epoch(ui, key, &mut scratch, build);
         let clicked_this = ui.input().pressed && response.hovered();
         if clicked_this {
             self.pass_pressed_field = Some(key);
@@ -1026,6 +1611,8 @@ impl TextEditTracker {
                 if let Some(shadow) = self.shadows.get_mut(&key) {
                     shadow.pointer_down = false;
                     shadow.authoritative = false;
+                    shadow.pending_caret_sync = None;
+                    shadow.pending_post_sync_align = None;
                 }
                 TrackedInputOutcome {
                     response,
@@ -1039,7 +1626,7 @@ impl TextEditTracker {
             //     1. apply pre_click without click,
             //     2. apply click without edits (places caret on updated text),
             //     3. apply post_click at the new caret,
-            //     4. mark shadow authoritative so next frame uses the exact caret!
+            //     4. mark shadow authoritative and schedule same-frame visible caret/IME resync!
             (true, true) => {
                 let mut any_changed = false;
                 let mut any_submitted = false;
@@ -1074,6 +1661,7 @@ impl TextEditTracker {
                 if let Some(shadow) = self.shadows.get_mut(&key) {
                     shadow.authoritative = true;
                 }
+                self.schedule_caret_sync(key, draft, scale, now);
                 self.current_focused = Some(key);
                 TrackedInputOutcome {
                     response,
@@ -1086,8 +1674,7 @@ impl TextEditTracker {
             // B3: Newly clicked field:
             //     1. apply click only (clean caret placement without pre_click contamination),
             //     2. apply post_click at the newly placed caret,
-            //     3. mark shadow authoritative because the real widget's private caret saw the
-            //        polluted flat `cpui::Input` during the scratch pass!
+            //     3. mark shadow authoritative and schedule same-frame visible caret/IME resync!
             (false, true) => {
                 self.run_shadow_pointer(
                     key, spec, draft, rect, theme, scale, now, pointer, true, released, down, shift,
@@ -1104,6 +1691,7 @@ impl TextEditTracker {
                 if let Some(shadow) = self.shadows.get_mut(&key) {
                     shadow.authoritative = true;
                 }
+                self.schedule_caret_sync(key, draft, scale, now);
                 self.current_focused = Some(key);
                 TrackedInputOutcome {
                     response,
@@ -1145,19 +1733,60 @@ impl TextEditTracker {
             && shadow.last_text != before
         {
             shadow.authoritative = false;
+            shadow.pending_caret_sync = None;
+            shadow.pending_post_sync_align = None;
+        }
+
+        let input_has_edit = has_text_edit_input(ui.input());
+        let pointer_dragging = ui.input().down && ui.input().pointer != self.last_pass_pointer;
+        let input_has_pointer_activity =
+            ui.input().pressed || ui.input().released || pointer_dragging;
+
+        // C0: Same-frame visible caret & IME realignment pass (runs on Pass 2 right after a split
+        // or authoritative edit, before CPUI paints!). Bumping `caret_epoch` gives CPUI a fresh
+        // widget `Id` whose `Cursor` initializes to `prefix.len() == target_caret`, and `ui.focus`
+        // sets `ctx.settle = true` so Pass 3 immediately renders the full `draft` with exact
+        // painted caret bar and `FrameOutput::ime_area`.
+        let pending_sync = self.shadows.get(&key).and_then(|s| s.pending_caret_sync);
+        if was_focused
+            && !input_has_edit
+            && !input_has_pointer_activity
+            && let Some(target_caret) = pending_sync
+            && target_caret <= draft.len()
+            && draft.is_char_boundary(target_caret)
+        {
+            if self.same_elapsed_passes >= 4 {
+                // Already on CPUI's final settle pass (`MAX_PASSES = 4`): render full draft so a
+                // prefix is never painted, and finish resync on the next frame.
+                ui.request_repaint();
+            } else {
+                if let Some(shadow) = self.shadows.get_mut(&key) {
+                    shadow.pending_caret_sync = None;
+                    shadow.caret_epoch = shadow.caret_epoch.wrapping_add(1);
+                    shadow.pending_post_sync_align = Some(target_caret);
+                }
+                let mut prefix = draft[..target_caret].to_string();
+                let response = self.build_with_epoch(ui, key, &mut prefix, build);
+                ui.focus(&response);
+                self.current_focused = Some(key);
+                return TrackedInputOutcome {
+                    response,
+                    changed: false,
+                    submitted: false,
+                    blurred: false,
+                    focused: true,
+                };
+            }
         }
 
         let is_authoritative =
             was_focused && self.shadows.get(&key).is_some_and(|s| s.authoritative);
-        let input_has_edit = has_text_edit_input(ui.input());
-        let input_has_pointer_activity =
-            ui.input().pressed || ui.input().released || ui.input().down;
 
-        // C1: Authoritative shadow path — used after a same-frame split while this field retains
-        // focus and receives edits or pointer events. Idle/scroll/hover passes skip shadow work!
+        // C1: Authoritative shadow path — used while this field retains an active selection or
+        // unsynced caret and receives edits or pointer events.
         if is_authoritative && (input_has_edit || input_has_pointer_activity) {
             let mut scratch = before.to_string();
-            let response = build(ui, &mut scratch);
+            let response = self.build_with_epoch(ui, key, &mut scratch, build);
             let input = ui.input();
             let clicked_this = input.pressed && response.hovered();
             if clicked_this {
@@ -1173,6 +1802,8 @@ impl TextEditTracker {
                 if let Some(shadow) = self.shadows.get_mut(&key) {
                     shadow.pointer_down = false;
                     shadow.authoritative = false;
+                    shadow.pending_caret_sync = None;
+                    shadow.pending_post_sync_align = None;
                 }
                 return TrackedInputOutcome {
                     response,
@@ -1198,6 +1829,8 @@ impl TextEditTracker {
                 self.sync_shadow_state(key, spec, draft, rect, theme, scale, now);
                 if let Some(shadow) = self.shadows.get_mut(&key) {
                     shadow.authoritative = false;
+                    shadow.pending_caret_sync = None;
+                    shadow.pending_post_sync_align = None;
                 }
                 self.current_focused = Some(key);
                 return TrackedInputOutcome {
@@ -1241,6 +1874,7 @@ impl TextEditTracker {
                 ShadowStepOutcome::default()
             };
 
+            self.schedule_caret_sync(key, draft, scale, now);
             self.current_focused = Some(key);
             return TrackedInputOutcome {
                 response,
@@ -1251,9 +1885,9 @@ impl TextEditTracker {
             };
         }
 
-        // C2: Standard native CPUI path (also covers idle/scroll/hover frames for authoritative
-        // fields with zero shadow overhead!).
-        let response = build(ui, draft);
+        // C2: Standard native CPUI path (also covers idle/scroll/hover frames and Pass 3 after a
+        // C0 caret resync!).
+        let response = self.build_with_epoch(ui, key, draft, build);
         let input = ui.input();
         let clicked_this = input.pressed && response.hovered();
         if clicked_this {
@@ -1270,79 +1904,97 @@ impl TextEditTracker {
         if effective_focused {
             let rect = response.rect();
             let theme = ui.theme();
-            let needs_layout_sync = self
+            let post_sync_caret = self
                 .shadows
-                .get(&key)
-                .is_none_or(|s| s.needs_layout_sync(rect, &theme));
-            let has_relevant_activity = !was_focused
-                || clicked_this
-                || dragged_this
-                || released_this
-                || input_has_edit
-                || changed
-                || needs_layout_sync;
-
-            if has_relevant_activity {
+                .get_mut(&key)
+                .and_then(|s| s.pending_post_sync_align.take());
+            if let Some(aligned_caret) = post_sync_caret {
                 let scale = ui.scale_factor();
                 let now = self.shadow_now(ui);
-                let pointer = input.pointer;
-                let down = input.down;
-                let shift = input.shift;
-                let events = if input_has_edit {
-                    events_from_cpui_input(input)
-                } else {
-                    Vec::new()
-                };
-
-                let mut shadow_buf = before.to_string();
-                self.sync_shadow_state(key, spec, &shadow_buf, rect, theme, scale, now);
-
-                if clicked_this || dragged_this || released_this {
-                    self.run_shadow_pointer(
-                        key,
-                        spec,
-                        &mut shadow_buf,
-                        rect,
-                        theme,
-                        scale,
-                        now,
-                        pointer,
-                        clicked_this,
-                        released_this,
-                        down,
-                        shift,
-                    );
-                } else if !was_focused {
-                    // Focused via `ui.focus(...)`, `autofocus()`, or `Key::Tab`.
-                    self.focus_shadow_without_click(
-                        key,
-                        spec,
-                        &mut shadow_buf,
-                        rect,
-                        theme,
-                        scale,
-                        now,
-                        self.prev_pass_had_tab,
-                    );
+                let (w, h) = self
+                    .shadows
+                    .get(&key)
+                    .map_or((rect.w, rect.h), |s| s.desired_dimensions(rect, &theme));
+                if let Some(target) = ShadowTarget::ensure(&mut self.shadow_target, w, h, scale)
+                    && let Some(shadow) = self.shadows.get_mut(&key)
+                {
+                    shadow.reset_to_collapsed_caret(target, draft, aligned_caret, rect, theme, now);
                 }
+            } else {
+                let needs_layout_sync = self
+                    .shadows
+                    .get(&key)
+                    .is_none_or(|s| s.needs_layout_sync(rect, &theme));
+                let has_relevant_activity = !was_focused
+                    || clicked_this
+                    || dragged_this
+                    || released_this
+                    || input_has_edit
+                    || changed
+                    || needs_layout_sync;
 
-                if !events.is_empty() {
-                    let _ = self.run_shadow_events(
-                        key,
-                        spec,
-                        &mut shadow_buf,
-                        rect,
-                        theme,
-                        scale,
-                        now,
-                        &events,
-                        true,
-                    );
-                }
+                if has_relevant_activity {
+                    let scale = ui.scale_factor();
+                    let now = self.shadow_now(ui);
+                    let pointer = input.pointer;
+                    let down = input.down;
+                    let shift = input.shift;
+                    let events = if input_has_edit {
+                        events_from_cpui_input(input)
+                    } else {
+                        Vec::new()
+                    };
 
-                // If external/clear/accessibility logic produced a different string, resync shadow.
-                if shadow_buf != *draft {
-                    self.sync_shadow_state(key, spec, draft, rect, theme, scale, now);
+                    let mut shadow_buf = before.to_string();
+                    self.sync_shadow_state(key, spec, &shadow_buf, rect, theme, scale, now);
+
+                    if clicked_this || dragged_this || released_this {
+                        self.run_shadow_pointer(
+                            key,
+                            spec,
+                            &mut shadow_buf,
+                            rect,
+                            theme,
+                            scale,
+                            now,
+                            pointer,
+                            clicked_this,
+                            released_this,
+                            down,
+                            shift,
+                        );
+                    } else if !was_focused {
+                        // Focused via `ui.focus(...)`, `autofocus()`, or `Key::Tab`.
+                        self.focus_shadow_without_click(
+                            key,
+                            spec,
+                            &mut shadow_buf,
+                            rect,
+                            theme,
+                            scale,
+                            now,
+                            self.prev_pass_had_tab,
+                        );
+                    }
+
+                    if !events.is_empty() {
+                        let _ = self.run_shadow_events(
+                            key,
+                            spec,
+                            &mut shadow_buf,
+                            rect,
+                            theme,
+                            scale,
+                            now,
+                            &events,
+                            true,
+                        );
+                    }
+
+                    // If external/clear/accessibility logic produced a different string, resync shadow.
+                    if shadow_buf != *draft {
+                        self.sync_shadow_state(key, spec, draft, rect, theme, scale, now);
+                    }
                 }
             }
 
@@ -1352,6 +2004,8 @@ impl TextEditTracker {
         } else if blurred && let Some(shadow) = self.shadows.get_mut(&key) {
             shadow.pointer_down = false;
             shadow.authoritative = false;
+            shadow.pending_caret_sync = None;
+            shadow.pending_post_sync_align = None;
         }
 
         TrackedInputOutcome {
@@ -1475,6 +2129,28 @@ impl TextEditTracker {
     }
 }
 
+/// Checks whether `events` starts with all text and edit keys already exposed on Pass 1 of CPUI's
+/// `Input` (which may be a strict prefix of `events` when CPUI's `Input::hold_later()` held
+/// trailing text/keys after a non-Space key such as `Backspace` for Pass 2).
+fn native_covers_pass1(events: &[TextEditEvent], input: &Input) -> bool {
+    let mut total_text = String::new();
+    let mut total_keys = Vec::new();
+    for ev in events {
+        match ev {
+            TextEditEvent::Text(s) => total_text.push_str(s),
+            TextEditEvent::Key { key, .. } if is_text_edit_key(*key) => total_keys.push(*key),
+            TextEditEvent::Key { .. } => {}
+        }
+    }
+    let pass1_keys: Vec<Key> = input
+        .keys
+        .iter()
+        .copied()
+        .filter(|&k| is_text_edit_key(k))
+        .collect();
+    total_text.starts_with(&input.text) && total_keys.starts_with(&pass1_keys)
+}
+
 /// Reconciles Win32 `WH_GETMESSAGE` segments with CPUI's flat `Input` on a pass carrying
 /// `input.pressed`.
 fn resolve_native_or_default_split(
@@ -1490,18 +2166,28 @@ fn resolve_native_or_default_split(
             // True mixed pre-click + post-click frame (e.g. type 'a', click, type 'b').
             return Some((native.pre_click, native.post_click, true));
         }
-        if has_edit {
-            if pre_empty && !post_empty {
-                // Pure post-click: use CPUI's authoritative `Input` payload as post_click.
+        if !pre_empty && post_empty {
+            // Pure pre-click (e.g. `[Backspace, 'a']` before click, where CPUI's `hold_later()`
+            // held `'a'` for Pass 2!). Keep the exact Win32 chronological events and arm
+            // `pending_suppress` so Pass 2 never leaks held-back pre-click characters into the
+            // newly clicked field.
+            if native_covers_pass1(&native.pre_click, input) {
+                return Some((native.pre_click, Vec::new(), true));
+            }
+            if has_edit {
+                return Some((events_from_cpui_input(input), Vec::new(), false));
+            }
+        }
+        if pre_empty && !post_empty {
+            if native_covers_pass1(&native.post_click, input) {
+                return Some((Vec::new(), native.post_click, true));
+            }
+            if has_edit {
                 return Some((Vec::new(), events_from_cpui_input(input), false));
             }
-            if !pre_empty && post_empty {
-                // Pure pre-click: use CPUI's authoritative `Input` payload as pre_click.
-                return Some((events_from_cpui_input(input), Vec::new(), false));
-            }
-            if has_prev_focused {
-                return Some((events_from_cpui_input(input), Vec::new(), false));
-            }
+        }
+        if has_edit && has_prev_focused {
+            return Some((events_from_cpui_input(input), Vec::new(), false));
         }
         return None;
     }
@@ -1574,7 +2260,7 @@ mod win32_hook {
 
     use cpui::Key;
 
-    use super::{FrameEditSegments, TextEditEvent};
+    use super::{CloseInputItem, FrameEditSegments, TextEditEvent};
 
     type Hhook = *mut c_void;
     type Hinstance = *mut c_void;
@@ -1587,8 +2273,10 @@ mod win32_hook {
     type HookProc = unsafe extern "system" fn(code: i32, wparam: usize, lparam: isize) -> isize;
 
     const WH_GETMESSAGE: i32 = 3;
+    const PM_NOREMOVE_U32: u32 = 0x0000;
     const PM_REMOVE: usize = 0x0001;
     const PM_REMOVE_U32: u32 = 0x0001;
+    const MK_SHIFT: usize = 0x0004;
 
     const WM_KEYFIRST: u32 = 0x0100;
     const WM_KEYDOWN: u32 = 0x0100;
@@ -1596,7 +2284,9 @@ mod win32_hook {
     const WM_UNICHAR: u32 = 0x0109;
     const WM_KEYLAST: u32 = 0x0109;
     const WM_IME_COMPOSITION: u32 = 0x010F;
+    const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_IME_CHAR: u32 = 0x0286;
 
@@ -1697,14 +2387,13 @@ mod win32_hook {
     /// updates it in place instead of duplicating the character.
     struct FlushedFallback {
         scancode: u8,
-        in_post_click: bool,
         index: usize,
     }
 
     struct ThreadHookState {
         hook: Hhook,
         ref_count: usize,
-        segments: FrameEditSegments,
+        timeline: Vec<CloseInputItem>,
         pending_keydown: Option<PendingKeydown>,
         flushed_fallbacks: VecDeque<FlushedFallback>,
         pending_high_surrogate: Option<u16>,
@@ -1715,11 +2404,7 @@ mod win32_hook {
             Self {
                 hook: std::ptr::null_mut(),
                 ref_count: 0,
-                segments: FrameEditSegments {
-                    pre_click: Vec::new(),
-                    saw_click: false,
-                    post_click: Vec::new(),
-                },
+                timeline: Vec::new(),
                 pending_keydown: None,
                 flushed_fallbacks: VecDeque::new(),
                 pending_high_surrogate: None,
@@ -1727,33 +2412,34 @@ mod win32_hook {
         }
 
         fn reset_frame(&mut self) {
-            self.segments = FrameEditSegments::default();
+            self.timeline.clear();
             self.pending_keydown = None;
             self.flushed_fallbacks.clear();
             self.pending_high_surrogate = None;
         }
 
-        fn push_event(&mut self, event: TextEditEvent) -> (bool, usize) {
-            let in_post = self.segments.saw_click;
-            let vec = if in_post {
-                &mut self.segments.post_click
-            } else {
-                &mut self.segments.pre_click
-            };
-            let idx = vec.len();
-            vec.push(event);
-            (in_post, idx)
+        fn push_event(&mut self, event: TextEditEvent) -> usize {
+            let idx = self.timeline.len();
+            self.timeline.push(CloseInputItem::Edit(event));
+            idx
+        }
+
+        fn push_click(&mut self, x: f32, y: f32, shift: bool) {
+            self.timeline.push(CloseInputItem::LeftClick {
+                x,
+                y,
+                is_logical: false,
+                shift,
+            });
         }
 
         fn flush_pending_keydown(&mut self) {
             if let Some(pending) = self.pending_keydown.take()
                 && !pending.fallback_text.is_empty()
             {
-                let (in_post_click, index) =
-                    self.push_event(TextEditEvent::Text(pending.fallback_text));
+                let index = self.push_event(TextEditEvent::Text(pending.fallback_text));
                 self.flushed_fallbacks.push_back(FlushedFallback {
                     scancode: pending.scancode,
-                    in_post_click,
                     index,
                 });
             }
@@ -1767,12 +2453,9 @@ mod win32_hook {
                 && front.scancode == scancode
                 && let Some(flushed) = self.flushed_fallbacks.pop_front()
             {
-                let vec = if flushed.in_post_click {
-                    &mut self.segments.post_click
-                } else {
-                    &mut self.segments.pre_click
-                };
-                if let Some(TextEditEvent::Text(slot)) = vec.get_mut(flushed.index) {
+                if let Some(CloseInputItem::Edit(TextEditEvent::Text(slot))) =
+                    self.timeline.get_mut(flushed.index)
+                {
                     *slot = text;
                 }
                 return;
@@ -1782,6 +2465,14 @@ mod win32_hook {
                 return;
             }
             self.push_event(TextEditEvent::Text(text));
+        }
+
+        fn take_timeline(&mut self) -> Vec<CloseInputItem> {
+            self.flush_pending_keydown();
+            let timeline = std::mem::take(&mut self.timeline);
+            self.flushed_fallbacks.clear();
+            self.pending_high_surrogate = None;
+            timeline
         }
     }
 
@@ -1857,25 +2548,73 @@ mod win32_hook {
         }
     }
 
-    /// Consumes and resets the current frame's observed Win32 message segments.
+    /// Consumes and resets the current frame's observed Win32 message timeline, split at the
+    /// first left-button press into pre-click and post-click edit segments.
     pub(super) fn take_frame_segments() -> FrameEditSegments {
+        let timeline = take_close_timeline();
+        let mut segments = FrameEditSegments::default();
+        for item in timeline {
+            match item {
+                CloseInputItem::LeftClick { .. } => {
+                    segments.saw_click = true;
+                }
+                CloseInputItem::Edit(ev) => {
+                    if segments.saw_click {
+                        segments.post_click.push(ev);
+                    } else {
+                        segments.pre_click.push(ev);
+                    }
+                }
+            }
+        }
+        segments
+    }
+
+    /// Consumes and resets the full ordered timeline of edits and left-button clicks captured
+    /// since the last UI pass (used by minimized `WM_CLOSE` draining).
+    pub(super) fn take_close_timeline() -> Vec<CloseInputItem> {
         STATE.with(|cell| {
             let Ok(mut state) = cell.try_borrow_mut() else {
-                return FrameEditSegments::default();
+                return Vec::new();
             };
-            state.flush_pending_keydown();
-            let segments = std::mem::take(&mut state.segments);
-            state.flushed_fallbacks.clear();
-            state.pending_high_surrogate = None;
-            segments
+            state.take_timeline()
         })
     }
 
-    /// Non-blockingly drains any queued keyboard or IME commit messages still sitting in the
-    /// current thread's Win32 message queue (e.g. hardware `SendInput` keys queued behind
-    /// higher-priority `PostMessage(SC_MINIMIZE)` + `PostMessage(WM_CLOSE)`). Each dequeued
-    /// message passes through [`get_message_hook_proc`] automatically.
-    pub(super) fn drain_pending_key_messages() {
+    /// Non-blockingly drains any queued keyboard, IME commit, or left-click messages still
+    /// sitting in the current thread's Win32 message queue (e.g. hardware `SendInput` keys and
+    /// clicks queued behind `PostMessage(SC_MINIMIZE)` + `PostMessage(WM_CLOSE)`), preserving
+    /// their exact FIFO queue order even when all messages share the same millisecond timestamp,
+    /// without touching `WM_CLOSE`/`WM_SYSCOMMAND`/`WM_QUIT`. Each dequeued message passes through
+    /// [`get_message_hook_proc`] automatically.
+    pub(super) fn drain_pending_input_messages() {
+        fn is_drainable_input_msg(m: u32) -> bool {
+            (WM_KEYFIRST..=WM_KEYLAST).contains(&m)
+                || matches!(
+                    m,
+                    WM_IME_COMPOSITION
+                        | WM_IME_CHAR
+                        | WM_MOUSEMOVE
+                        | WM_LBUTTONDOWN
+                        | WM_LBUTTONUP
+                        | WM_LBUTTONDBLCLK
+                )
+        }
+
+        const RANGES: [(u32, u32); 4] = [
+            (WM_KEYFIRST, WM_KEYLAST),
+            (WM_IME_COMPOSITION, WM_IME_COMPOSITION),
+            (WM_IME_CHAR, WM_IME_CHAR),
+            (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK),
+        ];
+        let mut peeked = Msg {
+            hwnd: std::ptr::null_mut(),
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt: Point { x: 0, y: 0 },
+        };
         let mut msg = Msg {
             hwnd: std::ptr::null_mut(),
             message: 0,
@@ -1884,52 +2623,87 @@ mod win32_hook {
             time: 0,
             pt: Point { x: 0, y: 0 },
         };
-        for _ in 0..256 {
-            // SAFETY: `PeekMessageW` with `PM_REMOVE` only inspects the current thread's queue
-            // within the keyboard message range `WM_KEYFIRST..=WM_KEYLAST`.
-            let got_key = unsafe {
+
+        // Pass 1: Drain from the true FIFO queue head (`0..=0`) while the head is an input
+        // message so same-millisecond bursts like `[WM_CHAR('a'), WM_LBUTTONDOWN, WM_CHAR('b')]`
+        // preserve their exact posting order.
+        for _ in 0..512 {
+            // SAFETY: `PeekMessageW` with `0, 0, PM_NOREMOVE` inspects the thread's queue head.
+            let has_head =
+                unsafe { PeekMessageW(&mut peeked, std::ptr::null_mut(), 0, 0, PM_NOREMOVE_U32) };
+            if has_head == 0 || !is_drainable_input_msg(peeked.message) {
+                break;
+            }
+            // SAFETY: Removes only the specific input message just observed at the queue head.
+            let got = unsafe {
                 PeekMessageW(
                     &mut msg,
                     std::ptr::null_mut(),
-                    WM_KEYFIRST,
-                    WM_KEYLAST,
+                    peeked.message,
+                    peeked.message,
                     PM_REMOVE_U32,
                 )
             };
-            if got_key != 0 {
-                if msg.message == WM_KEYDOWN {
-                    // SAFETY: Standard Win32 `TranslateMessage` on a message returned by `PeekMessageW`.
-                    unsafe {
-                        let _ = TranslateMessage(&msg);
+            if got == 0 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN {
+                // SAFETY: Standard Win32 `TranslateMessage` on a message returned by `PeekMessageW`.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                }
+            }
+        }
+
+        // Pass 2: Fallback if a non-input message sat ahead of trailing keyboard/IME/click events.
+        for _ in 0..512 {
+            let mut best: Option<(usize, Dword)> = None;
+            for (idx, &(min_msg, max_msg)) in RANGES.iter().enumerate() {
+                // SAFETY: `PeekMessageW` with `PM_NOREMOVE` only inspects the current thread's
+                // queue within the selected message range.
+                let found = unsafe {
+                    PeekMessageW(
+                        &mut peeked,
+                        std::ptr::null_mut(),
+                        min_msg,
+                        max_msg,
+                        PM_NOREMOVE_U32,
+                    )
+                };
+                if found != 0 {
+                    let is_earlier = match best {
+                        None => true,
+                        Some((_, best_time)) => (peeked.time.wrapping_sub(best_time) as i32) < 0,
+                    };
+                    if is_earlier {
+                        best = Some((idx, peeked.time));
                     }
                 }
-                continue;
             }
-            let got_ime = unsafe {
+            let Some((best_idx, _)) = best else {
+                break;
+            };
+            let (min_msg, max_msg) = RANGES[best_idx];
+            // SAFETY: `PeekMessageW` with `PM_REMOVE` only dequeues from the current thread's
+            // queue within the selected keyboard/IME/click range.
+            let got = unsafe {
                 PeekMessageW(
                     &mut msg,
                     std::ptr::null_mut(),
-                    WM_IME_COMPOSITION,
-                    WM_IME_COMPOSITION,
+                    min_msg,
+                    max_msg,
                     PM_REMOVE_U32,
                 )
             };
-            if got_ime != 0 {
-                continue;
+            if got == 0 {
+                break;
             }
-            let got_ime_char = unsafe {
-                PeekMessageW(
-                    &mut msg,
-                    std::ptr::null_mut(),
-                    WM_IME_CHAR,
-                    WM_IME_CHAR,
-                    PM_REMOVE_U32,
-                )
-            };
-            if got_ime_char != 0 {
-                continue;
+            if msg.message == WM_KEYDOWN {
+                // SAFETY: Standard Win32 `TranslateMessage` on a message returned by `PeekMessageW`.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                }
             }
-            break;
         }
     }
 
@@ -2043,7 +2817,7 @@ mod win32_hook {
 
     enum DecodedHookAction {
         None,
-        LeftPress,
+        LeftPress { x: f32, y: f32, shift: bool },
         Event(TextEditEvent),
         CharCodeUnit { scancode: u8, unit: u16 },
         UniChar(char),
@@ -2052,7 +2826,13 @@ mod win32_hook {
 
     fn decode_message(msg: &Msg) -> DecodedHookAction {
         match msg.message {
-            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => DecodedHookAction::LeftPress,
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+                let raw = msg.lparam as u32;
+                let x = (raw & 0xFFFF) as i16 as f32;
+                let y = ((raw >> 16) & 0xFFFF) as i16 as f32;
+                let shift = (msg.wparam & MK_SHIFT) != 0;
+                DecodedHookAction::LeftPress { x, y, shift }
+            }
             WM_IME_COMPOSITION if (msg.lparam as u32 & GCS_RESULTSTR) != 0 => {
                 match read_ime_result_string(msg.hwnd) {
                     Some(text) => DecodedHookAction::Event(TextEditEvent::Text(text)),
@@ -2189,12 +2969,12 @@ mod win32_hook {
             let action = decode_message(msg);
             match action {
                 DecodedHookAction::None => {}
-                DecodedHookAction::LeftPress => {
+                DecodedHookAction::LeftPress { x, y, shift } => {
                     STATE.with(|cell| {
                         if let Ok(mut state) = cell.try_borrow_mut() {
                             state.flush_pending_keydown();
                             state.pending_high_surrogate = None;
-                            state.segments.saw_click = true;
+                            state.push_click(x, y, shift);
                         }
                     });
                 }
@@ -2434,7 +3214,7 @@ mod tests {
             assert_ne!(PostThreadMessageW(tid, WM_KEYDOWN, b'I' as usize, 0), 0);
             assert_ne!(PostThreadMessageW(tid, WM_KEYDOWN, b'L' as usize, 0), 0);
         }
-        win32_hook::drain_pending_key_messages();
+        win32_hook::drain_pending_input_messages();
         let drained = win32_hook::take_frame_segments();
         let text: String = drained
             .pre_click
@@ -2451,8 +3231,69 @@ mod tests {
             assert_ne!(PostThreadMessageW(tid, WM_CHAR, 0xD83D, 0), 0);
             assert_ne!(PostThreadMessageW(tid, WM_CHAR, 0xDE00, 0), 0);
         }
-        win32_hook::drain_pending_key_messages();
+        win32_hook::drain_pending_input_messages();
         let emoji = win32_hook::take_frame_segments();
         assert_eq!(emoji.pre_click, vec![TextEditEvent::Text("😀".to_string())]);
+
+        // 4. Round-7 Item 1: `VK_BACK` (plus its control `WM_CHAR(0x08)`) followed by `'a'` and
+        //    `WM_LBUTTONDOWN` must keep BOTH `[Backspace, Text("a")]` in `pre_click`, and
+        //    `resolve_native_or_default_split` must preserve both even when CPUI's `hold_later()`
+        //    held `'a'` for Pass 2 (`input.text == ""`, `input.keys == [Backspace]`).
+        const VK_BACK: usize = 0x08;
+        let click_lparam: isize = ((240isize & 0xFFFF) << 16) | (180isize & 0xFFFF);
+        unsafe {
+            assert_ne!(PostThreadMessageW(tid, WM_KEYDOWN, VK_BACK, 0), 0);
+            assert_ne!(PostThreadMessageW(tid, WM_CHAR, 0x08, 0), 0);
+            assert_ne!(PostThreadMessageW(tid, WM_CHAR, 'a' as usize, 0), 0);
+            assert_ne!(PostThreadMessageW(tid, WM_LBUTTONDOWN, 1, click_lparam), 0);
+        }
+        win32_hook::drain_pending_input_messages();
+        let back_segs = win32_hook::take_frame_segments();
+        assert!(back_segs.saw_click);
+        assert_eq!(
+            back_segs.pre_click,
+            vec![
+                TextEditEvent::Key {
+                    key: Key::Backspace,
+                    shift: false,
+                },
+                TextEditEvent::Text("a".to_string()),
+            ]
+        );
+        assert!(back_segs.post_click.is_empty());
+
+        let mut pass1_input = cpui::Input::default();
+        pass1_input.pressed = true;
+        pass1_input.keys.push(Key::Backspace);
+        let resolved = super::resolve_native_or_default_split(true, &pass1_input, true, back_segs)
+            .expect("must resolve pure pre-click [Backspace, 'a'] split");
+        assert_eq!(resolved.0.len(), 2);
+        assert!(resolved.1.is_empty());
+        assert!(
+            resolved.2,
+            "explicit_segments must be true so Pass 2 suppresses held-back 'a'"
+        );
+
+        // 5. Round-7 Item 2: `take_close_timeline` preserves `'a'`, `LeftClick(180, 240)`, `'b'`.
+        unsafe {
+            assert_ne!(PostThreadMessageW(tid, WM_CHAR, 'a' as usize, 0), 0);
+            assert_ne!(PostThreadMessageW(tid, WM_LBUTTONDOWN, 1, click_lparam), 0);
+            assert_ne!(PostThreadMessageW(tid, WM_CHAR, 'b' as usize, 0), 0);
+        }
+        win32_hook::drain_pending_input_messages();
+        let timeline = win32_hook::take_close_timeline();
+        assert_eq!(
+            timeline,
+            vec![
+                super::CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                super::CloseInputItem::LeftClick {
+                    x: 180.0,
+                    y: 240.0,
+                    is_logical: false,
+                    shift: false,
+                },
+                super::CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+            ]
+        );
     }
 }

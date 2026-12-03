@@ -29,7 +29,7 @@ use crate::outline::{
     folder_sibling_neighbors, format_core_error, project_sibling_neighbors,
     tag_ancestor_breadcrumb_path, tag_sibling_neighbors,
 };
-use crate::text_edit::{TextEditTracker, TextFieldKey};
+use crate::text_edit::{CloseInputItem, TextEditEvent, TextEditTracker, TextFieldKey};
 use crate::theme::{
     COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
     project_status_icon, project_status_label, project_urgency, tag_status_label, task_urgency,
@@ -948,6 +948,7 @@ impl FoveaApp {
         if self.inspector.task_drafts.task_id == Some(task_id) {
             self.inspector.task_drafts.clear();
         }
+        self.text_edit.remove_entity(task_id);
     }
 
     fn discard_deleted_project_drafts(&mut self, project_id: Uuid) {
@@ -967,6 +968,7 @@ impl FoveaApp {
         {
             self.cancel_outline_editor();
         }
+        self.text_edit.remove_entity(project_id);
     }
 
     fn discard_deleted_folder_drafts(&mut self, folder_id: Uuid) {
@@ -7148,26 +7150,190 @@ fn compute_stage_width(available_width: f32, inspector_width: f32) -> f32 {
 }
 
 impl FoveaApp {
-    /// Applies any unconsumed Win32 hook / queued key events that arrived since the last rendered
-    /// UI pass directly into the currently focused field's native CPUI `ShadowEditor` and writes
-    /// the updated draft back before persisting on minimized window close.
-    fn drain_unconsumed_focused_input(&mut self) {
-        let Some(field) = self.text_edit.focused_field() else {
-            let _ = self.text_edit.take_unconsumed_events_for_close();
-            return;
-        };
-        let events = self.text_edit.take_unconsumed_events_for_close();
+    /// Applies a single unconsumed click from a minimized-close stream to `field`'s live draft
+    /// inside its native CPUI `ShadowEditor` so subsequent post-click edits land at the exact
+    /// clicked caret.
+    fn apply_unconsumed_click_to_draft(
+        &mut self,
+        field: TextFieldKey,
+        logical_pt: (f32, f32),
+        shift: bool,
+    ) {
+        match field {
+            TextFieldKey::Search => {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.search_query,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::QuickCapture => {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.quick_capture_draft,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorTaskTitle(tid)
+                if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.task_drafts.title,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorTaskDefer(tid)
+                if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.task_drafts.defer_text,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorTaskDue(tid)
+                if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.task_drafts.due_text,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorTaskEstimate(tid)
+                if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.task_drafts.estimate_text,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorTaskNote(tid)
+                if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.task_drafts.note,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorTaskTagInput(tid)
+                if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.task_drafts.new_tag_draft,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorProjectTitle(pid)
+                if self.show_inspector && self.inspector.project_drafts.project_id == Some(pid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.project_drafts.title,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorProjectDefer(pid)
+                if self.show_inspector && self.inspector.project_drafts.project_id == Some(pid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.project_drafts.defer_text,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorProjectDue(pid)
+                if self.show_inspector && self.inspector.project_drafts.project_id == Some(pid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.project_drafts.due_text,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::InspectorProjectNote(pid)
+                if self.show_inspector && self.inspector.project_drafts.project_id == Some(pid) =>
+            {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.inspector.project_drafts.note,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::StageProjectTitle(pid) if self.editing_project_title == Some(pid) => {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.project_title_draft,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::StageProjectNote(pid) if self.editing_project_note == Some(pid) => {
+                self.text_edit.apply_unconsumed_click_to_field(
+                    field,
+                    &mut self.project_note_draft,
+                    logical_pt,
+                    shift,
+                );
+            }
+            TextFieldKey::OutlineEditor => {
+                if let Some(editor) = self.outline_editor.as_mut() {
+                    self.text_edit.apply_unconsumed_click_to_field(
+                        field,
+                        &mut editor.draft,
+                        logical_pt,
+                        shift,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies a contiguous batch of unconsumed edit events to `field`'s live draft through its
+    /// native CPUI `ShadowEditor` and syncs any competing multi-editor project drafts.
+    fn apply_unconsumed_events_to_draft(&mut self, field: TextFieldKey, events: &[TextEditEvent]) {
         if events.is_empty() {
             return;
         }
         match field {
+            TextFieldKey::Search => {
+                let _ = self.text_edit.apply_unconsumed_events_to_field(
+                    field,
+                    &mut self.search_query,
+                    events,
+                );
+            }
+            TextFieldKey::QuickCapture => {
+                let _ = self.text_edit.apply_unconsumed_events_to_field(
+                    field,
+                    &mut self.quick_capture_draft,
+                    events,
+                );
+            }
             TextFieldKey::InspectorTaskTitle(tid)
                 if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
             {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.task_drafts.title,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorTaskDefer(tid)
@@ -7176,7 +7342,7 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.task_drafts.defer_text,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorTaskDue(tid)
@@ -7185,7 +7351,7 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.task_drafts.due_text,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorTaskEstimate(tid)
@@ -7194,7 +7360,7 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.task_drafts.estimate_text,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorTaskNote(tid)
@@ -7203,7 +7369,7 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.task_drafts.note,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorTaskTagInput(tid)
@@ -7212,7 +7378,7 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.task_drafts.new_tag_draft,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorProjectTitle(pid)
@@ -7221,7 +7387,7 @@ impl FoveaApp {
                 let changed = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.project_drafts.title,
-                    &events,
+                    events,
                 );
                 if changed {
                     let updated = self.inspector.project_drafts.title.clone();
@@ -7234,7 +7400,7 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.project_drafts.defer_text,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorProjectDue(pid)
@@ -7243,7 +7409,7 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.project_drafts.due_text,
-                    &events,
+                    events,
                 );
             }
             TextFieldKey::InspectorProjectNote(pid)
@@ -7252,7 +7418,7 @@ impl FoveaApp {
                 let changed = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.inspector.project_drafts.note,
-                    &events,
+                    events,
                 );
                 if changed {
                     let updated = self.inspector.project_drafts.note.clone();
@@ -7263,7 +7429,7 @@ impl FoveaApp {
                 let changed = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.project_title_draft,
-                    &events,
+                    events,
                 );
                 if changed {
                     let updated = self.project_title_draft.clone();
@@ -7274,7 +7440,7 @@ impl FoveaApp {
                 let changed = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.project_note_draft,
-                    &events,
+                    events,
                 );
                 if changed {
                     let updated = self.project_note_draft.clone();
@@ -7287,7 +7453,7 @@ impl FoveaApp {
                     let changed = self.text_edit.apply_unconsumed_events_to_field(
                         field,
                         &mut editor.draft,
-                        &events,
+                        events,
                     );
                     if changed && let OutlineEditorMode::RenameProject { project_id } = editor.mode
                     {
@@ -7300,6 +7466,52 @@ impl FoveaApp {
             }
             _ => {}
         }
+    }
+
+    /// Replays the full chronological stream of unconsumed Win32 hook / queued key and click
+    /// events that arrived since the last rendered UI pass before persisting on minimized window
+    /// close (preserving both pre-click edits on the previously focused field and post-click edits
+    /// on any newly clicked text input).
+    fn drain_unconsumed_focused_input(&mut self) {
+        let items = self.text_edit.take_unconsumed_items_for_close();
+        if items.is_empty() {
+            return;
+        }
+        let mut active_field = self.text_edit.focused_field();
+        let mut batch: Vec<TextEditEvent> = Vec::new();
+        for item in &items {
+            match item {
+                CloseInputItem::Edit(ev) => batch.push(ev.clone()),
+                &CloseInputItem::LeftClick {
+                    x,
+                    y,
+                    is_logical,
+                    shift,
+                } => {
+                    if let Some(field) = active_field
+                        && !batch.is_empty()
+                    {
+                        self.apply_unconsumed_events_to_draft(field, &batch);
+                    }
+                    batch.clear();
+                    if let Some((target, logical_pt)) =
+                        self.text_edit.hit_test_rendered_field(x, y, is_logical)
+                    {
+                        active_field = Some(target);
+                        self.apply_unconsumed_click_to_draft(target, logical_pt, shift);
+                    } else {
+                        active_field = None;
+                    }
+                }
+            }
+        }
+        if let Some(field) = active_field
+            && !batch.is_empty()
+        {
+            self.apply_unconsumed_events_to_draft(field, &batch);
+        }
+        self.text_edit
+            .record_predrained_close_items(&items, active_field);
     }
 
     fn handle_close_requested(&mut self, window_minimized: bool) -> bool {
@@ -7317,12 +7529,16 @@ impl FoveaApp {
         }
         if window_minimized {
             // While minimized (`IsIconic`), CPUI skips `App::ui` (`src/app/view.rs:306, 566`).
-            // Drain any unconsumed trailing key/IME input captured since the last rendered pass
-            // into the focused field's `ShadowEditor` before flushing to SQLite.
+            // Replay any unconsumed trailing key/IME/click input captured since the last rendered
+            // pass into the affected fields' `ShadowEditor`s before flushing to SQLite.
             self.drain_unconsumed_focused_input();
         }
         self.pending_close_window = false;
-        self.flush_pending_edits()
+        let flushed = self.flush_pending_edits();
+        if flushed {
+            self.text_edit.clear_predrained_close();
+        }
+        flushed
     }
 }
 
@@ -7477,6 +7693,7 @@ mod tests {
         compute_outline_width, compute_stage_max_width, compute_stage_width,
     };
     use crate::appear::AppearEntity;
+    use crate::text_edit::{CloseInputItem, TextEditEvent};
     use crate::views::{BuiltInView, default_keymap};
     use crate::widgets::ICON_RAIL_WIDTH;
 
@@ -14731,5 +14948,617 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-7 Item 1 (P2): Typing `Backspace`, `'a'`, and clicking an empty note in the same
+    /// frame (where CPUI's `Input::hold_later()` holds `'a'` for Pass 2) must keep BOTH
+    /// `Backspace` and `'a'` in the previously focused title (`"BASa"`), leave the clicked note
+    /// empty, and let next-frame `'z'` land cleanly in the note (`"z"`).
+    #[test]
+    fn offscreen_round7_backspace_then_char_and_cross_field_click_keeps_char_in_title() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "BASE".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+        let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+        let note_center = (
+            ((note_box.x0 + note_box.x1) / 2.0) as f32,
+            ((note_box.y0 + note_box.y1) / 2.0) as f32,
+        );
+
+        // Split-frame baseline: Backspace -> 'a' -> click blank note -> 'z' => "BASa" / "z".
+        click_bounds(&mut ctx, &mut target, &mut app, title_box);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::End);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Backspace);
+        ctx.input.text.push('a');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        click_bounds(&mut ctx, &mut target, &mut app, note_box);
+        ctx.input.pointer = None;
+        ctx.input.text.push('z');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let baseline = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(baseline.title, "BASa");
+        assert_eq!(baseline.note.as_deref(), Some("z"));
+
+        // Same-frame reproduction (repeated twice as in review):
+        for _ in 0..2 {
+            assert!(app.update_task_title(task.id, "BASE".to_string()));
+            assert!(app.update_task_note(task.id, String::new()));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Simulate Win32 pre_click = [Backspace, 'a'], saw_click = true, post_click = []
+            // paired with CPUI's `push_key(Backspace)` + `text.push('a')` which triggers
+            // `Input::hold_later()` holding `'a'` onto Pass 2!
+            app.text_edit.set_next_frame_segments_for_test(
+                vec![
+                    TextEditEvent::Key {
+                        key: Key::Backspace,
+                        shift: false,
+                    },
+                    TextEditEvent::Text("a".to_string()),
+                ],
+                Vec::new(),
+            );
+            ctx.input.push_key(Key::Backspace);
+            ctx.input.text.push('a');
+            ctx.input.pointer = Some(note_center);
+            ctx.input.pressed = true;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.pointer = None;
+
+            assert_eq!(app.inspector.task_drafts.title, "BASa");
+            assert_eq!(
+                app.inspector.task_drafts.note, "",
+                "held-back pre-click 'a' must never leak into the newly clicked note"
+            );
+
+            ctx.input.text.push('z');
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let saved = app.storage().get_task(task.id).unwrap().unwrap();
+            assert_eq!(saved.title, "BASa");
+            assert_eq!(saved.note.as_deref(), Some("z"));
+        }
+    }
+
+    /// Round-7 Item 2 (P2): Typing `'a'` at the end of title `"BASE"`, clicking the empty note,
+    /// and typing `'b'` right before minimizing and closing (`WM_CLOSE` with no intervening
+    /// redraw) must replay all segments in order and persist BOTH `"BASEa"` and `"b"` to SQLite.
+    #[test]
+    fn offscreen_round7_cross_field_click_and_type_before_minimized_close_persists_both_fields() {
+        let dir = std::env::temp_dir().join(format!("fovea-r7-min-cross-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let task_id = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            init.create_task(CreateTaskInput {
+                title: "BASE".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap()
+            .id
+        };
+
+        // Test at 1.5x DPI to also verify physical -> logical coordinate conversion on click!
+        let scale = 1.5_f32;
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app");
+            let mut target = Offscreen::new(1120.0, 740.0, scale).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.selected_task_id = Some(task_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+            let note_box =
+                find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+            let note_center_phys = (
+                (((note_box.x0 + note_box.x1) / 2.0) as f32) * scale,
+                (((note_box.y0 + note_box.y1) / 2.0) as f32) * scale,
+            );
+
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Simulate `'a'`, physical click on note, `'b'`, then `SC_MINIMIZE` + `WM_CLOSE`.
+            app.text_edit.set_unconsumed_close_items_for_test(vec![
+                CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                CloseInputItem::LeftClick {
+                    x: note_center_phys.0,
+                    y: note_center_phys.1,
+                    is_logical: false,
+                    shift: false,
+                },
+                CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+            ]);
+            assert!(
+                app.handle_close_requested(true),
+                "minimized close must drain pre-click 'a' and post-click 'b' and approve close"
+            );
+        }
+
+        let reopened = Storage::open(&db_path).expect("reopen storage");
+        let saved = reopened.get_task(task_id).unwrap().unwrap();
+        assert_eq!(saved.title, "BASEa");
+        assert_eq!(saved.note.as_deref(), Some("b"));
+
+        // Also verify clicking outside all inputs blurs cleanly so trailing chars don't corrupt title.
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app 2");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.selected_task_id = Some(task_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            app.text_edit.set_unconsumed_close_items_for_test(vec![
+                CloseInputItem::Edit(TextEditEvent::Text("!".to_string())),
+                CloseInputItem::LeftClick {
+                    x: 4.0,
+                    y: 4.0,
+                    is_logical: true,
+                    shift: false,
+                },
+                CloseInputItem::Edit(TextEditEvent::Text("IGNORED".to_string())),
+            ]);
+            assert!(app.handle_close_requested(true));
+        }
+
+        let reopened2 = Storage::open(&db_path).expect("reopen storage 2");
+        assert_eq!(
+            reopened2.get_task(task_id).unwrap().unwrap().title,
+            "BASEa!"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-7 Item 3 (P2): When a SQLite write lock rejects a minimized close that already
+    /// drained `"tail"` into drafts, restoring the window (where CPUI's `view.ctx.input.text`
+    /// still carries the buffered `"tail"` prefix) and typing `"z"` before closing must persist
+    /// `"BASEtailz"` — never `"BASEtailtailz"`.
+    #[test]
+    fn offscreen_round7_lock_rejected_minimized_close_then_restore_never_duplicates_tail() {
+        let dir = std::env::temp_dir().join(format!("fovea-r7-min-restore-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        // Test both restore paths:
+        // (a) restore frame carries buffered `"tail"`, next frame carries `"z"`;
+        // (b) restore frame carries combined `"tailz"` in the very same frame.
+        for same_frame_z in [false, true] {
+            let task_id = {
+                let mut init = Storage::open(&db_path).expect("init storage");
+                init.create_task(CreateTaskInput {
+                    title: "BASE".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+
+            {
+                let mut app = FoveaApp::open(&db_path).expect("open app");
+                app.storage()
+                    .connection()
+                    .busy_timeout(Duration::from_millis(0))
+                    .unwrap();
+                let second_conn = Storage::open(&db_path).expect("second conn");
+                let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+                let mut ctx = headless_context(Theme::light());
+
+                app.selected_task_id = Some(task_id);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+                click_bounds(&mut ctx, &mut target, &mut app, title_box);
+                ctx.input.pointer = None;
+                ctx.input.push_key(Key::End);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                // Hold write lock and deliver `"tail"` + minimize + `WM_CLOSE`.
+                second_conn
+                    .connection()
+                    .execute_batch("BEGIN IMMEDIATE;")
+                    .unwrap();
+                app.text_edit
+                    .set_unconsumed_close_events_for_test(vec![TextEditEvent::Text(
+                        "tail".to_string(),
+                    )]);
+                assert!(
+                    !app.handle_close_requested(true),
+                    "write lock must refuse minimized close while preserving window alive"
+                );
+                assert_eq!(app.inspector.task_drafts.title, "BASEtail");
+
+                // Release write lock and simulate window restore: CPUI finally runs `App::ui`
+                // with `"tail"` still sitting in `ctx.input.text`!
+                second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+                if same_frame_z {
+                    ctx.input.text.push_str("tailz");
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                } else {
+                    ctx.input.text.push_str("tail");
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                    assert_eq!(app.inspector.task_drafts.title, "BASEtail");
+                    ctx.input.text.push('z');
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                }
+                assert_eq!(
+                    app.inspector.task_drafts.title, "BASEtailz",
+                    "restoring after lock-rejected minimized close must never duplicate 'tail'"
+                );
+
+                // Close cleanly on the restored window.
+                assert!(!app.handle_close_requested(false));
+                let close_out = ctx.frame(&mut target, &mut app);
+                assert!(close_out.close_window);
+                drop(app);
+                drop(second_conn);
+            }
+
+            let reopened = Storage::open(&db_path).expect("reopen storage");
+            assert_eq!(
+                reopened.get_task(task_id).unwrap().unwrap().title,
+                "BASEtailz",
+                "same_frame_z={same_frame_z}: persisted title must be BASEtailz"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Finds the horizontal center (in physical pixels) of the accent-colored vertical caret bar
+    /// painted inside `bounds` in `snapshot`.
+    fn find_painted_caret_x(
+        snapshot: &cpui::Snapshot,
+        bounds: AccessRect,
+        scale: f32,
+        accent: cpui::Color,
+    ) -> Option<f32> {
+        let target_r = (accent.r * 255.0).round() as i32;
+        let target_g = (accent.g * 255.0).round() as i32;
+        let target_b = (accent.b * 255.0).round() as i32;
+        let x0 = ((bounds.x0 as f32 + 2.0) * scale).floor().max(0.0) as usize;
+        let x1 = ((bounds.x1 as f32 - 2.0) * scale)
+            .ceil()
+            .min(snapshot.width as f32) as usize;
+        let y0 = ((bounds.y0 as f32 + 4.0) * scale).floor().max(0.0) as usize;
+        let y1 = ((bounds.y1 as f32 - 4.0) * scale)
+            .ceil()
+            .min(snapshot.height as f32) as usize;
+        let mut best_col: Option<(usize, usize)> = None;
+        for x in x0..x1 {
+            let mut hits = 0usize;
+            for y in y0..y1 {
+                let px = snapshot.pixels[y * (snapshot.width as usize) + x];
+                let r = ((px >> 16) & 0xFF) as i32;
+                let g = ((px >> 8) & 0xFF) as i32;
+                let b = (px & 0xFF) as i32;
+                if (r - target_r).abs() <= 40
+                    && (g - target_g).abs() <= 40
+                    && (b - target_b).abs() <= 40
+                {
+                    hits += 1;
+                }
+            }
+            if hits >= (6.0 * scale).round() as usize
+                && best_col.is_none_or(|(_, best_hits)| hits > best_hits)
+            {
+                best_col = Some((x, hits));
+            }
+        }
+        best_col.map(|(x, _)| x as f32 / scale)
+    }
+
+    /// Round-7 Item 4 (P2): Typing `'a'` at the end of `"BASE"` and clicking after `'B'` in the
+    /// same frame must realign BOTH the main window's painted vertical caret bar and
+    /// `FrameOutput::ime_area` to the exact split-frame baseline coordinate across all 4 DPI
+    /// scales (`1.0×, 1.25×, 1.5×, 2.0×`), on both the conflict frame and a subsequent idle frame.
+    #[test]
+    fn offscreen_round7_same_frame_edit_and_click_realigns_visible_caret_and_ime_all_scales() {
+        let theme = Theme::light();
+        let pad_x = theme.spacing * 1.75 * 10.0 / 14.0;
+
+        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+            let mut storage = Storage::open_in_memory().expect("in-memory storage");
+            let task = storage
+                .create_task(CreateTaskInput {
+                    title: "BASE".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+
+            let mut app = FoveaApp::with_storage(storage).expect("init app");
+            let mut target = Offscreen::new(1120.0, 740.0, scale).expect("offscreen");
+            let mut ctx = headless_context(theme);
+
+            app.selected_task_id = Some(task.id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let w_b = measure_ui_text_width(&mut target, theme, false, "B");
+            let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+            let after_b = (
+                title_box.x0 as f32 + pad_x + w_b,
+                ((title_box.y0 + title_box.y1) / 2.0) as f32,
+            );
+
+            // 1. Split-frame baseline: type 'a' -> click after 'B' -> idle frame.
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            ctx.input.text.push('a');
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            ctx.input.pointer = Some(after_b);
+            ctx.input.pressed = true;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            let baseline_click = ctx.frame(&mut target, &mut app);
+            ctx.input.pointer = None;
+            let baseline_ime = baseline_click
+                .ime_area
+                .expect("baseline click frame must report ime_area");
+            let baseline_caret_x =
+                find_painted_caret_x(target.snapshot(), title_box, scale, theme.accent)
+                    .expect("baseline click frame must paint visible caret bar");
+
+            let baseline_idle = ctx.frame(&mut target, &mut app);
+            let baseline_idle_ime = baseline_idle
+                .ime_area
+                .expect("baseline idle frame must report ime_area");
+
+            // 2. Same-frame conflict: reset to "BASE", focus at end, type 'a' + click after 'B'.
+            assert!(app.update_task_title(task.id, "BASE".to_string()));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            ctx.input.text.push('a');
+            ctx.input.pointer = Some(after_b);
+            ctx.input.pressed = true;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            let same_frame = ctx.frame(&mut target, &mut app);
+            ctx.input.pointer = None;
+            let same_ime = same_frame
+                .ime_area
+                .expect("same-frame conflict must report ime_area");
+            let same_caret_x =
+                find_painted_caret_x(target.snapshot(), title_box, scale, theme.accent)
+                    .expect("same-frame conflict must paint visible caret bar");
+
+            assert!(
+                (same_ime.x - baseline_ime.x).abs() < 0.05,
+                "scale={scale}: conflict frame IME x ({}) must match split-frame baseline ({})",
+                same_ime.x,
+                baseline_ime.x
+            );
+            assert!(
+                (same_caret_x - baseline_caret_x).abs() <= 1.0 / scale + 0.05,
+                "scale={scale}: painted caret x ({same_caret_x}) must match baseline ({baseline_caret_x})"
+            );
+
+            // 3. Idle frame after conflict: IME and painted caret must remain exact!
+            let idle_after = ctx.frame(&mut target, &mut app);
+            let idle_ime = idle_after
+                .ime_area
+                .expect("idle frame after conflict must report ime_area");
+            let idle_caret_x =
+                find_painted_caret_x(target.snapshot(), title_box, scale, theme.accent)
+                    .expect("idle frame after conflict must paint visible caret bar");
+            assert!(
+                (idle_ime.x - baseline_idle_ime.x).abs() < 0.05,
+                "scale={scale}: idle IME x ({}) must match baseline ({})",
+                idle_ime.x,
+                baseline_idle_ime.x
+            );
+            assert!(
+                (idle_caret_x - baseline_caret_x).abs() <= 1.0 / scale + 0.05,
+                "scale={scale}: idle painted caret x ({idle_caret_x}) must match baseline ({baseline_caret_x})"
+            );
+
+            // 4. Next-frame typing `'z'` still inserts at index 1 -> `"BzASEa"`.
+            ctx.input.text.push('z');
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.inspector.task_drafts.title, "BzASEa");
+        }
+    }
+
+    /// Round-7 Item 5 (P2): Once the clearable `×` button appears and stabilizes on horizontally
+    /// scrolled `QuickCapture` and `Search` inputs, clicking near the left visible text edge and
+    /// same-frame typing `'~'` + clicking another box must insert `'~'` at the exact same UTF-8
+    /// byte offset as the split-frame native CPUI baseline across an 8-case width/scale matrix.
+    #[test]
+    fn offscreen_round7_clearable_search_and_quick_capture_horizontal_scroll_click_matrix() {
+        let matrix: [(f32, f32); 8] = [
+            (880.0, 1.0),
+            (880.0, 1.25),
+            (880.0, 1.5),
+            (880.0, 2.0),
+            (1120.0, 1.0),
+            (1120.0, 1.5),
+            (960.0, 1.0),
+            (1280.0, 2.0),
+        ];
+        // ~440-byte mixed ASCII + CJK text guaranteed to horizontally overflow both Search and
+        // QuickCapture at every matrix width while exposing multi-byte UTF-8 boundaries.
+        let long_text: String = (0..22)
+            .map(|i| format!("item{i:02}测试文本abcdef_"))
+            .collect();
+
+        for (win_w, scale) in matrix {
+            for is_search in [false, true] {
+                let target_label = if is_search {
+                    "搜索此处"
+                } else {
+                    "快速收集任务标题"
+                };
+                let other_label = if is_search {
+                    "快速收集任务标题"
+                } else {
+                    "搜索此处"
+                };
+
+                let run_case = |same_frame_blur: bool| -> usize {
+                    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+                    let task = storage
+                        .create_task(CreateTaskInput {
+                            title: "anchor".to_string(),
+                            ..CreateTaskInput::default()
+                        })
+                        .unwrap();
+                    let mut app = FoveaApp::with_storage(storage).expect("init app");
+                    let mut target = Offscreen::new(win_w, 740.0, scale).expect("offscreen");
+                    let mut ctx = headless_context(Theme::light());
+                    app.selected_task_id = Some(task.id);
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                    // 1. Click empty input -> type long text so clearable `×` button appears ->
+                    //    render stabilization frames so layout & scroll settle.
+                    let field_box_empty =
+                        find_node_bounds(&ctx, Role::TextInput, target_label).unwrap();
+                    click_bounds(&mut ctx, &mut target, &mut app, field_box_empty);
+                    ctx.input.pointer = None;
+                    ctx.input.text.push_str(&long_text);
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                    // 2. Click near the left edge of the stabilized visible text area.
+                    let field_box = find_node_bounds(&ctx, Role::TextInput, target_label).unwrap();
+                    let other_box = find_node_bounds(&ctx, Role::TextInput, other_label).unwrap();
+                    let left_edge_pt = (
+                        field_box.x0 as f32 + 6.0,
+                        ((field_box.y0 + field_box.y1) / 2.0) as f32,
+                    );
+                    let other_center = (
+                        ((other_box.x0 + other_box.x1) / 2.0) as f32,
+                        ((other_box.y0 + other_box.y1) / 2.0) as f32,
+                    );
+                    ctx.input.pointer = Some(left_edge_pt);
+                    ctx.input.pressed = true;
+                    ctx.input.released = true;
+                    ctx.input.down = false;
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                    ctx.input.pointer = None;
+
+                    // 3. Type `'~'` and click the other input (split-frame vs same-frame).
+                    if same_frame_blur {
+                        ctx.input.text.push('~');
+                        ctx.input.pointer = Some(other_center);
+                        ctx.input.pressed = true;
+                        ctx.input.released = true;
+                        ctx.input.down = false;
+                        assert!(ctx.frame(&mut target, &mut app).drawn);
+                        ctx.input.pointer = None;
+                    } else {
+                        ctx.input.text.push('~');
+                        assert!(ctx.frame(&mut target, &mut app).drawn);
+                        click_bounds(&mut ctx, &mut target, &mut app, other_box);
+                        ctx.input.pointer = None;
+                    }
+
+                    let value = if is_search {
+                        app.search_query().to_string()
+                    } else {
+                        app.quick_capture_draft().to_string()
+                    };
+                    value
+                        .find('~')
+                        .expect("inserted '~' must be present in field text")
+                };
+
+                let expected_byte = run_case(false);
+                let actual_byte = run_case(true);
+                assert!(
+                    expected_byte > 0 && expected_byte < long_text.len(),
+                    "field={target_label} w={win_w} scale={scale}: test must scroll horizontally (got byte {expected_byte})"
+                );
+                assert_eq!(
+                    actual_byte, expected_byte,
+                    "field={target_label} w={win_w} scale={scale}: same-frame '~' insertion byte ({actual_byte}) must match split-frame baseline ({expected_byte})"
+                );
+            }
+        }
+    }
+
+    /// Round-7 Item 6 (P3): Creating a task, focusing its 512-byte note, and deleting it 128
+    /// times must evict every deleted task's `ShadowField` so the shadow table size remains
+    /// bounded at O(visible fields) with zero leaked editors or note buffers.
+    #[test]
+    fn offscreen_round7_deleting_128_tasks_after_focusing_notes_evicts_shadow_editors() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let note_512 = "N".repeat(512);
+
+        for i in 0..128 {
+            let task = app
+                .storage
+                .create_task(CreateTaskInput {
+                    title: format!("Task {i}"),
+                    note: Some(note_512.clone()),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+            app.refresh().unwrap();
+            app.selected_task_id = Some(task.id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注")
+                .expect("inspector task note must render");
+            click_bounds(&mut ctx, &mut target, &mut app, note_box);
+            ctx.input.pointer = None;
+            assert!(app.text_edit.shadow_count() >= 1);
+
+            assert!(app.soft_delete_selected_task());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            if i == 15 || i == 127 {
+                assert!(
+                    app.text_edit.shadow_count() <= 4,
+                    "after {} deletions, shadow table must evict deleted editors (got {})",
+                    i + 1,
+                    app.text_edit.shadow_count()
+                );
+            }
+        }
+        assert_eq!(
+            app.text_edit.shadow_count(),
+            0,
+            "with no live focused inputs remaining, all 128 deleted task shadow editors must be freed"
+        );
     }
 }
