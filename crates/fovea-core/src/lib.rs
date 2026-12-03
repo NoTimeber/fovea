@@ -1,8 +1,9 @@
 //! Pure Rust domain and data core for Fovea.
 //!
-//! By architectural design, `fovea-core` has zero dependency on Tauri or any frontend
-//! runtime so that all GTD rules and storage logic can be tested independently with
-//! `cargo test` and reused across future desktop and mobile shells.
+//! As the foundational crate in Fovea's pure Rust 3-crate architecture
+//! (`fovea` -> `fovea-app` -> `fovea-core`), `fovea-core` has zero UI dependencies
+//! so that all GTD rules and SQLite WAL storage logic can be tested independently
+//! with `cargo test` and reused across desktop and future mobile shells.
 
 pub mod domain;
 pub mod error;

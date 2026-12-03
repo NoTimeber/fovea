@@ -13,23 +13,36 @@ use crate::error::{AppError, AppResult};
 /// Default SQLite database filename stored inside Fovea's local data directory.
 pub const DATABASE_FILENAME: &str = "fovea.db";
 
+/// Resolves the default platform-appropriate local data directory for Fovea.
+pub fn default_data_dir() -> AppResult<PathBuf> {
+    resolve_data_dir_for(std::env::consts::OS, |key| std::env::var_os(key))
+}
+
 /// Resolves the default SQLite database path for the current operating system.
 pub fn default_database_path() -> AppResult<PathBuf> {
     resolve_database_path_for(std::env::consts::OS, |key| std::env::var_os(key))
 }
 
-/// Pure, testable helper that resolves the database path for `target_os` using an
-/// injected environment lookup function (avoiding unsafe process-global env mutation in tests).
-pub(crate) fn resolve_database_path_for<F>(target_os: &str, mut env_var: F) -> AppResult<PathBuf>
+/// Pure, testable helper that resolves Fovea's local data directory for `target_os` using an
+/// injected environment lookup function.
+pub(crate) fn resolve_data_dir_for<F>(target_os: &str, mut env_var: F) -> AppResult<PathBuf>
 where
     F: FnMut(&str) -> Option<OsString>,
 {
-    let data_dir = match target_os {
-        "windows" => resolve_windows_data_dir(&mut env_var)?,
-        "macos" => resolve_macos_data_dir(&mut env_var)?,
-        _ => resolve_unix_data_dir(&mut env_var)?,
-    };
-    Ok(data_dir.join(DATABASE_FILENAME))
+    match target_os {
+        "windows" => resolve_windows_data_dir(&mut env_var),
+        "macos" => resolve_macos_data_dir(&mut env_var),
+        _ => resolve_unix_data_dir(&mut env_var),
+    }
+}
+
+/// Pure, testable helper that resolves the database path for `target_os` using an
+/// injected environment lookup function (avoiding unsafe process-global env mutation in tests).
+pub(crate) fn resolve_database_path_for<F>(target_os: &str, env_var: F) -> AppResult<PathBuf>
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    Ok(resolve_data_dir_for(target_os, env_var)?.join(DATABASE_FILENAME))
 }
 
 fn non_empty_path<F>(env_var: &mut F, key: &str) -> Option<PathBuf>

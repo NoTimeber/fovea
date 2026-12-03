@@ -1,4 +1,4 @@
-//! Local SQLite persistence layer for Fovea (Layer 4).
+//! Local SQLite persistence module inside `fovea-core` (zero UI dependencies).
 //!
 //! Manages SQLite WAL connections, transactional schema migrations for the 7 core tables,
 //! WAL-safe online backups via SQLite's Backup API, and workspace summary queries.

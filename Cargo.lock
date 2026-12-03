@@ -865,7 +865,10 @@ checksum = "aa9a19cbb55df58761df49b23516a86d432839add4af60fc256da840f66ed35b"
 name = "fovea"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "fovea-app",
+ "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

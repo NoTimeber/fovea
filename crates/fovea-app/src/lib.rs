@@ -15,7 +15,7 @@ use cpui::{Appearance, BaseColor, Color, Locale, Options, Theme};
 
 pub use app::FoveaApp;
 pub use error::{AppError, AppResult};
-pub use paths::{DATABASE_FILENAME, default_database_path};
+pub use paths::{DATABASE_FILENAME, default_data_dir, default_database_path};
 pub use views::{AppCommand, BuiltInView, default_keymap};
 
 /// Default logical window dimensions `(width, height)` for the Fovea desktop shell.

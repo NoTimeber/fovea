@@ -11,4 +11,11 @@ name = "fovea"
 path = "src/main.rs"
 
 [dependencies]
+chrono = { workspace = true }
 fovea-app = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[dev-dependencies]
+uuid = { workspace = true }

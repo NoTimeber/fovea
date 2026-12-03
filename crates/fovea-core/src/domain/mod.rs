@@ -1,4 +1,4 @@
-//! GTD domain layer for Fovea (Layer 3).
+//! Pure Rust GTD domain module inside `fovea-core` (zero UI dependencies).
 //!
 //! Hosts core entities (`folders`, `projects`, `tasks`, `tags`, `task_tags`,
 //! `perspectives`, `settings`), strict UTC vs. floating local time semantics,

@@ -129,13 +129,57 @@ cpui::actions! {
 /// Builds Fovea's default cross-platform [`Keymap`].
 ///
 /// Uses `mod-1`..`mod-4` (`Ctrl+1..4` on Windows/Linux, `⌘1..4` on macOS) for built-in
-/// view switching and `F5` / `mod-r` for manual workspace refresh.
+/// view switching, and binds both `mod-r` and `f5` to manual workspace refresh with the
+/// platform-idiomatic primary key listed first (`⌘R` on macOS, `F5` on Windows/Linux).
 pub fn default_keymap() -> Keymap {
-    Keymap::new()
+    default_keymap_for(cfg!(target_os = "macos"))
+}
+
+fn default_keymap_for(is_macos: bool) -> Keymap {
+    let keymap = Keymap::new()
         .bind("mod-1", AppCommand::ViewInbox)
         .bind("mod-2", AppCommand::ViewProjects)
         .bind("mod-3", AppCommand::ViewTags)
-        .bind("mod-4", AppCommand::ViewFlagged)
-        .bind("f5", AppCommand::Refresh)
-        .bind("mod-r", AppCommand::Refresh)
+        .bind("mod-4", AppCommand::ViewFlagged);
+
+    if is_macos {
+        keymap
+            .bind("mod-r", AppCommand::Refresh)
+            .bind("f5", AppCommand::Refresh)
+    } else {
+        keymap
+            .bind("f5", AppCommand::Refresh)
+            .bind("mod-r", AppCommand::Refresh)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::{Key, Shortcut};
+
+    use super::{AppCommand, default_keymap, default_keymap_for};
+
+    #[test]
+    fn refresh_keymap_prefers_platform_primary_key_while_keeping_both_bindings() {
+        let mac_keys: Vec<Shortcut> = default_keymap_for(true).keys(AppCommand::Refresh).collect();
+        assert_eq!(
+            mac_keys,
+            vec![Shortcut::command('r'), Shortcut::new(Key::F5)]
+        );
+
+        let non_mac_keys: Vec<Shortcut> = default_keymap_for(false)
+            .keys(AppCommand::Refresh)
+            .collect();
+        assert_eq!(
+            non_mac_keys,
+            vec![Shortcut::new(Key::F5), Shortcut::command('r')]
+        );
+
+        let current_keys: Vec<Shortcut> = default_keymap().keys(AppCommand::Refresh).collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(current_keys, mac_keys);
+        } else {
+            assert_eq!(current_keys, non_mac_keys);
+        }
+    }
 }

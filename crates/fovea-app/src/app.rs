@@ -16,7 +16,6 @@ const SIDEBAR_MIN_WIDTH: f32 = 190.0;
 const SIDEBAR_MAX_WIDTH: f32 = 320.0;
 
 const STAGE_MIN_WIDTH: f32 = 260.0;
-const STAGE_MAX_WIDTH: f32 = 1600.0;
 
 const INSPECTOR_DEFAULT_WIDTH: f32 = 320.0;
 const INSPECTOR_MIN_WIDTH: f32 = 260.0;
@@ -256,12 +255,13 @@ impl FoveaApp {
     }
 
     fn render_stage_and_inspector(&mut self, ui: &mut Ui<'_>, available_width: f32) {
+        let max_stage = compute_stage_max_width(available_width);
         let initial_stage_width = compute_stage_width(available_width, self.inspector_width);
         let mut stage_width = initial_stage_width;
         ui.resizable(&mut stage_width)
             .min(STAGE_MIN_WIDTH)
-            .max(STAGE_MAX_WIDTH)
-            .first(|ui| self.render_stage(ui))
+            .max(max_stage)
+            .first(|ui| self.render_stage(ui, initial_stage_width))
             .second(|ui| self.render_inspector(ui));
 
         if (stage_width - initial_stage_width).abs() > 0.5 && available_width > 0.0 {
@@ -270,7 +270,7 @@ impl FoveaApp {
         }
     }
 
-    fn render_stage(&mut self, ui: &mut Ui<'_>) {
+    fn render_stage(&mut self, ui: &mut Ui<'_>, stage_width: f32) {
         let t = ui.theme();
         let view = self.active_view;
         let active_count = view.count(&self.counts);
@@ -340,13 +340,14 @@ impl FoveaApp {
                         .action(AppCommand::Refresh);
                 });
 
-            // Footer keyboard hint bar
+            // Footer keyboard hint bar (flows onto multiple lines on narrow windows without clipping)
             ui.separator();
-            ui.row()
+            ui.flow()
                 .w_fill()
                 .px(24)
                 .py(8)
-                .gap(12)
+                .gap_x(12)
+                .gap_y(6)
                 .items_center()
                 .bg(t.background.mix(t.muted, 0.45))
                 .children(|ui| {
@@ -369,7 +370,9 @@ impl FoveaApp {
                             ui.text("刷新").text_sm().muted();
                         });
                     }
-                    ui.spacer();
+                    if stage_width >= 520.0 {
+                        ui.spacer();
+                    }
                     ui.text(format_args!("当前视图：{}", view.label()))
                         .text_sm()
                         .muted();
@@ -488,8 +491,17 @@ fn diag_row(ui: &mut Ui<'_>, label: &str, value: impl std::fmt::Display) {
         });
 }
 
+fn compute_sidebar_max_width(window_w: f32) -> f32 {
+    (window_w - DIVIDER_WIDTH - (STAGE_MIN_WIDTH + DIVIDER_WIDTH + INSPECTOR_MIN_WIDTH))
+        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+}
+
+fn compute_stage_max_width(available_width: f32) -> f32 {
+    (available_width - DIVIDER_WIDTH - INSPECTOR_MIN_WIDTH).max(STAGE_MIN_WIDTH)
+}
+
 fn compute_stage_width(available_width: f32, inspector_width: f32) -> f32 {
-    let max_stage = (available_width - DIVIDER_WIDTH - INSPECTOR_MIN_WIDTH).max(STAGE_MIN_WIDTH);
+    let max_stage = compute_stage_max_width(available_width);
     let desired = available_width - DIVIDER_WIDTH - inspector_width;
     desired.clamp(STAGE_MIN_WIDTH, max_stage)
 }
@@ -499,25 +511,37 @@ impl App for FoveaApp {
         self.handle_commands(ui);
 
         let (window_w, _) = ui.window_size();
-        let rest_width = (window_w - self.sidebar_width - DIVIDER_WIDTH).max(0.0);
+        let sidebar_max = compute_sidebar_max_width(window_w);
 
+        // `Ui::resizable` ties the `&mut sidebar_width` borrow to the returned `ResizableSecond`,
+        // so read the second pane's exact laid-out width via `ui.available_width()` inside
+        // `.second(...)`. CPUI triggers an automatic same-frame relayout whenever that width
+        // changes during a drag or resize, avoiding stale single-pass width calculations.
         let mut sidebar_width = self.sidebar_width;
         ui.resizable(&mut sidebar_width)
             .min(SIDEBAR_MIN_WIDTH)
-            .max(SIDEBAR_MAX_WIDTH)
+            .max(sidebar_max)
             .first(|ui| self.render_sidebar(ui))
-            .second(|ui| self.render_stage_and_inspector(ui, rest_width));
+            .second(|ui| {
+                let rest_width = ui.available_width();
+                self.render_stage_and_inspector(ui, rest_width);
+            });
         self.sidebar_width = sidebar_width;
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{Context, Key, Locale, Offscreen, Shortcut, Theme};
     use fovea_core::{SCHEMA_VERSION, Storage};
     use uuid::Uuid;
 
-    use super::FoveaApp;
+    use super::{
+        DIVIDER_WIDTH, FoveaApp, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MAX_WIDTH, INSPECTOR_MIN_WIDTH,
+        SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, STAGE_MIN_WIDTH, compute_sidebar_max_width,
+        compute_stage_max_width, compute_stage_width,
+    };
     use crate::views::{BuiltInView, default_keymap};
 
     fn headless_context(theme: Theme) -> Context {
@@ -525,6 +549,18 @@ mod tests {
         ctx.set_locale(Locale::zh_cn());
         ctx.set_keymap(default_keymap());
         ctx
+    }
+
+    fn splitter_bounds(ctx: &Context) -> Vec<AccessRect> {
+        let tree = ctx.accessibility();
+        let mut bounds: Vec<AccessRect> = tree
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Splitter)
+            .filter_map(|(_, node)| node.bounds())
+            .collect();
+        bounds.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+        bounds
     }
 
     #[test]
@@ -671,6 +707,232 @@ mod tests {
 
         let after = ctx.frame(&mut target, &mut app);
         assert!(after.drawn);
+    }
+
+    #[test]
+    fn focused_quick_capture_input_absorbs_digit_and_submits_on_enter() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        let tree = ctx.accessibility();
+        let input_bounds = tree
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == Role::TextInput && node.label() == Some("快速收集任务标题")
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("quick-capture TextInput should exist in accessibility tree");
+        let center = (
+            ((input_bounds.x0 + input_bounds.x1) / 2.0) as f32,
+            ((input_bounds.y0 + input_bounds.y1) / 2.0) as f32,
+        );
+
+        // Click the quick-capture TextInput to focus it via real pointer events.
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let press_frame = ctx.frame(&mut target, &mut app);
+        assert!(press_frame.drawn);
+        assert!(
+            press_frame.ime,
+            "clicking quick-capture TextInput should focus it and enable IME"
+        );
+
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let release_frame = ctx.frame(&mut target, &mut app);
+        assert!(release_frame.drawn);
+        assert!(release_frame.ime);
+
+        // Typing '2' while focused must enter the input buffer without switching sidebar views.
+        ctx.input.shortcuts.push(Shortcut::new('2'));
+        ctx.input.text.push('2');
+        let digit_frame = ctx.frame(&mut target, &mut app);
+        assert!(digit_frame.drawn);
+        assert_eq!(
+            app.active_view(),
+            BuiltInView::Inbox,
+            "typing '2' in focused quick-capture input must not switch sidebar view"
+        );
+        assert_eq!(app.quick_capture_draft(), "2");
+
+        // Append Chinese text to verify mixed text entry while focused.
+        ctx.input.text.push_str(" 号收件箱待办");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.quick_capture_draft(), "2 号收件箱待办");
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        // Pressing Enter submits the quick-capture draft through CPUI's TextInput pipeline.
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        let submit_frame = ctx.frame(&mut target, &mut app);
+        assert!(submit_frame.drawn);
+        assert!(
+            app.quick_capture_draft().is_empty(),
+            "Enter should trigger quick-capture submit and clear the draft"
+        );
+        assert!(
+            app.quick_capture_notice
+                .as_deref()
+                .is_some_and(|msg| msg.contains("2 号收件箱待办")),
+            "submit notice should echo submitted draft, got: {:?}",
+            app.quick_capture_notice
+        );
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+    }
+
+    #[test]
+    fn offscreen_extreme_window_sizes_render_cleanly_and_bound_widescreen_inspector() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+
+        // 1. Minimum desktop window (840x560), even when sidebar previously stretched to max width.
+        app.sidebar_width = SIDEBAR_MAX_WIDTH;
+        let mut min_target =
+            Offscreen::new(840.0, 560.0, 1.0).expect("840x560 offscreen should initialize");
+        let min_frame = ctx.frame(&mut min_target, &mut app);
+        assert!(min_frame.drawn && !min_frame.quit);
+        let min_splitters = splitter_bounds(&ctx);
+        assert_eq!(min_splitters.len(), 2, "expected outer and inner splitters");
+        let (min_outer, min_inner) = (min_splitters[0], min_splitters[1]);
+        assert!(
+            min_outer.x0 <= 310.5,
+            "at 840px width sidebar must clamp to <=310px, got x0={}",
+            min_outer.x0
+        );
+        let min_inspector_w = (840.0 - min_inner.x1) as f32;
+        assert!(
+            min_inspector_w >= INSPECTOR_MIN_WIDTH - 0.5,
+            "at 840px width inspector must preserve minimum width >= {INSPECTOR_MIN_WIDTH}, got {min_inspector_w}"
+        );
+        let min_tree = ctx.accessibility();
+        for footer_text in ["快捷键", "当前视图：收件箱"] {
+            let footer_bounds = min_tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(footer_text) || node.value() == Some(footer_text)
+                })
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("footer text '{footer_text}' should be present"));
+            assert!(
+                footer_bounds.x1 <= min_inner.x0 + 0.5,
+                "footer text '{footer_text}' should wrap without clipping past stage right edge {} (got x1={})",
+                min_inner.x0,
+                footer_bounds.x1
+            );
+        }
+
+        // 2. Ultra-small defensive window (320x240) must render cleanly without panicking.
+        let mut tiny_target =
+            Offscreen::new(320.0, 240.0, 1.0).expect("320x240 offscreen should initialize");
+        let tiny_frame = ctx.frame(&mut tiny_target, &mut app);
+        assert!(tiny_frame.drawn && !tiny_frame.quit);
+
+        // 3. 2K widescreen (2560x1440): excess width belongs to stage, inspector stays <= max width.
+        app.sidebar_width = super::SIDEBAR_DEFAULT_WIDTH;
+        let mut wide_target =
+            Offscreen::new(2560.0, 1440.0, 1.0).expect("2560x1440 offscreen should initialize");
+        let wide_frame = ctx.frame(&mut wide_target, &mut app);
+        assert!(wide_frame.drawn && !wide_frame.quit);
+
+        let wide_splitters = splitter_bounds(&ctx);
+        assert_eq!(
+            wide_splitters.len(),
+            2,
+            "expected outer and inner splitters"
+        );
+        let (wide_outer, wide_inner) = (wide_splitters[0], wide_splitters[1]);
+        let rendered_stage_w = (wide_inner.x0 - wide_outer.x1) as f32;
+        let rendered_inspector_w = (2560.0 - wide_inner.x1) as f32;
+
+        assert!(
+            rendered_stage_w > 1800.0,
+            "2K widescreen should allocate excess width to central stage (>1800px), got {rendered_stage_w}"
+        );
+        assert!(
+            (INSPECTOR_MIN_WIDTH - 0.5..=INSPECTOR_MAX_WIDTH + 0.5).contains(&rendered_inspector_w),
+            "2K widescreen inspector width must stay within [{INSPECTOR_MIN_WIDTH}, {INSPECTOR_MAX_WIDTH}], got {rendered_inspector_w}"
+        );
+        assert!(
+            app.inspector_width <= INSPECTOR_MAX_WIDTH,
+            "stored inspector_width must not exceed {INSPECTOR_MAX_WIDTH}, got {}",
+            app.inspector_width
+        );
+
+        // Verify dragging the outer splitter updates stage width in the same frame without
+        // drifting the inspector width by a stale single-pass offset.
+        let outer_center = (
+            ((wide_outer.x0 + wide_outer.x1) / 2.0) as f32,
+            ((wide_outer.y0 + wide_outer.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(outer_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut wide_target, &mut app).drawn);
+
+        ctx.input.pointer = Some((outer_center.0 + 48.0, outer_center.1));
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut wide_target, &mut app).drawn);
+        let dragged_splitters = splitter_bounds(&ctx);
+        let dragged_inspector_w = (2560.0 - dragged_splitters[1].x1) as f32;
+        assert!(
+            (dragged_inspector_w - INSPECTOR_DEFAULT_WIDTH).abs() <= 1.0,
+            "dragging outer splitter should keep inspector width steady in the same frame, got {dragged_inspector_w}"
+        );
+
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut wide_target, &mut app).drawn);
+
+        // Verify dragging the inner splitter right on 2K widescreen smoothly narrows inspector.
+        let wide_inner = splitter_bounds(&ctx)[1];
+        let handle_center = (
+            ((wide_inner.x0 + wide_inner.x1) / 2.0) as f32,
+            ((wide_inner.y0 + wide_inner.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(handle_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut wide_target, &mut app).drawn);
+
+        ctx.input.pointer = Some((handle_center.0 + 40.0, handle_center.1));
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut wide_target, &mut app).drawn);
+
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut wide_target, &mut app).drawn);
+
+        assert!(
+            app.inspector_width < INSPECTOR_DEFAULT_WIDTH
+                && app.inspector_width >= INSPECTOR_MIN_WIDTH,
+            "dragging inner splitter right on 2K screen should shrink inspector toward min, got {}",
+            app.inspector_width
+        );
+    }
+
+    #[test]
+    fn three_pane_layout_math_handles_minimum_tiny_and_4k_windows() {
+        assert_eq!(compute_sidebar_max_width(840.0), 310.0);
+        assert_eq!(compute_sidebar_max_width(320.0), SIDEBAR_MIN_WIDTH);
+        assert_eq!(compute_sidebar_max_width(2560.0), SIDEBAR_MAX_WIDTH);
+
+        let avail_4k = 3840.0 - super::SIDEBAR_DEFAULT_WIDTH - DIVIDER_WIDTH;
+        let max_stage_4k = compute_stage_max_width(avail_4k);
+        assert_eq!(max_stage_4k, avail_4k - DIVIDER_WIDTH - INSPECTOR_MIN_WIDTH);
+        let stage_4k = compute_stage_width(avail_4k, INSPECTOR_DEFAULT_WIDTH);
+        let inspector_4k = avail_4k - DIVIDER_WIDTH - stage_4k;
+        assert!((inspector_4k - INSPECTOR_DEFAULT_WIDTH).abs() < 0.01);
+        assert!(stage_4k > STAGE_MIN_WIDTH);
     }
 
     fn rusqlite_params_3<'a>(a: &'a str, b: &'a str, c: &'a str) -> [&'a str; 3] {
