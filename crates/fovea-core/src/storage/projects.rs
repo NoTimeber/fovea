@@ -443,12 +443,15 @@ impl Storage {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        let due_soon_days = crate::storage::load_due_soon_days(&self.conn)?;
+
         raw_rows
             .into_iter()
             .map(|(raw_project, count)| {
                 Ok(ProjectSummary {
                     project: decode_project(raw_project)?,
                     remaining_task_count: parse_u64_col(count, "remaining_task_count")?,
+                    due_soon_days,
                 })
             })
             .collect()

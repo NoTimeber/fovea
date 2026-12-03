@@ -653,14 +653,16 @@ impl Storage {
         hydrate_task_views(&self.conn, tasks)
     }
 
-    /// Lists tasks that are flagged directly, inherit a flag from an `active` or `on_hold`
-    /// parent project, or inherit a flag from a non-deleted ancestor task.
+    /// Lists tasks whose `effective.effective_flagged` is `true` — i.e. logical OR across the
+    /// task itself, any non-deleted ancestor task, and the non-deleted owning project
+    /// (requirements spec line 113).
     ///
-    /// - When `include_closed` is `false`, excludes completed/dropped tasks and tasks belonging
-    ///   to `completed` / `dropped` projects (matching [`Storage::get_workspace_counts`]).
+    /// - When `include_closed` is `false`, excludes completed/dropped tasks, tasks with
+    ///   completed/dropped ancestor tasks, and tasks belonging to `completed` / `dropped`
+    ///   projects (matching [`Storage::get_workspace_counts`]).
     /// - When `include_closed` is `true`, returns every non-deleted task whose
-    ///   `effective.effective_flagged` is `true` (projects in `completed` / `dropped` status do
-    ///   not propagate their flag downward).
+    ///   `effective.effective_flagged` is `true`, including tasks inheriting a flag from a
+    ///   completed or dropped project or ancestor task.
     pub fn list_flagged_tasks(&self, include_closed: bool) -> CoreResult<Vec<TaskItemView>> {
         let sql = format!(
             "WITH RECURSIVE flagged_subtrees(id) AS (
@@ -671,6 +673,17 @@ impl Storage {
                 SELECT child.id
                 FROM tasks child
                 JOIN flagged_subtrees fs ON child.parent_task_id = fs.id
+                WHERE child.deleted_at IS NULL
+             ),
+             closed_subtrees(id) AS (
+                SELECT id
+                FROM tasks
+                WHERE deleted_at IS NULL
+                  AND (completed_at IS NOT NULL OR dropped_at IS NOT NULL)
+                UNION
+                SELECT child.id
+                FROM tasks child
+                JOIN closed_subtrees cs ON child.parent_task_id = cs.id
                 WHERE child.deleted_at IS NULL
              )
              SELECT {TASK_SELECT_COLUMNS}
@@ -685,11 +698,12 @@ impl Storage {
                        t.completed_at IS NULL
                        AND t.dropped_at IS NULL
                        AND (p.id IS NULL OR p.status IN ('active', 'on_hold'))
+                       AND t.id NOT IN (SELECT id FROM closed_subtrees)
                    )
                )
                AND (
                    t.flagged = 1
-                   OR (p.id IS NOT NULL AND p.status IN ('active', 'on_hold') AND p.flagged = 1)
+                   OR (p.id IS NOT NULL AND p.flagged = 1)
                    OR t.id IN (SELECT id FROM flagged_subtrees)
                )
              ORDER BY t.sort_key ASC, t.created_at ASC, t.id ASC"
@@ -915,22 +929,24 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
         }
     }
 
+    let due_soon_days = crate::storage::load_due_soon_days(conn)?;
+
     let mut views = Vec::with_capacity(tasks.len());
     for task in tasks {
         let project_info = task.project_id.and_then(|pid| projects_by_id.get(&pid));
         let project_title = project_info.map(|p| p.title.clone());
         let project_status = project_info.map(|p| p.status);
 
-        let mut ancestors: Vec<InheritableAttributes<'_>> = Vec::new();
-        if let Some(proj) = project_info {
-            ancestors.push(InheritableAttributes {
-                defer_at: proj.defer_at.as_ref(),
-                due_at: proj.due_at.as_ref(),
-                flagged: !proj.status.is_closed() && proj.flagged,
-            });
-        }
+        // Per requirements spec line 113, effective_flagged is logical OR across task,
+        // non-deleted ancestor tasks, and non-deleted owning project (even when closed).
+        let project_attrs = project_info.map(|proj| InheritableAttributes {
+            defer_at: proj.defer_at.as_ref(),
+            due_at: proj.due_at.as_ref(),
+            flagged: proj.flagged,
+        });
 
         // Walk ancestor task chain with cycle guard.
+        let mut ancestor_tasks: Vec<InheritableAttributes<'_>> = Vec::new();
         let mut visited_ancestors: HashSet<Uuid> = HashSet::from([task.id]);
         let mut has_closed_ancestor = false;
         let mut cursor = task.parent_task_id;
@@ -942,7 +958,7 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
                 if anc.is_closed {
                     has_closed_ancestor = true;
                 }
-                ancestors.push(InheritableAttributes {
+                ancestor_tasks.push(InheritableAttributes {
                     defer_at: anc.defer_at.as_ref(),
                     due_at: anc.due_at.as_ref(),
                     flagged: anc.flagged,
@@ -953,13 +969,14 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
             }
         }
 
-        let effective = EffectiveTaskAttributes::resolve(
+        let effective = EffectiveTaskAttributes::resolve_with_sources(
             InheritableAttributes {
                 defer_at: task.defer_at.as_ref(),
                 due_at: task.due_at.as_ref(),
                 flagged: task.flagged,
             },
-            ancestors,
+            project_attrs,
+            ancestor_tasks,
         );
         let tags = tags_by_task.remove(&task.id).unwrap_or_default();
 
@@ -970,6 +987,7 @@ fn hydrate_task_views(conn: &Connection, tasks: Vec<Task>) -> CoreResult<Vec<Tas
             has_closed_ancestor,
             tags,
             effective,
+            due_soon_days,
         });
     }
 

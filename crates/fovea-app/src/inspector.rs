@@ -11,9 +11,10 @@ use cpui::{
     Align, Color, CursorIcon, Date, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
 };
 use fovea_core::{
-    CoreError, CoreResult, FloatingLocalDateTime, Folder, Project, ProjectStatus, ProjectSummary,
-    ProjectType, ScheduleKind, ScheduleQuickOffset, TagSummary, Task, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, WorkspaceCounts, apply_quick_offset, normalize_schedule_time,
+    CoreError, CoreResult, FloatingLocalDateTime, Folder, InheritanceSource, Project,
+    ProjectStatus, ProjectSummary, ProjectType, ScheduleKind, ScheduleQuickOffset, TagSummary,
+    Task, TaskItemView, TaskLifecycleStatus, TaskUrgency, WorkspaceCounts, apply_quick_offset,
+    normalize_schedule_time,
 };
 use uuid::Uuid;
 
@@ -215,11 +216,22 @@ impl TaskInspectorDrafts {
             return;
         }
 
-        if !self.title_was_focused && self.last_synced_title != task.title {
+        if !self.title_was_focused
+            && self.title == self.last_synced_title
+            && self.last_synced_title != task.title
+        {
             self.title = task.title.clone();
             self.last_synced_title = task.title.clone();
         }
-        if !self.defer_was_focused && self.last_synced_defer != task.defer_at {
+        let synced_defer_str = self
+            .last_synced_defer
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if !self.defer_was_focused
+            && self.defer_text == synced_defer_str
+            && self.last_synced_defer != task.defer_at
+        {
             self.defer_text = task
                 .defer_at
                 .as_ref()
@@ -227,7 +239,15 @@ impl TaskInspectorDrafts {
                 .unwrap_or_default();
             self.last_synced_defer = task.defer_at.clone();
         }
-        if !self.due_was_focused && self.last_synced_due != task.due_at {
+        let synced_due_str = self
+            .last_synced_due
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if !self.due_was_focused
+            && self.due_text == synced_due_str
+            && self.last_synced_due != task.due_at
+        {
             self.due_text = task
                 .due_at
                 .as_ref()
@@ -235,7 +255,14 @@ impl TaskInspectorDrafts {
                 .unwrap_or_default();
             self.last_synced_due = task.due_at.clone();
         }
-        if !self.estimate_was_focused && self.last_synced_estimate != task.estimated_minutes {
+        let synced_est_str = self
+            .last_synced_estimate
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        if !self.estimate_was_focused
+            && self.estimate_text == synced_est_str
+            && self.last_synced_estimate != task.estimated_minutes
+        {
             self.estimate_text = task
                 .estimated_minutes
                 .map(|m| m.to_string())
@@ -243,9 +270,54 @@ impl TaskInspectorDrafts {
             self.last_synced_estimate = task.estimated_minutes;
         }
         let persisted_note = task.note.clone().unwrap_or_default();
-        if !self.note_was_focused && self.last_synced_note != persisted_note {
+        if !self.note_was_focused
+            && self.note == self.last_synced_note
+            && self.last_synced_note != persisted_note
+        {
             self.note = persisted_note.clone();
             self.last_synced_note = persisted_note;
+        }
+    }
+
+    /// Records a successfully persisted title in SQLite, advancing the saved baseline.
+    pub fn mark_title_saved(&mut self, task_id: Uuid, title: &str) {
+        if self.task_id == Some(task_id) {
+            self.title = title.to_string();
+            self.last_synced_title = title.to_string();
+        }
+    }
+
+    /// Records a successfully persisted defer schedule in SQLite, advancing the saved baseline.
+    pub fn mark_defer_saved(&mut self, task_id: Uuid, defer_at: Option<&FloatingLocalDateTime>) {
+        if self.task_id == Some(task_id) {
+            self.reset_defer(defer_at);
+        }
+    }
+
+    /// Records a successfully persisted due schedule in SQLite, advancing the saved baseline.
+    pub fn mark_due_saved(&mut self, task_id: Uuid, due_at: Option<&FloatingLocalDateTime>) {
+        if self.task_id == Some(task_id) {
+            self.reset_due(due_at);
+        }
+    }
+
+    /// Records a successfully persisted estimated duration in SQLite, advancing the saved baseline.
+    pub fn mark_estimate_saved(&mut self, task_id: Uuid, minutes: Option<u32>) {
+        if self.task_id == Some(task_id) {
+            self.reset_estimate(minutes);
+        }
+    }
+
+    /// Records a successfully persisted note in SQLite, advancing the saved baseline.
+    pub fn mark_note_saved(&mut self, task_id: Uuid, note: &str) {
+        if self.task_id == Some(task_id) {
+            let normalized = if note.trim().is_empty() {
+                String::new()
+            } else {
+                note.to_string()
+            };
+            self.note = normalized.clone();
+            self.last_synced_note = normalized;
         }
     }
 
@@ -273,7 +345,8 @@ impl TaskInspectorDrafts {
         self.last_synced_estimate = minutes;
     }
 
-    /// Collects pending dirty draft commits before switching away from the current task.
+    /// Collects pending dirty draft commits without advancing `last_synced_*` baselines until
+    /// SQLite persistence actually succeeds.
     pub fn collect_dirty_actions(&mut self) -> Vec<InspectorAction> {
         let Some(task_id) = self.task_id else {
             return Vec::new();
@@ -286,8 +359,6 @@ impl TaskInspectorDrafts {
                 self.title = self.last_synced_title.clone();
                 actions.push(InspectorAction::RevertEmptyTaskTitle);
             } else if trimmed != self.last_synced_title {
-                self.title = trimmed.clone();
-                self.last_synced_title = trimmed.clone();
                 actions.push(InspectorAction::UpdateTaskTitle {
                     task_id,
                     title: trimmed,
@@ -306,11 +377,6 @@ impl TaskInspectorDrafts {
             match parse_schedule_input(&self.defer_text, ScheduleKind::Defer) {
                 Ok(parsed) => {
                     if parsed != self.last_synced_defer {
-                        self.defer_text = parsed
-                            .as_ref()
-                            .map(format_inspector_schedule)
-                            .unwrap_or_default();
-                        self.last_synced_defer = parsed.clone();
                         actions.push(InspectorAction::SetTaskDefer {
                             task_id,
                             defer_at: parsed,
@@ -335,11 +401,6 @@ impl TaskInspectorDrafts {
             match parse_schedule_input(&self.due_text, ScheduleKind::Due) {
                 Ok(parsed) => {
                     if parsed != self.last_synced_due {
-                        self.due_text = parsed
-                            .as_ref()
-                            .map(format_inspector_schedule)
-                            .unwrap_or_default();
-                        self.last_synced_due = parsed.clone();
                         actions.push(InspectorAction::SetTaskDue {
                             task_id,
                             due_at: parsed,
@@ -363,8 +424,6 @@ impl TaskInspectorDrafts {
             match parse_estimated_minutes_input(&self.estimate_text) {
                 Ok(parsed) => {
                     if parsed != self.last_synced_estimate {
-                        self.estimate_text = parsed.map(|m| m.to_string()).unwrap_or_default();
-                        self.last_synced_estimate = parsed;
                         actions.push(InspectorAction::SetTaskEstimatedMinutes {
                             task_id,
                             minutes: parsed,
@@ -381,18 +440,12 @@ impl TaskInspectorDrafts {
         }
 
         if self.note != self.last_synced_note {
-            self.last_synced_note = self.note.clone();
             actions.push(InspectorAction::UpdateTaskNote {
                 task_id,
                 note: self.note.clone(),
             });
         }
 
-        self.title_was_focused = false;
-        self.defer_was_focused = false;
-        self.due_was_focused = false;
-        self.estimate_was_focused = false;
-        self.note_was_focused = false;
         actions
     }
 
@@ -456,11 +509,22 @@ impl ProjectInspectorDrafts {
             return;
         }
 
-        if !self.title_was_focused && self.last_synced_title != project.title {
+        if !self.title_was_focused
+            && self.title == self.last_synced_title
+            && self.last_synced_title != project.title
+        {
             self.title = project.title.clone();
             self.last_synced_title = project.title.clone();
         }
-        if !self.defer_was_focused && self.last_synced_defer != project.defer_at {
+        let synced_defer_str = self
+            .last_synced_defer
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if !self.defer_was_focused
+            && self.defer_text == synced_defer_str
+            && self.last_synced_defer != project.defer_at
+        {
             self.defer_text = project
                 .defer_at
                 .as_ref()
@@ -468,7 +532,15 @@ impl ProjectInspectorDrafts {
                 .unwrap_or_default();
             self.last_synced_defer = project.defer_at.clone();
         }
-        if !self.due_was_focused && self.last_synced_due != project.due_at {
+        let synced_due_str = self
+            .last_synced_due
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if !self.due_was_focused
+            && self.due_text == synced_due_str
+            && self.last_synced_due != project.due_at
+        {
             self.due_text = project
                 .due_at
                 .as_ref()
@@ -477,9 +549,57 @@ impl ProjectInspectorDrafts {
             self.last_synced_due = project.due_at.clone();
         }
         let persisted_note = project.note.clone().unwrap_or_default();
-        if !self.note_was_focused && self.last_synced_note != persisted_note {
+        if !self.note_was_focused
+            && self.note == self.last_synced_note
+            && self.last_synced_note != persisted_note
+        {
             self.note = persisted_note.clone();
             self.last_synced_note = persisted_note;
+        }
+    }
+
+    /// Returns whether the project title draft currently differs from its last saved value.
+    pub fn is_title_dirty(&self) -> bool {
+        self.title != self.last_synced_title
+    }
+
+    /// Returns whether the project note draft currently differs from its last saved value.
+    pub fn is_note_dirty(&self) -> bool {
+        self.note != self.last_synced_note
+    }
+
+    /// Records a successfully persisted project title in SQLite, advancing the saved baseline.
+    pub fn mark_title_saved(&mut self, project_id: Uuid, title: &str) {
+        if self.project_id == Some(project_id) {
+            self.title = title.to_string();
+            self.last_synced_title = title.to_string();
+        }
+    }
+
+    /// Records a successfully persisted project defer schedule in SQLite.
+    pub fn mark_defer_saved(&mut self, project_id: Uuid, defer_at: Option<&FloatingLocalDateTime>) {
+        if self.project_id == Some(project_id) {
+            self.reset_defer(defer_at);
+        }
+    }
+
+    /// Records a successfully persisted project due schedule in SQLite.
+    pub fn mark_due_saved(&mut self, project_id: Uuid, due_at: Option<&FloatingLocalDateTime>) {
+        if self.project_id == Some(project_id) {
+            self.reset_due(due_at);
+        }
+    }
+
+    /// Records a successfully persisted project note in SQLite, advancing the saved baseline.
+    pub fn mark_note_saved(&mut self, project_id: Uuid, note: &str) {
+        if self.project_id == Some(project_id) {
+            let normalized = if note.trim().is_empty() {
+                String::new()
+            } else {
+                note.to_string()
+            };
+            self.note = normalized.clone();
+            self.last_synced_note = normalized;
         }
     }
 
@@ -501,7 +621,8 @@ impl ProjectInspectorDrafts {
         self.last_synced_due = due_at.cloned();
     }
 
-    /// Collects pending dirty draft commits before switching away from the current project.
+    /// Collects pending dirty draft commits without advancing `last_synced_*` baselines until
+    /// SQLite persistence actually succeeds.
     pub fn collect_dirty_actions(&mut self) -> Vec<InspectorAction> {
         let Some(project_id) = self.project_id else {
             return Vec::new();
@@ -514,8 +635,6 @@ impl ProjectInspectorDrafts {
                 self.title = self.last_synced_title.clone();
                 actions.push(InspectorAction::RevertEmptyProjectTitle);
             } else if trimmed != self.last_synced_title {
-                self.title = trimmed.clone();
-                self.last_synced_title = trimmed.clone();
                 actions.push(InspectorAction::UpdateProjectTitle {
                     project_id,
                     title: trimmed,
@@ -534,11 +653,6 @@ impl ProjectInspectorDrafts {
             match parse_schedule_input(&self.defer_text, ScheduleKind::Defer) {
                 Ok(parsed) => {
                     if parsed != self.last_synced_defer {
-                        self.defer_text = parsed
-                            .as_ref()
-                            .map(format_inspector_schedule)
-                            .unwrap_or_default();
-                        self.last_synced_defer = parsed.clone();
                         actions.push(InspectorAction::SetProjectDefer {
                             project_id,
                             defer_at: parsed,
@@ -563,11 +677,6 @@ impl ProjectInspectorDrafts {
             match parse_schedule_input(&self.due_text, ScheduleKind::Due) {
                 Ok(parsed) => {
                     if parsed != self.last_synced_due {
-                        self.due_text = parsed
-                            .as_ref()
-                            .map(format_inspector_schedule)
-                            .unwrap_or_default();
-                        self.last_synced_due = parsed.clone();
                         actions.push(InspectorAction::SetProjectDue {
                             project_id,
                             due_at: parsed,
@@ -584,17 +693,12 @@ impl ProjectInspectorDrafts {
         }
 
         if self.note != self.last_synced_note {
-            self.last_synced_note = self.note.clone();
             actions.push(InspectorAction::UpdateProjectNote {
                 project_id,
                 note: self.note.clone(),
             });
         }
 
-        self.title_was_focused = false;
-        self.defer_was_focused = false;
-        self.due_was_focused = false;
-        self.note_was_focused = false;
         actions
     }
 }
@@ -629,6 +733,7 @@ pub struct InspectorRenderContext<'a> {
     pub counts: &'a WorkspaceCounts,
     pub journal_mode: &'a str,
     pub now_local: NaiveDateTime,
+    pub due_soon_days: u32,
 }
 
 /// Resolves which entity should currently be inspected given the selected task, associated/selected
@@ -693,6 +798,7 @@ pub fn render_inspector_panel(
                                     ctx.all_projects,
                                     ctx.tags,
                                     ctx.now_local,
+                                    ctx.due_soon_days,
                                     &mut actions,
                                 );
                             });
@@ -709,6 +815,7 @@ pub fn render_inspector_panel(
                                     summary,
                                     ctx.folders,
                                     ctx.now_local,
+                                    ctx.due_soon_days,
                                     &mut actions,
                                 );
                             });
@@ -739,13 +846,14 @@ fn render_task_inspector(
     all_projects: &[ProjectSummary],
     all_tags: &[TagSummary],
     now_local: NaiveDateTime,
+    due_soon_days: u32,
     actions: &mut Vec<InspectorAction>,
 ) {
     let task = &item.task;
     let task_id = task.id;
     let status = task.lifecycle_status();
     let today = now_local.date();
-    let due_urgency = task_urgency(item, now_local);
+    let due_urgency = task_urgency(item, now_local, due_soon_days);
 
     // -----------------------------------------------------------------------
     // 1. Top white rounded title editing card
@@ -807,17 +915,24 @@ fn render_task_inspector(
                 palette,
                 task.flagged,
                 item.effective.inherited_flagged,
+                item.effective.flag_inheritance_source,
             ) {
                 actions.push(InspectorAction::ToggleTaskFlagged { task_id });
             }
         });
 
         if !task.flagged && item.effective.inherited_flagged {
+            let flag_hint = match item.effective.flag_inheritance_source {
+                Some(InheritanceSource::ParentTask) => "旗标继承自父任务（点击旗标设为自身标注）",
+                Some(InheritanceSource::Project) | None => {
+                    "旗标继承自所属项目（点击旗标设为自身标注）"
+                }
+            };
             ui.row().w_fill().gap(4).items_center().children(|ui| {
                 ui.icon(IconName::Flag)
                     .size(11)
                     .text_color(palette.flag_active);
-                ui.text("旗标继承自所属项目（点击旗标设为自身标注）")
+                ui.text(flag_hint)
                     .text_size(11)
                     .text_color(palette.flag_active)
                     .truncate();
@@ -925,14 +1040,18 @@ fn render_task_inspector(
         .then_some(item.effective.effective_defer_at.as_ref())
         .flatten()
         .map(|eff| {
+            let source_label = match item.effective.defer_inheritance_source {
+                Some(InheritanceSource::ParentTask) => "父任务",
+                Some(InheritanceSource::Project) | None => "所属项目",
+            };
             if task.defer_at.is_none() {
                 format!(
-                    "有效继承推迟：{}（来自所属项目）",
+                    "有效继承推迟：{}（来自{source_label}）",
                     format_inspector_schedule(eff)
                 )
             } else {
                 format!(
-                    "有效继承推迟：{}（项目推迟更晚）",
+                    "有效继承推迟：{}（{source_label}推迟更晚）",
                     format_inspector_schedule(eff)
                 )
             }
@@ -964,7 +1083,6 @@ fn render_task_inspector(
         today,
         actions,
     ) {
-        drafts.reset_defer(next_defer.as_ref());
         actions.push(InspectorAction::SetTaskDefer {
             task_id,
             defer_at: next_defer,
@@ -982,14 +1100,18 @@ fn render_task_inspector(
         .then_some(item.effective.effective_due_at.as_ref())
         .flatten()
         .map(|eff| {
+            let source_label = match item.effective.due_inheritance_source {
+                Some(InheritanceSource::ParentTask) => "父任务",
+                Some(InheritanceSource::Project) | None => "所属项目",
+            };
             if task.due_at.is_none() {
                 format!(
-                    "有效继承截止：{}（来自所属项目或父任务）",
+                    "有效继承截止：{}（来自{source_label}）",
                     format_inspector_schedule(eff)
                 )
             } else {
                 format!(
-                    "有效继承截止：{}（早于任务自身截止）",
+                    "有效继承截止：{}（{source_label}截止更早）",
                     format_inspector_schedule(eff)
                 )
             }
@@ -1021,7 +1143,6 @@ fn render_task_inspector(
         today,
         actions,
     ) {
-        drafts.reset_due(next_due.as_ref());
         actions.push(InspectorAction::SetTaskDue {
             task_id,
             due_at: next_due,
@@ -1072,7 +1193,6 @@ fn render_task_inspector(
         });
 
         if let Some(next_minutes) = quick_duration_bar(ui, palette, task.estimated_minutes) {
-            drafts.reset_estimate(next_minutes);
             actions.push(InspectorAction::SetTaskEstimatedMinutes {
                 task_id,
                 minutes: next_minutes,
@@ -1109,7 +1229,6 @@ fn render_task_inspector(
                 drafts.note_was_focused = note_resp.focused();
 
                 if note_resp.changed() || (blurred && drafts.note != drafts.last_synced_note) {
-                    drafts.last_synced_note = drafts.note.clone();
                     actions.push(InspectorAction::UpdateTaskNote {
                         task_id,
                         note: drafts.note.clone(),
@@ -1123,6 +1242,7 @@ fn render_task_inspector(
 // Project Inspector (Full project attribute editing & quick date bars)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn render_project_inspector(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -1130,12 +1250,18 @@ fn render_project_inspector(
     summary: &ProjectSummary,
     folders: &[Folder],
     now_local: NaiveDateTime,
+    due_soon_days: u32,
     actions: &mut Vec<InspectorAction>,
 ) {
     let project = &summary.project;
     let project_id = project.id;
     let today = now_local.date();
-    let due_urgency = project_urgency(project.status, project.due_at.as_ref(), now_local);
+    let due_urgency = project_urgency(
+        project.status,
+        project.due_at.as_ref(),
+        now_local,
+        due_soon_days,
+    );
 
     // -----------------------------------------------------------------------
     // 1. Top white rounded project title card
@@ -1295,7 +1421,6 @@ fn render_project_inspector(
         today,
         actions,
     ) {
-        drafts.reset_defer(next_defer.as_ref());
         actions.push(InspectorAction::SetProjectDefer {
             project_id,
             defer_at: next_defer,
@@ -1333,7 +1458,6 @@ fn render_project_inspector(
         today,
         actions,
     ) {
-        drafts.reset_due(next_due.as_ref());
         actions.push(InspectorAction::SetProjectDue {
             project_id,
             due_at: next_due,
@@ -1365,7 +1489,6 @@ fn render_project_inspector(
                 drafts.note_was_focused = note_resp.focused();
 
                 if note_resp.changed() || (blurred && drafts.note != drafts.last_synced_note) {
-                    drafts.last_synced_note = drafts.note.clone();
                     actions.push(InspectorAction::UpdateProjectNote {
                         project_id,
                         note: drafts.note.clone(),
@@ -1515,8 +1638,6 @@ fn commit_task_title(
         drafts.reset_title(&task.title);
         actions.push(InspectorAction::RevertEmptyTaskTitle);
     } else if trimmed != task.title {
-        drafts.title = trimmed.clone();
-        drafts.last_synced_title = trimmed.clone();
         actions.push(InspectorAction::UpdateTaskTitle {
             task_id: task.id,
             title: trimmed,
@@ -1534,7 +1655,6 @@ fn commit_task_estimate(
     match parse_estimated_minutes_input(&drafts.estimate_text) {
         Ok(parsed) => {
             if parsed != task.estimated_minutes {
-                drafts.reset_estimate(parsed);
                 actions.push(InspectorAction::SetTaskEstimatedMinutes {
                     task_id: task.id,
                     minutes: parsed,
@@ -1560,8 +1680,6 @@ fn commit_project_title(
         drafts.reset_title(&project.title);
         actions.push(InspectorAction::RevertEmptyProjectTitle);
     } else if trimmed != project.title {
-        drafts.title = trimmed.clone();
-        drafts.last_synced_title = trimmed.clone();
         actions.push(InspectorAction::UpdateProjectTitle {
             project_id: project.id,
             title: trimmed,
@@ -1593,18 +1711,13 @@ fn render_tag_picker_popover(
     let needle = trimmed.to_lowercase();
     let exact_existing = all_tags.iter().find(|s| s.tag.title == trimmed);
 
+    // Always route Enter submit through the single-transaction SQLite `ensure_and_attach_tag_to_task`
+    // path so concurrent tag deletion or creation from another connection resolves atomically.
     if input_resp.submitted() && !trimmed.is_empty() {
-        if let Some(existing) = exact_existing {
-            actions.push(InspectorAction::AddTaskTag {
-                task_id,
-                tag_id: existing.tag.id,
-            });
-        } else {
-            actions.push(InspectorAction::CreateAndAttachTag {
-                task_id,
-                title: trimmed.clone(),
-            });
-        }
+        actions.push(InspectorAction::CreateAndAttachTag {
+            task_id,
+            title: trimmed.clone(),
+        });
         drafts.new_tag_draft.clear();
         ui.close_popover();
         return;
@@ -2121,6 +2234,7 @@ fn inspector_task_flag_button(
     palette: &Palette,
     own_flagged: bool,
     inherited_flagged: bool,
+    flag_source: Option<InheritanceSource>,
 ) -> bool {
     const W: f32 = 38.0;
     const H: f32 = 30.0;
@@ -2128,7 +2242,10 @@ fn inspector_task_flag_button(
     let aria_val = if own_flagged {
         "已标注（任务自身旗标）"
     } else if inherited_flagged {
-        "已标注（继承自项目）"
+        match flag_source {
+            Some(InheritanceSource::ParentTask) => "已标注（继承自父任务）",
+            Some(InheritanceSource::Project) | None => "已标注（继承自项目）",
+        }
     } else {
         "未标注旗标"
     };
@@ -2194,7 +2311,12 @@ fn inspector_task_flag_button(
     let tip = if own_flagged {
         "任务自身已标注旗标 · 点击取消"
     } else if inherited_flagged {
-        "继承自所属项目旗标 · 点击为任务自身添加橙色旗标"
+        match flag_source {
+            Some(InheritanceSource::ParentTask) => "继承自父任务旗标 · 点击为任务自身添加橙色旗标",
+            Some(InheritanceSource::Project) | None => {
+                "继承自所属项目旗标 · 点击为任务自身添加橙色旗标"
+            }
+        }
     } else {
         "为任务添加旗标"
     };

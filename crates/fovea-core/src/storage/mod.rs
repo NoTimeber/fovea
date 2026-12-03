@@ -14,12 +14,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::Connection;
 use rusqlite::backup::Backup;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::WorkspaceCounts;
+use crate::domain::{DEFAULT_DUE_SOON_DAYS, UtcTimestamp, WorkspaceCounts};
 use crate::error::{CoreError, CoreResult};
 
 pub use folders::{CreateFolderInput, UpdateFolderInput};
@@ -30,6 +30,9 @@ pub use tasks::{CreateTaskInput, UpdateTaskInput};
 
 /// Current logical schema version used by SQLite `PRAGMA user_version` and JSON exports.
 pub const SCHEMA_VERSION: u32 = migrations::CURRENT_SCHEMA_VERSION;
+
+/// Setting key storing the configurable "Due Soon" threshold in days (`settings.key`).
+pub const SETTING_DUE_SOON_DAYS: &str = "due_soon_days";
 
 /// Placement choice when auto-generating a fractional `sort_key` for newly inserted items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -204,13 +207,44 @@ impl Storage {
         Ok(())
     }
 
+    /// Reads the configured "Due Soon" threshold in days from `settings.due_soon_days`.
+    ///
+    /// Falls back to [`DEFAULT_DUE_SOON_DAYS`] (`2` days / 48 hours) when the setting is absent,
+    /// malformed, zero, negative, or outside the positive `u32` range.
+    pub fn get_due_soon_days(&self) -> CoreResult<u32> {
+        load_due_soon_days(&self.conn)
+    }
+
+    /// Persists the configurable "Due Soon" threshold in days to `settings.due_soon_days`.
+    ///
+    /// Rejects `0` with [`CoreError::Validation`].
+    pub fn set_due_soon_days(&mut self, days: u32) -> CoreResult<u32> {
+        if days == 0 {
+            return Err(CoreError::Validation(
+                "due_soon_days must be a positive integer".to_string(),
+            ));
+        }
+        let now = UtcTimestamp::now();
+        let value_json = days.to_string();
+        self.conn.execute(
+            "INSERT INTO settings (key, value_json, modified_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET
+                value_json = excluded.value_json,
+                modified_at = excluded.modified_at",
+            (SETTING_DUE_SOON_DAYS, &value_json, now.as_str()),
+        )?;
+        Ok(days)
+    }
+
     /// Queries high-level sidebar navigation counts and the current schema version.
     ///
     /// - `inbox_tasks`: active (non-deleted, uncompleted, undropped) tasks with `project_id IS NULL`.
     /// - `active_projects`: non-deleted projects with `status = 'active'`.
     /// - `active_tags`: non-deleted tags with `status = 'active'`.
-    /// - `flagged_tasks`: active (non-deleted, uncompleted, undropped) tasks that are either
-    ///   flagged directly (`tasks.flagged = 1`) or inherit a flag from a non-deleted flagged project.
+    /// - `flagged_tasks`: active (non-deleted, uncompleted, undropped) tasks whose owning project
+    ///   and ancestor tasks are not closed, and that are flagged directly or inherit a flag from a
+    ///   non-deleted ancestor task or owning project.
     pub fn get_workspace_counts(&self) -> CoreResult<WorkspaceCounts> {
         let inbox_tasks = query_count(
             &self.conn,
@@ -249,6 +283,17 @@ impl Storage {
                  FROM tasks child
                  JOIN flagged_subtrees fs ON child.parent_task_id = fs.id
                  WHERE child.deleted_at IS NULL
+             ),
+             closed_subtrees(id) AS (
+                 SELECT id
+                 FROM tasks
+                 WHERE deleted_at IS NULL
+                   AND (completed_at IS NOT NULL OR dropped_at IS NOT NULL)
+                 UNION
+                 SELECT child.id
+                 FROM tasks child
+                 JOIN closed_subtrees cs ON child.parent_task_id = cs.id
+                 WHERE child.deleted_at IS NULL
              )
              SELECT COUNT(*)
              FROM tasks t
@@ -259,9 +304,10 @@ impl Storage {
                AND t.completed_at IS NULL
                AND t.dropped_at IS NULL
                AND (p.id IS NULL OR p.status IN ('active', 'on_hold'))
+               AND t.id NOT IN (SELECT id FROM closed_subtrees)
                AND (
                    t.flagged = 1
-                   OR (p.id IS NOT NULL AND p.status IN ('active', 'on_hold') AND p.flagged = 1)
+                   OR (p.id IS NOT NULL AND p.flagged = 1)
                    OR t.id IN (SELECT id FROM flagged_subtrees)
                )",
         )?;
@@ -276,6 +322,33 @@ impl Storage {
             schema_version,
         })
     }
+}
+
+pub(crate) fn load_due_soon_days(conn: &Connection) -> CoreResult<u32> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [SETTING_DUE_SOON_DAYS],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_DUE_SOON_DAYS);
+    };
+    Ok(parse_due_soon_days_json(&raw).unwrap_or(DEFAULT_DUE_SOON_DAYS))
+}
+
+fn parse_due_soon_days_json(raw: &str) -> Option<u32> {
+    let parsed: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
+    let value = match parsed {
+        serde_json::Value::Number(num) => num.as_u64()?,
+        serde_json::Value::String(text) => text.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    if value == 0 {
+        return None;
+    }
+    u32::try_from(value).ok()
 }
 
 fn query_count(conn: &Connection, sql: &str) -> CoreResult<u64> {

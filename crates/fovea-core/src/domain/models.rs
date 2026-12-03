@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::state::{
-    DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, TaskUrgency, compute_task_urgency,
+    DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, TaskUrgency, compute_project_urgency,
+    compute_task_urgency,
 };
 use crate::domain::time::{FloatingLocalDateTime, UtcTimestamp};
 use crate::error::CoreError;
@@ -415,6 +416,10 @@ pub struct WorkspaceCounts {
     pub schema_version: u32,
 }
 
+fn default_due_soon_days() -> u32 {
+    DEFAULT_DUE_SOON_DAYS
+}
+
 /// Project entity paired with its active (non-deleted, uncompleted, undropped) remaining task count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -422,6 +427,37 @@ pub struct ProjectSummary {
     pub project: Project,
     /// Count of active remaining tasks assigned to this project.
     pub remaining_task_count: u64,
+    /// Configured `settings.due_soon_days` threshold active when this summary was hydrated.
+    #[serde(default = "default_due_soon_days")]
+    pub due_soon_days: u32,
+}
+
+impl ProjectSummary {
+    /// Computes this project's [`TaskUrgency`] relative to `now_local` with a custom due-soon
+    /// threshold in days.
+    pub fn urgency_with_threshold(
+        &self,
+        now_local: NaiveDateTime,
+        due_soon_days: u32,
+    ) -> TaskUrgency {
+        compute_project_urgency(
+            self.project.status,
+            self.project.due_at.as_ref(),
+            now_local,
+            due_soon_days,
+        )
+    }
+
+    /// Computes this project's [`TaskUrgency`] relative to `now_local` using the database's
+    /// configured `settings.due_soon_days` threshold (falling back to [`DEFAULT_DUE_SOON_DAYS`]).
+    pub fn urgency(&self, now_local: NaiveDateTime) -> TaskUrgency {
+        let threshold = if self.due_soon_days > 0 {
+            self.due_soon_days
+        } else {
+            DEFAULT_DUE_SOON_DAYS
+        };
+        self.urgency_with_threshold(now_local, threshold)
+    }
 }
 
 /// Tag entity paired with its active (non-deleted, uncompleted, undropped) task count.
@@ -450,6 +486,9 @@ pub struct TaskItemView {
     pub tags: Vec<Tag>,
     /// Effective schedule and flag attributes resolved along `Project -> Ancestor Tasks -> Task`.
     pub effective: EffectiveTaskAttributes,
+    /// Configured `settings.due_soon_days` threshold active when this view was hydrated.
+    #[serde(default = "default_due_soon_days")]
+    pub due_soon_days: u32,
 }
 
 impl TaskItemView {
@@ -478,9 +517,14 @@ impl TaskItemView {
         )
     }
 
-    /// Computes this task's [`TaskUrgency`] relative to `now_local` using the default
-    /// [`DEFAULT_DUE_SOON_DAYS`] (2 days / 48 hours) due-soon threshold.
+    /// Computes this task's [`TaskUrgency`] relative to `now_local` using the database's
+    /// configured `settings.due_soon_days` threshold (falling back to [`DEFAULT_DUE_SOON_DAYS`]).
     pub fn urgency(&self, now_local: NaiveDateTime) -> TaskUrgency {
-        self.urgency_with_threshold(now_local, DEFAULT_DUE_SOON_DAYS)
+        let threshold = if self.due_soon_days > 0 {
+            self.due_soon_days
+        } else {
+            DEFAULT_DUE_SOON_DAYS
+        };
+        self.urgency_with_threshold(now_local, threshold)
     }
 }

@@ -1,10 +1,10 @@
 //! OmniFocus 4-inspired visual palette and compact schedule formatting helpers.
 
-use chrono::{Datelike, NaiveDateTime, TimeDelta};
+use chrono::{Datelike, NaiveDateTime};
 use cpui::{Color, IconName, Theme};
 use fovea_core::{
-    DEFAULT_DUE_SOON_DAYS, FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus,
-    TaskItemView, TaskLifecycleStatus, TaskUrgency,
+    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency, compute_project_urgency,
 };
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
@@ -312,11 +312,16 @@ pub const fn tag_status_label(status: TagStatus) -> &'static str {
 }
 
 /// Returns the orthogonal time urgency (`None`, `DueSoon`, `Overdue`) for a hydrated task
-/// relative to `now_local`, delegating directly to `fovea-core`'s [`TaskItemView::urgency`] rules
-/// (default 2-day due-soon window; excludes completed/dropped tasks, completed/dropped projects,
-/// and tasks with completed/dropped ancestor tasks).
-pub fn task_urgency(item: &TaskItemView, now_local: NaiveDateTime) -> TaskUrgency {
-    item.urgency(now_local)
+/// relative to `now_local` using `due_soon_days` (from `settings.due_soon_days`), delegating
+/// directly to `fovea-core`'s [`TaskItemView::urgency_with_threshold`] rules (excluding
+/// completed/dropped tasks, completed/dropped projects, and tasks with completed/dropped
+/// ancestor tasks).
+pub fn task_urgency(
+    item: &TaskItemView,
+    now_local: NaiveDateTime,
+    due_soon_days: u32,
+) -> TaskUrgency {
+    item.urgency_with_threshold(now_local, due_soon_days)
 }
 
 /// Returns whether a hydrated task is overdue relative to `now_local`, delegating directly
@@ -324,7 +329,7 @@ pub fn task_urgency(item: &TaskItemView, now_local: NaiveDateTime) -> TaskUrgenc
 /// completed/dropped projects, and tasks with completed/dropped ancestor tasks).
 #[cfg(test)]
 pub fn is_task_overdue(item: &TaskItemView, now_local: NaiveDateTime) -> bool {
-    task_urgency(item, now_local) == TaskUrgency::Overdue
+    item.urgency(now_local) == TaskUrgency::Overdue
 }
 
 /// Formats a floating local schedule timestamp concisely for compact task metadata rows.
@@ -352,31 +357,16 @@ pub fn format_compact_schedule(
 }
 
 /// Returns the time urgency (`None`, `DueSoon`, `Overdue`) for a project's own due date relative
-/// to `now_local`, matching `fovea-core`'s default 2-day due-soon window.
+/// to `now_local` using the configured `due_soon_days` threshold.
 ///
 /// Completed and dropped projects always return [`TaskUrgency::None`].
 pub fn project_urgency(
     status: ProjectStatus,
     due_at: Option<&FloatingLocalDateTime>,
     now_local: NaiveDateTime,
+    due_soon_days: u32,
 ) -> TaskUrgency {
-    if !matches!(status, ProjectStatus::Active | ProjectStatus::OnHold) {
-        return TaskUrgency::None;
-    }
-    let Some(due) = due_at else {
-        return TaskUrgency::None;
-    };
-    let due_naive = due.to_naive();
-    if due_naive < now_local {
-        return TaskUrgency::Overdue;
-    }
-    if let Some(window_end) =
-        now_local.checked_add_signed(TimeDelta::days(i64::from(DEFAULT_DUE_SOON_DAYS)))
-        && due_naive <= window_end
-    {
-        return TaskUrgency::DueSoon;
-    }
-    TaskUrgency::None
+    compute_project_urgency(status, due_at, now_local, due_soon_days)
 }
 
 /// Formats a floating local schedule timestamp for inspector input fields (`YYYY-MM-DD HH:MM`).

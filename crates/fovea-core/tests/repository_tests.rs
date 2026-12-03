@@ -1053,8 +1053,9 @@ fn rich_view_queries_inheritance_flagged_and_cjk_search() {
         })
         .unwrap();
 
-    // Unflagged tasks in completed/dropped flagged projects -> MUST NOT appear in flagged view!
-    let _in_completed_proj = storage
+    // Unflagged tasks in completed/dropped flagged projects: excluded from open flagged view,
+    // included when `include_closed == true` (per requirements line 113 logical OR).
+    let in_completed_proj = storage
         .create_task(CreateTaskInput {
             title: "历史收尾任务".to_string(),
             project_id: Some(proj_completed_flagged.id),
@@ -1062,7 +1063,7 @@ fn rich_view_queries_inheritance_flagged_and_cjk_search() {
             ..Default::default()
         })
         .unwrap();
-    let _in_dropped_proj = storage
+    let in_dropped_proj = storage
         .create_task(CreateTaskInput {
             title: "放弃项目里的遗留任务".to_string(),
             project_id: Some(proj_dropped_flagged.id),
@@ -1167,10 +1168,17 @@ fn rich_view_queries_inheritance_flagged_and_cjk_search() {
     assert_eq!(counts.flagged_tasks, flagged_open.len() as u64);
     assert_eq!(counts.inbox_tasks, inbox_open.len() as u64);
 
-    // Including closed tasks also surfaces `inbox_done` (own-flagged completed task).
+    // Including closed tasks also surfaces `inbox_done` plus tasks inheriting flags from
+    // completed/dropped projects (`in_completed_proj`, `in_dropped_proj`).
     let flagged_all = storage.list_flagged_tasks(true).unwrap();
-    assert_eq!(flagged_all.len(), 6);
+    assert_eq!(flagged_all.len(), 8);
     assert!(flagged_all.iter().any(|v| v.task.id == inbox_done.id));
+    assert!(
+        flagged_all
+            .iter()
+            .any(|v| v.task.id == in_completed_proj.id)
+    );
+    assert!(flagged_all.iter().any(|v| v.task.id == in_dropped_proj.id));
 
     // 5. Task detail lookup (Uuid, String/&str, absent, invalid UUID string)
     let child_id_str = normal_child.id.to_string();
@@ -1519,14 +1527,19 @@ fn closed_project_excludes_inherited_flag_and_urgency_consistently_across_all_vi
         )
         .unwrap();
 
-    // 1. Inherited-only child in completed project: NO flag, NO urgency across every query.
+    // 1. Inherited-only child in completed project: per requirements line 113, effective_flagged
+    //    remains logical OR (true) across non-deleted task/ancestor/project, while urgency is None.
     let inherited_detail = storage
         .get_task_detail(inherited_only.id)
         .unwrap()
         .expect("inherited detail");
     assert!(!inherited_detail.effective.own_flagged);
-    assert!(!inherited_detail.effective.inherited_flagged);
-    assert!(!inherited_detail.effective.effective_flagged);
+    assert!(inherited_detail.effective.inherited_flagged);
+    assert!(inherited_detail.effective.effective_flagged);
+    assert_eq!(
+        inherited_detail.effective.flag_inheritance_source,
+        Some(fovea_core::InheritanceSource::Project)
+    );
     assert_eq!(
         inherited_detail.project_status,
         Some(ProjectStatus::Completed)
@@ -1534,13 +1547,13 @@ fn closed_project_excludes_inherited_flag_and_urgency_consistently_across_all_vi
     assert!(inherited_detail.is_effectively_closed());
     assert_eq!(inherited_detail.urgency(now_local), TaskUrgency::None);
 
-    // 2. Own-flagged child in completed project: own flag retained, inherited_flagged false, NO urgency.
+    // 2. Own-flagged child in completed project: own & inherited flags both true, NO urgency.
     let own_detail = storage
         .get_task_detail(own_flagged.id)
         .unwrap()
         .expect("own detail");
     assert!(own_detail.effective.own_flagged);
-    assert!(!own_detail.effective.inherited_flagged);
+    assert!(own_detail.effective.inherited_flagged);
     assert!(own_detail.effective.effective_flagged);
     assert_eq!(own_detail.project_status, Some(ProjectStatus::Completed));
     assert!(own_detail.is_effectively_closed());
@@ -1555,28 +1568,36 @@ fn closed_project_excludes_inherited_flag_and_urgency_consistently_across_all_vi
         assert_eq!(view.urgency(now_local), TaskUrgency::None);
     }
 
-    // 4. Dropped project child: NO flag, NO urgency.
+    // 4. Dropped project child: effective_flagged remains true (logical OR), NO urgency.
     let dropped_detail = storage
         .get_task_detail(dropped_proj_child.id)
         .unwrap()
         .expect("dropped project child detail");
-    assert!(!dropped_detail.effective.effective_flagged);
+    assert!(dropped_detail.effective.inherited_flagged);
+    assert!(dropped_detail.effective.effective_flagged);
     assert_eq!(dropped_detail.project_status, Some(ProjectStatus::Dropped));
     assert_eq!(dropped_detail.urgency(now_local), TaskUrgency::None);
 
-    // 5. list_flagged_tasks(false) & get_workspace_counts() exclude both closed-project tasks.
+    // 5. list_flagged_tasks(false) & get_workspace_counts() exclude closed-project tasks.
     let flagged_open = storage.list_flagged_tasks(false).unwrap();
     assert!(flagged_open.is_empty());
     let counts = storage.get_workspace_counts().unwrap();
     assert_eq!(counts.flagged_tasks, flagged_open.len() as u64);
 
-    // 6. list_flagged_tasks(true) includes own_flagged and excludes inherited_only / dropped_proj_child,
-    //    matching effective.effective_flagged on get_task_detail with zero contradiction.
+    // 6. list_flagged_tasks(true) includes all three closed-project tasks whose
+    //    effective.effective_flagged is true, matching get_task_detail with zero contradiction.
     let flagged_all = storage.list_flagged_tasks(true).unwrap();
-    let flagged_all_ids: Vec<Uuid> = flagged_all.iter().map(|v| v.task.id).collect();
-    assert_eq!(flagged_all_ids, vec![own_flagged.id]);
-    assert!(flagged_all[0].effective.effective_flagged);
-    assert_eq!(flagged_all[0].urgency(now_local), TaskUrgency::None);
+    let flagged_all_ids: std::collections::HashSet<Uuid> =
+        flagged_all.iter().map(|v| v.task.id).collect();
+    let expected_ids: std::collections::HashSet<Uuid> =
+        [inherited_only.id, own_flagged.id, dropped_proj_child.id]
+            .into_iter()
+            .collect();
+    assert_eq!(flagged_all_ids, expected_ids);
+    for view in &flagged_all {
+        assert!(view.effective.effective_flagged);
+        assert_eq!(view.urgency(now_local), TaskUrgency::None);
+    }
 
     // 7. Active task due within 2 days -> DueSoon; > 2 days -> None; closed ancestor -> None.
     let due_soon_detail = storage.get_task_detail(due_soon_task.id).unwrap().unwrap();
@@ -2029,4 +2050,168 @@ fn create_and_attach_tag_to_task_is_atomic_under_concurrent_two_connection_delet
         .query_row("SELECT COUNT(*) FROM tags", [], |row| row.get(0))
         .unwrap();
     assert_eq!(total_tags, 1);
+}
+
+#[test]
+fn ensure_and_attach_tag_resolves_cross_connection_delete_and_duplicate_races_atomically() {
+    let dir = TempDirGuard::new("ensure-tag-race");
+    let db_path = dir.path().join("fovea.db");
+
+    let mut conn_a = Storage::open(&db_path).expect("open conn A");
+    let mut conn_b = Storage::open(&db_path).expect("open conn B");
+
+    let task = conn_a
+        .create_task(CreateTaskInput {
+            title: "并发标签任务".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Existing tag deleted by conn B -> conn A calls ensure_and_attach with same name -> recreates & attaches.
+    let old_tag = conn_a
+        .create_tag(CreateTagInput {
+            title: "复现标签".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    conn_b.soft_delete_tag(old_tag.id).unwrap();
+
+    let recreated = conn_a
+        .ensure_and_attach_tag_to_task(task.id, "  复现标签  ", None)
+        .expect("ensure_and_attach should recreate soft-deleted tag");
+    assert_ne!(recreated.id, old_tag.id);
+    assert_eq!(recreated.title, "复现标签");
+    let detail = conn_a.get_task_detail(task.id).unwrap().unwrap();
+    assert_eq!(detail.tags.len(), 1);
+    assert_eq!(detail.tags[0].id, recreated.id);
+
+    // 2. Tag concurrently created by conn B -> conn A calls ensure_and_attach -> reuses existing tag & attaches idempotently.
+    let concurrent_tag = conn_b
+        .create_tag(CreateTagInput {
+            title: "并发新建标签".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let reused = conn_a
+        .ensure_and_attach_tag_to_task(task.id, "并发新建标签", None)
+        .expect("ensure_and_attach should reuse existing tag created by conn B");
+    assert_eq!(reused.id, concurrent_tag.id);
+    let detail = conn_a.get_task_detail(task.id).unwrap().unwrap();
+    assert_eq!(detail.tags.len(), 2);
+    assert!(detail.tags.iter().any(|t| t.id == concurrent_tag.id));
+
+    // Calling again on already-attached tag is idempotent.
+    let idempotent = conn_a
+        .ensure_and_attach_tag_to_task(task.id, "并发新建标签", None)
+        .expect("second attach should be idempotent");
+    assert_eq!(idempotent.id, concurrent_tag.id);
+    assert_eq!(
+        conn_a.get_task_detail(task.id).unwrap().unwrap().tags.len(),
+        2
+    );
+
+    // 3. Task concurrently deleted by conn B -> conn A gets NotFound without creating orphan tag.
+    conn_b.soft_delete_task(task.id).unwrap();
+    let err = conn_a
+        .ensure_and_attach_tag_to_task(task.id, "不应落库的孤儿标签", None)
+        .expect_err("deleted task must return NotFound");
+    assert!(matches!(err, CoreError::NotFound(_)));
+    let orphan_count: i64 = conn_a
+        .connection()
+        .query_row(
+            "SELECT COUNT(*) FROM tags WHERE title = '不应落库的孤儿标签' AND deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(orphan_count, 0);
+}
+
+#[test]
+fn settings_due_soon_days_and_flag_inheritance_source_work_across_core_views() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+
+    // Default threshold is 2 days; invalid or zero values fall back to 2.
+    assert_eq!(storage.get_due_soon_days().unwrap(), 2);
+    assert!(matches!(
+        storage.set_due_soon_days(0),
+        Err(CoreError::Validation(_))
+    ));
+    storage
+        .connection()
+        .execute(
+            "INSERT OR REPLACE INTO settings (key, value_json, modified_at) VALUES ('due_soon_days', 'invalid', '2026-12-03T00:00:00.000Z')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(storage.get_due_soon_days().unwrap(), 2);
+
+    // Set due_soon_days = 7 and verify both task & project due in 4 days become DueSoon.
+    assert_eq!(storage.set_due_soon_days(7).unwrap(), 7);
+    assert_eq!(storage.get_due_soon_days().unwrap(), 7);
+
+    let now_local = NaiveDate::from_ymd_opt(2026, 12, 3)
+        .unwrap()
+        .and_hms_opt(12, 0, 0)
+        .unwrap();
+    let in_4_days = normalize_due_at("2026-12-07T12:00").unwrap();
+    let proj = storage
+        .create_project(CreateProjectInput {
+            title: "七日阈值项目".to_string(),
+            due_at: Some(in_4_days.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let task = storage
+        .create_task(CreateTaskInput {
+            title: "四天后截止任务".to_string(),
+            due_at: Some(in_4_days),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let hydrated_task = storage.get_task_detail(task.id).unwrap().unwrap();
+    assert_eq!(hydrated_task.due_soon_days, 7);
+    assert_eq!(hydrated_task.urgency(now_local), TaskUrgency::DueSoon);
+    let projects = storage.list_projects(false).unwrap();
+    let proj_summary = projects.iter().find(|p| p.project.id == proj.id).unwrap();
+    assert_eq!(proj_summary.due_soon_days, 7);
+    assert_eq!(proj_summary.urgency(now_local), TaskUrgency::DueSoon);
+
+    // Parent task flag inheritance source vs project flag inheritance source.
+    let flagged_parent = storage
+        .create_task(CreateTaskInput {
+            title: "收件箱带旗父任务".to_string(),
+            flagged: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let child_in_inbox = storage
+        .create_task(CreateTaskInput {
+            title: "收件箱子任务".to_string(),
+            parent_task_id: Some(flagged_parent.id),
+            flagged: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let child_detail = storage.get_task_detail(child_in_inbox.id).unwrap().unwrap();
+    assert!(child_detail.task.project_id.is_none());
+    assert!(child_detail.effective.inherited_flagged);
+    assert_eq!(
+        child_detail.effective.flag_inheritance_source,
+        Some(fovea_core::InheritanceSource::ParentTask)
+    );
+
+    // Completed flagged parent task: child excluded from active flagged list/count, included in include_closed=true.
+    storage
+        .set_task_status(flagged_parent.id, TaskLifecycleStatus::Completed)
+        .unwrap();
+    assert!(storage.list_flagged_tasks(false).unwrap().is_empty());
+    assert_eq!(storage.get_workspace_counts().unwrap().flagged_tasks, 0);
+    let closed_flagged = storage.list_flagged_tasks(true).unwrap();
+    assert!(
+        closed_flagged
+            .iter()
+            .any(|v| v.task.id == child_in_inbox.id)
+    );
 }

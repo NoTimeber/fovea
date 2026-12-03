@@ -20,6 +20,16 @@ use crate::domain::time::FloatingLocalDateTime;
 /// per requirements spec F-41 / F-80.
 pub const DEFAULT_DUE_SOON_DAYS: u32 = 2;
 
+/// Origin of an inherited task attribute (`ParentTask` vs `Project`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InheritanceSource {
+    /// Inherited from a non-deleted ancestor task along `parent_task_id`.
+    ParentTask,
+    /// Inherited from the non-deleted owning project (`project_id`).
+    Project,
+}
+
 /// Effective attributes resolved along `Project -> Ancestor Tasks -> Task`.
 ///
 /// Rules (per specification):
@@ -27,9 +37,10 @@ pub const DEFAULT_DUE_SOON_DAYS: u32 = 2;
 /// - `effective_due_at`: earliest non-empty `due_at` along the chain.
 /// - `due_inherited`: `true` when `effective_due_at` is strictly determined by an ancestor task
 ///   or project rather than the task's own `due_at`.
-/// - `effective_flagged`: logical OR of `flagged` along the chain (excluding terminal
-///   `Completed` / `Dropped` projects), while distinguishing whether the flag originates from
-///   the task itself (`own_flagged`) or an ancestor/project (`inherited_flagged`).
+/// - `effective_flagged`: logical OR of `flagged` across the task itself, any non-deleted
+///   ancestor task, and the non-deleted owning project (requirements spec line 113), while
+///   distinguishing whether the flag originates from the task itself (`own_flagged`) or an
+///   ancestor task / project (`inherited_flagged`, `flag_inheritance_source`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveTaskAttributes {
@@ -37,8 +48,14 @@ pub struct EffectiveTaskAttributes {
     pub effective_due_at: Option<FloatingLocalDateTime>,
     #[serde(default)]
     pub due_inherited: bool,
+    #[serde(default)]
+    pub defer_inheritance_source: Option<InheritanceSource>,
+    #[serde(default)]
+    pub due_inheritance_source: Option<InheritanceSource>,
     pub own_flagged: bool,
     pub inherited_flagged: bool,
+    #[serde(default)]
+    pub flag_inheritance_source: Option<InheritanceSource>,
     pub effective_flagged: bool,
 }
 
@@ -52,7 +69,7 @@ pub struct InheritableAttributes<'a> {
 
 impl EffectiveTaskAttributes {
     /// Resolves effective schedule and flag attributes for a task given zero or more
-    /// parent/project attribute sources.
+    /// untyped parent/project attribute sources.
     pub fn resolve<'a>(
         own: InheritableAttributes<'a>,
         ancestors: impl IntoIterator<Item = InheritableAttributes<'a>>,
@@ -88,8 +105,108 @@ impl EffectiveTaskAttributes {
             effective_defer_at,
             effective_due_at,
             due_inherited,
+            defer_inheritance_source: None,
+            due_inheritance_source: None,
             own_flagged: own.flagged,
             inherited_flagged,
+            flag_inheritance_source: None,
+            effective_flagged: own.flagged || inherited_flagged,
+        }
+    }
+
+    /// Resolves effective schedule and flag attributes while recording whether each inherited
+    /// attribute originates from an ancestor task ([`InheritanceSource::ParentTask`]) or from the
+    /// owning project ([`InheritanceSource::Project`]).
+    ///
+    /// When both an ancestor task and the owning project supply a flag (or tie on the winning
+    /// effective schedule), [`InheritanceSource::ParentTask`] takes precedence because the
+    /// ancestor task is closer to the task in the hierarchy.
+    pub fn resolve_with_sources<'a>(
+        own: InheritableAttributes<'a>,
+        project: Option<InheritableAttributes<'a>>,
+        ancestor_tasks: impl IntoIterator<Item = InheritableAttributes<'a>>,
+    ) -> Self {
+        let mut effective_defer_at = own.defer_at.cloned();
+        let mut defer_inheritance_source: Option<InheritanceSource> = None;
+        let mut effective_due_at = own.due_at.cloned();
+        let mut due_inherited = false;
+        let mut due_inheritance_source: Option<InheritanceSource> = None;
+        let mut ancestor_flagged = false;
+        let mut project_flagged = false;
+
+        // Evaluate ancestor tasks first so ties prefer the closer parent-task source over project.
+        for anc in ancestor_tasks {
+            if let Some(defer) = anc.defer_at {
+                let anc_is_later = match &effective_defer_at {
+                    Some(current) => *defer > *current,
+                    None => true,
+                };
+                if anc_is_later {
+                    effective_defer_at = Some(defer.clone());
+                    defer_inheritance_source = Some(InheritanceSource::ParentTask);
+                }
+            }
+            if let Some(due) = anc.due_at {
+                let anc_is_earlier = match &effective_due_at {
+                    Some(current) => *due < *current,
+                    None => true,
+                };
+                if anc_is_earlier {
+                    effective_due_at = Some(due.clone());
+                    due_inherited = true;
+                    due_inheritance_source = Some(InheritanceSource::ParentTask);
+                }
+            }
+            if anc.flagged {
+                ancestor_flagged = true;
+            }
+        }
+
+        if let Some(proj) = project {
+            if let Some(defer) = proj.defer_at {
+                let proj_is_later = match &effective_defer_at {
+                    Some(current) => *defer > *current,
+                    None => true,
+                };
+                if proj_is_later {
+                    effective_defer_at = Some(defer.clone());
+                    defer_inheritance_source = Some(InheritanceSource::Project);
+                }
+            }
+            if let Some(due) = proj.due_at {
+                let proj_is_earlier = match &effective_due_at {
+                    Some(current) => *due < *current,
+                    None => true,
+                };
+                if proj_is_earlier {
+                    effective_due_at = Some(due.clone());
+                    due_inherited = true;
+                    due_inheritance_source = Some(InheritanceSource::Project);
+                }
+            }
+            if proj.flagged {
+                project_flagged = true;
+            }
+        }
+
+        let inherited_flagged = ancestor_flagged || project_flagged;
+        let flag_inheritance_source = if ancestor_flagged {
+            Some(InheritanceSource::ParentTask)
+        } else if project_flagged {
+            Some(InheritanceSource::Project)
+        } else {
+            None
+        };
+
+        Self {
+            effective_defer_at,
+            effective_due_at,
+            due_inherited,
+            defer_inheritance_source,
+            due_inheritance_source,
+            own_flagged: own.flagged,
+            inherited_flagged,
+            flag_inheritance_source,
             effective_flagged: own.flagged || inherited_flagged,
         }
     }
@@ -160,6 +277,40 @@ pub fn compute_task_urgency(
     }
 
     let Some(due) = effective_due_at else {
+        return TaskUrgency::None;
+    };
+
+    let due_naive = due.to_naive();
+    if due_naive < now_local {
+        return TaskUrgency::Overdue;
+    }
+
+    if due_soon_days > 0
+        && let Some(window_end) =
+            now_local.checked_add_signed(TimeDelta::days(i64::from(due_soon_days)))
+        && due_naive <= window_end
+    {
+        return TaskUrgency::DueSoon;
+    }
+
+    TaskUrgency::None
+}
+
+/// Computes the orthogonal time urgency ([`TaskUrgency`]) for a project relative to `now_local`
+/// and a configurable `due_soon_days` threshold (default: [`DEFAULT_DUE_SOON_DAYS`] = 2 days).
+///
+/// Completed and dropped projects always return [`TaskUrgency::None`].
+pub fn compute_project_urgency(
+    project_status: ProjectStatus,
+    due_at: Option<&FloatingLocalDateTime>,
+    now_local: NaiveDateTime,
+    due_soon_days: u32,
+) -> TaskUrgency {
+    if project_status.is_closed() {
+        return TaskUrgency::None;
+    }
+
+    let Some(due) = due_at else {
         return TaskUrgency::None;
     };
 
@@ -421,8 +572,11 @@ mod tests {
                 effective_defer_at: task.defer_at,
                 effective_due_at: task.due_at,
                 due_inherited: false,
+                defer_inheritance_source: None,
+                due_inheritance_source: None,
                 own_flagged: true,
                 inherited_flagged: false,
+                flag_inheritance_source: None,
                 effective_flagged: true,
             },
         };

@@ -86,6 +86,56 @@ impl Storage {
         Ok(tag)
     }
 
+    /// Atomically finds an existing active tag with `title` (or creates one if absent, including
+    /// when a previous tag with the same title was soft-deleted by another connection) and
+    /// attaches it to an active task inside a single `IMMEDIATE` SQLite transaction.
+    ///
+    /// - Verifies `task_id` exists and is not soft-deleted first (returning [`CoreError::NotFound`]
+    ///   without creating any tag if the task was deleted concurrently).
+    /// - If an active tag with the normalized `title` already exists (even if inserted concurrently
+    ///   by another connection), reuses and idempotently attaches it (restoring any soft-deleted
+    ///   `task_tags` tombstone if needed).
+    /// - Otherwise creates the new tag (applying `parent_tag_id`, depth limit, and fractional
+    ///   `sort_key` rules) and attaches it in the same transaction.
+    pub fn ensure_and_attach_tag_to_task(
+        &mut self,
+        task_id: impl EntityId,
+        title: &str,
+        parent_tag_id: Option<Uuid>,
+    ) -> CoreResult<Tag> {
+        let task_uuid = task_id.parse_uuid()?;
+        let normalized_title = normalize_title(title, "tag")?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        if !query_active_entity_exists(&tx, "tasks", task_uuid)? {
+            return Err(CoreError::NotFound(format!("task '{task_uuid}'")));
+        }
+
+        let tag = if let Some(existing) = load_active_tag_by_title(&tx, &normalized_title)? {
+            existing
+        } else {
+            create_tag_in_tx(
+                &tx,
+                CreateTagInput {
+                    title: normalized_title,
+                    parent_tag_id,
+                    ..CreateTagInput::default()
+                },
+            )?
+        };
+
+        if load_active_task_tag(&tx, task_uuid, tag.id)?.is_none() {
+            let last_sort_key = load_last_task_tag_sort_key(&tx, task_uuid)?;
+            let link_sort_key = sort_key_between(last_sort_key.as_deref(), None)?;
+            let _ = attach_or_restore_task_tag(&tx, task_uuid, tag.id, &link_sort_key)?;
+        }
+
+        tx.commit()?;
+        Ok(tag)
+    }
+
     /// Retrieves a non-soft-deleted tag by ID.
     pub fn get_tag(&self, id: impl EntityId) -> CoreResult<Option<Tag>> {
         let uuid = id.parse_uuid()?;
@@ -618,6 +668,19 @@ fn load_active_tag(conn: &Connection, id: Uuid) -> CoreResult<Option<Tag>> {
              FROM tags
              WHERE id = ?1 AND deleted_at IS NULL",
             [id.to_string()],
+            extract_raw_tag_row,
+        )
+        .optional()?;
+    raw.map(decode_tag).transpose()
+}
+
+fn load_active_tag_by_title(conn: &Connection, title: &str) -> CoreResult<Option<Tag>> {
+    let raw = conn
+        .query_row(
+            "SELECT id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at
+             FROM tags
+             WHERE title = ?1 AND deleted_at IS NULL",
+            [title],
             extract_raw_tag_row,
         )
         .optional()?;

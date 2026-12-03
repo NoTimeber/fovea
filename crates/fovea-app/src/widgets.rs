@@ -2,7 +2,9 @@
 
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Painter, Rect, Response, Ui};
-use fovea_core::{EffectiveTaskAttributes, Task, TaskLifecycleStatus, TaskUrgency};
+use fovea_core::{
+    EffectiveTaskAttributes, InheritanceSource, Task, TaskLifecycleStatus, TaskUrgency,
+};
 
 use crate::theme::Palette;
 use crate::views::BuiltInView;
@@ -544,7 +546,10 @@ pub fn flag_button(
     let value_label = if task.flagged {
         "自身旗标"
     } else if effective.inherited_flagged {
-        "继承自项目"
+        match effective.flag_inheritance_source {
+            Some(InheritanceSource::ParentTask) => "继承自父任务",
+            Some(InheritanceSource::Project) | None => "继承自项目",
+        }
     } else {
         "未标注"
     };
@@ -605,7 +610,12 @@ pub fn flag_button(
     let tip = if task.flagged {
         "任务自身旗标 · 点击取消旗标"
     } else if effective.inherited_flagged {
-        "继承自所属项目旗标 · 点击为任务自身添加实心旗标"
+        match effective.flag_inheritance_source {
+            Some(InheritanceSource::ParentTask) => "继承自父任务旗标 · 点击为任务自身添加实心旗标",
+            Some(InheritanceSource::Project) | None => {
+                "继承自所属项目旗标 · 点击为任务自身添加实心旗标"
+            }
+        }
     } else {
         "添加旗标"
     };
@@ -614,8 +624,17 @@ pub fn flag_button(
 }
 
 /// Compact light-orange pill badge rendered on task rows whose flag is inherited from a parent
-/// project or ancestor task rather than set directly on the task itself.
-pub fn inherited_flag_chip(ui: &mut Ui<'_>, palette: &Palette, selected: bool) -> bool {
+/// task or owning project rather than set directly on the task itself.
+pub fn inherited_flag_chip(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    selected: bool,
+    source: Option<InheritanceSource>,
+) -> bool {
+    let label = match source {
+        Some(InheritanceSource::ParentTask) => "继承自父任务",
+        Some(InheritanceSource::Project) | None => "继承自项目",
+    };
     let bg = if selected {
         palette.flag_active.alpha(0.16)
     } else {
@@ -631,7 +650,7 @@ pub fn inherited_flag_chip(ui: &mut Ui<'_>, palette: &Palette, selected: bool) -
         .border(1, palette.flag_inherited_border)
         .rounded(999)
         .children_with_response(|ui| {
-            ui.text("继承自项目")
+            ui.text(label)
                 .text_size(10)
                 .font_medium()
                 .text_color(palette.flag_active);

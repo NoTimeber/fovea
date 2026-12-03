@@ -21,7 +21,8 @@ pub use sort_key::{
 };
 pub use state::{
     ComputedTaskState, DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, InheritableAttributes,
-    TaskAvailability, TaskUrgency, compute_task_urgency,
+    InheritanceSource, TaskAvailability, TaskUrgency, compute_project_urgency,
+    compute_task_urgency,
 };
 pub use time::{
     FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, ScheduleQuickOffset, UtcTimestamp,
