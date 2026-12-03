@@ -516,6 +516,23 @@ fn online_backup_from_wal_database_is_self_contained_and_complete() {
 
     assert!(backup_path.exists(), "backup file must exist on disk");
 
+    // Verify no temporary staging files remain in the backup directory.
+    let backup_entries: BTreeSet<String> = fs::read_dir(backup_path.parent().unwrap())
+        .expect("read backup dir")
+        .map(|entry| {
+            entry
+                .expect("dir entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        backup_entries,
+        BTreeSet::from(["fovea-snapshot.db".to_string()]),
+        "backup directory must not contain leftover .tmp files"
+    );
+
     // Open the backup file completely independently and verify all data survived intact.
     let restored = Storage::open(&backup_path).expect("open backup db independently");
     assert_eq!(restored.schema_version().unwrap(), SCHEMA_VERSION);
@@ -555,4 +572,85 @@ fn online_backup_from_wal_database_is_self_contained_and_complete() {
         )
         .expect("task_tags link should be intact in backup");
     assert_eq!(linked_tag_title, "Rust");
+}
+
+#[test]
+fn atomic_backup_overwrites_existing_target_and_cleans_temp_files_on_failure() {
+    let dir = TempDirGuard::new("atomic-backup");
+    let source_path = dir.path().join("live.db");
+    let backup_dir = dir.path().join("backups");
+    let backup_path = backup_dir.join("snapshot.db");
+    let now = UtcTimestamp::parse("2026-12-03T08:00:00.000Z").unwrap();
+
+    let storage = Storage::open(&source_path).expect("open source storage");
+
+    // First backup writes to an empty destination.
+    storage
+        .backup_to(&backup_path)
+        .expect("initial backup should succeed");
+
+    // Add a new task and overwrite the existing backup atomically.
+    let task_id = Uuid::new_v4().to_string();
+    storage
+        .connection()
+        .execute(
+            "INSERT INTO tasks (id, title, sort_key, created_at, modified_at)
+             VALUES (?1, '覆盖后新任务', 'a0', ?2, ?2)",
+            (&task_id, now.as_str()),
+        )
+        .unwrap();
+
+    storage
+        .backup_to(&backup_path)
+        .expect("second backup should atomically replace existing file");
+
+    let backup_entries: BTreeSet<String> = fs::read_dir(&backup_dir)
+        .expect("read backup dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        backup_entries,
+        BTreeSet::from(["snapshot.db".to_string()]),
+        "no temporary files may remain after overwriting backup"
+    );
+
+    {
+        let restored = Storage::open(&backup_path).expect("open overwritten backup");
+        assert_eq!(restored.get_workspace_counts().unwrap().inbox_tasks, 1);
+    }
+
+    // Failure path: destination is an existing directory, so atomic rename fails
+    // and the staged temporary file must be cleaned up immediately.
+    let occupied_dir = backup_dir.join("occupied-dir");
+    fs::create_dir_all(&occupied_dir).expect("create occupied dir");
+
+    let err = storage
+        .backup_to(&occupied_dir)
+        .expect_err("backing up onto an existing directory must fail");
+    assert!(matches!(err, CoreError::Io(_)));
+
+    let entries_after_failure: BTreeSet<String> = fs::read_dir(&backup_dir)
+        .expect("read backup dir after failure")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        entries_after_failure
+            .iter()
+            .all(|name| !name.ends_with(".tmp")),
+        "failed backup must clean up staged .tmp file, found: {entries_after_failure:?}"
+    );
+    assert_eq!(
+        entries_after_failure,
+        BTreeSet::from(["occupied-dir".to_string(), "snapshot.db".to_string()])
+    );
+
+    // Invalid destination paths fail with Validation without creating temp files.
+    assert!(matches!(
+        storage.backup_to(""),
+        Err(CoreError::Validation(_))
+    ));
+    assert!(matches!(
+        storage.backup_to("."),
+        Err(CoreError::Validation(_))
+    ));
 }

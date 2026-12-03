@@ -152,6 +152,165 @@ mod tests {
     }
 
     #[test]
+    fn effective_attributes_resolve_multi_level_project_ancestors_and_mixed_none_values() {
+        // Chain: Project -> Grandparent Task -> Parent Task -> Subtask
+        let project_defer = normalize_defer_at("2026-12-05").unwrap();
+        let project_due = normalize_due_at("2026-12-20").unwrap();
+        let grandparent_due = normalize_due_at("2026-12-12T18:00").unwrap();
+        let parent_defer = normalize_defer_at("2026-12-08T09:30").unwrap();
+        let subtask_due = normalize_due_at("2026-12-15").unwrap();
+
+        let effective = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                defer_at: None,
+                due_at: Some(&subtask_due),
+                flagged: false,
+            },
+            [
+                // Project
+                InheritableAttributes {
+                    defer_at: Some(&project_defer),
+                    due_at: Some(&project_due),
+                    flagged: false,
+                },
+                // Grandparent Task (defer_at = None, earliest due_at, flagged = true)
+                InheritableAttributes {
+                    defer_at: None,
+                    due_at: Some(&grandparent_due),
+                    flagged: true,
+                },
+                // Parent Task (latest defer_at, due_at = None)
+                InheritableAttributes {
+                    defer_at: Some(&parent_defer),
+                    due_at: None,
+                    flagged: false,
+                },
+            ],
+        );
+
+        assert_eq!(effective.effective_defer_at, Some(parent_defer));
+        assert_eq!(effective.effective_due_at, Some(grandparent_due));
+        assert!(!effective.own_flagged);
+        assert!(effective.inherited_flagged);
+        assert!(effective.effective_flagged);
+
+        // Subtask with all-None ancestors retains its own schedule; all-None chain resolves to None.
+        let own_only = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                defer_at: None,
+                due_at: Some(&subtask_due),
+                flagged: false,
+            },
+            [
+                InheritableAttributes::default(),
+                InheritableAttributes::default(),
+            ],
+        );
+        assert_eq!(own_only.effective_defer_at, None);
+        assert_eq!(own_only.effective_due_at, Some(subtask_due));
+
+        let empty_chain = EffectiveTaskAttributes::resolve(
+            InheritableAttributes::default(),
+            [
+                InheritableAttributes::default(),
+                InheritableAttributes::default(),
+                InheritableAttributes::default(),
+            ],
+        );
+        assert_eq!(empty_chain.effective_defer_at, None);
+        assert_eq!(empty_chain.effective_due_at, None);
+        assert!(!empty_chain.own_flagged);
+        assert!(!empty_chain.inherited_flagged);
+        assert!(!empty_chain.effective_flagged);
+    }
+
+    #[test]
+    fn effective_attributes_distinguish_all_flag_inheritance_combinations() {
+        let project_defer = normalize_defer_at("2026-12-01").unwrap();
+        let subtask_defer = normalize_defer_at("2026-12-10").unwrap();
+        let subtask_due = normalize_due_at("2026-12-11").unwrap();
+
+        // 1. Neither subtask nor any ancestor flagged
+        let none_flagged = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                defer_at: Some(&subtask_defer),
+                due_at: Some(&subtask_due),
+                flagged: false,
+            },
+            [
+                InheritableAttributes {
+                    defer_at: Some(&project_defer),
+                    due_at: None,
+                    flagged: false,
+                },
+                InheritableAttributes::default(),
+            ],
+        );
+        assert_eq!(none_flagged.effective_defer_at, Some(subtask_defer.clone()));
+        assert_eq!(none_flagged.effective_due_at, Some(subtask_due.clone()));
+        assert!(!none_flagged.own_flagged);
+        assert!(!none_flagged.inherited_flagged);
+        assert!(!none_flagged.effective_flagged);
+
+        // 2. Only subtask itself flagged (project & parent tasks unflagged)
+        let own_only = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                defer_at: None,
+                due_at: None,
+                flagged: true,
+            },
+            [
+                InheritableAttributes::default(),
+                InheritableAttributes::default(),
+            ],
+        );
+        assert!(own_only.own_flagged);
+        assert!(!own_only.inherited_flagged);
+        assert!(own_only.effective_flagged);
+
+        // 3. Only project/ancestor flagged (subtask unflagged)
+        let inherited_only = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                defer_at: None,
+                due_at: None,
+                flagged: false,
+            },
+            [
+                InheritableAttributes {
+                    defer_at: None,
+                    due_at: None,
+                    flagged: true,
+                },
+                InheritableAttributes::default(),
+                InheritableAttributes::default(),
+            ],
+        );
+        assert!(!inherited_only.own_flagged);
+        assert!(inherited_only.inherited_flagged);
+        assert!(inherited_only.effective_flagged);
+
+        // 4. Both subtask and an ancestor flagged simultaneously
+        let both_flagged = EffectiveTaskAttributes::resolve(
+            InheritableAttributes {
+                defer_at: Some(&subtask_defer),
+                due_at: Some(&subtask_due),
+                flagged: true,
+            },
+            [
+                InheritableAttributes::default(),
+                InheritableAttributes {
+                    defer_at: None,
+                    due_at: None,
+                    flagged: true,
+                },
+            ],
+        );
+        assert!(both_flagged.own_flagged);
+        assert!(both_flagged.inherited_flagged);
+        assert!(both_flagged.effective_flagged);
+    }
+
+    #[test]
     fn domain_models_and_computed_state_serialize_camel_case_and_snake_enums() {
         let now = UtcTimestamp::parse("2026-12-03T06:30:00.000Z").unwrap();
         let task = Task {

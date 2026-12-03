@@ -22,17 +22,25 @@ const counts = ref<WorkspaceCounts>({
   schemaVersion: 1,
 });
 const countsError = ref<string | undefined>(undefined);
+let refreshSeq = 0;
 
 async function refreshWorkspace(): Promise<void> {
+  const seq = ++refreshSeq;
   loading.value = true;
-  const [healthState, countsState] = await Promise.all([
-    fetchAppHealth(),
-    fetchWorkspaceCounts(),
-  ]);
-  health.value = healthState;
-  counts.value = countsState.data;
-  countsError.value = countsState.error;
-  loading.value = false;
+  try {
+    const [healthState, countsState] = await Promise.all([
+      fetchAppHealth(),
+      fetchWorkspaceCounts(),
+    ]);
+    if (seq !== refreshSeq) return;
+    health.value = healthState;
+    counts.value = countsState.data;
+    countsError.value = countsState.error;
+  } finally {
+    if (seq === refreshSeq) {
+      loading.value = false;
+    }
+  }
 }
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
@@ -62,6 +70,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  refreshSeq += 1;
   window.removeEventListener('keydown', handleGlobalKeydown);
 });
 </script>

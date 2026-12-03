@@ -12,10 +12,23 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::error::{CoreError, CoreResult};
+
+const MIN_SUPPORTED_YEAR: i32 = 0;
+const MAX_SUPPORTED_YEAR: i32 = 9999;
+
+fn validate_year(year: i32) -> CoreResult<()> {
+    if (MIN_SUPPORTED_YEAR..=MAX_SUPPORTED_YEAR).contains(&year) {
+        Ok(())
+    } else {
+        Err(CoreError::Validation(format!(
+            "year {year} is out of supported range {MIN_SUPPORTED_YEAR:04}..={MAX_SUPPORTED_YEAR:04}"
+        )))
+    }
+}
 
 /// Canonical UTC audit timestamp stored as ISO 8601 with millisecond precision
 /// (`YYYY-MM-DDTHH:MM:SS.sssZ`, e.g. `2026-12-03T06:30:00.000Z`).
@@ -28,20 +41,30 @@ pub struct UtcTimestamp(String);
 impl UtcTimestamp {
     /// Captures the current system wall-clock time in UTC (millisecond precision).
     pub fn now() -> Self {
-        Self::from_datetime(Utc::now())
+        let now = Utc::now();
+        match Self::from_datetime(now) {
+            Ok(ts) => ts,
+            Err(_) if now.year() < MIN_SUPPORTED_YEAR => {
+                Self("0000-01-01T00:00:00.000Z".to_string())
+            }
+            Err(_) => Self("9999-12-31T23:59:59.999Z".to_string()),
+        }
     }
 
-    /// Creates a [`UtcTimestamp`] from a `chrono::DateTime<Utc>`.
-    pub fn from_datetime(dt: DateTime<Utc>) -> Self {
-        Self(dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+    /// Creates a [`UtcTimestamp`] from a `chrono::DateTime<Utc>`, ensuring the year
+    /// fits within the fixed 4-digit RFC 3339 range `0000..=9999`.
+    pub fn from_datetime(dt: DateTime<Utc>) -> CoreResult<Self> {
+        validate_year(dt.year())?;
+        Ok(Self(dt.to_rfc3339_opts(SecondsFormat::Millis, true)))
     }
 
-    /// Creates a [`UtcTimestamp`] from Unix epoch milliseconds.
+    /// Creates a [`UtcTimestamp`] from Unix epoch milliseconds, ensuring the resulting
+    /// UTC year falls within `0000..=9999`.
     pub fn from_millis(epoch_ms: i64) -> CoreResult<Self> {
         let dt = DateTime::<Utc>::from_timestamp_millis(epoch_ms).ok_or_else(|| {
             CoreError::Validation(format!("invalid UTC epoch milliseconds: {epoch_ms}"))
         })?;
-        Ok(Self::from_datetime(dt))
+        Self::from_datetime(dt)
     }
 
     /// Parses an RFC 3339 / ISO 8601 timestamp with an explicit timezone offset and
@@ -56,7 +79,7 @@ impl UtcTimestamp {
         let parsed = DateTime::parse_from_rfc3339(trimmed).map_err(|err| {
             CoreError::Validation(format!("invalid RFC 3339 UTC timestamp '{trimmed}': {err}"))
         })?;
-        Ok(Self::from_datetime(parsed.with_timezone(&Utc)))
+        Self::from_datetime(parsed.with_timezone(&Utc))
     }
 
     /// Returns the canonical ISO 8601 UTC string slice.
@@ -67,7 +90,7 @@ impl UtcTimestamp {
     /// Converts this timestamp into `chrono::DateTime<Utc>`.
     pub fn to_datetime(&self) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(&self.0)
-            .expect("UtcTimestamp always stores a valid RFC 3339 string")
+            .expect("UtcTimestamp always stores a valid 4-digit-year RFC 3339 string")
             .with_timezone(&Utc)
     }
 
@@ -78,13 +101,22 @@ impl UtcTimestamp {
 
     /// Returns a timestamp guaranteed to be strictly later than `self` (by at least 1 ms),
     /// ensuring `modified_at` monotonically advances even under sub-millisecond updates.
+    ///
+    /// If `self` is already at the maximum supported timestamp (`9999-12-31T23:59:59.999Z`),
+    /// returns `self.clone()` instead of panicking.
     pub fn advance_monotonically(&self) -> Self {
         let now = Self::now();
         if now.to_millis() > self.to_millis() {
             now
         } else {
-            Self::from_millis(self.to_millis().saturating_add(1))
-                .expect("monotonically incremented timestamp should remain in valid range")
+            match self
+                .to_millis()
+                .checked_add(1)
+                .and_then(|ms| Self::from_millis(ms).ok())
+            {
+                Some(next) => next,
+                None => self.clone(),
+            }
         }
     }
 }
@@ -150,8 +182,10 @@ pub struct FloatingLocalDateTime(String);
 pub type LocalDateTimeSpec = FloatingLocalDateTime;
 
 impl FloatingLocalDateTime {
-    /// Constructs a canonical floating local date-time from date and hour/minute components.
+    /// Constructs a canonical floating local date-time from date and hour/minute components,
+    /// validating that the year falls within the fixed 4-digit range `0000..=9999`.
     pub fn from_date_and_time(date: NaiveDate, hour: u32, minute: u32) -> CoreResult<Self> {
+        validate_year(date.year())?;
         let time = NaiveTime::from_hms_opt(hour, minute, 0).ok_or_else(|| {
             CoreError::Validation(format!(
                 "invalid local time component: {hour:02}:{minute:02}"
@@ -436,6 +470,113 @@ mod tests {
         let future = UtcTimestamp::parse("2099-01-01T00:00:00.000Z").expect("valid future ts");
         let future_next = future.advance_monotonically();
         assert_eq!(future_next.to_millis(), future.to_millis() + 1);
+    }
+
+    #[test]
+    fn floating_local_time_rejects_invalid_schedule_times() {
+        for invalid in [
+            "2026-12-03T25:99",
+            "2026-12-03T24:00",
+            "2026-12-03T12:60",
+            "2026-02-29",
+            "2026-02-29T10:00",
+            "2026-12-03T23:59:60",
+        ] {
+            assert!(
+                matches!(normalize_defer_at(invalid), Err(CoreError::Validation(_))),
+                "expected defer rejection for '{invalid}'"
+            );
+            assert!(
+                matches!(normalize_due_at(invalid), Err(CoreError::Validation(_))),
+                "expected due rejection for '{invalid}'"
+            );
+        }
+    }
+
+    #[test]
+    fn year_bounds_are_enforced_for_floating_and_utc_timestamps() {
+        // FloatingLocalDateTime: years 0 and 9999 succeed and roundtrip safely via to_naive().
+        let min_local = FloatingLocalDateTime::from_date_and_time(
+            NaiveDate::from_ymd_opt(0, 1, 1).unwrap(),
+            0,
+            0,
+        )
+        .expect("year 0 should be accepted");
+        assert_eq!(min_local.as_str(), "0000-01-01T00:00");
+        assert_eq!(min_local.date_part(), "0000-01-01");
+        assert_eq!(min_local.time_part(), "00:00");
+        assert_eq!(min_local.to_naive().year(), 0);
+
+        let max_local = FloatingLocalDateTime::from_date_and_time(
+            NaiveDate::from_ymd_opt(9999, 12, 31).unwrap(),
+            23,
+            59,
+        )
+        .expect("year 9999 should be accepted");
+        assert_eq!(max_local.as_str(), "9999-12-31T23:59");
+        assert_eq!(max_local.to_naive().year(), 9999);
+
+        // Years outside 0..=9999 must fail cleanly with Validation error.
+        let neg_date = NaiveDate::from_ymd_opt(-1, 12, 31).unwrap();
+        let high_date = NaiveDate::from_ymd_opt(10_000, 1, 1).unwrap();
+        assert!(matches!(
+            FloatingLocalDateTime::from_date_and_time(neg_date, 12, 0),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            FloatingLocalDateTime::from_date_and_time(high_date, 12, 0),
+            Err(CoreError::Validation(_))
+        ));
+
+        // UtcTimestamp: years 0 and 9999 succeed and roundtrip safely via to_datetime().
+        let min_utc_dt = NaiveDate::from_ymd_opt(0, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap()
+            .and_utc();
+        let max_utc_dt = NaiveDate::from_ymd_opt(9999, 12, 31)
+            .unwrap()
+            .and_hms_milli_opt(23, 59, 59, 999)
+            .unwrap()
+            .and_utc();
+
+        let min_utc = UtcTimestamp::from_datetime(min_utc_dt).expect("year 0 UTC accepted");
+        assert_eq!(min_utc.as_str(), "0000-01-01T00:00:00.000Z");
+        assert_eq!(min_utc.to_datetime(), min_utc_dt);
+
+        let max_utc = UtcTimestamp::from_datetime(max_utc_dt).expect("year 9999 UTC accepted");
+        assert_eq!(max_utc.as_str(), "9999-12-31T23:59:59.999Z");
+        assert_eq!(max_utc.to_datetime(), max_utc_dt);
+        // Advancing from max supported timestamp saturates without panicking.
+        assert_eq!(max_utc.advance_monotonically(), max_utc);
+
+        // Out-of-range DateTime / epoch millis / timezone rollover are rejected.
+        let neg_utc_dt = neg_date.and_hms_milli_opt(23, 59, 59, 999).unwrap().and_utc();
+        let high_utc_dt = high_date.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        assert!(matches!(
+            UtcTimestamp::from_datetime(neg_utc_dt),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            UtcTimestamp::from_datetime(high_utc_dt),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            UtcTimestamp::from_millis(neg_utc_dt.timestamp_millis()),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            UtcTimestamp::from_millis(high_utc_dt.timestamp_millis()),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            UtcTimestamp::parse("9999-12-31T23:59:59.999-01:00"),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            UtcTimestamp::parse("0000-01-01T00:00:00.000+01:00"),
+            Err(CoreError::Validation(_))
+        ));
     }
 }
 

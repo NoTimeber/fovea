@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, type ComponentPublicInstance } from 'vue';
 import {
   BUILT_IN_VIEWS,
   type BuiltInView,
@@ -18,11 +18,22 @@ const emit = defineEmits<{
   select: [view: BuiltInView];
 }>();
 
+const navButtons: Array<HTMLButtonElement | null> = [];
+
+function setNavButtonRef(el: Element | ComponentPublicInstance | null, index: number): void {
+  navButtons[index] = el instanceof HTMLButtonElement ? el : null;
+}
+
 const statusTone = computed<'ok' | 'warn' | 'error' | 'neutral'>(() => {
   if (props.loading || !props.health) return 'neutral';
   if (props.health.mode === 'tauri' && props.health.connected) return 'ok';
   if (props.health.mode === 'browser') return 'warn';
   return 'error';
+});
+
+const engineModeLabel = computed(() => {
+  if (!props.health) return '连接中';
+  return props.health.mode === 'tauri' ? '本地核心' : 'Mock 降级';
 });
 
 const engineSubtitle = computed(() => {
@@ -38,16 +49,24 @@ const engineSubtitle = computed(() => {
 });
 
 function handleNavKeydown(event: KeyboardEvent, index: number): void {
+  let targetIndex: number | null = null;
+
   if (event.key === 'ArrowDown') {
-    event.preventDefault();
-    const next = BUILT_IN_VIEWS[(index + 1) % BUILT_IN_VIEWS.length];
-    emit('select', next.id);
+    targetIndex = (index + 1) % BUILT_IN_VIEWS.length;
   } else if (event.key === 'ArrowUp') {
-    event.preventDefault();
-    const prev =
-      BUILT_IN_VIEWS[(index - 1 + BUILT_IN_VIEWS.length) % BUILT_IN_VIEWS.length];
-    emit('select', prev.id);
+    targetIndex = (index - 1 + BUILT_IN_VIEWS.length) % BUILT_IN_VIEWS.length;
+  } else if (event.key === 'Home') {
+    targetIndex = 0;
+  } else if (event.key === 'End') {
+    targetIndex = BUILT_IN_VIEWS.length - 1;
   }
+
+  if (targetIndex === null) return;
+
+  event.preventDefault();
+  const target = BUILT_IN_VIEWS[targetIndex];
+  emit('select', target.id);
+  navButtons[targetIndex]?.focus();
 }
 </script>
 
@@ -72,6 +91,7 @@ function handleNavKeydown(event: KeyboardEvent, index: number): void {
       <ul class="nav-list" role="list">
         <li v-for="(item, idx) in BUILT_IN_VIEWS" :key="item.id">
           <button
+            :ref="(el) => setNavButtonRef(el, idx)"
             type="button"
             class="nav-item"
             :class="{ active: activeView === item.id }"
@@ -159,7 +179,7 @@ function handleNavKeydown(event: KeyboardEvent, index: number): void {
           <div class="engine-title">
             <span class="mono">{{ health?.data.coreName ?? 'fovea-core' }}</span>
             <span class="engine-mode">
-              {{ health?.mode === 'tauri' ? '本地核心' : 'Mock 降级' }}
+              {{ engineModeLabel }}
             </span>
           </div>
           <p class="engine-sub mono">{{ engineSubtitle }}</p>

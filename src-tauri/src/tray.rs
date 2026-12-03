@@ -23,7 +23,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             MENU_OPEN_ID => {
-                let _ = window::show_or_recreate_main_window(app);
+                window::spawn_show_or_recreate_main_window(app);
             }
             MENU_QUIT_ID => {
                 if let Some(flag) = app.try_state::<ExitFlag>() {
@@ -40,7 +40,7 @@ pub fn setup_tray<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
                 ..
             } = event
             {
-                let _ = window::show_or_recreate_main_window(tray.app_handle());
+                window::spawn_show_or_recreate_main_window(tray.app_handle());
             }
         });
 

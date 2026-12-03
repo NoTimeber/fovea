@@ -6,11 +6,12 @@
 pub mod migrations;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::backup::Backup;
 use rusqlite::Connection;
+use uuid::Uuid;
 
 use crate::domain::WorkspaceCounts;
 use crate::error::{CoreError, CoreResult};
@@ -90,6 +91,10 @@ impl Storage {
     /// Creates a consistent, WAL-safe online snapshot of the database at `destination`
     /// using SQLite's online Backup API (`rusqlite::backup::Backup`).
     ///
+    /// Writes to a same-directory temporary file first (`<filename>.<uuid>.tmp`),
+    /// closes the destination handle, and atomically replaces `destination` via
+    /// [`std::fs::rename`]. On any error, the temporary file is removed automatically.
+    ///
     /// Missing parent directories for `destination` are created automatically.
     pub fn backup_to(&self, destination: impl AsRef<Path>) -> CoreResult<()> {
         let dest_path = destination.as_ref();
@@ -98,15 +103,40 @@ impl Storage {
                 "backup destination path must not be empty".to_string(),
             ));
         }
+        let file_name = dest_path.file_name().ok_or_else(|| {
+            CoreError::Validation(format!(
+                "backup destination path '{}' must include a file name",
+                dest_path.display()
+            ))
+        })?;
         if let Some(parent) = dest_path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
             }
         }
 
-        let mut dst_conn = Connection::open(dest_path)?;
-        let backup = Backup::new(&self.conn, &mut dst_conn)?;
-        backup.run_to_completion(100, Duration::from_millis(10), None)?;
+        let mut tmp_name = file_name.to_os_string();
+        tmp_name.push(format!(".{}.tmp", Uuid::new_v4()));
+        let tmp_path = match dest_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+
+        let mut tmp_guard = TempBackupGuard::new(tmp_path.clone());
+
+        {
+            let mut dst_conn = Connection::open(&tmp_path)?;
+            {
+                let backup = Backup::new(&self.conn, &mut dst_conn)?;
+                backup.run_to_completion(100, Duration::from_millis(10), None)?;
+            }
+            dst_conn
+                .close()
+                .map_err(|(_, err)| CoreError::Database(err))?;
+        }
+
+        fs::rename(&tmp_path, dest_path)?;
+        tmp_guard.disarm();
         Ok(())
     }
 
@@ -183,4 +213,29 @@ fn configure_connection(conn: &mut Connection) -> CoreResult<()> {
          PRAGMA synchronous = NORMAL;",
     )?;
     Ok(())
+}
+
+/// RAII cleanup guard that deletes the staged temporary backup file if backup or
+/// atomic rename fails before completion.
+struct TempBackupGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempBackupGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempBackupGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 }

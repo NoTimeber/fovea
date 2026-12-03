@@ -25,7 +25,7 @@ pub fn run() {
     // wake/recreate the existing process's main window without touching SQLite.
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-        let _ = window::show_or_recreate_main_window(app);
+        window::spawn_show_or_recreate_main_window(app);
     }));
 
     let app = builder
@@ -50,19 +50,28 @@ pub fn run() {
         .expect("error while building Fovea desktop application");
 
     // Closing the main window naturally destroys its WebView2 instance to free
-    // memory; ExitRequested is intercepted unless the user explicitly requested
-    // quit via the tray menu (`ExitFlag`), keeping only the pure Rust process alive.
+    // memory; ExitRequested with `code: None` is intercepted on desktop unless
+    // the user explicitly requested quit via the tray menu (`ExitFlag`),
+    // keeping only the pure Rust process alive.
     app.run(|app_handle, event| {
-        if let tauri::RunEvent::ExitRequested { api, .. } = event {
+        #[cfg(desktop)]
+        if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
             let should_exit = app_handle
                 .try_state::<ExitFlag>()
                 .map(|flag| flag.is_exit_requested())
                 .unwrap_or(false);
-            if !should_exit {
+            if should_prevent_exit(code, should_exit) {
                 api.prevent_exit();
             }
         }
+        #[cfg(not(desktop))]
+        let _ = (app_handle, event);
     });
+}
+
+#[cfg(any(desktop, test))]
+fn should_prevent_exit(code: Option<i32>, exit_requested: bool) -> bool {
+    code.is_none() && !exit_requested
 }
 
 #[cfg(test)]
@@ -75,6 +84,14 @@ mod tests {
         assert!(!flag.is_exit_requested());
         flag.request_exit();
         assert!(flag.is_exit_requested());
+    }
+
+    #[test]
+    fn exit_requested_guard_only_prevents_exit_without_code_or_flag() {
+        assert!(should_prevent_exit(None, false));
+        assert!(!should_prevent_exit(None, true));
+        assert!(!should_prevent_exit(Some(0), false));
+        assert!(!should_prevent_exit(Some(1), true));
     }
 
     #[test]
