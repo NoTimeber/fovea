@@ -35,7 +35,3 @@ logs/
 .DS_Store
 Thumbs.db
 Desktop.ini
-
-# Legacy frontend caches (kept temporarily until Phase 2 removes the old frontend)
-node_modules/
-dist/

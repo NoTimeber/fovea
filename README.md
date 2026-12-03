@@ -1,61 +1,68 @@
 # Fovea
 
-Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，当前优先构建 Windows 桌面版（`v0.1`），随后扩展至 macOS 与 iOS。
+Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈采用 **纯 Rust（Edition 2024）+ `winit` + `CPUI 0.1.3` + SQLite WAL** 原生无 WebView 架构，当前优先构建 Windows 桌面版（`v0.1`），随后扩展至 macOS 与 iOS。
 
 ## 架构分层
 
-项目遵循**四层单向依赖架构**（上层只依赖下层），通过 Cargo Workspace 将纯 Rust 核心库与 Tauri 桌面外壳物理拆分：
+仓库采用 Cargo Workspace 的**纯 Rust 三包单向依赖架构**（`fovea` → `fovea-app` → `fovea-core`），零 Node.js、零 WebView2、零跨语言 IPC 序列化：
 
-1. **界面层（`src/`，Vue 3 + TypeScript + Vite）**：负责三栏桌面界面展示与键盘交互；关闭主窗口退驻托盘时随 WebView2 一同销毁，再次打开时按需重建。
-2. **外壳与命令层（`src-tauri/`，Tauri 2）**：薄桥 IPC 命令转发、SQLite 启动托管、单实例锁、系统托盘常驻与主窗口销毁/重建生命周期。
-3. **领域层（`crates/fovea-core/src/domain/`，纯 Rust）**：零 Tauri 依赖，涵盖 7 实体模型、UTC 审计时间戳与本地浮动排期时间（推迟默认 `00:00`、截止默认 `23:59`）、属性向下继承与正交任务状态类型。
-4. **数据层（`crates/fovea-core/src/storage/`，纯 Rust + SQLite）**：本地单文件 SQLite（启用 WAL 模式与外键约束）、`PRAGMA user_version` 事务迁移、7 张核心表及 WAL 安全的在线备份 API。
+1. **可执行入口包（`crates/fovea`）**：极薄的桌面二进制入口，配置 Windows Release 子系统并直接启动 `fovea_app::run()`。
+2. **界面应用层（`crates/fovea-app`）**：基于 `CPUI 0.1.3`（纯 CPU 软渲染 + 原生 CJK/IME + AccessKit 无障碍）的简体中文三栏桌面壳，包含可拖拽分栏（`Resizable`）、内置视图导航（`收件箱` / `项目` / `标签` / `旗标`）、快速收集输入框、检查器面板、跨平台快捷键映射（`Keymap`）与 `Offscreen` 无头 UI 测试；进程内直接调用 `fovea-core`。
+3. **领域与数据核心（`crates/fovea-core`）**：零 UI 依赖的纯 Rust 领域模型与 `rusqlite (bundled)` SQLite WAL 数据层，包含 7 张核心表事务迁移（`PRAGMA user_version`）、UTC 审计时间戳与本地浮动排期时间（仅设日期时推迟默认 `00:00`、截止默认 `23:59`）、属性向下继承、正交状态推导与 WAL 安全的在线备份 API。
 
 ## 目录结构
 
 ```text
 .
-├── Cargo.toml                         # Cargo Workspace 根配置
-├── package.json                       # 前端与 Tauri CLI 脚本配置
-├── vite.config.ts                     # Vite 配置（固定端口 1420，输出 dist/）
-├── src/                               # Vue 3 + TypeScript 三栏桌面界面
-│   ├── api/client.ts                  # Tauri IPC 调用与浏览器降级封装
-│   ├── types/fovea.ts                 # 前后端对齐的数据契约与内置视图元数据
-│   └── components/                    # AppSidebar / TaskStage / TaskInspector
-├── src-tauri/                         # Tauri 2 桌面外壳（托盘、单实例、IPC 命令）
-│   ├── tauri.conf.json
-│   ├── capabilities/default.json
-│   ├── icons/
-│   └── src/                           # lib.rs / commands.rs / state.rs / tray.rs / window.rs
-└── crates/fovea-core/                 # 纯 Rust 领域与 SQLite 数据核心（零 Tauri 依赖）
-    ├── src/domain/                    # models.rs / state.rs / time.rs
-    ├── src/storage/                   # mod.rs / migrations.rs / 0001_initial_schema.sql
-    └── tests/storage_tests.rs         # SQLite WAL、软删除、计数与在线备份测试
+├── Cargo.toml                           # Cargo Workspace 根配置与软渲染优化 Profile
+├── Cargo.lock                           # 桌面二进制锁文件
+├── 开源 GTD 任务管理软件 需求文档.md      # 产品与技术架构需求规格
+└── crates/
+    ├── fovea/                           # 极薄可执行入口（fovea / fovea.exe）
+    │   ├── Cargo.toml
+    │   └── src/main.rs
+    ├── fovea-app/                       # CPUI 0.1.3 简体中文三栏桌面界面层
+    │   ├── Cargo.toml
+    │   └── src/
+    │       ├── lib.rs                   # 窗口配置（Options）与 run() 入口
+    │       ├── app.rs                   # FoveaApp 三栏布局与 Offscreen 无头测试
+    │       ├── views.rs                 # F-50 内置视图定义与默认 Keymap
+    │       ├── paths.rs                 # 跨平台本地 SQLite 路径解析
+    │       └── error.rs                 # 应用层统一错误类型
+    └── fovea-core/                      # 纯 Rust 领域与 SQLite WAL 存储核心（零 UI 依赖）
+        ├── Cargo.toml
+        ├── src/
+        │   ├── domain/                  # models.rs / state.rs / time.rs
+        │   └── storage/                 # mod.rs / migrations.rs / 0001_initial_schema.sql
+        └── tests/storage_tests.rs       # SQLite WAL、软删除、计数与在线备份测试
 ```
+
+## 本地数据库位置
+
+首次启动时会自动创建数据目录并初始化 SQLite WAL 数据库：
+
+- **Windows**：`%APPDATA%\Fovea\fovea.db`
+- **macOS**：`~/Library/Application Support/Fovea/fovea.db`
+- **Linux**：`$XDG_DATA_HOME/fovea/fovea.db`（未设置时回退至 `~/.local/share/fovea/fovea.db`）
 
 ## 常用开发与验证命令
 
-前置环境：Windows 10/11（自带 WebView2）、Visual Studio C++ Build Tools、Rust 工具链、Node.js 与 `pnpm`。
+前置环境：Rust（Edition 2024）工具链与平台 C/C++ 链接器（Windows 为 MSVC Build Tools，无需 Node.js 或 WebView2）。
 
 ```powershell
-# 1. 安装前端与 Tauri CLI 依赖
-pnpm install
+# 启动桌面端应用（默认构建 crates/fovea；dev 依赖已启用 opt-level = 2 确保软渲染满帧）
+cargo run
 
-# 2. 启动桌面端开发模式（Vite 1420 + Tauri 2 窗口）
-pnpm tauri dev
-
-# 3. 仅启动前端浏览器预览（自动降级为本地 Mock）
-pnpm dev
-
-# 4. 前端类型检查与生产构建（产出 dist/）
-pnpm typecheck
-pnpm build
-
-# 5. 运行 Rust 全工作区测试与构建
+# 运行全工作区测试（包含 fovea-core 领域/SQLite 测试与 fovea-app Offscreen 无头 UI 测试）
 cargo test --workspace
-cargo build --workspace
+
+# 静态检查（零 warning 门禁）
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 构建 Release 轻量单可执行文件
+cargo build --release
 ```
 
-## 许可证
+## 开源许可证
 
-[MIT](https://opensource.org/licenses/MIT)
+本项目采用 [MIT](https://opensource.org/licenses/MIT) 许可证开源。界面层仅以独立依赖库形式使用 `Apache-2.0` 授权的 `cpui` 框架生态，无任何 `GPL` 依赖或外部 GPL 业务源码。

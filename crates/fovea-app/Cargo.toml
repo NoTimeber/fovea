@@ -1,0 +1,15 @@
+[package]
+name = "fovea-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure Rust + CPUI immediate-mode 3-pane desktop UI layer for Fovea."
+
+[dependencies]
+cpui = { workspace = true }
+fovea-core = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }
