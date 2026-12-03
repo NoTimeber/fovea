@@ -1,8 +1,186 @@
-//! Local persistence layer for Fovea (Layer 4).
+//! Local SQLite persistence layer for Fovea (Layer 4).
 //!
-//! This module will host SQLite (WAL mode) connection management, schema migrations,
-//! transactional repositories, schema-versioned JSON import/export with dangling-reference
-//! repair, and online backups (`VACUUM INTO` / Backup API).
+//! Manages SQLite WAL connections, transactional schema migrations for the 7 core tables,
+//! WAL-safe online backups via SQLite's Backup API, and workspace summary queries.
 
-/// Current logical schema version reserved for local storage & JSON export metadata.
-pub const SCHEMA_VERSION: u32 = 1;
+pub mod migrations;
+
+use std::fs;
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::backup::Backup;
+use rusqlite::Connection;
+
+use crate::domain::WorkspaceCounts;
+use crate::error::{CoreError, CoreResult};
+
+/// Current logical schema version used by SQLite `PRAGMA user_version` and JSON exports.
+pub const SCHEMA_VERSION: u32 = migrations::CURRENT_SCHEMA_VERSION;
+
+/// SQLite storage engine handle for Fovea.
+pub struct Storage {
+    conn: Connection,
+}
+
+/// Convenient alias for [`Storage`].
+pub type Database = Storage;
+
+impl Storage {
+    /// Opens (or creates) a file-backed SQLite database at `path`, automatically creating
+    /// missing parent directories, configuring WAL/FK/timeout PRAGMAs, and running pending
+    /// schema migrations idempotently.
+    pub fn open(path: impl AsRef<Path>) -> CoreResult<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let mut conn = Connection::open(path)?;
+        configure_connection(&mut conn)?;
+        migrations::run_migrations(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Opens an isolated in-memory SQLite database with the full 7-table schema applied.
+    /// Intended primarily for unit tests and ephemeral validation.
+    pub fn open_in_memory() -> CoreResult<Self> {
+        let mut conn = Connection::open_in_memory()?;
+        configure_connection(&mut conn)?;
+        migrations::run_migrations(&mut conn)?;
+        Ok(Self { conn })
+    }
+
+    /// Borrows the underlying `rusqlite::Connection`.
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Mutably borrows the underlying `rusqlite::Connection` (e.g., to open transactions).
+    pub fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    /// Returns the active SQLite `journal_mode` (e.g. `"wal"` for file databases,
+    /// `"memory"` for in-memory databases).
+    pub fn journal_mode(&self) -> CoreResult<String> {
+        let mode: String = self
+            .conn
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        Ok(mode)
+    }
+
+    /// Returns whether SQLite foreign key enforcement is enabled (`PRAGMA foreign_keys`).
+    pub fn foreign_keys_enabled(&self) -> CoreResult<bool> {
+        let enabled: i64 = self
+            .conn
+            .pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+        Ok(enabled != 0)
+    }
+
+    /// Returns the current SQLite schema version (`PRAGMA user_version`).
+    pub fn schema_version(&self) -> CoreResult<u32> {
+        let version: u32 = self
+            .conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))?;
+        Ok(version)
+    }
+
+    /// Creates a consistent, WAL-safe online snapshot of the database at `destination`
+    /// using SQLite's online Backup API (`rusqlite::backup::Backup`).
+    ///
+    /// Missing parent directories for `destination` are created automatically.
+    pub fn backup_to(&self, destination: impl AsRef<Path>) -> CoreResult<()> {
+        let dest_path = destination.as_ref();
+        if dest_path.as_os_str().is_empty() {
+            return Err(CoreError::Validation(
+                "backup destination path must not be empty".to_string(),
+            ));
+        }
+        if let Some(parent) = dest_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+
+        let mut dst_conn = Connection::open(dest_path)?;
+        let backup = Backup::new(&self.conn, &mut dst_conn)?;
+        backup.run_to_completion(100, Duration::from_millis(10), None)?;
+        Ok(())
+    }
+
+    /// Queries high-level sidebar navigation counts and the current schema version.
+    ///
+    /// - `inbox_tasks`: active (non-deleted, uncompleted, undropped) tasks with `project_id IS NULL`.
+    /// - `active_projects`: non-deleted projects with `status = 'active'`.
+    /// - `active_tags`: non-deleted tags with `status = 'active'`.
+    /// - `flagged_tasks`: active (non-deleted, uncompleted, undropped) tasks that are either
+    ///   flagged directly (`tasks.flagged = 1`) or inherit a flag from a non-deleted flagged project.
+    pub fn get_workspace_counts(&self) -> CoreResult<WorkspaceCounts> {
+        let inbox_tasks = query_count(
+            &self.conn,
+            "SELECT COUNT(*)
+             FROM tasks
+             WHERE deleted_at IS NULL
+               AND project_id IS NULL
+               AND completed_at IS NULL
+               AND dropped_at IS NULL",
+        )?;
+
+        let active_projects = query_count(
+            &self.conn,
+            "SELECT COUNT(*)
+             FROM projects
+             WHERE deleted_at IS NULL
+               AND status = 'active'",
+        )?;
+
+        let active_tags = query_count(
+            &self.conn,
+            "SELECT COUNT(*)
+             FROM tags
+             WHERE deleted_at IS NULL
+               AND status = 'active'",
+        )?;
+
+        let flagged_tasks = query_count(
+            &self.conn,
+            "SELECT COUNT(*)
+             FROM tasks t
+             LEFT JOIN projects p
+               ON t.project_id = p.id
+              AND p.deleted_at IS NULL
+             WHERE t.deleted_at IS NULL
+               AND t.completed_at IS NULL
+               AND t.dropped_at IS NULL
+               AND (t.flagged = 1 OR COALESCE(p.flagged, 0) = 1)",
+        )?;
+
+        let schema_version = self.schema_version()?;
+
+        Ok(WorkspaceCounts {
+            inbox_tasks,
+            active_projects,
+            active_tags,
+            flagged_tasks,
+            schema_version,
+        })
+    }
+}
+
+fn query_count(conn: &Connection, sql: &str) -> CoreResult<u64> {
+    let count: i64 = conn.query_row(sql, [], |row| row.get(0))?;
+    u64::try_from(count)
+        .map_err(|_| CoreError::Storage(format!("negative SQL COUNT(*) value: {count}")))
+}
+
+fn configure_connection(conn: &mut Connection) -> CoreResult<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = NORMAL;",
+    )?;
+    Ok(())
+}

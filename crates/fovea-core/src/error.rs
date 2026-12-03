@@ -15,9 +15,17 @@ pub enum CoreError {
     #[error("entity not found: {0}")]
     NotFound(String),
 
-    /// Persistence or serialization error from the local storage layer.
+    /// Storage invariant or migration error.
     #[error("storage error: {0}")]
     Storage(String),
+
+    /// Underlying SQLite error from `rusqlite`.
+    #[error("database error: {0}")]
+    Database(#[from] rusqlite::Error),
+
+    /// Filesystem I/O error (e.g., creating database or backup directories).
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 
     /// JSON serialization or deserialization failure.
     #[error("serialization error: {0}")]
