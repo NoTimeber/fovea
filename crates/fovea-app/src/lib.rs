@@ -9,7 +9,9 @@
 pub mod app;
 pub mod error;
 pub mod paths;
+mod theme;
 pub mod views;
+mod widgets;
 
 use std::fs;
 use std::io;
@@ -36,11 +38,11 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (840.0, 560.0);
 /// Builds the default [`cpui::Options`] for Fovea's main desktop window.
 pub fn window_options() -> Options {
     let light = Theme::light()
-        .with_base_color(BaseColor::Slate)
-        .with_accent(Color::hex(0x0284c7));
+        .with_base_color(BaseColor::Gray)
+        .with_accent(Color::hex(0x2E90FA));
     let dark = Theme::dark()
-        .with_base_color(BaseColor::Slate)
-        .with_accent(Color::hex(0x38bdf8));
+        .with_base_color(BaseColor::Gray)
+        .with_accent(Color::hex(0x53A8FF));
 
     Options::new("Fovea")
         .size(DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)

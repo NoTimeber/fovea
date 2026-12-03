@@ -875,6 +875,7 @@ dependencies = [
 name = "fovea-app"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "cpui",
  "fovea-core",
  "thiserror 2.0.21",

@@ -1,0 +1,649 @@
+//! Custom OmniFocus 4-styled immediate-mode widgets built on CPUI's `Canvas` and `Painter`.
+
+use cpui::accesskit::Role;
+use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Response, Ui};
+use fovea_core::{EffectiveTaskAttributes, Task, TaskLifecycleStatus};
+
+use crate::theme::Palette;
+use crate::views::BuiltInView;
+
+/// Fixed logical width of the left narrow colored icon rail (`68~74px`).
+pub const ICON_RAIL_WIDTH: f32 = 72.0;
+
+/// Height of the unified top toolbar.
+pub const TOP_TOOLBAR_HEIGHT: f32 = 54.0;
+
+/// Returns whether a focusable canvas button was activated by mouse click or Space/Enter.
+pub fn canvas_activated(ui: &Ui<'_>, response: &Response, disabled: bool) -> bool {
+    !disabled
+        && (response.clicked()
+            || ui.key_pressed_on(response, Key::Space)
+            || ui.key_pressed_on(response, Key::Enter))
+}
+
+/// Top toolbar button featuring a crisp top icon and centered 11px micro-label underneath.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    icon: IconName,
+    label: &str,
+    width: f32,
+    active: bool,
+    disabled: bool,
+    tooltip: &str,
+) -> bool {
+    const HEIGHT: f32 = 44.0;
+    let resp = ui
+        .canvas(width, HEIGHT)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(label)
+        .rounded(6)
+        .paint(|p| {
+            let hovered = !disabled && p.response().hovered();
+            let pressed = !disabled && p.response().pressed();
+            let bg: Option<Color> = if active {
+                Some(if pressed {
+                    palette
+                        .toolbar_active_bg
+                        .mix(palette.toolbar_active_fg, 0.16)
+                } else if hovered {
+                    palette
+                        .toolbar_active_bg
+                        .mix(palette.toolbar_active_fg, 0.08)
+                } else {
+                    palette.toolbar_active_bg
+                })
+            } else if pressed {
+                Some(palette.toolbar_pressed)
+            } else if hovered {
+                Some(palette.toolbar_hover)
+            } else {
+                None
+            };
+            if let Some(fill) = bg {
+                p.rounded(Rect::new(0.0, 0.0, width, HEIGHT), 6.0, fill);
+            }
+
+            let icon_color = if disabled {
+                palette.toolbar_icon_muted
+            } else if active {
+                palette.toolbar_active_fg
+            } else {
+                palette.toolbar_icon
+            };
+            let label_color = if disabled {
+                palette.toolbar_icon_muted
+            } else if active {
+                palette.toolbar_active_fg
+            } else {
+                palette.toolbar_label
+            };
+
+            let icon_size = 18.0;
+            let icon_x = ((width - icon_size) / 2.0).round();
+            p.icon(
+                icon,
+                Rect::new(icon_x, 5.0, icon_size, icon_size),
+                icon_color,
+            );
+
+            let font = if active {
+                Font::ui(11.0).weight(FontWeight::MEDIUM)
+            } else {
+                Font::ui(11.0)
+            };
+            let text_w = p.measure(font, label);
+            let text_x = ((width - text_w) / 2.0).max(2.0);
+            p.text(font, (text_x, 28.0), label, label_color);
+        });
+
+    if !disabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    canvas_activated(ui, &resp, disabled)
+}
+
+/// Top toolbar Quick Entry (`快速入口`) button matching the reference box-with-plus icon.
+pub fn toolbar_quick_entry_button(ui: &mut Ui<'_>, palette: &Palette, tooltip: &str) -> bool {
+    const WIDTH: f32 = 58.0;
+    const HEIGHT: f32 = 44.0;
+    const LABEL: &str = "快速入口";
+
+    let resp = ui
+        .canvas(WIDTH, HEIGHT)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(LABEL)
+        .rounded(6)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            let bg: Option<Color> = if pressed {
+                Some(palette.toolbar_pressed)
+            } else if hovered {
+                Some(palette.toolbar_hover)
+            } else {
+                None
+            };
+            if let Some(fill) = bg {
+                p.rounded(Rect::new(0.0, 0.0, WIDTH, HEIGHT), 6.0, fill);
+            }
+
+            // Crisp rounded box + inner plus sign matching OmniFocus Quick Entry icon.
+            let c = palette.toolbar_icon;
+            let cx = WIDTH / 2.0;
+            let top = 6.0;
+            let box_w = 16.0;
+            let box_h = 15.0;
+            let bx = cx - box_w / 2.0;
+            p.rounded(Rect::new(bx, top, box_w, box_h), 3.5, c);
+            let inner_bg = bg.unwrap_or(palette.toolbar_bg);
+            p.rounded(
+                Rect::new(bx + 1.6, top + 1.6, box_w - 3.2, box_h - 3.2),
+                2.2,
+                inner_bg,
+            );
+            // Inner plus
+            let mid_y = top + box_h / 2.0;
+            p.line((cx - 3.5, mid_y), (cx + 3.5, mid_y), 1.5, c);
+            p.line((cx, mid_y - 3.5), (cx, mid_y + 3.5), 1.5, c);
+
+            let font = Font::ui(11.0);
+            let text_w = p.measure(font, LABEL);
+            let text_x = ((WIDTH - text_w) / 2.0).max(2.0);
+            p.text(font, (text_x, 28.0), LABEL, palette.toolbar_label);
+        });
+
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    canvas_activated(ui, &resp, false)
+}
+
+/// Top toolbar composite `< >` Back / Forward navigation cluster with shared micro-label below.
+///
+/// Returns `(back_clicked, forward_clicked)`.
+pub fn toolbar_history_control(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    can_back: bool,
+    can_forward: bool,
+) -> (bool, bool) {
+    ui.column()
+        .h(44)
+        .items_center()
+        .justify_start()
+        .pt(2)
+        .gap(2)
+        .children(|ui| {
+            let (back, forward) = ui.row().gap(2).items_center().children(|ui| {
+                let back = history_arrow_button(
+                    ui,
+                    palette,
+                    IconName::ChevronLeft,
+                    "后退",
+                    "后退到上一个视图 (Alt+Left)",
+                    can_back,
+                );
+                let forward = history_arrow_button(
+                    ui,
+                    palette,
+                    IconName::ChevronRight,
+                    "前进",
+                    "前进到下一个视图 (Alt+Right)",
+                    can_forward,
+                );
+                (back, forward)
+            });
+            ui.text("后退 / 前进")
+                .text_size(11)
+                .text_color(palette.toolbar_label);
+            (back, forward)
+        })
+}
+
+fn history_arrow_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    icon: IconName,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+) -> bool {
+    const W: f32 = 30.0;
+    const H: f32 = 22.0;
+    let resp = ui
+        .canvas(W, H)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(label)
+        .rounded(5)
+        .paint(|p| {
+            let hovered = enabled && p.response().hovered();
+            let pressed = enabled && p.response().pressed();
+            let bg: Option<Color> = if pressed {
+                Some(palette.toolbar_pressed)
+            } else if hovered {
+                Some(palette.toolbar_hover)
+            } else {
+                None
+            };
+            if let Some(fill) = bg {
+                p.rounded(Rect::new(0.0, 0.0, W, H), 5.0, fill);
+            }
+            let color = if enabled {
+                palette.toolbar_icon
+            } else {
+                palette.toolbar_icon_muted
+            };
+            p.icon(icon, Rect::new(7.0, 3.0, 16.0, 16.0), color);
+        });
+    if enabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    canvas_activated(ui, &resp, !enabled)
+}
+
+/// Narrow vertical colored icon rail item with top-right capsule count badge and centered label.
+pub fn rail_nav_item(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    view: BuiltInView,
+    count: u64,
+    selected: bool,
+    tooltip: &str,
+) -> Response {
+    const ITEM_W: f32 = ICON_RAIL_WIDTH;
+    const ITEM_H: f32 = 60.0;
+
+    let accent = view.accent_color(palette.is_dark);
+    let label = view.label();
+    let count_text = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+
+    let resp = ui
+        .canvas(ITEM_W, ITEM_H)
+        .focusable()
+        .keys(&[
+            Key::Space,
+            Key::Enter,
+            Key::Up,
+            Key::Down,
+            Key::Home,
+            Key::End,
+        ])
+        .aria_role(Role::Link)
+        .aria_label(label)
+        .aria_value(&count_text)
+        .rounded(8)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+
+            if selected {
+                p.rounded(
+                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                    8.0,
+                    palette.rail_active_bg,
+                );
+                // Signature OmniFocus right-edge vertical indicator bar on active perspective.
+                p.rounded(
+                    Rect::new(ITEM_W - 4.5, 9.0, 3.5, ITEM_H - 18.0),
+                    1.75,
+                    accent,
+                );
+            } else if pressed {
+                p.rounded(
+                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                    8.0,
+                    palette.rail_active_bg,
+                );
+            } else if hovered {
+                p.rounded(
+                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                    8.0,
+                    palette.rail_hover,
+                );
+            }
+
+            let icon_size = 22.0;
+            let icon_x = ((ITEM_W - icon_size) / 2.0).round();
+            let icon_y = 10.0;
+            p.icon(
+                view.icon(),
+                Rect::new(icon_x, icon_y, icon_size, icon_size),
+                accent,
+            );
+
+            // Top-right overlapping capsule count bubble whenever count > 0.
+            if count > 0 {
+                let badge_font = Font::ui(10.0).bold();
+                let num_w = p.measure(badge_font, &count_text);
+                let pill_h = 16.0;
+                let pill_w = (num_w + 9.0).max(pill_h);
+                let pill_x = (icon_x + 14.0).min(ITEM_W - pill_w - 7.0);
+                let pill_y = 4.0;
+
+                // Subtle halo separates the capsule cleanly from the underlying icon stroke.
+                let halo = if selected {
+                    palette.rail_active_bg
+                } else {
+                    palette.rail_bg
+                };
+                p.rounded(
+                    Rect::new(pill_x - 1.5, pill_y - 1.5, pill_w + 3.0, pill_h + 3.0),
+                    (pill_h + 3.0) / 2.0,
+                    halo,
+                );
+                let pill_color = if selected {
+                    accent.mix(palette.rail_badge_bg, 0.35)
+                } else {
+                    palette.rail_badge_bg
+                };
+                p.rounded(
+                    Rect::new(pill_x, pill_y, pill_w, pill_h),
+                    pill_h / 2.0,
+                    pill_color,
+                );
+                let tx = pill_x + (pill_w - num_w) / 2.0;
+                p.text(
+                    badge_font,
+                    (tx, pill_y + 2.8),
+                    &count_text,
+                    palette.rail_badge_fg,
+                );
+            }
+
+            let label_font = if selected {
+                Font::ui(11.0).weight(FontWeight::SEMIBOLD)
+            } else {
+                Font::ui(11.0)
+            };
+            let label_color = if selected {
+                palette.rail_label_active
+            } else {
+                palette.rail_label
+            };
+            let label_w = p.measure(label_font, label);
+            let label_x = ((ITEM_W - label_w) / 2.0).max(2.0);
+            p.text(label_font, (label_x, 38.0), label, label_color);
+        });
+
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    resp
+}
+
+/// Clickable completion circle (`○` active / solid check completed / minus dropped) on task rows.
+pub fn completion_circle_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    task: &Task,
+    effective_flagged: bool,
+    overdue: bool,
+) -> bool {
+    const SIZE: f32 = 22.0;
+    let status = task.lifecycle_status();
+    let status_text = match status {
+        TaskLifecycleStatus::Active => "活跃",
+        TaskLifecycleStatus::Completed => "已完成",
+        TaskLifecycleStatus::Dropped => "已放弃",
+    };
+
+    let resp = ui
+        .canvas(SIZE, SIZE)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::CheckBox)
+        .aria_label(format!("完成状态：{}", task.title))
+        .aria_value(status_text)
+        .rounded(11)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let center = (SIZE / 2.0, SIZE / 2.0);
+            match status {
+                TaskLifecycleStatus::Completed => {
+                    let fill = if hovered {
+                        palette
+                            .circle_done_fill
+                            .mix(palette.circle_done_check, 0.14)
+                    } else {
+                        palette.circle_done_fill
+                    };
+                    p.rounded(Rect::new(3.0, 3.0, 16.0, 16.0), 8.0, fill);
+                    p.icon(
+                        IconName::Check,
+                        Rect::new(6.0, 6.0, 10.0, 10.0),
+                        palette.circle_done_check,
+                    );
+                }
+                TaskLifecycleStatus::Dropped => {
+                    p.rounded(
+                        Rect::new(3.0, 3.0, 16.0, 16.0),
+                        8.0,
+                        palette.text_muted.alpha(0.32),
+                    );
+                    p.icon(
+                        IconName::Minus,
+                        Rect::new(6.0, 6.0, 10.0, 10.0),
+                        palette.text_secondary,
+                    );
+                }
+                TaskLifecycleStatus::Active => {
+                    if hovered {
+                        p.rounded(
+                            Rect::new(3.0, 3.0, 16.0, 16.0),
+                            8.0,
+                            palette.circle_hover_fill,
+                        );
+                    }
+                    let ring_color = if overdue {
+                        palette.overdue
+                    } else if effective_flagged {
+                        palette.flag_active
+                    } else if hovered {
+                        palette.toolbar_active_fg
+                    } else {
+                        palette.circle_stroke
+                    };
+                    p.circle(center, 7.5, 1.6, ring_color);
+                }
+            }
+        });
+
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    let tip = match status {
+        TaskLifecycleStatus::Completed => "点击恢复为未完成",
+        TaskLifecycleStatus::Dropped => "点击恢复为活跃任务",
+        TaskLifecycleStatus::Active => "点击标记为已完成",
+    };
+    ui.tooltip(&resp, tip);
+    canvas_activated(ui, &resp, false)
+}
+
+/// Clickable flag icon button on the right edge of each task row.
+pub fn flag_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    task: &Task,
+    effective: &EffectiveTaskAttributes,
+) -> bool {
+    const SIZE: f32 = 24.0;
+    let value_label = if task.flagged {
+        "已标注"
+    } else if effective.inherited_flagged {
+        "继承已标注"
+    } else {
+        "未标注"
+    };
+
+    let resp = ui
+        .canvas(SIZE, SIZE)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(format!("切换旗标：{}", task.title))
+        .aria_value(value_label)
+        .rounded(6)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            if pressed {
+                p.rounded(
+                    Rect::new(0.0, 0.0, SIZE, SIZE),
+                    6.0,
+                    palette.flag_active.alpha(0.22),
+                );
+            } else if hovered {
+                p.rounded(
+                    Rect::new(0.0, 0.0, SIZE, SIZE),
+                    6.0,
+                    palette.flag_active.alpha(0.12),
+                );
+            }
+
+            let icon_color = if task.flagged {
+                palette.flag_active
+            } else if effective.inherited_flagged {
+                palette.flag_inherited
+            } else if hovered {
+                palette.flag_active
+            } else {
+                palette.flag_inactive
+            };
+            p.icon(IconName::Flag, Rect::new(4.5, 4.5, 15.0, 15.0), icon_color);
+        });
+
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    let tip = if task.flagged {
+        "取消旗标"
+    } else if effective.inherited_flagged {
+        "已从项目继承旗标，点击为任务自身添加旗标"
+    } else {
+        "添加旗标"
+    };
+    ui.tooltip(&resp, tip);
+    canvas_activated(ui, &resp, false)
+}
+
+/// Compact ghost icon action button used in the stage header for selected task actions
+/// (move up, move down, soft delete).
+pub fn stage_action_icon_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    icon: IconName,
+    label: &str,
+    tooltip: &str,
+    disabled: bool,
+    danger: bool,
+) -> bool {
+    const SIZE: f32 = 28.0;
+    let resp = ui
+        .canvas(SIZE, SIZE)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(label)
+        .rounded(6)
+        .paint(|p| {
+            let hovered = !disabled && p.response().hovered();
+            let pressed = !disabled && p.response().pressed();
+            let bg: Option<Color> = if pressed {
+                Some(if danger {
+                    palette.overdue.alpha(0.2)
+                } else {
+                    palette.toolbar_pressed
+                })
+            } else if hovered {
+                Some(if danger {
+                    palette.overdue.alpha(0.12)
+                } else {
+                    palette.toolbar_hover
+                })
+            } else {
+                None
+            };
+            if let Some(fill) = bg {
+                p.rounded(Rect::new(0.0, 0.0, SIZE, SIZE), 6.0, fill);
+            }
+            let color = if disabled {
+                palette.toolbar_icon_muted
+            } else if danger && (hovered || pressed) {
+                palette.overdue
+            } else {
+                palette.toolbar_icon
+            };
+            p.icon(icon, Rect::new(6.0, 6.0, 16.0, 16.0), color);
+        });
+    if !disabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    canvas_activated(ui, &resp, disabled)
+}
+
+/// Small note indicator icon rendered to the left of the flag button on task rows.
+/// Returns `true` if clicked so enclosing card selection handles clicks seamlessly.
+pub fn note_indicator_icon(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    has_note: bool,
+    selected: bool,
+) -> bool {
+    const SIZE: f32 = 20.0;
+    let color = if has_note {
+        if selected {
+            palette.selected_meta_fg
+        } else {
+            palette.text_secondary
+        }
+    } else {
+        palette.selected_placeholder_fg
+    };
+    let resp = ui.canvas(SIZE, SIZE).paint(|p| {
+        p.icon(IconName::FileText, Rect::new(3.0, 3.0, 14.0, 14.0), color);
+    });
+    if has_note {
+        ui.tooltip(&resp, "包含备注");
+    }
+    resp.clicked()
+}
+
+/// Compact inline icon + label pair for selected task metadata (project, tags, schedule).
+/// Returns `true` if the icon was clicked so the enclosing task card handles selection.
+pub fn meta_inline_item(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    text: &str,
+    color: Color,
+    bold: bool,
+) -> bool {
+    ui.row().gap(4).items_center().children(|ui| {
+        let icon_resp = ui.canvas(13, 13).paint(|p| {
+            p.icon(icon, Rect::new(0.5, 0.5, 12.0, 12.0), color);
+        });
+        ui.text(text)
+            .text_size(12)
+            .text_color(color)
+            .when(bold, |t| t.font_semibold())
+            .truncate();
+        icon_resp.clicked()
+    })
+}

@@ -1,7 +1,9 @@
 //! Built-in GTD navigation views (`F-50`) and desktop keyboard commands.
 
-use cpui::{IconName, Keymap};
+use cpui::{Color, IconName, Keymap};
 use fovea_core::WorkspaceCounts;
+
+use crate::theme::{COLOR_FLAGGED, COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS};
 
 /// Built-in v0.1 navigation views specified by requirement `F-50`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -18,7 +20,7 @@ pub enum BuiltInView {
 }
 
 impl BuiltInView {
-    /// All built-in views in sidebar display order.
+    /// All built-in views in sidebar rail display order.
     pub const ALL: [BuiltInView; 4] = [
         BuiltInView::Inbox,
         BuiltInView::Projects,
@@ -31,23 +33,47 @@ impl BuiltInView {
         &Self::ALL
     }
 
-    /// Simplified Chinese navigation label.
+    /// Simplified Chinese navigation label matching the OmniFocus 4 reference layout.
     pub const fn label(self) -> &'static str {
         match self {
             Self::Inbox => "收件箱",
             Self::Projects => "项目",
             Self::Tags => "标签",
-            Self::Flagged => "旗标",
+            Self::Flagged => "已标注",
         }
     }
 
-    /// Concise header subtitle describing the view's GTD purpose.
-    pub const fn subtitle(self) -> &'static str {
-        match self {
-            Self::Inbox => "暂存尚未分配项目的想法与待办，稍后集中整理（v0.1 展示所有未完成任务）",
-            Self::Projects => "按文件夹组织的多步骤成果，项目截止日期与旗标自动向下继承",
-            Self::Tags => "按场景、人物或精力横向筛选任务，单个任务可挂多个标签",
-            Self::Flagged => "集中查看自身带旗标或继承自所属项目的重点行动",
+    /// Semantic accent color for the view icon, rail indicator, and stage heading.
+    pub const fn accent_color(self, dark: bool) -> Color {
+        if dark {
+            match self {
+                Self::Inbox => Color::hex(0x7C88E8),
+                Self::Projects => Color::hex(0x53A8FF),
+                Self::Tags => Color::hex(0xA47FFF),
+                Self::Flagged => Color::hex(0xFB9E28),
+            }
+        } else {
+            match self {
+                Self::Inbox => COLOR_INBOX,
+                Self::Projects => COLOR_PROJECTS,
+                Self::Tags => COLOR_TAGS,
+                Self::Flagged => COLOR_FLAGGED,
+            }
+        }
+    }
+
+    /// Dynamic gray subtitle shown directly beneath the themed stage heading.
+    pub fn count_subtitle(self, count: usize, include_closed: bool) -> String {
+        let base = match self {
+            Self::Inbox => format!("{count} 个收件箱项"),
+            Self::Projects => format!("{count} 个项目"),
+            Self::Tags => format!("{count} 个标签"),
+            Self::Flagged => format!("{count} 个已标注项"),
+        };
+        if include_closed {
+            format!("{base} · 含已完成/已放弃")
+        } else {
+            base
         }
     }
 
@@ -57,7 +83,7 @@ impl BuiltInView {
             Self::Inbox => "收件箱已清空",
             Self::Projects => "暂无进行中的项目",
             Self::Tags => "暂无活跃标签",
-            Self::Flagged => "暂无旗标任务",
+            Self::Flagged => "暂无已标注任务",
         }
     }
 
@@ -65,17 +91,13 @@ impl BuiltInView {
     pub const fn empty_description(self) -> &'static str {
         match self {
             Self::Inbox => {
-                "使用上方快速收集栏记录新事项（已支持原生中文 IME 输入），后续阶段接入任务 CRUD 后回车将直接写入本地 SQLite。"
+                "在上方快速收集栏输入标题并按回车，或点击顶部「新建动作」立即记录新事项。"
             }
             Self::Projects => {
-                "接入项目与文件夹列表后，可在此管理项目备注、推迟日期、截止日期与旗标，并向子任务传导有效属性。"
+                "项目按文件夹组织多步骤成果，项目截止日期与旗标会自动向下继承至子任务。"
             }
-            Self::Tags => {
-                "接入标签管理后，可按场景或精力横向查看任务；软删除标签后仍支持重建同名活跃标签且保留合并墓碑。"
-            }
-            Self::Flagged => {
-                "为任务或所属项目添加旗标后，所有未完成且未放弃的重点行动将自动汇总至此视图。"
-            }
+            Self::Tags => "标签用于按场景、人物或精力横向筛选任务，单个任务可关联多个标签。",
+            Self::Flagged => "点击任意任务右侧的旗标按钮即可将其标为重点行动并汇总至此视图。",
         }
     }
 
@@ -83,7 +105,7 @@ impl BuiltInView {
     pub const fn icon(self) -> IconName {
         match self {
             Self::Inbox => IconName::Inbox,
-            Self::Projects => IconName::Folder,
+            Self::Projects => IconName::Folders,
             Self::Tags => IconName::Tag,
             Self::Flagged => IconName::Flag,
         }
@@ -131,7 +153,7 @@ impl BuiltInView {
 }
 
 cpui::actions! {
-    /// Top-level keyboard and button commands for the Fovea desktop shell.
+    /// Top-level keyboard and toolbar commands for the Fovea desktop shell.
     pub enum AppCommand {
         /// Switch to the Inbox view (`Ctrl+1` / `⌘1`).
         ViewInbox = "view-inbox",
@@ -145,7 +167,27 @@ cpui::actions! {
         PrevView = "prev-view",
         /// Switch to the next built-in view (`Alt+Down`).
         NextView = "next-view",
-        /// Re-query workspace counts and SQLite metadata (`F5` / `Ctrl+R` / `⌘R`).
+        /// Navigate backward in view history (`Alt+Left`).
+        NavBack = "nav-back",
+        /// Navigate forward in view history (`Alt+Right`).
+        NavForward = "nav-forward",
+        /// Create a new task in the current context (`Ctrl+N` / `⌘N`).
+        NewTask = "new-task",
+        /// Focus the quick-entry capture input (`Ctrl+Shift+N` / `⌘Shift+N`).
+        FocusQuickEntry = "focus-quick-entry",
+        /// Focus the top toolbar search input (`Ctrl+F` / `⌘F`).
+        FocusSearch = "focus-search",
+        /// Toggle left narrow icon rail visibility (`Ctrl+B` / `⌘B`).
+        ToggleSidebar = "toggle-sidebar",
+        /// Toggle right inspector panel visibility (`Ctrl+I` / `⌘I`).
+        ToggleInspector = "toggle-inspector",
+        /// Toggle displaying completed/dropped tasks (`Ctrl+Shift+H` / `⌘Shift+H`).
+        ToggleIncludeClosed = "toggle-include-closed",
+        /// Move the currently selected task up among its siblings (`Ctrl+Shift+Up`).
+        MoveTaskUp = "move-task-up",
+        /// Move the currently selected task down among its siblings (`Ctrl+Shift+Down`).
+        MoveTaskDown = "move-task-down",
+        /// Re-query workspace counts and current view from SQLite (`F5` / `Ctrl+R` / `⌘R`).
         Refresh = "refresh",
     }
 }
@@ -153,9 +195,10 @@ cpui::actions! {
 /// Builds Fovea's default cross-platform [`Keymap`].
 ///
 /// Uses standard non-leaking desktop shortcuts: `mod-1`..`mod-4` (`Ctrl+1..4` on Windows/Linux,
-/// `⌘1..4` on macOS) for direct built-in view switching, `alt-up` / `alt-down` for cycling views,
-/// and `f5` / `mod-r` for manual workspace refresh with the platform-idiomatic primary key listed
-/// first (`⌘R` on macOS, `F5` on Windows/Linux). Printable `Alt+<char>` bindings (`alt-1`..`alt-4`,
+/// `⌘1..4` on macOS) for direct built-in view switching, `mod-n` for new action, `alt-up` /
+/// `alt-down` for cycling views, `alt-left` / `alt-right` for navigation history, and `f5` /
+/// `mod-r` for manual workspace refresh with the platform-idiomatic primary key listed first
+/// (`⌘R` on macOS, `F5` on Windows/Linux). Printable `Alt+<char>` bindings (`alt-1`..`alt-4`,
 /// `alt-r`) are intentionally omitted because Windows `winit` emits printable text in the same
 /// frame when a `TextInput` is focused.
 pub fn default_keymap() -> Keymap {
@@ -169,7 +212,17 @@ fn default_keymap_for(is_macos: bool) -> Keymap {
         .bind("mod-3", AppCommand::ViewTags)
         .bind("mod-4", AppCommand::ViewFlagged)
         .bind("alt-up", AppCommand::PrevView)
-        .bind("alt-down", AppCommand::NextView);
+        .bind("alt-down", AppCommand::NextView)
+        .bind("alt-left", AppCommand::NavBack)
+        .bind("alt-right", AppCommand::NavForward)
+        .bind("mod-n", AppCommand::NewTask)
+        .bind("mod-shift-n", AppCommand::FocusQuickEntry)
+        .bind("mod-f", AppCommand::FocusSearch)
+        .bind("mod-b", AppCommand::ToggleSidebar)
+        .bind("mod-i", AppCommand::ToggleInspector)
+        .bind("mod-shift-h", AppCommand::ToggleIncludeClosed)
+        .bind("mod-shift-up", AppCommand::MoveTaskUp)
+        .bind("mod-shift-down", AppCommand::MoveTaskDown);
 
     if is_macos {
         keymap
@@ -245,10 +298,23 @@ mod tests {
             keymap.keys(AppCommand::NextView).collect::<Vec<_>>(),
             vec![Shortcut::new(Key::Down).alt()]
         );
+        assert_eq!(
+            keymap.keys(AppCommand::NewTask).collect::<Vec<_>>(),
+            vec![Shortcut::command('n')]
+        );
+        assert_eq!(
+            keymap.keys(AppCommand::ToggleInspector).collect::<Vec<_>>(),
+            vec![Shortcut::command('i')]
+        );
+        assert_eq!(
+            keymap.keys(AppCommand::ToggleSidebar).collect::<Vec<_>>(),
+            vec![Shortcut::command('b')]
+        );
 
         assert_eq!(BuiltInView::Inbox.prev(), BuiltInView::Flagged);
         assert_eq!(BuiltInView::Flagged.next(), BuiltInView::Inbox);
         assert_eq!(BuiltInView::Inbox.next(), BuiltInView::Projects);
         assert_eq!(BuiltInView::Projects.prev(), BuiltInView::Inbox);
+        assert_eq!(BuiltInView::Flagged.label(), "已标注");
     }
 }
