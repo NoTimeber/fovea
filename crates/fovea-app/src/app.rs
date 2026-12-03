@@ -21,14 +21,15 @@ use uuid::Uuid;
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
 use crate::error::AppResult;
 use crate::inspector::{
-    InspectorAction, InspectorFocusRequest, InspectorRenderContext, InspectorState,
-    render_inspector_panel,
+    InspectorAction, InspectorDirtySkip, InspectorFocusRequest, InspectorRenderContext,
+    InspectorState, render_inspector_panel,
 };
 use crate::outline::{
     ProjectOutlineRowKind, flatten_project_outline, flatten_tag_outline, folder_breadcrumb_path,
     folder_sibling_neighbors, format_core_error, project_sibling_neighbors,
     tag_ancestor_breadcrumb_path, tag_sibling_neighbors,
 };
+use crate::text_edit::{TextEditTracker, TextFieldKey};
 use crate::theme::{
     COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
     project_status_icon, project_status_label, project_urgency, tag_status_label, task_urgency,
@@ -105,6 +106,43 @@ struct OutlineEditorState {
     opened_snapshot: String,
     /// Monotonic edit sequence for resolving the latest truth across competing project title editors.
     edit_seq: u64,
+}
+
+/// Optional target field excluded from pre-flush right before explicitly persisting a new value
+/// to that same `(entity, field)` (so all *other* dirty drafts still flush atomically first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FlushSkip {
+    None,
+    TaskTitle(Uuid),
+    TaskDefer(Uuid),
+    TaskDue(Uuid),
+    TaskEstimate(Uuid),
+    TaskNote(Uuid),
+    TaskPendingTag(Uuid),
+    ProjectTitle(Uuid),
+    ProjectDefer(Uuid),
+    ProjectDue(Uuid),
+    ProjectNote(Uuid),
+    FolderTitle(Uuid),
+    TagTitle(Uuid),
+}
+
+impl FlushSkip {
+    const fn to_inspector_skip(self) -> InspectorDirtySkip {
+        match self {
+            Self::TaskTitle(id) => InspectorDirtySkip::TaskTitle(id),
+            Self::TaskDefer(id) => InspectorDirtySkip::TaskDefer(id),
+            Self::TaskDue(id) => InspectorDirtySkip::TaskDue(id),
+            Self::TaskEstimate(id) => InspectorDirtySkip::TaskEstimate(id),
+            Self::TaskNote(id) => InspectorDirtySkip::TaskNote(id),
+            Self::TaskPendingTag(id) => InspectorDirtySkip::TaskPendingTag(id),
+            Self::ProjectTitle(id) => InspectorDirtySkip::ProjectTitle(id),
+            Self::ProjectDefer(id) => InspectorDirtySkip::ProjectDefer(id),
+            Self::ProjectDue(id) => InspectorDirtySkip::ProjectDue(id),
+            Self::ProjectNote(id) => InspectorDirtySkip::ProjectNote(id),
+            Self::None | Self::FolderTitle(_) | Self::TagTitle(_) => InspectorDirtySkip::None,
+        }
+    }
 }
 
 /// Outcome of persisting a single dirty draft field to SQLite.
@@ -249,9 +287,9 @@ pub struct FoveaApp {
     focus_quick_capture_requested: bool,
     focus_search_requested: bool,
     sync_rail_focus_requested: bool,
-    /// Tracks whether a text input declared earlier in the current pass already consumed
-    /// `ui.input().text`, preventing duplicate fallback rescue on built-in `ui.button` clicks.
-    frame_text_consumed: bool,
+    /// Unified focus, cursor/selection mirror, same-frame blur replay, and cross-input click
+    /// isolation across all editable text inputs in the shell.
+    text_edit: TextEditTracker,
     /// Actions emitted by toolbar/rail/outline/stage widgets during [`FoveaApp::ui`] and executed
     /// after all text inputs (including the inspector) have processed same-frame input.
     deferred_shell_actions: Vec<DeferredShellAction>,
@@ -358,7 +396,7 @@ impl FoveaApp {
             focus_quick_capture_requested: false,
             focus_search_requested: false,
             sync_rail_focus_requested: false,
-            frame_text_consumed: false,
+            text_edit: TextEditTracker::default(),
             deferred_shell_actions: Vec::new(),
             pending_close_window: false,
             last_error: None,
@@ -572,6 +610,9 @@ impl FoveaApp {
     /// Persists a new positive `due_soon_days` threshold to SQLite `settings` and reloads cached
     /// views so main-stage and inspector urgency highlights update immediately.
     pub fn set_due_soon_days(&mut self, days: u32) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
         match self.storage.set_due_soon_days(days) {
             Ok(saved) => {
                 self.due_soon_days = saved;
@@ -1221,7 +1262,17 @@ impl FoveaApp {
             && !self.tasks.iter().any(|item| item.task.id == id)
         {
             self.selected_task_id = None;
-            self.inspector.task_drafts.clear();
+        }
+        if let Some(tid) = self.inspector.task_drafts.task_id
+            && !self.tasks.iter().any(|item| item.task.id == tid)
+        {
+            // Never silently discard uncommitted dirty drafts (e.g. a task temporarily left
+            // search results after another field changed, or while a write lock blocked flush).
+            // Only clear when the task was soft-deleted in SQLite or all drafts are clean.
+            let exists_in_db = self.storage.get_task(tid).ok().flatten().is_some();
+            if !exists_in_db || !self.inspector.task_drafts.has_dirty_edits() {
+                self.inspector.task_drafts.clear();
+            }
         }
     }
 
@@ -1442,6 +1493,9 @@ impl FoveaApp {
 
     /// Renames `folder_id` in SQLite and refreshes cached folders.
     pub fn rename_folder(&mut self, folder_id: Uuid, new_title: String) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::FolderTitle(folder_id)) {
+            return false;
+        }
         self.save_folder_title_draft(folder_id, new_title) == DraftSaveOutcome::Saved
     }
 
@@ -1576,6 +1630,9 @@ impl FoveaApp {
 
     /// Renames `project_id` in SQLite and refreshes cached projects/tasks.
     pub fn rename_project(&mut self, project_id: Uuid, new_title: String) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::ProjectTitle(project_id)) {
+            return false;
+        }
         self.save_project_title_draft(project_id, new_title) == DraftSaveOutcome::Saved
     }
 
@@ -1615,6 +1672,9 @@ impl FoveaApp {
 
     /// Updates `project_id`'s optional note text in SQLite (empty/whitespace clears the note).
     pub fn update_project_note(&mut self, project_id: Uuid, note: String) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::ProjectNote(project_id)) {
+            return false;
+        }
         self.save_project_note_draft(project_id, note) == DraftSaveOutcome::Saved
     }
 
@@ -1730,7 +1790,10 @@ impl FoveaApp {
                 ..UpdateProjectInput::default()
             },
         ) {
-            Ok(_) => {
+            Ok(updated) => {
+                self.inspector
+                    .project_drafts
+                    .mark_defer_saved(project_id, updated.defer_at.as_ref());
                 self.reload_all_recording_error();
                 DraftSaveOutcome::Saved
             }
@@ -1755,6 +1818,9 @@ impl FoveaApp {
         project_id: Uuid,
         defer_at: Option<FloatingLocalDateTime>,
     ) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::ProjectDefer(project_id)) {
+            return false;
+        }
         self.save_project_defer_draft(project_id, defer_at) == DraftSaveOutcome::Saved
     }
 
@@ -1770,7 +1836,10 @@ impl FoveaApp {
                 ..UpdateProjectInput::default()
             },
         ) {
-            Ok(_) => {
+            Ok(updated) => {
+                self.inspector
+                    .project_drafts
+                    .mark_due_saved(project_id, updated.due_at.as_ref());
                 self.reload_all_recording_error();
                 DraftSaveOutcome::Saved
             }
@@ -1795,6 +1864,9 @@ impl FoveaApp {
         project_id: Uuid,
         due_at: Option<FloatingLocalDateTime>,
     ) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::ProjectDue(project_id)) {
+            return false;
+        }
         self.save_project_due_draft(project_id, due_at) == DraftSaveOutcome::Saved
     }
 
@@ -1929,6 +2001,9 @@ impl FoveaApp {
 
     /// Renames `tag_id` in SQLite, reporting duplicate-name validation errors gracefully.
     pub fn rename_tag(&mut self, tag_id: Uuid, new_title: String) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TagTitle(tag_id)) {
+            return false;
+        }
         self.save_tag_title_draft(tag_id, new_title) == DraftSaveOutcome::Saved
     }
 
@@ -2213,7 +2288,10 @@ impl FoveaApp {
                 ..UpdateTaskInput::default()
             },
         ) {
-            Ok(_) => {
+            Ok(updated) => {
+                self.inspector
+                    .task_drafts
+                    .mark_title_saved(task_id, &updated.title);
                 self.reload_current_view_recording_error();
                 DraftSaveOutcome::Saved
             }
@@ -2234,6 +2312,9 @@ impl FoveaApp {
 
     /// Updates `task_id`'s title in SQLite and refreshes caches.
     pub fn update_task_title(&mut self, task_id: Uuid, new_title: String) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TaskTitle(task_id)) {
+            return false;
+        }
         self.save_task_title_draft(task_id, new_title) == DraftSaveOutcome::Saved
     }
 
@@ -2379,16 +2460,17 @@ impl FoveaApp {
         }
     }
 
-    /// Atomically finds an existing active tag with `title` (or creates a new root tag if absent
-    /// in SQLite) and attaches it to `task_id` inside a single SQLite transaction, avoiding
-    /// cross-connection stale-cache and duplicate-name races.
-    pub fn create_and_attach_tag(&mut self, task_id: Uuid, title: String) -> Option<Uuid> {
-        if !self.flush_pending_edits() {
-            return None;
-        }
+    fn save_task_pending_tag_draft(
+        &mut self,
+        task_id: Uuid,
+        title: String,
+    ) -> (DraftSaveOutcome, Option<Uuid>) {
         let trimmed = title.trim().to_string();
         if trimmed.is_empty() {
-            return None;
+            if self.inspector.task_drafts.task_id == Some(task_id) {
+                self.inspector.task_drafts.pending_tag_attach = None;
+            }
+            return (DraftSaveOutcome::Failed, None);
         }
         let known_ids: HashSet<Uuid> = self.tags.iter().map(|s| s.tag.id).collect();
         match self
@@ -2396,20 +2478,37 @@ impl FoveaApp {
             .ensure_and_attach_tag_to_task(task_id, &trimmed, None)
         {
             Ok(tag) => {
+                self.inspector.task_drafts.mark_pending_tag_saved(task_id);
                 if !known_ids.contains(&tag.id) && self.is_tags_outline_visible() {
                     self.appear.mark_new(AppearEntity::Tag(tag.id));
                     self.pending_scroll_to_tag_outline = Some(tag.id);
                 }
                 self.reload_all_recording_error();
-                Some(tag.id)
+                (DraftSaveOutcome::Saved, Some(tag.id))
             }
             Err(err) => {
-                let err_msg = format_core_error(&err);
-                let _ = self.reload_all();
-                self.last_error = Some(err_msg);
-                None
+                let is_not_found = matches!(err, CoreError::NotFound(_));
+                if is_not_found {
+                    self.discard_deleted_task_drafts(task_id);
+                }
+                self.handle_mutation_error(err);
+                if is_not_found {
+                    (DraftSaveOutcome::EntityDeleted, None)
+                } else {
+                    (DraftSaveOutcome::Failed, None)
+                }
             }
         }
+    }
+
+    /// Atomically finds an existing active tag with `title` (or creates a new root tag if absent
+    /// in SQLite) and attaches it to `task_id` inside a single SQLite transaction, avoiding
+    /// cross-connection stale-cache and duplicate-name races.
+    pub fn create_and_attach_tag(&mut self, task_id: Uuid, title: String) -> Option<Uuid> {
+        if !self.flush_pending_edits_except(FlushSkip::TaskPendingTag(task_id)) {
+            return None;
+        }
+        self.save_task_pending_tag_draft(task_id, title).1
     }
 
     fn save_task_defer_draft(
@@ -2424,7 +2523,10 @@ impl FoveaApp {
                 ..UpdateTaskInput::default()
             },
         ) {
-            Ok(_) => {
+            Ok(updated) => {
+                self.inspector
+                    .task_drafts
+                    .mark_defer_saved(task_id, updated.defer_at.as_ref());
                 self.reload_current_view_recording_error();
                 DraftSaveOutcome::Saved
             }
@@ -2449,6 +2551,9 @@ impl FoveaApp {
         task_id: Uuid,
         defer_at: Option<FloatingLocalDateTime>,
     ) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TaskDefer(task_id)) {
+            return false;
+        }
         self.save_task_defer_draft(task_id, defer_at) == DraftSaveOutcome::Saved
     }
 
@@ -2464,7 +2569,10 @@ impl FoveaApp {
                 ..UpdateTaskInput::default()
             },
         ) {
-            Ok(_) => {
+            Ok(updated) => {
+                self.inspector
+                    .task_drafts
+                    .mark_due_saved(task_id, updated.due_at.as_ref());
                 self.reload_current_view_recording_error();
                 DraftSaveOutcome::Saved
             }
@@ -2489,6 +2597,9 @@ impl FoveaApp {
         task_id: Uuid,
         due_at: Option<FloatingLocalDateTime>,
     ) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TaskDue(task_id)) {
+            return false;
+        }
         self.save_task_due_draft(task_id, due_at) == DraftSaveOutcome::Saved
     }
 
@@ -2504,7 +2615,10 @@ impl FoveaApp {
                 ..UpdateTaskInput::default()
             },
         ) {
-            Ok(_) => {
+            Ok(updated) => {
+                self.inspector
+                    .task_drafts
+                    .mark_estimate_saved(task_id, updated.estimated_minutes);
                 self.reload_current_view_recording_error();
                 DraftSaveOutcome::Saved
             }
@@ -2525,6 +2639,9 @@ impl FoveaApp {
 
     /// Updates `task_id`'s estimated duration in minutes (`None` clears it) and refreshes caches.
     pub fn set_task_estimated_minutes(&mut self, task_id: Uuid, minutes: Option<u32>) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TaskEstimate(task_id)) {
+            return false;
+        }
         self.save_task_estimate_draft(task_id, minutes) == DraftSaveOutcome::Saved
     }
 
@@ -2541,7 +2658,11 @@ impl FoveaApp {
                 ..UpdateTaskInput::default()
             },
         ) {
-            Ok(_) => {
+            Ok(updated) => {
+                let saved_note = updated.note.as_deref().unwrap_or_default();
+                self.inspector
+                    .task_drafts
+                    .mark_note_saved(task_id, saved_note);
                 self.reload_current_view_recording_error();
                 DraftSaveOutcome::Saved
             }
@@ -2563,6 +2684,9 @@ impl FoveaApp {
     /// Updates `task_id`'s multiline note (`empty/whitespace` clears it in SQLite) and refreshes
     /// caches so the main stage blue card preview updates immediately.
     pub fn update_task_note(&mut self, task_id: Uuid, note: String) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TaskNote(task_id)) {
+            return false;
+        }
         self.save_task_note_draft(task_id, note) == DraftSaveOutcome::Saved
     }
 
@@ -2673,10 +2797,10 @@ impl FoveaApp {
         }
     }
 
-    /// Flushes all dirty unsaved drafts (task/project inspector fields, inline project title &
-    /// note editors, and inline outline rename editors) to SQLite using each draft's own bound
-    /// entity ID before switching selection, mutating status/attributes, creating new items,
-    /// navigating views, or closing the window.
+    /// Flushes all dirty unsaved drafts (task/project inspector fields, pending tag submissions,
+    /// inline project title & note editors, and inline outline rename editors) to SQLite using
+    /// each draft's own bound entity ID before switching selection, mutating status/attributes,
+    /// creating new items, navigating views, or closing the window.
     ///
     /// Returns `true` when every live dirty draft persisted cleanly (or any obsolete draft whose
     /// target entity was already deleted concurrently with `CoreError::NotFound` was discarded and
@@ -2684,14 +2808,30 @@ impl FoveaApp {
     /// as `database is locked`), in which case failed drafts and `last_error` are preserved and
     /// the caller must abort switching/closing.
     pub fn flush_pending_edits(&mut self) -> bool {
+        self.flush_pending_edits_internal(FlushSkip::None, false)
+    }
+
+    /// Flushes all dirty unsaved drafts EXCEPT the specific `(entity, field)` in `skip` that the
+    /// caller is about to persist explicitly.
+    fn flush_pending_edits_except(&mut self, skip: FlushSkip) -> bool {
+        self.flush_pending_edits_internal(skip, false)
+    }
+
+    fn flush_pending_edits_internal(
+        &mut self,
+        skip: FlushSkip,
+        keep_focused_inline_editors_open: bool,
+    ) -> bool {
         let mut all_ok = true;
         let mut preserved_error: Option<String> = None;
 
         self.reconcile_competing_project_drafts_by_edit_seq();
 
-        let pending = self.inspector.collect_all_dirty_actions();
+        let pending = self
+            .inspector
+            .collect_all_dirty_actions_except(skip.to_inspector_skip());
         if !pending.is_empty() {
-            let (_, persisted_ok) = self.apply_inspector_actions(pending);
+            let (_, persisted_ok) = self.apply_inspector_actions(pending, true);
             if !persisted_ok {
                 all_ok = false;
                 if preserved_error.is_none() {
@@ -2700,17 +2840,31 @@ impl FoveaApp {
             }
         }
 
-        if let Some(pid) = self.editing_project_title {
+        if let Some(pid) = self.editing_project_title
+            && skip != FlushSkip::ProjectTitle(pid)
+        {
+            let keep_open = keep_focused_inline_editors_open && self.project_title_was_focused;
             if self.project_title_draft == self.project_title_opened_snapshot {
-                self.clear_project_title_inline_editor();
+                if !keep_open {
+                    self.clear_project_title_inline_editor();
+                }
             } else {
                 let trimmed = self.project_title_draft.trim().to_string();
                 if trimmed.is_empty() {
-                    self.clear_project_title_inline_editor();
+                    if keep_open {
+                        self.project_title_draft = self.project_title_opened_snapshot.clone();
+                    } else {
+                        self.clear_project_title_inline_editor();
+                    }
                     self.last_error = Some("项目标题不能为空，已恢复原标题。".to_string());
                 } else {
                     match self.save_project_title_draft(pid, trimmed) {
-                        DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {
+                        DraftSaveOutcome::Saved => {
+                            if !keep_open {
+                                self.clear_project_title_inline_editor();
+                            }
+                        }
+                        DraftSaveOutcome::EntityDeleted => {
                             self.clear_project_title_inline_editor();
                         }
                         DraftSaveOutcome::Failed => {
@@ -2724,13 +2878,23 @@ impl FoveaApp {
             }
         }
 
-        if let Some(pid) = self.editing_project_note {
+        if let Some(pid) = self.editing_project_note
+            && skip != FlushSkip::ProjectNote(pid)
+        {
+            let keep_open = keep_focused_inline_editors_open && self.project_note_was_focused;
             if self.project_note_draft == self.project_note_opened_snapshot {
-                self.clear_project_note_inline_editor();
+                if !keep_open {
+                    self.clear_project_note_inline_editor();
+                }
             } else {
                 let draft = self.project_note_draft.clone();
                 match self.save_project_note_draft(pid, draft) {
-                    DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {
+                    DraftSaveOutcome::Saved => {
+                        if !keep_open {
+                            self.clear_project_note_inline_editor();
+                        }
+                    }
+                    DraftSaveOutcome::EntityDeleted => {
                         self.clear_project_note_inline_editor();
                     }
                     DraftSaveOutcome::Failed => {
@@ -2751,70 +2915,138 @@ impl FoveaApp {
                     | OutlineEditorMode::RenameTag { .. }
             )
         {
-            if editor.draft == editor.opened_snapshot {
-                self.cancel_outline_editor();
-            } else {
-                let trimmed = editor.draft.trim().to_string();
-                match editor.mode {
-                    OutlineEditorMode::RenameFolder { folder_id } => {
-                        if trimmed.is_empty() {
-                            self.cancel_outline_editor();
-                            self.last_error = Some("名称不能为空，已恢复原名称。".to_string());
-                        } else {
-                            match self.save_folder_title_draft(folder_id, trimmed) {
-                                DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {
+            let skip_outline = match editor.mode {
+                OutlineEditorMode::RenameFolder { folder_id } => {
+                    skip == FlushSkip::FolderTitle(folder_id)
+                }
+                OutlineEditorMode::RenameProject { project_id } => {
+                    skip == FlushSkip::ProjectTitle(project_id)
+                }
+                OutlineEditorMode::RenameTag { tag_id } => skip == FlushSkip::TagTitle(tag_id),
+                OutlineEditorMode::CreateFolder { .. }
+                | OutlineEditorMode::CreateProject { .. }
+                | OutlineEditorMode::CreateTag { .. } => false,
+            };
+            if !skip_outline {
+                let keep_open = keep_focused_inline_editors_open && self.outline_editor_was_focused;
+                if editor.draft == editor.opened_snapshot {
+                    if !keep_open {
+                        self.cancel_outline_editor();
+                    }
+                } else {
+                    let trimmed = editor.draft.trim().to_string();
+                    match editor.mode {
+                        OutlineEditorMode::RenameFolder { folder_id } => {
+                            if trimmed.is_empty() {
+                                if keep_open {
+                                    if let Some(ed) = self.outline_editor.as_mut() {
+                                        ed.draft = ed.opened_snapshot.clone();
+                                    }
+                                } else {
                                     self.cancel_outline_editor();
                                 }
-                                DraftSaveOutcome::Failed => {
-                                    all_ok = false;
-                                    if preserved_error.is_none() {
-                                        preserved_error = self.last_error.clone();
+                                self.last_error = Some("名称不能为空，已恢复原名称。".to_string());
+                            } else {
+                                match self.save_folder_title_draft(folder_id, trimmed.clone()) {
+                                    DraftSaveOutcome::Saved => {
+                                        if keep_open {
+                                            if let Some(ed) = self.outline_editor.as_mut() {
+                                                ed.draft = trimmed.clone();
+                                                ed.opened_snapshot = trimmed;
+                                            }
+                                        } else {
+                                            self.cancel_outline_editor();
+                                        }
+                                    }
+                                    DraftSaveOutcome::EntityDeleted => {
+                                        self.cancel_outline_editor();
+                                    }
+                                    DraftSaveOutcome::Failed => {
+                                        all_ok = false;
+                                        if preserved_error.is_none() {
+                                            preserved_error = self.last_error.clone();
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    OutlineEditorMode::RenameProject { project_id } => {
-                        if trimmed.is_empty() {
-                            self.cancel_outline_editor();
-                            self.last_error = Some("项目标题不能为空，已恢复原标题。".to_string());
-                        } else {
-                            match self.save_project_title_draft(project_id, trimmed) {
-                                DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {
+                        OutlineEditorMode::RenameProject { project_id } => {
+                            if trimmed.is_empty() {
+                                if keep_open {
+                                    if let Some(ed) = self.outline_editor.as_mut() {
+                                        ed.draft = ed.opened_snapshot.clone();
+                                    }
+                                } else {
                                     self.cancel_outline_editor();
                                 }
-                                DraftSaveOutcome::Failed => {
-                                    all_ok = false;
-                                    if preserved_error.is_none() {
-                                        preserved_error = self.last_error.clone();
+                                self.last_error =
+                                    Some("项目标题不能为空，已恢复原标题。".to_string());
+                            } else {
+                                match self.save_project_title_draft(project_id, trimmed) {
+                                    DraftSaveOutcome::Saved => {
+                                        if !keep_open {
+                                            self.cancel_outline_editor();
+                                        }
+                                    }
+                                    DraftSaveOutcome::EntityDeleted => {
+                                        self.cancel_outline_editor();
+                                    }
+                                    DraftSaveOutcome::Failed => {
+                                        all_ok = false;
+                                        if preserved_error.is_none() {
+                                            preserved_error = self.last_error.clone();
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    OutlineEditorMode::RenameTag { tag_id } => {
-                        if trimmed.is_empty() {
-                            self.cancel_outline_editor();
-                            self.last_error = Some("名称不能为空，已恢复原名称。".to_string());
-                        } else {
-                            match self.save_tag_title_draft(tag_id, trimmed) {
-                                DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {
+                        OutlineEditorMode::RenameTag { tag_id } => {
+                            if trimmed.is_empty() {
+                                if keep_open {
+                                    if let Some(ed) = self.outline_editor.as_mut() {
+                                        ed.draft = ed.opened_snapshot.clone();
+                                    }
+                                } else {
                                     self.cancel_outline_editor();
                                 }
-                                DraftSaveOutcome::Failed => {
-                                    all_ok = false;
-                                    if preserved_error.is_none() {
-                                        preserved_error = self.last_error.clone();
+                                self.last_error = Some("名称不能为空，已恢复原名称。".to_string());
+                            } else {
+                                match self.save_tag_title_draft(tag_id, trimmed.clone()) {
+                                    DraftSaveOutcome::Saved => {
+                                        if keep_open {
+                                            if let Some(ed) = self.outline_editor.as_mut() {
+                                                ed.draft = trimmed.clone();
+                                                ed.opened_snapshot = trimmed;
+                                            }
+                                        } else {
+                                            self.cancel_outline_editor();
+                                        }
+                                    }
+                                    DraftSaveOutcome::EntityDeleted => {
+                                        self.cancel_outline_editor();
+                                    }
+                                    DraftSaveOutcome::Failed => {
+                                        all_ok = false;
+                                        if preserved_error.is_none() {
+                                            preserved_error = self.last_error.clone();
+                                        }
                                     }
                                 }
                             }
                         }
+                        OutlineEditorMode::CreateFolder { .. }
+                        | OutlineEditorMode::CreateProject { .. }
+                        | OutlineEditorMode::CreateTag { .. } => {}
                     }
-                    OutlineEditorMode::CreateFolder { .. }
-                    | OutlineEditorMode::CreateProject { .. }
-                    | OutlineEditorMode::CreateTag { .. } => {}
                 }
             }
+        }
+
+        if all_ok
+            && self.inspector.task_drafts.task_id != self.selected_task_id
+            && !self.inspector.task_drafts.has_dirty_edits()
+        {
+            self.inspector.task_drafts.clear();
         }
 
         if !all_ok && self.last_error.is_none() {
@@ -2828,9 +3060,14 @@ impl FoveaApp {
     ///
     /// Draft `last_synced_*` baselines are updated strictly AFTER SQLite returns `Ok` so any
     /// write failure preserves the user's unsaved text and keeps the draft dirty for retry.
-    /// `CoreError::NotFound` clears the obsolete draft for the externally deleted entity without
-    /// blocking subsequent close/navigation actions.
-    fn apply_inspector_actions(&mut self, actions: Vec<InspectorAction>) -> (bool, bool) {
+    /// When `from_flush` is `false`, every field-saving action first flushes all *other* dirty
+    /// pending drafts so an edit that removes a task from search/filter results never drops
+    /// uncommitted edits on sibling fields or clears a lock error.
+    fn apply_inspector_actions(
+        &mut self,
+        actions: Vec<InspectorAction>,
+        from_flush: bool,
+    ) -> (bool, bool) {
         let mut needs_repaint = false;
         let mut all_persisted = true;
         let mut preserved_error: Option<String> = None;
@@ -2854,13 +3091,16 @@ impl FoveaApp {
                     needs_repaint = true;
                 }
                 InspectorAction::UpdateTaskTitle { task_id, title } => {
-                    match self.save_task_title_draft(task_id, title.clone()) {
-                        DraftSaveOutcome::Saved => {
-                            self.inspector.task_drafts.mark_title_saved(task_id, &title);
-                        }
-                        DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::TaskTitle(task_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_task_title_draft(task_id, title) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
@@ -2914,75 +3154,89 @@ impl FoveaApp {
                     needs_repaint = true;
                 }
                 InspectorAction::CreateAndAttachTag { task_id, title } => {
-                    if self.create_and_attach_tag(task_id, title).is_some() {
-                        if self.inspector.task_drafts.task_id == Some(task_id) {
-                            self.inspector.task_drafts.new_tag_draft.clear();
-                            self.inspector.task_drafts.close_tag_popover_requested = true;
-                        }
-                    } else {
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::TaskPendingTag(task_id))
+                    {
                         all_persisted = false;
+                    } else {
+                        match self.save_task_pending_tag_draft(task_id, title).0 {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
+                        }
                     }
                     needs_repaint = true;
                 }
                 InspectorAction::SetTaskDefer { task_id, defer_at } => {
-                    match self.save_task_defer_draft(task_id, defer_at.clone()) {
-                        DraftSaveOutcome::Saved => {
-                            self.inspector
-                                .task_drafts
-                                .mark_defer_saved(task_id, defer_at.as_ref());
-                        }
-                        DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::TaskDefer(task_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_task_defer_draft(task_id, defer_at) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
                 }
                 InspectorAction::SetTaskDue { task_id, due_at } => {
-                    match self.save_task_due_draft(task_id, due_at.clone()) {
-                        DraftSaveOutcome::Saved => {
-                            self.inspector
-                                .task_drafts
-                                .mark_due_saved(task_id, due_at.as_ref());
-                        }
-                        DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush && !self.flush_pending_edits_except(FlushSkip::TaskDue(task_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_task_due_draft(task_id, due_at) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
                 }
                 InspectorAction::SetTaskEstimatedMinutes { task_id, minutes } => {
-                    match self.save_task_estimate_draft(task_id, minutes) {
-                        DraftSaveOutcome::Saved => {
-                            self.inspector
-                                .task_drafts
-                                .mark_estimate_saved(task_id, minutes);
-                        }
-                        DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::TaskEstimate(task_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_task_estimate_draft(task_id, minutes) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
                 }
                 InspectorAction::UpdateTaskNote { task_id, note } => {
-                    match self.save_task_note_draft(task_id, note.clone()) {
-                        DraftSaveOutcome::Saved => {
-                            self.inspector.task_drafts.mark_note_saved(task_id, &note);
-                        }
-                        DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush && !self.flush_pending_edits_except(FlushSkip::TaskNote(task_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_task_note_draft(task_id, note) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
                 }
                 InspectorAction::UpdateProjectTitle { project_id, title } => {
-                    match self.save_project_title_draft(project_id, title) {
-                        DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::ProjectTitle(project_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_project_title_draft(project_id, title) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
@@ -3025,38 +3279,46 @@ impl FoveaApp {
                     project_id,
                     defer_at,
                 } => {
-                    match self.save_project_defer_draft(project_id, defer_at.clone()) {
-                        DraftSaveOutcome::Saved => {
-                            self.inspector
-                                .project_drafts
-                                .mark_defer_saved(project_id, defer_at.as_ref());
-                        }
-                        DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::ProjectDefer(project_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_project_defer_draft(project_id, defer_at) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
                 }
                 InspectorAction::SetProjectDue { project_id, due_at } => {
-                    match self.save_project_due_draft(project_id, due_at.clone()) {
-                        DraftSaveOutcome::Saved => {
-                            self.inspector
-                                .project_drafts
-                                .mark_due_saved(project_id, due_at.as_ref());
-                        }
-                        DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::ProjectDue(project_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_project_due_draft(project_id, due_at) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
                 }
                 InspectorAction::UpdateProjectNote { project_id, note } => {
-                    match self.save_project_note_draft(project_id, note) {
-                        DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
-                        DraftSaveOutcome::Failed => {
-                            all_persisted = false;
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::ProjectNote(project_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_project_note_draft(project_id, note) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
                         }
                     }
                     needs_repaint = true;
@@ -3479,22 +3741,25 @@ impl FoveaApp {
                         .pt(2)
                         .gap(2)
                         .children(|ui| {
-                            let prev_search = self.search_query.clone();
-                            let search_resp = ui
-                                .text_input(&mut self.search_query)
-                                .small()
-                                .icon(IconName::Search)
-                                .placeholder("搜索此处")
-                                .clearable()
-                                .aria_label("搜索此处")
-                                .w(search_w)
-                                .response();
-                            if self.search_query != prev_search {
-                                self.frame_text_consumed = true;
-                            }
+                            let search_out = self.text_edit.show(
+                                ui,
+                                TextFieldKey::Search,
+                                &mut self.search_query,
+                                false,
+                                |ui, buf| {
+                                    ui.text_input(buf)
+                                        .small()
+                                        .icon(IconName::Search)
+                                        .placeholder("搜索此处")
+                                        .clearable()
+                                        .aria_label("搜索此处")
+                                        .w(search_w)
+                                        .response()
+                                },
+                            );
 
                             if std::mem::take(&mut self.focus_search_requested) {
-                                ui.focus(&search_resp);
+                                ui.focus(&search_out.response);
                             }
 
                             ui.text("搜索")
@@ -4683,23 +4948,29 @@ impl FoveaApp {
 
                 if let Some(editor) = self.outline_editor.as_mut() {
                     let prev_draft = editor.draft.clone();
-                    let resp = ui
-                        .text_input(&mut editor.draft)
-                        .small()
-                        .placeholder(placeholder)
-                        .aria_label(input_label)
-                        .response();
-                    self.outline_editor_was_focused = resp.focused();
-                    if editor.draft != prev_draft {
-                        self.frame_text_consumed = true;
-                        if let OutlineEditorMode::RenameProject { project_id } = editor.mode {
-                            edited_project_rename = Some((project_id, editor.draft.clone()));
-                        }
+                    let out = self.text_edit.show(
+                        ui,
+                        TextFieldKey::OutlineEditor,
+                        &mut editor.draft,
+                        false,
+                        |ui, buf| {
+                            ui.text_input(buf)
+                                .small()
+                                .placeholder(placeholder)
+                                .aria_label(input_label)
+                                .response()
+                        },
+                    );
+                    self.outline_editor_was_focused = out.focused;
+                    if editor.draft != prev_draft
+                        && let OutlineEditorMode::RenameProject { project_id } = editor.mode
+                    {
+                        edited_project_rename = Some((project_id, editor.draft.clone()));
                     }
                     if std::mem::take(&mut self.focus_outline_editor_requested) {
-                        ui.focus(&resp);
+                        ui.focus(&out.response);
                     }
-                    if resp.submitted() {
+                    if out.submitted {
                         submitted = true;
                     }
                 }
@@ -4876,22 +5147,28 @@ impl FoveaApp {
                             if self.editing_project_title == Some(project.id) {
                                 rendered_stage_project_title = true;
                                 let prev_title = self.project_title_draft.clone();
-                                let title_resp = ui
-                                    .text_input(&mut self.project_title_draft)
-                                    .small()
-                                    .placeholder("输入项目标题…")
-                                    .aria_label("项目标题输入框")
-                                    .response();
-                                self.project_title_was_focused = title_resp.focused();
+                                let title_out = self.text_edit.show(
+                                    ui,
+                                    TextFieldKey::StageProjectTitle(project.id),
+                                    &mut self.project_title_draft,
+                                    false,
+                                    |ui, buf| {
+                                        ui.text_input(buf)
+                                            .small()
+                                            .placeholder("输入项目标题…")
+                                            .aria_label("项目标题输入框")
+                                            .response()
+                                    },
+                                );
+                                self.project_title_was_focused = title_out.focused;
                                 if self.project_title_draft != prev_title {
-                                    self.frame_text_consumed = true;
                                     edited_stage_project_title =
                                         Some((project.id, self.project_title_draft.clone()));
                                 }
                                 if std::mem::take(&mut self.focus_project_title_requested) {
-                                    ui.focus(&title_resp);
+                                    ui.focus(&title_out.response);
                                 }
-                                if title_resp.submitted() {
+                                if title_out.submitted {
                                     commit_project_title = Some(project.id);
                                 }
                                 if ui
@@ -5092,20 +5369,26 @@ impl FoveaApp {
                             rendered_stage_project_note = true;
                             ui.column().w_fill().gap(6).children(|ui| {
                                 let prev_note = self.project_note_draft.clone();
-                                let note_resp = ui
-                                    .textarea(&mut self.project_note_draft)
-                                    .multiline(2)
-                                    .placeholder("输入项目备注（清空后保存可清除备注）…")
-                                    .aria_label("项目备注输入框")
-                                    .response();
-                                self.project_note_was_focused = note_resp.focused();
+                                let note_out = self.text_edit.show(
+                                    ui,
+                                    TextFieldKey::StageProjectNote(project.id),
+                                    &mut self.project_note_draft,
+                                    true,
+                                    |ui, buf| {
+                                        ui.textarea(buf)
+                                            .multiline(2)
+                                            .placeholder("输入项目备注（清空后保存可清除备注）…")
+                                            .aria_label("项目备注输入框")
+                                            .response()
+                                    },
+                                );
+                                self.project_note_was_focused = note_out.focused;
                                 if self.project_note_draft != prev_note {
-                                    self.frame_text_consumed = true;
                                     edited_stage_project_note =
                                         Some((project.id, self.project_note_draft.clone()));
                                 }
                                 if std::mem::take(&mut self.focus_project_note_requested) {
-                                    ui.focus(&note_resp);
+                                    ui.focus(&note_out.response);
                                 }
                                 ui.row().gap(6).items_center().children(|ui| {
                                     if ui
@@ -5461,30 +5744,33 @@ impl FoveaApp {
                                         });
                                 }
 
-                                let prev_qc = self.quick_capture_draft.clone();
-                                let qc_resp = ui
-                                    .text_input(&mut self.quick_capture_draft)
-                                    .icon(if inbox_mode {
-                                        IconName::Inbox
-                                    } else {
-                                        IconName::Plus
-                                    })
-                                    .placeholder(&quick_placeholder)
-                                    .clearable()
-                                    .aria_label("快速收集任务标题")
-                                    .w_fill()
-                                    .response();
-                                if self.quick_capture_draft != prev_qc {
-                                    self.frame_text_consumed = true;
-                                }
+                                let qc_out = self.text_edit.show(
+                                    ui,
+                                    TextFieldKey::QuickCapture,
+                                    &mut self.quick_capture_draft,
+                                    false,
+                                    |ui, buf| {
+                                        ui.text_input(buf)
+                                            .icon(if inbox_mode {
+                                                IconName::Inbox
+                                            } else {
+                                                IconName::Plus
+                                            })
+                                            .placeholder(&quick_placeholder)
+                                            .clearable()
+                                            .aria_label("快速收集任务标题")
+                                            .w_fill()
+                                            .response()
+                                    },
+                                );
 
                                 if std::mem::take(&mut self.focus_quick_capture_requested) {
-                                    ui.focus(&qc_resp);
+                                    ui.focus(&qc_out.response);
                                 }
-                                if qc_resp.submitted() {
+                                if qc_out.submitted {
                                     quick_submitted = true;
                                 }
-                                if inbox_mode && ui.key_pressed_on(&qc_resp, Key::Escape) {
+                                if inbox_mode && ui.key_pressed_on(&qc_out.response, Key::Escape) {
                                     exit_inbox_quick_entry = true;
                                 }
 
@@ -6055,9 +6341,9 @@ impl FoveaApp {
             journal_mode: &self.journal_mode,
             now_local,
             due_soon_days: self.due_soon_days,
-            frame_text_already_consumed: self.frame_text_consumed,
         };
-        let actions = render_inspector_panel(ui, palette, &mut self.inspector, &ctx);
+        let actions =
+            render_inspector_panel(ui, palette, &mut self.inspector, &mut self.text_edit, &ctx);
 
         // Immediately propagate any live inspector edit of the project's title or note to all
         // competing inline editors (main stage / outline) with a strictly increasing `edit_seq`.
@@ -6079,7 +6365,7 @@ impl FoveaApp {
         }
 
         if !actions.is_empty() {
-            let (needs_repaint, _) = self.apply_inspector_actions(actions);
+            let (needs_repaint, _) = self.apply_inspector_actions(actions, false);
             if needs_repaint {
                 ui.request_repaint();
             }
@@ -6810,10 +7096,91 @@ fn compute_stage_width(available_width: f32, inspector_width: f32) -> f32 {
     desired.clamp(STAGE_MIN_WIDTH, max_stage)
 }
 
+impl FoveaApp {
+    fn handle_close_requested(&mut self, window_minimized: bool) -> bool {
+        let keep_focused_inline_editors = !window_minimized && !self.pending_close_window;
+        if !self.flush_pending_edits_internal(FlushSkip::None, keep_focused_inline_editors) {
+            self.pending_close_window = false;
+            return false;
+        }
+        if self.pending_close_window {
+            self.pending_close_window = false;
+            return true;
+        }
+        if window_minimized {
+            self.pending_close_window = false;
+            return true;
+        }
+        if self.has_live_focused_text_input() {
+            // CPUI 0.1.3 (`src/app/runner.rs:356-365`) invokes `close_requested` before
+            // `RedrawRequested` drains `view.ctx.input.text` (where `src/app/view.rs:683` queues
+            // IME commits). Returning `false` triggers `view.redraw()` (`runner.rs:360`) so the
+            // next frame consumes any queued text/IME commit, flushes to SQLite, and closes via
+            // `Ui::close_window` (`window.rs:167` -> `runner.rs:209-213`).
+            self.pending_close_window = true;
+            return false;
+        }
+        true
+    }
+}
+
+/// Checks whether the current UI thread owns a minimized (`IsIconic`) visible top-level Win32
+/// window. CPUI 0.1.3 (`src/app/view.rs:566, 306`) suppresses `App::ui` while minimized (`0×0`),
+/// so returning `true` here lets `close_requested` flush immediately and approve closing on the
+/// first `WM_CLOSE` instead of stalling until the window is restored.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn is_current_thread_window_minimized() -> bool {
+    type Hwnd = *mut std::ffi::c_void;
+    type Bool = i32;
+    type Dword = u32;
+    type Lparam = isize;
+    type WndEnumProc = unsafe extern "system" fn(Hwnd, Lparam) -> Bool;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> Dword;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumThreadWindows(dw_thread_id: Dword, lpfn: WndEnumProc, lparam: Lparam) -> Bool;
+        fn IsIconic(hwnd: Hwnd) -> Bool;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+    }
+
+    unsafe extern "system" fn check_iconic(hwnd: Hwnd, lparam: Lparam) -> Bool {
+        // SAFETY: Win32 guarantees `hwnd` is a valid window handle during `EnumThreadWindows`
+        // and `lparam` points to our stack-local `found: bool` for the synchronous call.
+        if unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) != 0 } {
+            let found = lparam as *mut bool;
+            unsafe {
+                *found = true;
+            }
+            return 0;
+        }
+        1
+    }
+
+    let mut found = false;
+    // SAFETY: `GetCurrentThreadId` and `EnumThreadWindows` are standard Win32 APIs;
+    // `check_iconic` only writes to `found` while `EnumThreadWindows` is active on this stack.
+    unsafe {
+        let tid = GetCurrentThreadId();
+        let _ = EnumThreadWindows(tid, check_iconic, (&mut found as *mut bool) as Lparam);
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn is_current_thread_window_minimized() -> bool {
+    false
+}
+
 impl App for FoveaApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         self.appear.begin_pass(ui.elapsed());
-        self.frame_text_consumed = false;
+        self.text_edit.begin_pass(ui);
         self.deferred_shell_actions.clear();
         let (window_w, _) = ui.window_size();
         self.last_window_w = window_w;
@@ -6877,20 +7244,12 @@ impl App for FoveaApp {
             }
         }
 
+        self.text_edit.end_pass();
         self.appear.end_pass();
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        if self.has_live_focused_text_input() {
-            // CPUI 0.1.3 (`src/app/runner.rs:356-365`) invokes `close_requested` before
-            // `RedrawRequested` drains `view.ctx.input.text` (where `src/app/view.rs:683` queues
-            // IME commits). Returning `false` triggers `view.redraw()` (`runner.rs:360`) so the
-            // next frame consumes any queued text/IME commit, flushes to SQLite, and closes via
-            // `Ui::close_window` (`window.rs:167` -> `runner.rs:209-213`).
-            self.pending_close_window = true;
-            return false;
-        }
-        self.flush_pending_edits()
+        self.handle_close_requested(is_current_thread_window_minimized())
     }
 }
 
@@ -11961,5 +12320,977 @@ mod tests {
                 .any(|t| t.starts_with("即将到期 · ") && t.contains(&in_4_days_date)),
             "project inspector must stay DueSoon under due_soon_days=u32::MAX; texts={proj_texts:?}"
         );
+    }
+
+    /// Round-4 Item 1 (P1): When editing one field causes a task to leave search results, any
+    /// uncommitted dirty sibling field on the same task (e.g. a note or title whose prior write
+    /// failed under a SQLite write lock) must be flushed atomically instead of discarded on
+    /// search deselection — verified in both forward (title matches) and reverse (note matches)
+    /// directions across disk reopen.
+    #[test]
+    fn offscreen_search_deselect_flushes_sibling_dirty_drafts_both_directions() {
+        let dir = std::env::temp_dir().join(format!("fovea-r4-search-deselect-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        // --- Forward case: title matches `needle`, note fails under lock, then title renamed ---
+        let fwd_id = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            init.create_task(CreateTaskInput {
+                title: "needle".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap()
+            .id
+        };
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app");
+            app.storage()
+                .connection()
+                .busy_timeout(Duration::from_millis(0))
+                .unwrap();
+            let second_conn = Storage::open(&db_path).expect("second conn");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.set_search_query("needle");
+            app.selected_task_id = Some(fwd_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.tasks().len(), 1);
+
+            // Hold SQLite write lock and edit note -> fails, keeping "WAITING" on screen.
+            second_conn
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE;")
+                .unwrap();
+            let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注")
+                .expect("task note box");
+            click_bounds(&mut ctx, &mut target, &mut app, note_box);
+            ctx.input.pointer = None;
+            ctx.input.text.push_str("WAITING");
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let title_box =
+                find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").expect("task title box");
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+
+            assert!(app.last_error().is_some());
+            assert_eq!(
+                find_node_value(&ctx, Role::MultilineTextInput, "检查器任务备注").as_deref(),
+                Some("WAITING")
+            );
+
+            // Release lock, rename title to "renamed" and press Enter -> task exits search results.
+            second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str("renamed");
+            ctx.input.push_key(Key::Enter);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            assert!(app.tasks().is_empty());
+            assert!(app.selected_task_id().is_none());
+            assert!(app.last_error().is_none());
+            assert!(simulate_window_close(&mut ctx, &mut target, &mut app));
+        }
+
+        // Reopen from disk and assert BOTH title and note persisted!
+        {
+            let reopened = Storage::open(&db_path).expect("reopen storage");
+            let task = reopened.get_task(fwd_id).unwrap().expect("task exists");
+            assert_eq!(task.title, "renamed");
+            assert_eq!(task.note.as_deref(), Some("WAITING"));
+        }
+
+        // --- Reverse case: only note matches `needle`, title fails under lock, then note renamed ---
+        let rev_id = {
+            let mut init = Storage::open(&db_path).expect("reopen storage for rev");
+            init.create_task(CreateTaskInput {
+                title: "old".to_string(),
+                note: Some("needle".to_string()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap()
+            .id
+        };
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app rev");
+            app.storage()
+                .connection()
+                .busy_timeout(Duration::from_millis(0))
+                .unwrap();
+            let second_conn = Storage::open(&db_path).expect("second conn rev");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.set_search_query("needle");
+            app.selected_task_id = Some(rev_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.tasks().len(), 1);
+
+            // Hold SQLite write lock and edit title -> click note -> title save fails.
+            let title_box =
+                find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").expect("task title box");
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            second_conn
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE;")
+                .unwrap();
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str("WAITING");
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注")
+                .expect("task note box");
+            click_bounds(&mut ctx, &mut target, &mut app, note_box);
+            ctx.input.pointer = None;
+
+            assert!(app.last_error().is_some());
+            assert_eq!(
+                find_node_value(&ctx, Role::TextInput, "检查器任务标题").as_deref(),
+                Some("WAITING")
+            );
+
+            // Release lock and edit note to "renamed" -> task exits search results.
+            second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str("renamed");
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            assert!(app.tasks().is_empty());
+            assert!(app.selected_task_id().is_none());
+            assert!(app.last_error().is_none());
+            assert!(simulate_window_close(&mut ctx, &mut target, &mut app));
+        }
+
+        {
+            let reopened = Storage::open(&db_path).expect("reopen storage rev verify");
+            let task = reopened.get_task(rev_id).unwrap().expect("rev task exists");
+            assert_eq!(task.title, "WAITING");
+            assert_eq!(task.note.as_deref(), Some("renamed"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-4 Item 1 (P2): All 6 previously-bypassed mutation paths (task defer, task due,
+    /// task estimate, project/folder/tag rename, and `set_due_soon_days`) must pre-flush pending
+    /// dirty drafts, abort without clearing `last_error` under a write lock, and flush both the
+    /// pending draft and the new mutation once the lock is released.
+    #[test]
+    fn offscreen_all_six_mutation_paths_pre_flush_and_never_clear_lock_error() {
+        let dir = std::env::temp_dir().join(format!("fovea-r4-preflush-all6-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let (task_id, folder_id, project_id, tag_id) = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            let task = init
+                .create_task(CreateTaskInput {
+                    title: "新建动作".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+            let folder = init
+                .create_folder(CreateFolderInput {
+                    title: "原文件夹".to_string(),
+                    ..CreateFolderInput::default()
+                })
+                .unwrap();
+            let project = init
+                .create_project(CreateProjectInput {
+                    title: "原项目".to_string(),
+                    ..CreateProjectInput::default()
+                })
+                .unwrap();
+            let tag = init
+                .create_tag(CreateTagInput {
+                    title: "原标签".to_string(),
+                    ..CreateTagInput::default()
+                })
+                .unwrap();
+            (task.id, folder.id, project.id, tag.id)
+        };
+
+        let mut app = FoveaApp::open(&db_path).expect("open app");
+        app.storage()
+            .connection()
+            .busy_timeout(Duration::from_millis(0))
+            .unwrap();
+        let second_conn = Storage::open(&db_path).expect("second conn");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        let set_locked_title_draft = |app: &mut FoveaApp,
+                                      ctx: &mut Context,
+                                      target: &mut Offscreen,
+                                      second_conn: &Storage,
+                                      draft: &str| {
+            app.selected_task_id = Some(task_id);
+            assert!(ctx.frame(target, app).drawn);
+            let title_box = find_node_bounds(ctx, Role::TextInput, "检查器任务标题").unwrap();
+            click_bounds(ctx, target, app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.text.push_str(draft);
+            assert!(ctx.frame(target, app).drawn);
+            second_conn
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE;")
+                .unwrap();
+            let note_box =
+                find_node_bounds(ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+            click_bounds(ctx, target, app, note_box);
+            ctx.input.pointer = None;
+            assert!(app.last_error().is_some());
+            assert_eq!(
+                find_node_value(ctx, Role::TextInput, "检查器任务标题").as_deref(),
+                Some(draft)
+            );
+        };
+
+        // 1. Lock + dirty title "WAIT": while locked, all 6 mutation paths must fail & keep error.
+        set_locked_title_draft(&mut app, &mut ctx, &mut target, &second_conn, "WAIT");
+
+        let due_today_btn = find_node_bounds(&ctx, Role::Button, "截止：今天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_today_btn);
+        assert!(app.last_error().is_some());
+        assert!(
+            app.storage()
+                .get_task(task_id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .is_none()
+        );
+
+        let defer_plus_btn = find_node_bounds(&ctx, Role::Button, "推迟：+1 天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_plus_btn);
+        assert!(app.last_error().is_some());
+        assert!(
+            app.storage()
+                .get_task(task_id)
+                .unwrap()
+                .unwrap()
+                .defer_at
+                .is_none()
+        );
+
+        let est_30m_btn = find_node_bounds(&ctx, Role::Button, "预计时长：30m").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, est_30m_btn);
+        assert!(app.last_error().is_some());
+        assert_eq!(
+            app.storage()
+                .get_task(task_id)
+                .unwrap()
+                .unwrap()
+                .estimated_minutes,
+            None
+        );
+
+        assert!(!app.set_due_soon_days(5));
+        assert!(app.last_error().is_some());
+        assert_eq!(app.due_soon_days(), 2);
+
+        assert!(!app.rename_project(project_id, "改名项目".to_string()));
+        assert!(app.last_error().is_some());
+        assert!(!app.rename_folder(folder_id, "改名文件夹".to_string()));
+        assert!(app.last_error().is_some());
+        assert!(!app.rename_tag(tag_id, "改名标签".to_string()));
+        assert!(app.last_error().is_some());
+        assert_eq!(
+            app.storage().get_task(task_id).unwrap().unwrap().title,
+            "新建动作"
+        );
+
+        // 2. Release lock -> clicking "截止：今天" flushes BOTH "WAIT" and due date!
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        let due_today_btn = find_node_bounds(&ctx, Role::Button, "截止：今天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_today_btn);
+        ctx.input.pointer = None;
+        assert!(app.last_error().is_none());
+        let saved = app.storage().get_task(task_id).unwrap().unwrap();
+        assert_eq!(saved.title, "WAIT");
+        assert!(saved.due_at.is_some());
+
+        // 3. Release lock -> clicking "推迟：+1 天" flushes BOTH "WAIT2" and defer date!
+        set_locked_title_draft(&mut app, &mut ctx, &mut target, &second_conn, "WAIT2");
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        let defer_plus_btn = find_node_bounds(&ctx, Role::Button, "推迟：+1 天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_plus_btn);
+        ctx.input.pointer = None;
+        assert!(app.last_error().is_none());
+        let saved = app.storage().get_task(task_id).unwrap().unwrap();
+        assert_eq!(saved.title, "WAIT2");
+        assert!(saved.defer_at.is_some());
+
+        // 4. Release lock -> clicking "预计时长：30m" flushes BOTH "WAIT3" and estimate!
+        set_locked_title_draft(&mut app, &mut ctx, &mut target, &second_conn, "WAIT3");
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        let est_30m_btn = find_node_bounds(&ctx, Role::Button, "预计时长：30m").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, est_30m_btn);
+        ctx.input.pointer = None;
+        assert!(app.last_error().is_none());
+        let saved = app.storage().get_task(task_id).unwrap().unwrap();
+        assert_eq!(saved.title, "WAIT3");
+        assert_eq!(saved.estimated_minutes, Some(30));
+
+        // 5. Release lock -> `set_due_soon_days(5)` flushes BOTH "WAIT4" and due_soon_days!
+        set_locked_title_draft(&mut app, &mut ctx, &mut target, &second_conn, "WAIT4");
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        assert!(app.set_due_soon_days(5));
+        assert!(app.last_error().is_none());
+        assert_eq!(app.due_soon_days(), 5);
+        assert_eq!(
+            app.storage().get_task(task_id).unwrap().unwrap().title,
+            "WAIT4"
+        );
+
+        // 6. Release lock -> rename_project / rename_folder / rename_tag each pre-flush dirty title!
+        set_locked_title_draft(&mut app, &mut ctx, &mut target, &second_conn, "WAIT5");
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        assert!(app.rename_project(project_id, "改名项目".to_string()));
+        assert_eq!(
+            app.storage().get_task(task_id).unwrap().unwrap().title,
+            "WAIT5"
+        );
+        assert_eq!(
+            app.storage()
+                .get_project(project_id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "改名项目"
+        );
+
+        set_locked_title_draft(&mut app, &mut ctx, &mut target, &second_conn, "WAIT6");
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        assert!(app.rename_folder(folder_id, "改名文件夹".to_string()));
+        assert_eq!(
+            app.storage().get_task(task_id).unwrap().unwrap().title,
+            "WAIT6"
+        );
+
+        set_locked_title_draft(&mut app, &mut ctx, &mut target, &second_conn, "WAIT7");
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        assert!(app.rename_tag(tag_id, "改名标签".to_string()));
+        assert_eq!(
+            app.storage().get_task(task_id).unwrap().unwrap().title,
+            "WAIT7"
+        );
+
+        drop(app);
+        drop(second_conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-4 Item 2 (P2): After submitting a new tag in the tag popover under a SQLite write
+    /// lock, `Ctrl+2`, `Ctrl+N`, and window close must all be intercepted while locked, and must
+    /// automatically create & attach the submitted tag to the original task once unlocked.
+    #[test]
+    fn offscreen_pending_tag_attach_blocks_under_lock_and_flushes_on_view_switch_new_task_and_close()
+     {
+        let dir = std::env::temp_dir().join(format!("fovea-r4-pending-tag-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let task_id = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            init.create_task(CreateTaskInput {
+                title: "待补写标签任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap()
+            .id
+        };
+
+        let mut app = FoveaApp::open(&db_path).expect("open app");
+        app.storage()
+            .connection()
+            .busy_timeout(Duration::from_millis(0))
+            .unwrap();
+        let second_conn = Storage::open(&db_path).expect("second conn");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        let submit_tag_under_lock = |app: &mut FoveaApp,
+                                     ctx: &mut Context,
+                                     target: &mut Offscreen,
+                                     second_conn: &Storage,
+                                     tag_name: &str| {
+            app.set_active_view(BuiltInView::Inbox);
+            app.selected_task_id = Some(task_id);
+            assert!(ctx.frame(target, app).drawn);
+            let add_btn = find_node_bounds(ctx, Role::Button, "添加任务标签").unwrap();
+            click_bounds(ctx, target, app, add_btn);
+            let tag_input = find_node_bounds(ctx, Role::TextInput, "检查器标签输入").unwrap();
+            click_bounds(ctx, target, app, tag_input);
+            ctx.input.pointer = None;
+            ctx.input.text.push_str(tag_name);
+            assert!(ctx.frame(target, app).drawn);
+
+            second_conn
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE;")
+                .unwrap();
+            ctx.input.push_key(Key::Enter);
+            assert!(ctx.frame(target, app).drawn);
+            assert!(app.last_error().is_some());
+            assert_eq!(
+                find_node_value(ctx, Role::TextInput, "检查器标签输入").as_deref(),
+                Some(tag_name)
+            );
+        };
+
+        // Case 1: Lock -> Ctrl+2 blocked, close blocked -> Unlock -> Ctrl+2 flushes & switches!
+        submit_tag_under_lock(&mut app, &mut ctx, &mut target, &second_conn, "pending tag");
+        ctx.input.shortcuts.push(Shortcut::command('2'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.active_view(),
+            BuiltInView::Inbox,
+            "Ctrl+2 must be blocked while submitted pending tag cannot flush"
+        );
+        assert!(app.tags().is_empty());
+        assert!(
+            !cpui::App::close_requested(&mut app, cpui::Window::MAIN),
+            "close_requested must be refused while submitted pending tag cannot flush"
+        );
+        assert!(!app.pending_close_window);
+
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        ctx.input.shortcuts.push(Shortcut::command('2'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert_eq!(app.tags().len(), 1);
+        assert_eq!(app.tags()[0].tag.title, "pending tag");
+        let hydrated = app
+            .storage()
+            .list_inbox_tasks(true)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.task.id == task_id)
+            .unwrap();
+        assert_eq!(hydrated.tags.len(), 1);
+        assert_eq!(hydrated.tags[0].title, "pending tag");
+
+        // Case 2: Lock -> Ctrl+N blocked -> Unlock -> Ctrl+N flushes pending tag then creates task!
+        submit_tag_under_lock(
+            &mut app,
+            &mut ctx,
+            &mut target,
+            &second_conn,
+            "pending tag ctrl-n",
+        );
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.selected_task_id(),
+            Some(task_id),
+            "Ctrl+N must be blocked while submitted pending tag cannot flush"
+        );
+        assert_eq!(app.tags().len(), 1);
+
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_ne!(app.selected_task_id(), Some(task_id));
+        assert_eq!(app.tags().len(), 2);
+        let hydrated = app
+            .storage()
+            .list_inbox_tasks(true)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.task.id == task_id)
+            .unwrap();
+        assert!(
+            hydrated
+                .tags
+                .iter()
+                .any(|t| t.title == "pending tag ctrl-n")
+        );
+
+        // Case 3: Lock -> close blocked -> Unlock -> close_requested flushes pending tag & closes!
+        submit_tag_under_lock(
+            &mut app,
+            &mut ctx,
+            &mut target,
+            &second_conn,
+            "pending tag close",
+        );
+        assert!(!simulate_window_close(&mut ctx, &mut target, &mut app));
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        assert!(simulate_window_close(&mut ctx, &mut target, &mut app));
+        let hydrated = app
+            .storage()
+            .list_inbox_tasks(true)
+            .unwrap()
+            .into_iter()
+            .find(|i| i.task.id == task_id)
+            .unwrap();
+        assert!(hydrated.tags.iter().any(|t| t.title == "pending tag close"));
+
+        drop(app);
+        drop(second_conn);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-4 Item 4 (P2): Same-frame queued text / editing keys + pointer press across all
+    /// editors (main-stage project title/note, outline folder/project/tag rename, inspector task
+    /// title) with mid-caret insert, `SelectAll` replace, `Backspace`, and cross-input click
+    /// isolation (Quick Capture / Task Note must never receive another input's queued edits).
+    #[test]
+    fn offscreen_same_frame_text_editing_keys_and_cross_input_click_matrix() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let folder = storage
+            .create_folder(CreateFolderInput {
+                title: "初始目录".to_string(),
+                ..CreateFolderInput::default()
+            })
+            .unwrap();
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "初始项目".to_string(),
+                folder_id: Some(folder.id),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "初始标签".to_string(),
+                ..CreateTagInput::default()
+            })
+            .unwrap();
+        let inbox_task = storage
+            .create_task(CreateTaskInput {
+                title: "ABCD".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        let click_same_frame = |ctx: &mut Context,
+                                target: &mut Offscreen,
+                                app: &mut FoveaApp,
+                                bounds: AccessRect,
+                                text: &str,
+                                keys: &[Key]| {
+            let center = (
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ctx.input.pointer = Some(center);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            if !text.is_empty() {
+                ctx.input.text.push_str(text);
+            }
+            for &k in keys {
+                ctx.input.push_key(k);
+            }
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.pointer = None;
+        };
+
+        // --- Part A: Main-stage project title, project note, and outline rename + toolbar/rail ---
+        // A1: Stage project title + toolbar "新建动作" & rail "收件箱"
+        for (idx, target_btn_label, target_role) in
+            [(1, "新建动作", Role::Button), (2, "收件箱", Role::Link)]
+        {
+            app.set_active_view(BuiltInView::Projects);
+            app.select_project(project.id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let edit_btn = find_node_bounds(&ctx, Role::Button, "编辑项目标题").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, edit_btn);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let prefix = format!("stage_title_{idx}");
+            ctx.input.text.push_str(&prefix);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let btn = find_node_bounds(&ctx, target_role, target_btn_label).unwrap();
+            click_same_frame(&mut ctx, &mut target, &mut app, btn, "尾", &[]);
+            assert_eq!(
+                app.storage()
+                    .get_project(project.id)
+                    .unwrap()
+                    .unwrap()
+                    .title,
+                format!("{prefix}尾")
+            );
+        }
+
+        // A2: Stage project note + toolbar "新建动作" & rail "收件箱"
+        for (idx, target_btn_label, target_role) in
+            [(1, "新建动作", Role::Button), (2, "收件箱", Role::Link)]
+        {
+            app.set_active_view(BuiltInView::Projects);
+            app.select_project(project.id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let edit_btn = find_node_bounds(&ctx, Role::Button, "编辑项目备注").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, edit_btn);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let prefix = format!("stage_note_{idx}");
+            ctx.input.text.push_str(&prefix);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let btn = find_node_bounds(&ctx, target_role, target_btn_label).unwrap();
+            click_same_frame(&mut ctx, &mut target, &mut app, btn, "尾", &[]);
+            assert_eq!(
+                app.storage()
+                    .get_project(project.id)
+                    .unwrap()
+                    .unwrap()
+                    .note
+                    .as_deref(),
+                Some(format!("{prefix}尾").as_str())
+            );
+        }
+
+        // A3: Outline project rename + toolbar "新建动作" & rail "收件箱"
+        for (idx, target_btn_label, target_role) in
+            [(1, "新建动作", Role::Button), (2, "收件箱", Role::Link)]
+        {
+            app.set_active_view(BuiltInView::Projects);
+            app.select_project(project.id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let rename_btn = find_node_bounds(&ctx, Role::Button, "重命名项目").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, rename_btn);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let prefix = format!("outline_proj_{idx}");
+            ctx.input.text.push_str(&prefix);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let btn = find_node_bounds(&ctx, target_role, target_btn_label).unwrap();
+            click_same_frame(&mut ctx, &mut target, &mut app, btn, "尾", &[]);
+            assert_eq!(
+                app.storage()
+                    .get_project(project.id)
+                    .unwrap()
+                    .unwrap()
+                    .title,
+                format!("{prefix}尾")
+            );
+        }
+
+        // A4: Outline folder rename + toolbar "新建动作" & rail "收件箱"
+        for (idx, target_btn_label, target_role) in
+            [(1, "新建动作", Role::Button), (2, "收件箱", Role::Link)]
+        {
+            app.set_active_view(BuiltInView::Projects);
+            app.select_folder(folder.id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let rename_btn = find_node_bounds(&ctx, Role::Button, "重命名文件夹").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, rename_btn);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let prefix = format!("outline_folder_{idx}");
+            ctx.input.text.push_str(&prefix);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let btn = find_node_bounds(&ctx, target_role, target_btn_label).unwrap();
+            click_same_frame(&mut ctx, &mut target, &mut app, btn, "尾", &[]);
+            let saved_folder = app
+                .storage()
+                .list_active_folders()
+                .unwrap()
+                .into_iter()
+                .find(|f| f.id == folder.id)
+                .unwrap();
+            assert_eq!(saved_folder.title, format!("{prefix}尾"));
+        }
+
+        // A5: Outline tag rename + toolbar "新建动作" & rail "收件箱"
+        for (idx, target_btn_label, target_role) in
+            [(1, "新建动作", Role::Button), (2, "收件箱", Role::Link)]
+        {
+            app.set_active_view(BuiltInView::Tags);
+            app.select_tag(tag.id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let rename_btn = find_node_bounds(&ctx, Role::Button, "重命名标签").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, rename_btn);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let prefix = format!("outline_tag_{idx}");
+            ctx.input.text.push_str(&prefix);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let btn = find_node_bounds(&ctx, target_role, target_btn_label).unwrap();
+            click_same_frame(&mut ctx, &mut target, &mut app, btn, "尾", &[]);
+            let saved_tag = app
+                .storage()
+                .list_tags(true)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.tag.id == tag.id)
+                .unwrap()
+                .tag;
+            assert_eq!(saved_tag.title, format!("{prefix}尾"));
+        }
+
+        // --- Part B: Inspector task title mid-caret insert, SelectAll replace, Backspace ---
+        let reset_and_focus_abcd =
+            |app: &mut FoveaApp, ctx: &mut Context, target: &mut Offscreen| {
+                app.set_active_view(BuiltInView::Inbox);
+                assert!(app.update_task_title(inbox_task.id, "ABCD".to_string()));
+                app.selected_task_id = Some(inbox_task.id);
+                assert!(ctx.frame(target, app).drawn);
+                let title_box = find_node_bounds(ctx, Role::TextInput, "检查器任务标题").unwrap();
+                click_bounds(ctx, target, app, title_box);
+                ctx.input.pointer = None;
+            };
+
+        // B1: Caret left 2 (`AB|CD`) + same-frame "尾" + toolbar "新建动作" -> "AB尾CD"
+        reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
+        ctx.input.push_key(Key::Left);
+        ctx.input.push_key(Key::Left);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let new_btn = find_node_bounds(&ctx, Role::Button, "新建动作").unwrap();
+        click_same_frame(&mut ctx, &mut target, &mut app, new_btn, "尾", &[]);
+        assert_eq!(
+            app.storage()
+                .get_task(inbox_task.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "AB尾CD"
+        );
+
+        // B2: Ctrl+A (`[ABCD]`) + same-frame "ZZ" + toolbar "新建动作" -> "ZZ"
+        reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let new_btn = find_node_bounds(&ctx, Role::Button, "新建动作").unwrap();
+        click_same_frame(&mut ctx, &mut target, &mut app, new_btn, "ZZ", &[]);
+        assert_eq!(
+            app.storage()
+                .get_task(inbox_task.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "ZZ"
+        );
+
+        // B3: Caret before 'D' (`ABC|D`) + same-frame Backspace + toolbar "新建动作" -> "ABD"
+        reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
+        ctx.input.push_key(Key::Left);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let new_btn = find_node_bounds(&ctx, Role::Button, "新建动作").unwrap();
+        click_same_frame(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            new_btn,
+            "",
+            &[Key::Backspace],
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(inbox_task.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "ABD"
+        );
+
+        // --- Part C: Cross-input click isolation (zero leakage, zero double-write) ---
+        // C1: Inspector task title `[ABCD]` + same-frame "ZZ" + click Quick Capture -> title "ZZ", QC ""
+        reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        click_same_frame(&mut ctx, &mut target, &mut app, qc_box, "ZZ", &[]);
+        assert_eq!(
+            app.storage()
+                .get_task(inbox_task.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "ZZ"
+        );
+        assert_eq!(
+            app.quick_capture_draft(),
+            "",
+            "Quick Capture must NOT receive queued text meant for blurred inspector title"
+        );
+
+        // C2: Inspector task title `[ABCD]` + same-frame "ZZ" + click Task Note -> title "ZZ", note None/""
+        reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+        click_same_frame(&mut ctx, &mut target, &mut app, note_box, "ZZ", &[]);
+        let saved_task = app.storage().get_task(inbox_task.id).unwrap().unwrap();
+        assert_eq!(saved_task.title, "ZZ");
+        assert_eq!(
+            saved_task.note, None,
+            "Task Note must NOT receive queued text meant for blurred inspector title"
+        );
+        assert_eq!(app.inspector.task_drafts.note, "");
+
+        // C3: Main-stage project title "prefix" + same-frame "尾" + click Quick Capture -> stage "prefix尾", QC ""
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let edit_btn = find_node_bounds(&ctx, Role::Button, "编辑项目标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, edit_btn);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("prefix");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        click_same_frame(&mut ctx, &mut target, &mut app, qc_box, "尾", &[]);
+        assert_eq!(app.project_title_draft, "prefix尾");
+        assert_eq!(
+            app.quick_capture_draft(),
+            "",
+            "Quick Capture must NOT receive trailing text from blurred stage project title"
+        );
+        assert!(app.flush_pending_edits());
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "prefix尾"
+        );
+
+        // C4: Combined press+release in ONE frame on Quick Capture while task title is `[ABCD]`
+        //     with "ZZ" queued -> task title saves "ZZ" and Quick Capture remains empty!
+        reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        ctx.input.pointer = Some((
+            ((qc_box.x0 + qc_box.x1) / 2.0) as f32,
+            ((qc_box.y0 + qc_box.y1) / 2.0) as f32,
+        ));
+        ctx.input.pressed = true;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.input.text.push_str("ZZ");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+        assert_eq!(
+            app.storage()
+                .get_task(inbox_task.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "ZZ"
+        );
+        assert_eq!(app.quick_capture_draft(), "");
+    }
+
+    /// Round-4 Item 3 (P2): `close_requested` must always flush pending drafts immediately on the
+    /// first call, approve immediate close when the window is minimized (`0×0`), never deadlock on
+    /// repeated `close_requested` without an intermediate `ui()` pass, and never leak
+    /// `pending_close_window` when blocked by a SQLite write lock.
+    #[test]
+    fn offscreen_minimized_and_reentrant_close_requested_flushes_immediately_without_stalling() {
+        let dir = std::env::temp_dir().join(format!("fovea-r4-min-close-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let task_id = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            init.create_task(CreateTaskInput {
+                title: "新建动作".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap()
+            .id
+        };
+
+        let mut app = FoveaApp::open(&db_path).expect("open app");
+        app.storage()
+            .connection()
+            .busy_timeout(Duration::from_millis(0))
+            .unwrap();
+        let second_conn = Storage::open(&db_path).expect("second conn");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        app.selected_task_id = Some(task_id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, title_box);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("prefixtail");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Minimized window (`window_minimized = true`): saves & approves close on FIRST WM_CLOSE!
+        assert!(
+            app.handle_close_requested(true),
+            "minimized window with focused draft must flush and approve close on first WM_CLOSE"
+        );
+        assert!(!app.pending_close_window);
+        assert_eq!(
+            app.storage().get_task(task_id).unwrap().unwrap().title,
+            "prefixtail"
+        );
+
+        // 2. Under write lock: both minimized and non-minimized close_requested must return false
+        //    AND leave `pending_close_window == false` so restoring the window never auto-closes!
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("locked_tail");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        second_conn
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE;")
+            .unwrap();
+        assert!(!app.handle_close_requested(true));
+        assert!(!app.pending_close_window);
+        assert!(app.last_error().is_some());
+        assert!(!app.handle_close_requested(false));
+        assert!(!app.pending_close_window);
+        assert!(app.last_error().is_some());
+
+        // 3. After releasing lock, non-minimized first close_requested flushes immediately to SQLite
+        //    and defers one frame; a second close_requested with NO intermediate `ui()` pass must
+        //    approve close immediately instead of deadlocking!
+        second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+        assert!(
+            !app.handle_close_requested(false),
+            "first non-minimized close_requested with focused input defers one redraw frame"
+        );
+        assert!(app.pending_close_window);
+        assert_eq!(
+            app.storage().get_task(task_id).unwrap().unwrap().title,
+            "locked_tail",
+            "first close_requested must already have flushed the current draft to SQLite"
+        );
+        assert!(
+            app.handle_close_requested(false),
+            "reentrant second close_requested without an intervening ui() pass must approve close"
+        );
+        assert!(!app.pending_close_window);
+
+        drop(app);
+        drop(second_conn);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

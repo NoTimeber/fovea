@@ -12,6 +12,7 @@ pub mod error;
 mod inspector;
 mod outline;
 pub mod paths;
+mod text_edit;
 mod theme;
 pub mod views;
 mod widgets;

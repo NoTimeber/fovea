@@ -29,25 +29,28 @@ pub fn canvas_activated(ui: &Ui<'_>, response: &Response, disabled: bool) -> boo
 /// input — in that case, shell buttons built before focused text inputs skip stealing focus on
 /// this pass so the focused `TextInput` consumes its trailing text/IME commit at the exact caret
 /// position before losing focus at the end of the pass.
-fn defer_button_focus_for_pending_text(ui: &Ui<'_>) -> bool {
+pub(crate) fn defer_button_focus_for_pending_text(ui: &Ui<'_>) -> bool {
     let input = ui.input();
-    input.pressed && (!input.text.is_empty() || !input.keys.is_empty())
+    input.pressed && crate::text_edit::has_text_edit_input(input)
 }
 
 /// Creates a focusable canvas button that yields focus-stealing on passes carrying both a mouse
 /// press and queued text/editing keys so downstream text inputs never lose same-frame trailing input.
-fn focusable_button_canvas<'u, 'a>(
+///
+/// Note: in CPUI 0.1.3 (`canvas.rs:402`), `Canvas::keys(...)` unconditionally sets
+/// `self.focusable = true`, so both `.focusable()` and `.keys(...)` must be skipped when deferring.
+pub(crate) fn focusable_button_canvas<'u, 'a>(
     ui: &'u mut Ui<'a>,
     width: impl Into<Sizing>,
     height: impl Into<Sizing>,
     keys: &[Key],
 ) -> Canvas<'u, 'a> {
     let defer_focus = defer_button_focus_for_pending_text(ui);
-    let canvas = ui.canvas(width, height).keys(keys);
+    let canvas = ui.canvas(width, height);
     if defer_focus {
         canvas
     } else {
-        canvas.focusable()
+        canvas.focusable().keys(keys)
     }
 }
 
