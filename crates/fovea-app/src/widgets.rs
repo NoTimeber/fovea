@@ -1,7 +1,7 @@
 //! Custom OmniFocus 4-styled immediate-mode widgets built on CPUI's `Canvas` and `Painter`.
 
 use cpui::accesskit::Role;
-use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Response, Ui};
+use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Painter, Rect, Response, Ui};
 use fovea_core::{EffectiveTaskAttributes, Task, TaskLifecycleStatus};
 
 use crate::theme::Palette;
@@ -476,7 +476,30 @@ pub fn completion_circle_button(
     canvas_activated(ui, &resp, false)
 }
 
+/// Draws a crisp OmniFocus-style solid filled flag inside `rect`.
+fn paint_solid_flag(p: &mut Painter<'_>, rect: Rect, color: Color) {
+    let pole_x = rect.x + rect.w * 0.24;
+    let pole_top = rect.y + rect.h * 0.14;
+    let pole_bottom = rect.y + rect.h * 0.88;
+    let stroke = (rect.w * 0.11).clamp(1.2, 2.0);
+    p.line((pole_x, pole_top), (pole_x, pole_bottom), stroke, color);
+
+    let flag_w = rect.w * 0.56;
+    let flag_h = rect.h * 0.44;
+    p.rounded(
+        Rect::new(pole_x, pole_top, flag_w, flag_h),
+        (rect.w * 0.1).clamp(1.2, 2.2),
+        color,
+    );
+}
+
 /// Clickable flag icon button on the right edge of each task row.
+///
+/// Clearly distinguishes:
+/// - **Own flag** (`task.flagged == true`): bold solid filled orange flag (click to remove).
+/// - **Inherited flag** (`!task.flagged && effective.inherited_flagged`): soft light-orange
+///   outline-only flag with subtle tinted frame (click to promote to own flag).
+/// - **Unflagged**: muted outline flag.
 pub fn flag_button(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -485,9 +508,9 @@ pub fn flag_button(
 ) -> bool {
     const SIZE: f32 = 24.0;
     let value_label = if task.flagged {
-        "已标注"
+        "自身旗标"
     } else if effective.inherited_flagged {
-        "继承已标注"
+        "继承自项目"
     } else {
         "未标注"
     };
@@ -515,31 +538,229 @@ pub fn flag_button(
                     6.0,
                     palette.flag_active.alpha(0.12),
                 );
+            } else if !task.flagged && effective.inherited_flagged {
+                p.rounded(
+                    Rect::new(1.0, 1.0, SIZE - 2.0, SIZE - 2.0),
+                    6.0,
+                    palette.flag_inherited_bg,
+                );
             }
 
-            let icon_color = if task.flagged {
-                palette.flag_active
+            if task.flagged {
+                paint_solid_flag(p, Rect::new(3.5, 3.5, 17.0, 17.0), palette.flag_active);
             } else if effective.inherited_flagged {
-                palette.flag_inherited
-            } else if hovered {
-                palette.flag_active
+                let color = if hovered {
+                    palette.flag_active
+                } else {
+                    palette.flag_inherited
+                };
+                p.icon(IconName::Flag, Rect::new(4.5, 4.5, 15.0, 15.0), color);
             } else {
-                palette.flag_inactive
-            };
-            p.icon(IconName::Flag, Rect::new(4.5, 4.5, 15.0, 15.0), icon_color);
+                let color = if hovered {
+                    palette.flag_active
+                } else {
+                    palette.flag_inactive
+                };
+                p.icon(IconName::Flag, Rect::new(4.5, 4.5, 15.0, 15.0), color);
+            }
         });
 
     if resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
     let tip = if task.flagged {
-        "取消旗标"
+        "任务自身旗标 · 点击取消旗标"
     } else if effective.inherited_flagged {
-        "已从项目继承旗标，点击为任务自身添加旗标"
+        "继承自所属项目旗标 · 点击为任务自身添加实心旗标"
     } else {
         "添加旗标"
     };
     ui.tooltip(&resp, tip);
+    canvas_activated(ui, &resp, false)
+}
+
+/// Compact light-orange pill badge rendered on task rows whose flag is inherited from a parent
+/// project or ancestor task rather than set directly on the task itself.
+pub fn inherited_flag_chip(ui: &mut Ui<'_>, palette: &Palette, selected: bool) -> bool {
+    let bg = if selected {
+        palette.flag_active.alpha(0.16)
+    } else {
+        palette.flag_inherited_bg
+    };
+    let resp = ui
+        .row()
+        .px(6)
+        .py(1)
+        .gap(3)
+        .items_center()
+        .bg(bg)
+        .border(1, palette.flag_inherited_border)
+        .rounded(999)
+        .children_with_response(|ui| {
+            ui.text("继承自项目")
+                .text_size(10)
+                .font_medium()
+                .text_color(palette.flag_active);
+        })
+        .1;
+    resp.clicked()
+}
+
+/// Clickable solid/outline flag button for toggling a project's own flag.
+pub fn project_flag_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    flagged: bool,
+    project_title: &str,
+    aria_label: &str,
+) -> bool {
+    const SIZE: f32 = 24.0;
+    let resp = ui
+        .canvas(SIZE, SIZE)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(aria_label)
+        .aria_value(if flagged { "已标注" } else { "未标注" })
+        .rounded(6)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            if pressed {
+                p.rounded(
+                    Rect::new(0.0, 0.0, SIZE, SIZE),
+                    6.0,
+                    palette.flag_active.alpha(0.22),
+                );
+            } else if hovered {
+                p.rounded(
+                    Rect::new(0.0, 0.0, SIZE, SIZE),
+                    6.0,
+                    palette.flag_active.alpha(0.12),
+                );
+            }
+            if flagged {
+                paint_solid_flag(p, Rect::new(3.5, 3.5, 17.0, 17.0), palette.flag_active);
+            } else {
+                let color = if hovered {
+                    palette.flag_active
+                } else {
+                    palette.flag_inactive
+                };
+                p.icon(IconName::Flag, Rect::new(4.5, 4.5, 15.0, 15.0), color);
+            }
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    let tip = if flagged {
+        format!("取消项目「{project_title}」旗标")
+    } else {
+        format!("为项目「{project_title}」添加旗标（子任务将自动继承）")
+    };
+    ui.tooltip(&resp, &tip);
+    canvas_activated(ui, &resp, false)
+}
+
+/// Small solid orange flag badge rendered inline on flagged project rows in the outline sidebar.
+pub fn mini_solid_flag_indicator(ui: &mut Ui<'_>, palette: &Palette) -> bool {
+    let resp = ui.canvas(14, 14).paint(|p| {
+        paint_solid_flag(p, Rect::new(0.5, 0.5, 13.0, 13.0), palette.flag_active);
+    });
+    resp.clicked()
+}
+
+/// Compact 24×24 icon button used in secondary outline headers and selection action bars.
+#[allow(clippy::too_many_arguments)]
+pub fn outline_icon_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    icon: IconName,
+    label: &str,
+    tooltip: &str,
+    active: bool,
+    disabled: bool,
+    danger: bool,
+) -> bool {
+    const SIZE: f32 = 24.0;
+    let resp = ui
+        .canvas(SIZE, SIZE)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(label)
+        .rounded(5)
+        .paint(|p| {
+            let hovered = !disabled && p.response().hovered();
+            let pressed = !disabled && p.response().pressed();
+            let bg: Option<Color> = if active {
+                Some(palette.toolbar_active_bg)
+            } else if pressed {
+                Some(if danger {
+                    palette.overdue.alpha(0.2)
+                } else {
+                    palette.toolbar_pressed
+                })
+            } else if hovered {
+                Some(if danger {
+                    palette.overdue.alpha(0.12)
+                } else {
+                    palette.outline_hover
+                })
+            } else {
+                None
+            };
+            if let Some(fill) = bg {
+                p.rounded(Rect::new(0.0, 0.0, SIZE, SIZE), 5.0, fill);
+            }
+            let color = if disabled {
+                palette.toolbar_icon_muted
+            } else if active {
+                palette.toolbar_active_fg
+            } else if danger && (hovered || pressed) {
+                palette.overdue
+            } else {
+                palette.toolbar_icon
+            };
+            p.icon(icon, Rect::new(5.0, 5.0, 14.0, 14.0), color);
+        });
+    if !disabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    canvas_activated(ui, &resp, disabled)
+}
+
+/// Compact 18×18 expand/collapse chevron toggle for folder and parent-tag rows in outline trees.
+pub fn chevron_toggle_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    collapsed: bool,
+    label: &str,
+) -> bool {
+    const SIZE: f32 = 18.0;
+    let resp = ui
+        .canvas(SIZE, SIZE)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(label)
+        .aria_value(if collapsed { "已折叠" } else { "已展开" })
+        .rounded(4)
+        .paint(|p| {
+            if p.response().hovered() {
+                p.rounded(Rect::new(0.0, 0.0, SIZE, SIZE), 4.0, palette.outline_hover);
+            }
+            let icon = if collapsed {
+                IconName::ChevronRight
+            } else {
+                IconName::ChevronDown
+            };
+            p.icon(icon, Rect::new(3.0, 3.0, 12.0, 12.0), palette.text_muted);
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
     canvas_activated(ui, &resp, false)
 }
 

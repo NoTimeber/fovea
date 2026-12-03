@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod error;
+mod outline;
 pub mod paths;
 mod theme;
 pub mod views;

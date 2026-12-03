@@ -4,29 +4,49 @@
 //! view/filter/search transitions, or manual refresh. [`App::ui`] renders solely from cached
 //! in-memory view models so every frame performs zero SQLite I/O.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use chrono::{Datelike, Local, NaiveDateTime};
 use cpui::{App, Color, CursorIcon, IconName, Key, Response, Style, Ui};
 use fovea_core::{
-    CoreResult, CreateTaskInput, ProjectSummary, Storage, TagSummary, TaskItemView,
-    TaskLifecycleStatus, WorkspaceCounts,
+    CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput, Folder,
+    ProjectStatus, ProjectSummary, Storage, TagStatus, TagSummary, TaskItemView,
+    TaskLifecycleStatus, UpdateFolderInput, UpdateProjectInput, UpdateTagInput, WorkspaceCounts,
 };
 use uuid::Uuid;
 
 use crate::error::AppResult;
+use crate::outline::{
+    ProjectOutlineRowKind, flatten_project_outline, flatten_tag_outline, folder_breadcrumb_path,
+    folder_sibling_neighbors, format_core_error, project_sibling_neighbors,
+    tag_ancestor_breadcrumb_path, tag_sibling_neighbors,
+};
 use crate::theme::{
     COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, is_task_overdue,
+    project_status_icon, project_status_label, tag_status_label,
 };
 use crate::views::{AppCommand, BuiltInView};
 use crate::widgets::{
-    ICON_RAIL_WIDTH, TOP_TOOLBAR_HEIGHT, canvas_activated, completion_circle_button, flag_button,
-    meta_inline_item, note_indicator_icon, rail_nav_item, stage_action_icon_button, toolbar_button,
-    toolbar_history_control, toolbar_quick_entry_button,
+    ICON_RAIL_WIDTH, TOP_TOOLBAR_HEIGHT, canvas_activated, chevron_toggle_button,
+    completion_circle_button, flag_button, inherited_flag_chip, meta_inline_item,
+    mini_solid_flag_indicator, note_indicator_icon, outline_icon_button, project_flag_button,
+    rail_nav_item, stage_action_icon_button, toolbar_button, toolbar_history_control,
+    toolbar_quick_entry_button,
 };
 
 /// Logical pixel width of CPUI's resizable divider handle (`HANDLE` in `cpui::ui::resizable`).
 const DIVIDER_WIDTH: f32 = 5.0;
+
+/// Default logical width of the secondary Projects/Tags outline sidebar on wide viewports.
+const OUTLINE_DEFAULT_WIDTH: f32 = 232.0;
+
+/// Compact logical width of the secondary outline sidebar at the 840px minimum desktop window.
+const OUTLINE_COMPACT_WIDTH: f32 = 196.0;
+
+/// Minimum logical width required to display the secondary outline sidebar without crowding
+/// the central stage or right-hand inspector.
+const OUTLINE_MIN_WIDTH: f32 = 176.0;
 
 /// Minimum logical width of the central pure-white task stage.
 const STAGE_MIN_WIDTH: f32 = 260.0;
@@ -40,12 +60,52 @@ const INSPECTOR_MIN_WIDTH: f32 = 260.0;
 /// Default title assigned when creating a task via `+ 新建动作` with an empty quick-capture draft.
 const DEFAULT_NEW_ACTION_TITLE: &str = "新建动作";
 
+/// All selectable project lifecycle statuses in display order.
+const PROJECT_STATUSES: [ProjectStatus; 4] = [
+    ProjectStatus::Active,
+    ProjectStatus::OnHold,
+    ProjectStatus::Completed,
+    ProjectStatus::Dropped,
+];
+
+/// Active inline creation or rename operation inside the Projects/Tags secondary outline sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutlineEditorMode {
+    CreateFolder { parent_folder_id: Option<Uuid> },
+    CreateProject { folder_id: Option<Uuid> },
+    RenameFolder { folder_id: Uuid },
+    RenameProject { project_id: Uuid },
+    CreateTag { parent_tag_id: Option<Uuid> },
+    RenameTag { tag_id: Uuid },
+}
+
+/// In-memory draft state for the outline sidebar's inline creation/rename bar (zero SQLite I/O
+/// while typing).
+#[derive(Debug, Clone)]
+struct OutlineEditorState {
+    mode: OutlineEditorMode,
+    draft: String,
+}
+
 /// Deferred row-level interaction emitted during task list rendering and executed right after
 /// exiting the scroll closure.
 enum TaskRowAction {
     Select(Uuid),
     ToggleComplete(Uuid),
     ToggleFlag(Uuid),
+}
+
+/// Deferred interaction emitted during Projects/Folders outline rendering.
+enum ProjectOutlineAction {
+    SelectFolder(Uuid),
+    SelectProject(Uuid),
+    ToggleFolderCollapsed(Uuid),
+}
+
+/// Deferred interaction emitted during Tags outline rendering.
+enum TagOutlineAction {
+    SelectTag(Uuid),
+    ToggleTagCollapsed(Uuid),
 }
 
 /// Main CPUI application holding Fovea's in-process SQLite storage and cached view state.
@@ -66,11 +126,25 @@ pub struct FoveaApp {
     counts: WorkspaceCounts,
     journal_mode: String,
     tasks: Vec<TaskItemView>,
+    folders: Vec<Folder>,
     projects: Vec<ProjectSummary>,
     tags: Vec<TagSummary>,
+    collapsed_folder_ids: HashSet<Uuid>,
+    collapsed_tag_ids: HashSet<Uuid>,
     selected_task_id: Option<Uuid>,
+    selected_folder_id: Option<Uuid>,
     selected_project_id: Option<Uuid>,
     selected_tag_id: Option<Uuid>,
+
+    // In-memory inline editor states (no SQLite I/O on keystrokes).
+    outline_editor: Option<OutlineEditorState>,
+    focus_outline_editor_requested: bool,
+    editing_project_title: Option<Uuid>,
+    project_title_draft: String,
+    focus_project_title_requested: bool,
+    editing_project_note: Option<Uuid>,
+    project_note_draft: String,
+    focus_project_note_requested: bool,
 
     quick_capture_draft: String,
     focus_quick_capture_requested: bool,
@@ -111,11 +185,23 @@ impl FoveaApp {
             counts,
             journal_mode,
             tasks: Vec::new(),
+            folders: Vec::new(),
             projects: Vec::new(),
             tags: Vec::new(),
+            collapsed_folder_ids: HashSet::new(),
+            collapsed_tag_ids: HashSet::new(),
             selected_task_id: None,
+            selected_folder_id: None,
             selected_project_id: None,
             selected_tag_id: None,
+            outline_editor: None,
+            focus_outline_editor_requested: false,
+            editing_project_title: None,
+            project_title_draft: String::new(),
+            focus_project_title_requested: false,
+            editing_project_note: None,
+            project_note_draft: String::new(),
+            focus_project_note_requested: false,
             quick_capture_draft: String::new(),
             focus_quick_capture_requested: false,
             focus_search_requested: false,
@@ -198,15 +284,70 @@ impl FoveaApp {
         &self.tasks
     }
 
+    /// Returns the currently cached active folders for the Projects outline sidebar.
+    pub fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+
+    /// Returns the currently cached project summaries for the Projects outline sidebar.
+    pub fn projects(&self) -> &[ProjectSummary] {
+        &self.projects
+    }
+
+    /// Returns the currently cached tag summaries for the Tags outline sidebar.
+    pub fn tags(&self) -> &[TagSummary] {
+        &self.tags
+    }
+
     /// Returns the ID of the currently selected task, if any.
     pub const fn selected_task_id(&self) -> Option<Uuid> {
         self.selected_task_id
+    }
+
+    /// Returns the ID of the currently selected folder in the Projects outline, if any.
+    pub const fn selected_folder_id(&self) -> Option<Uuid> {
+        self.selected_folder_id
+    }
+
+    /// Returns the ID of the currently selected project in the Projects outline, if any.
+    pub const fn selected_project_id(&self) -> Option<Uuid> {
+        self.selected_project_id
+    }
+
+    /// Returns the ID of the currently selected tag in the Tags outline, if any.
+    pub const fn selected_tag_id(&self) -> Option<Uuid> {
+        self.selected_tag_id
     }
 
     /// Returns the currently selected hydrated [`TaskItemView`], if present in the cached list.
     pub fn selected_task(&self) -> Option<&TaskItemView> {
         let id = self.selected_task_id?;
         self.tasks.iter().find(|item| item.task.id == id)
+    }
+
+    /// Returns the currently selected [`Folder`], if present in the cached folder list.
+    pub fn selected_folder(&self) -> Option<&Folder> {
+        let id = self.selected_folder_id?;
+        self.folders.iter().find(|folder| folder.id == id)
+    }
+
+    /// Returns the currently selected [`ProjectSummary`], if present in the cached project list.
+    pub fn selected_project(&self) -> Option<&ProjectSummary> {
+        let id = self.selected_project_id?;
+        self.projects
+            .iter()
+            .find(|summary| summary.project.id == id)
+    }
+
+    /// Returns the currently selected [`TagSummary`], if present in the cached tag list.
+    pub fn selected_tag(&self) -> Option<&TagSummary> {
+        let id = self.selected_tag_id?;
+        self.tags.iter().find(|summary| summary.tag.id == id)
+    }
+
+    /// Returns the latest user-facing error banner message, if any.
+    pub fn last_error(&self) -> Option<&str> {
+        self.last_error.as_deref()
     }
 
     /// Returns the uppercase SQLite journal mode reported by the open storage (e.g. `"WAL"`).
@@ -265,6 +406,7 @@ impl FoveaApp {
             self.history_index -= 1;
             self.active_view = self.view_history[self.history_index];
             self.clear_search_buffers();
+            self.cancel_all_inline_editors();
             self.reload_current_view_recording_error();
         }
     }
@@ -275,6 +417,7 @@ impl FoveaApp {
             self.history_index += 1;
             self.active_view = self.view_history[self.history_index];
             self.clear_search_buffers();
+            self.cancel_all_inline_editors();
             self.reload_current_view_recording_error();
         }
     }
@@ -289,6 +432,7 @@ impl FoveaApp {
             self.view_history.push(view);
             self.history_index = self.view_history.len() - 1;
             self.active_view = view;
+            self.cancel_all_inline_editors();
             self.reload_current_view_recording_error();
         } else if was_searching {
             self.reload_current_view_recording_error();
@@ -298,6 +442,25 @@ impl FoveaApp {
     fn clear_search_buffers(&mut self) {
         self.search_query.clear();
         self.last_synced_search_query.clear();
+    }
+
+    fn cancel_project_inline_editors(&mut self) {
+        self.editing_project_title = None;
+        self.project_title_draft.clear();
+        self.focus_project_title_requested = false;
+        self.editing_project_note = None;
+        self.project_note_draft.clear();
+        self.focus_project_note_requested = false;
+    }
+
+    fn cancel_outline_editor(&mut self) {
+        self.outline_editor = None;
+        self.focus_outline_editor_requested = false;
+    }
+
+    fn cancel_all_inline_editors(&mut self) {
+        self.cancel_outline_editor();
+        self.cancel_project_inline_editors();
     }
 
     fn reload_all(&mut self) -> CoreResult<()> {
@@ -310,14 +473,14 @@ impl FoveaApp {
     fn reload_all_recording_error(&mut self) {
         match self.reload_all() {
             Ok(()) => self.last_error = None,
-            Err(err) => self.last_error = Some(err.to_string()),
+            Err(err) => self.last_error = Some(format_core_error(&err)),
         }
     }
 
     fn reload_current_view_recording_error(&mut self) {
         match self.load_current_view() {
             Ok(()) => self.last_error = None,
-            Err(err) => self.last_error = Some(err.to_string()),
+            Err(err) => self.last_error = Some(format_core_error(&err)),
         }
     }
 
@@ -337,21 +500,39 @@ impl FoveaApp {
                 self.tasks = self.storage.list_flagged_tasks(self.include_closed)?;
             }
             BuiltInView::Projects => {
+                self.folders = self.storage.list_active_folders()?;
                 self.projects = self.storage.list_projects(self.include_closed)?;
-                let valid_project = self.selected_project_id.filter(|pid| {
-                    self.projects
+                if let Some(fid) = self.selected_folder_id
+                    && !self.folders.iter().any(|folder| folder.id == fid)
+                {
+                    self.selected_folder_id = None;
+                }
+                if let Some(pid) = self.selected_project_id
+                    && !self
+                        .projects
                         .iter()
-                        .any(|summary| summary.project.id == *pid)
-                });
-                self.selected_project_id =
-                    valid_project.or_else(|| self.projects.first().map(|s| s.project.id));
+                        .any(|summary| summary.project.id == pid)
+                {
+                    self.selected_project_id = None;
+                }
+                if self.selected_folder_id.is_none() && self.selected_project_id.is_none() {
+                    self.selected_project_id = self.projects.first().map(|s| s.project.id);
+                }
+                if self.editing_project_title != self.selected_project_id {
+                    self.editing_project_title = None;
+                    self.project_title_draft.clear();
+                }
+                if self.editing_project_note != self.selected_project_id {
+                    self.editing_project_note = None;
+                    self.project_note_draft.clear();
+                }
                 self.tasks = match self.selected_project_id {
                     Some(pid) => self.storage.list_project_tasks(pid, self.include_closed)?,
                     None => Vec::new(),
                 };
             }
             BuiltInView::Tags => {
-                self.tags = self.storage.list_tags(self.include_closed)?;
+                self.tags = self.storage.list_tags(true)?;
                 let valid_tag = self
                     .selected_tag_id
                     .filter(|tid| self.tags.iter().any(|summary| summary.tag.id == *tid));
@@ -372,6 +553,535 @@ impl FoveaApp {
         {
             self.selected_task_id = None;
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Folder, Project, and Tag outline selection & CRUD actions
+    // -----------------------------------------------------------------------
+
+    /// Selects `folder_id` in the Projects outline sidebar (clearing any active project selection).
+    pub fn select_folder(&mut self, folder_id: Uuid) {
+        self.clear_search_buffers();
+        self.cancel_project_inline_editors();
+        self.selected_folder_id = Some(folder_id);
+        self.selected_project_id = None;
+        self.selected_task_id = None;
+        self.reload_current_view_recording_error();
+    }
+
+    /// Selects `project_id` in the Projects outline sidebar and loads its task list from SQLite.
+    pub fn select_project(&mut self, project_id: Uuid) {
+        self.clear_search_buffers();
+        if self.selected_project_id != Some(project_id) {
+            self.cancel_project_inline_editors();
+        }
+        self.selected_folder_id = None;
+        self.selected_project_id = Some(project_id);
+        self.reload_current_view_recording_error();
+    }
+
+    /// Selects `tag_id` in the Tags outline sidebar and loads its associated tasks from SQLite.
+    pub fn select_tag(&mut self, tag_id: Uuid) {
+        self.clear_search_buffers();
+        self.selected_tag_id = Some(tag_id);
+        self.reload_current_view_recording_error();
+    }
+
+    /// Toggles collapsed/expanded state for `folder_id` in the Projects outline tree.
+    pub fn toggle_folder_collapsed(&mut self, folder_id: Uuid) {
+        if !self.collapsed_folder_ids.remove(&folder_id) {
+            self.collapsed_folder_ids.insert(folder_id);
+        }
+    }
+
+    /// Toggles collapsed/expanded state for `tag_id` in the Tags outline tree.
+    pub fn toggle_tag_collapsed(&mut self, tag_id: Uuid) {
+        if !self.collapsed_tag_ids.remove(&tag_id) {
+            self.collapsed_tag_ids.insert(tag_id);
+        }
+    }
+
+    /// Returns the default parent folder for creating a new folder or project based on current
+    /// Projects outline selection (selected folder, or selected project's containing folder).
+    fn default_target_folder_id(&self) -> Option<Uuid> {
+        if let Some(fid) = self.selected_folder_id {
+            return Some(fid);
+        }
+        self.selected_project().and_then(|s| s.project.folder_id)
+    }
+
+    fn open_outline_editor(&mut self, mode: OutlineEditorMode, initial_draft: String) {
+        self.outline_editor = Some(OutlineEditorState {
+            mode,
+            draft: initial_draft,
+        });
+        self.focus_outline_editor_requested = true;
+        self.last_error = None;
+    }
+
+    fn expand_folder_ancestors(&mut self, folder_id: Option<Uuid>) {
+        let mut cursor = folder_id;
+        let mut visited = HashSet::new();
+        while let Some(fid) = cursor {
+            if !visited.insert(fid) {
+                break;
+            }
+            self.collapsed_folder_ids.remove(&fid);
+            cursor = self
+                .folders
+                .iter()
+                .find(|f| f.id == fid)
+                .and_then(|f| f.parent_folder_id);
+        }
+    }
+
+    fn expand_tag_ancestors(&mut self, tag_id: Option<Uuid>) {
+        let mut cursor = tag_id;
+        let mut visited = HashSet::new();
+        while let Some(tid) = cursor {
+            if !visited.insert(tid) {
+                break;
+            }
+            self.collapsed_tag_ids.remove(&tid);
+            cursor = self
+                .tags
+                .iter()
+                .find(|s| s.tag.id == tid)
+                .and_then(|s| s.tag.parent_tag_id);
+        }
+    }
+
+    /// Creates a new folder in SQLite (root or nested under `parent_folder_id`), expands its
+    /// ancestors, selects the newly created folder, and refreshes cached view data.
+    pub fn create_folder(&mut self, title: String, parent_folder_id: Option<Uuid>) -> Option<Uuid> {
+        match self.storage.create_folder(CreateFolderInput {
+            title,
+            parent_folder_id,
+            ..CreateFolderInput::default()
+        }) {
+            Ok(folder) => {
+                self.expand_folder_ancestors(parent_folder_id);
+                self.cancel_project_inline_editors();
+                self.selected_folder_id = Some(folder.id);
+                self.selected_project_id = None;
+                self.selected_task_id = None;
+                self.reload_all_recording_error();
+                Some(folder.id)
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                None
+            }
+        }
+    }
+
+    /// Renames `folder_id` in SQLite and refreshes cached folders.
+    pub fn rename_folder(&mut self, folder_id: Uuid, new_title: String) -> bool {
+        match self.storage.update_folder(
+            folder_id,
+            UpdateFolderInput {
+                title: Some(new_title),
+                parent_folder_id: None,
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Moves `folder_id` up one slot among siblings sharing the same `parent_folder_id`.
+    pub fn move_folder_up(&mut self, folder_id: Uuid) -> bool {
+        let (prev_id, _) = folder_sibling_neighbors(&self.folders, folder_id);
+        let Some(above_id) = prev_id else {
+            return false;
+        };
+        match self.storage.reorder_folder(folder_id, None, Some(above_id)) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Moves `folder_id` down one slot among siblings sharing the same `parent_folder_id`.
+    pub fn move_folder_down(&mut self, folder_id: Uuid) -> bool {
+        let (_, next_id) = folder_sibling_neighbors(&self.folders, folder_id);
+        let Some(below_id) = next_id else {
+            return false;
+        };
+        match self.storage.reorder_folder(folder_id, Some(below_id), None) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Soft-deletes `folder_id` in SQLite (promoting child folders and projects per `fovea-core`).
+    pub fn soft_delete_folder(&mut self, folder_id: Uuid) -> bool {
+        match self.storage.soft_delete_folder(folder_id) {
+            Ok(_) => {
+                self.collapsed_folder_ids.remove(&folder_id);
+                if self.selected_folder_id == Some(folder_id) {
+                    self.selected_folder_id = None;
+                }
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Creates a new project in SQLite (root or inside `folder_id`), expands its ancestors,
+    /// selects the newly created project, and refreshes cached view data.
+    pub fn create_project(&mut self, title: String, folder_id: Option<Uuid>) -> Option<Uuid> {
+        match self.storage.create_project(CreateProjectInput {
+            title,
+            folder_id,
+            ..CreateProjectInput::default()
+        }) {
+            Ok(project) => {
+                self.expand_folder_ancestors(folder_id);
+                self.cancel_project_inline_editors();
+                self.selected_folder_id = None;
+                self.selected_project_id = Some(project.id);
+                self.selected_task_id = None;
+                self.reload_all_recording_error();
+                Some(project.id)
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                None
+            }
+        }
+    }
+
+    /// Renames `project_id` in SQLite and refreshes cached projects/tasks.
+    pub fn rename_project(&mut self, project_id: Uuid, new_title: String) -> bool {
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                title: Some(new_title),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Updates `project_id`'s optional note text in SQLite (empty/whitespace clears the note).
+    pub fn update_project_note(&mut self, project_id: Uuid, note: String) -> bool {
+        let normalized = if note.trim().is_empty() {
+            None
+        } else {
+            Some(note)
+        };
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                note: Some(normalized),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Switches `project_id`'s lifecycle status (`Active | OnHold | Completed | Dropped`).
+    pub fn set_project_status(&mut self, project_id: Uuid, status: ProjectStatus) -> bool {
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                status: Some(status),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Toggles `project_id`'s own `flagged` boolean in SQLite and refreshes counts & inherited
+    /// task flags immediately.
+    pub fn toggle_project_flagged(&mut self, project_id: Uuid) -> bool {
+        let current = self
+            .projects
+            .iter()
+            .find(|s| s.project.id == project_id)
+            .map(|s| s.project.flagged)
+            .unwrap_or(false);
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                flagged: Some(!current),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Moves `project_id` up one slot among sibling projects sharing the same `folder_id`.
+    pub fn move_project_up(&mut self, project_id: Uuid) -> bool {
+        let (prev_id, _) = project_sibling_neighbors(&self.projects, project_id);
+        let Some(above_id) = prev_id else {
+            return false;
+        };
+        match self
+            .storage
+            .reorder_project(project_id, None, Some(above_id))
+        {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Moves `project_id` down one slot among sibling projects sharing the same `folder_id`.
+    pub fn move_project_down(&mut self, project_id: Uuid) -> bool {
+        let (_, next_id) = project_sibling_neighbors(&self.projects, project_id);
+        let Some(below_id) = next_id else {
+            return false;
+        };
+        match self
+            .storage
+            .reorder_project(project_id, Some(below_id), None)
+        {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Soft-deletes `project_id` in SQLite (cascading its tasks) and reconciles selection.
+    pub fn soft_delete_project(&mut self, project_id: Uuid) -> bool {
+        match self.storage.soft_delete_project(project_id) {
+            Ok(_) => {
+                if self.selected_project_id == Some(project_id) {
+                    self.selected_project_id = None;
+                    self.cancel_project_inline_editors();
+                }
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Creates a new root or child tag in SQLite, handling duplicate-name validation cleanly
+    /// via `last_error` without crashing.
+    pub fn create_tag(&mut self, title: String, parent_tag_id: Option<Uuid>) -> Option<Uuid> {
+        match self.storage.create_tag(CreateTagInput {
+            title,
+            parent_tag_id,
+            ..CreateTagInput::default()
+        }) {
+            Ok(tag) => {
+                self.expand_tag_ancestors(parent_tag_id);
+                self.selected_tag_id = Some(tag.id);
+                self.selected_task_id = None;
+                self.reload_all_recording_error();
+                Some(tag.id)
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                None
+            }
+        }
+    }
+
+    /// Renames `tag_id` in SQLite, reporting duplicate-name validation errors gracefully.
+    pub fn rename_tag(&mut self, tag_id: Uuid, new_title: String) -> bool {
+        match self.storage.update_tag(
+            tag_id,
+            UpdateTagInput {
+                title: Some(new_title),
+                parent_tag_id: None,
+                status: None,
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Toggles `tag_id`'s status between [`TagStatus::Active`] and [`TagStatus::OnHold`].
+    pub fn toggle_tag_status(&mut self, tag_id: Uuid) -> bool {
+        let current = self
+            .tags
+            .iter()
+            .find(|s| s.tag.id == tag_id)
+            .map(|s| s.tag.status)
+            .unwrap_or(TagStatus::Active);
+        let next = match current {
+            TagStatus::Active => TagStatus::OnHold,
+            TagStatus::OnHold => TagStatus::Active,
+        };
+        match self.storage.update_tag(
+            tag_id,
+            UpdateTagInput {
+                title: None,
+                parent_tag_id: None,
+                status: Some(next),
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Moves `tag_id` up one slot among sibling tags sharing the same `parent_tag_id`.
+    pub fn move_tag_up(&mut self, tag_id: Uuid) -> bool {
+        let (prev_id, _) = tag_sibling_neighbors(&self.tags, tag_id);
+        let Some(above_id) = prev_id else {
+            return false;
+        };
+        match self.storage.reorder_tag(tag_id, None, Some(above_id)) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Moves `tag_id` down one slot among sibling tags sharing the same `parent_tag_id`.
+    pub fn move_tag_down(&mut self, tag_id: Uuid) -> bool {
+        let (_, next_id) = tag_sibling_neighbors(&self.tags, tag_id);
+        let Some(below_id) = next_id else {
+            return false;
+        };
+        match self.storage.reorder_tag(tag_id, Some(below_id), None) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Soft-deletes `tag_id` in SQLite (promoting child tags and soft-deleting `task_tags` links).
+    pub fn soft_delete_tag(&mut self, tag_id: Uuid) -> bool {
+        match self.storage.soft_delete_tag(tag_id) {
+            Ok(_) => {
+                self.collapsed_tag_ids.remove(&tag_id);
+                if self.selected_tag_id == Some(tag_id) {
+                    self.selected_tag_id = None;
+                }
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Submits the currently active outline inline creation/rename editor.
+    ///
+    /// Keeps the editor open if validation fails (e.g., duplicate tag title or empty name) so
+    /// the user can immediately correct the input alongside the friendly error notice.
+    fn submit_outline_editor(&mut self) -> bool {
+        let Some(editor) = self.outline_editor.clone() else {
+            return false;
+        };
+        let draft = editor.draft.trim().to_string();
+        let succeeded = match editor.mode {
+            OutlineEditorMode::CreateFolder { parent_folder_id } => {
+                self.create_folder(draft, parent_folder_id).is_some()
+            }
+            OutlineEditorMode::CreateProject { folder_id } => {
+                self.create_project(draft, folder_id).is_some()
+            }
+            OutlineEditorMode::RenameFolder { folder_id } => self.rename_folder(folder_id, draft),
+            OutlineEditorMode::RenameProject { project_id } => {
+                self.rename_project(project_id, draft)
+            }
+            OutlineEditorMode::CreateTag { parent_tag_id } => {
+                self.create_tag(draft, parent_tag_id).is_some()
+            }
+            OutlineEditorMode::RenameTag { tag_id } => self.rename_tag(tag_id, draft),
+        };
+        if succeeded {
+            self.cancel_outline_editor();
+        }
+        succeeded
     }
 
     /// Creates a real SQLite task from `quick_capture_draft`, clears the draft, reloads counts &
@@ -702,8 +1412,15 @@ impl FoveaApp {
             self.select_adjacent_task(1);
         } else if ui.key_pressed(Key::Up) && !self.tasks.is_empty() {
             self.select_adjacent_task(-1);
-        } else if ui.key_pressed(Key::Escape) && self.is_searching() {
-            self.clear_search();
+        } else if ui.key_pressed(Key::Escape) {
+            if self.outline_editor.is_some()
+                || self.editing_project_title.is_some()
+                || self.editing_project_note.is_some()
+            {
+                self.cancel_all_inline_editors();
+            } else if self.is_searching() {
+                self.clear_search();
+            }
         }
 
         view_switched
@@ -951,6 +1668,1007 @@ impl FoveaApp {
             });
     }
 
+    fn active_outline_width(&self, window_w: f32) -> Option<f32> {
+        if !matches!(self.active_view, BuiltInView::Projects | BuiltInView::Tags) {
+            return None;
+        }
+        compute_outline_width(window_w, self.show_sidebar, self.show_inspector)
+    }
+
+    fn render_secondary_outline(&mut self, ui: &mut Ui<'_>, palette: &Palette, width: f32) {
+        match self.active_view {
+            BuiltInView::Projects => self.render_projects_outline(ui, palette, width),
+            BuiltInView::Tags => self.render_tags_outline(ui, palette, width),
+            BuiltInView::Inbox | BuiltInView::Flagged => {}
+        }
+    }
+
+    fn render_projects_outline(&mut self, ui: &mut Ui<'_>, palette: &Palette, width: f32) {
+        let mut open_new_project = false;
+        let mut open_new_folder = false;
+        let mut open_rename_folder: Option<(Uuid, String)> = None;
+        let mut open_rename_project: Option<(Uuid, String)> = None;
+        let mut move_up_folder: Option<Uuid> = None;
+        let mut move_down_folder: Option<Uuid> = None;
+        let mut delete_folder: Option<Uuid> = None;
+        let mut toggle_flag_project: Option<Uuid> = None;
+        let mut move_up_project: Option<Uuid> = None;
+        let mut move_down_project: Option<Uuid> = None;
+        let mut delete_project: Option<Uuid> = None;
+        let mut row_action: Option<ProjectOutlineAction> = None;
+
+        let rows =
+            flatten_project_outline(&self.folders, &self.projects, &self.collapsed_folder_ids);
+        let project_accent = BuiltInView::Projects.accent_color(palette.is_dark);
+
+        ui.column()
+            .w(width)
+            .h_fill()
+            .bg(palette.outline_bg)
+            .overflow_hidden()
+            .children(|ui| {
+                // Outline header: title + "+ 新建项目" & "+ 新建文件夹"
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(10)
+                    .gap(4)
+                    .items_center()
+                    .bg(palette.outline_header_bg)
+                    .children(|ui| {
+                        ui.text("项目大纲")
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(palette.text_secondary)
+                            .w_fill()
+                            .truncate();
+
+                        if outline_icon_button(
+                            ui,
+                            palette,
+                            IconName::Plus,
+                            "新建项目",
+                            "新建项目（在选中文件夹内或根级）",
+                            matches!(
+                                self.outline_editor.as_ref().map(|e| &e.mode),
+                                Some(OutlineEditorMode::CreateProject { .. })
+                            ),
+                            false,
+                            false,
+                        ) {
+                            open_new_project = true;
+                        }
+                        if outline_icon_button(
+                            ui,
+                            palette,
+                            IconName::FolderPlus,
+                            "新建文件夹",
+                            "新建文件夹（在选中文件夹内或根级）",
+                            matches!(
+                                self.outline_editor.as_ref().map(|e| &e.mode),
+                                Some(OutlineEditorMode::CreateFolder { .. })
+                            ),
+                            false,
+                            false,
+                        ) {
+                            open_new_folder = true;
+                        }
+                    });
+                ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
+
+                // Optional inline create/rename form for folders & projects
+                if matches!(
+                    self.outline_editor.as_ref().map(|e| &e.mode),
+                    Some(
+                        OutlineEditorMode::CreateFolder { .. }
+                            | OutlineEditorMode::CreateProject { .. }
+                            | OutlineEditorMode::RenameFolder { .. }
+                            | OutlineEditorMode::RenameProject { .. }
+                    )
+                ) {
+                    self.render_outline_inline_editor(ui, palette);
+                    ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
+                }
+
+                // Scrollable hierarchical folder -> project tree
+                ui.scroll().fill().children(|ui| {
+                    if rows.is_empty() {
+                        ui.column().w_fill().p(14).gap(6).children(|ui| {
+                            ui.text("暂无文件夹或项目")
+                                .text_size(12)
+                                .font_medium()
+                                .text_color(palette.text_secondary);
+                            ui.text("点击上方 + 新建项目或新建文件夹，按目录组织多步骤工作。")
+                                .text_size(11)
+                                .text_color(palette.text_muted);
+                        });
+                        return;
+                    }
+
+                    ui.column().w_fill().px(6).py(6).gap(2).children(|ui| {
+                        for row in &rows {
+                            let indent = (row.depth.min(5) as f32) * 14.0;
+                            match row.kind {
+                                ProjectOutlineRowKind::Folder {
+                                    folder_id,
+                                    has_children,
+                                    collapsed,
+                                    project_count,
+                                } => {
+                                    let Some(folder) =
+                                        self.folders.iter().find(|f| f.id == folder_id)
+                                    else {
+                                        continue;
+                                    };
+                                    let selected = self.selected_folder_id == Some(folder_id);
+                                    let mut chevron_clicked = false;
+                                    let (_, resp) = ui.key(("folder", folder_id), |ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .pl(6.0 + indent)
+                                            .pr(8)
+                                            .py(5)
+                                            .gap(4)
+                                            .items_center()
+                                            .rounded(6)
+                                            .when(selected, |s| s.bg(palette.outline_selected_bg))
+                                            .when(!selected, |s| {
+                                                s.hover(|h| h.bg(palette.outline_hover))
+                                            })
+                                            .children_with_response(|ui| {
+                                                if has_children {
+                                                    let toggle_label = if collapsed {
+                                                        format!("展开文件夹：{}", folder.title)
+                                                    } else {
+                                                        format!("折叠文件夹：{}", folder.title)
+                                                    };
+                                                    if chevron_toggle_button(
+                                                        ui,
+                                                        palette,
+                                                        collapsed,
+                                                        &toggle_label,
+                                                    ) {
+                                                        chevron_clicked = true;
+                                                    }
+                                                } else {
+                                                    ui.container(Style::default().w(18).h(18));
+                                                }
+
+                                                let folder_icon = if collapsed {
+                                                    IconName::Folder
+                                                } else {
+                                                    IconName::FolderOpen
+                                                };
+                                                ui.icon(folder_icon).size(14).text_color(
+                                                    if selected {
+                                                        project_accent
+                                                    } else {
+                                                        palette.text_secondary
+                                                    },
+                                                );
+
+                                                ui.text(&folder.title)
+                                                    .text_size(13)
+                                                    .when(selected, |t| t.font_semibold())
+                                                    .text_color(palette.text_primary)
+                                                    .w_fill()
+                                                    .truncate();
+
+                                                if project_count > 0 {
+                                                    ui.row()
+                                                        .px(5)
+                                                        .py(1)
+                                                        .bg(palette.outline_badge_bg)
+                                                        .rounded(999)
+                                                        .children(|ui| {
+                                                            ui.text(project_count)
+                                                                .text_size(10)
+                                                                .text_color(palette.text_muted);
+                                                        });
+                                                }
+                                            })
+                                    });
+                                    if resp.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if chevron_clicked {
+                                        row_action = Some(
+                                            ProjectOutlineAction::ToggleFolderCollapsed(folder_id),
+                                        );
+                                    } else if resp.clicked() {
+                                        row_action =
+                                            Some(ProjectOutlineAction::SelectFolder(folder_id));
+                                    }
+                                }
+                                ProjectOutlineRowKind::Project { project_id } => {
+                                    let Some(summary) =
+                                        self.projects.iter().find(|s| s.project.id == project_id)
+                                    else {
+                                        continue;
+                                    };
+                                    let project = &summary.project;
+                                    let selected = self.selected_project_id == Some(project_id);
+                                    let status_color = palette.project_status_color(project.status);
+                                    let is_dimmed = matches!(
+                                        project.status,
+                                        ProjectStatus::OnHold
+                                            | ProjectStatus::Completed
+                                            | ProjectStatus::Dropped
+                                    );
+                                    let mut flag_icon_clicked = false;
+                                    let (_, resp) = ui.key(("project", project_id), |ui| {
+                                        ui.row()
+                                            .w_fill()
+                                            .pl(24.0 + indent)
+                                            .pr(8)
+                                            .py(5)
+                                            .gap(6)
+                                            .items_center()
+                                            .rounded(6)
+                                            .when(selected, |s| s.bg(palette.outline_selected_bg))
+                                            .when(!selected, |s| {
+                                                s.hover(|h| h.bg(palette.outline_hover))
+                                            })
+                                            .children_with_response(|ui| {
+                                                ui.icon(project_status_icon(project.status))
+                                                    .size(13)
+                                                    .text_color(status_color);
+
+                                                ui.text(&project.title)
+                                                    .text_size(13)
+                                                    .when(selected, |t| t.font_semibold())
+                                                    .text_color(if is_dimmed && !selected {
+                                                        palette.text_muted
+                                                    } else {
+                                                        palette.text_primary
+                                                    })
+                                                    .w_fill()
+                                                    .truncate();
+
+                                                if project.flagged
+                                                    && mini_solid_flag_indicator(ui, palette)
+                                                {
+                                                    flag_icon_clicked = true;
+                                                }
+
+                                                if summary.remaining_task_count > 0 {
+                                                    ui.row()
+                                                        .px(5)
+                                                        .py(1)
+                                                        .bg(palette.outline_badge_bg)
+                                                        .rounded(999)
+                                                        .children(|ui| {
+                                                            ui.text(summary.remaining_task_count)
+                                                                .text_size(10)
+                                                                .text_color(palette.text_muted);
+                                                        });
+                                                }
+                                            })
+                                    });
+                                    if resp.hovered() {
+                                        ui.set_cursor(CursorIcon::Pointer);
+                                    }
+                                    if resp.clicked() || flag_icon_clicked {
+                                        row_action =
+                                            Some(ProjectOutlineAction::SelectProject(project_id));
+                                    }
+                                }
+                            }
+                        }
+                    });
+                });
+
+                // Contextual footer action bar for the currently selected folder or project
+                if let Some(folder) = self.selected_folder().cloned() {
+                    let (prev_sib, next_sib) = folder_sibling_neighbors(&self.folders, folder.id);
+                    ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
+                    ui.column()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .gap(6)
+                        .bg(palette.outline_header_bg)
+                        .children(|ui| {
+                            ui.text(format!("文件夹：{}", folder.title))
+                                .text_size(11)
+                                .font_medium()
+                                .text_color(palette.text_secondary)
+                                .truncate();
+                            ui.row().w_fill().gap(2).items_center().children(|ui| {
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Edit,
+                                    "重命名文件夹",
+                                    "重命名当前选中文件夹",
+                                    false,
+                                    false,
+                                    false,
+                                ) {
+                                    open_rename_folder = Some((folder.id, folder.title.clone()));
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowUp,
+                                    "上移文件夹",
+                                    "在同级目录中上移该文件夹",
+                                    false,
+                                    prev_sib.is_none(),
+                                    false,
+                                ) {
+                                    move_up_folder = Some(folder.id);
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowDown,
+                                    "下移文件夹",
+                                    "在同级目录中下移该文件夹",
+                                    false,
+                                    next_sib.is_none(),
+                                    false,
+                                ) {
+                                    move_down_folder = Some(folder.id);
+                                }
+                                ui.spacer();
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Trash,
+                                    "删除文件夹",
+                                    "软删除文件夹（子文件夹和子项目会自动上提至上级目录）",
+                                    false,
+                                    false,
+                                    true,
+                                ) {
+                                    delete_folder = Some(folder.id);
+                                }
+                            });
+                        });
+                } else if let Some(summary) = self.selected_project().cloned() {
+                    let project = &summary.project;
+                    let (prev_sib, next_sib) =
+                        project_sibling_neighbors(&self.projects, project.id);
+                    ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
+                    ui.column()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .gap(6)
+                        .bg(palette.outline_header_bg)
+                        .children(|ui| {
+                            ui.text(format!(
+                                "项目：{} · {}",
+                                project.title,
+                                project_status_label(project.status)
+                            ))
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(palette.text_secondary)
+                            .truncate();
+                            ui.row().w_fill().gap(2).items_center().children(|ui| {
+                                if project_flag_button(
+                                    ui,
+                                    palette,
+                                    project.flagged,
+                                    &project.title,
+                                    "切换项目旗标",
+                                ) {
+                                    toggle_flag_project = Some(project.id);
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Edit,
+                                    "重命名项目",
+                                    "重命名当前选中项目",
+                                    false,
+                                    false,
+                                    false,
+                                ) {
+                                    open_rename_project = Some((project.id, project.title.clone()));
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowUp,
+                                    "上移项目",
+                                    "在同级目录中上移该项目",
+                                    false,
+                                    prev_sib.is_none(),
+                                    false,
+                                ) {
+                                    move_up_project = Some(project.id);
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowDown,
+                                    "下移项目",
+                                    "在同级目录中下移该项目",
+                                    false,
+                                    next_sib.is_none(),
+                                    false,
+                                ) {
+                                    move_down_project = Some(project.id);
+                                }
+                                ui.spacer();
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Trash,
+                                    "删除项目",
+                                    "软删除该项目及其任务",
+                                    false,
+                                    false,
+                                    true,
+                                ) {
+                                    delete_project = Some(project.id);
+                                }
+                            });
+                        });
+                }
+            });
+
+        // Execute deferred outline interactions cleanly after layout closure.
+        if open_new_project {
+            let target_folder = self.default_target_folder_id();
+            self.open_outline_editor(
+                OutlineEditorMode::CreateProject {
+                    folder_id: target_folder,
+                },
+                String::new(),
+            );
+            ui.request_repaint();
+        } else if open_new_folder {
+            let target_folder = self.default_target_folder_id();
+            self.open_outline_editor(
+                OutlineEditorMode::CreateFolder {
+                    parent_folder_id: target_folder,
+                },
+                String::new(),
+            );
+            ui.request_repaint();
+        } else if let Some((fid, title)) = open_rename_folder {
+            self.open_outline_editor(OutlineEditorMode::RenameFolder { folder_id: fid }, title);
+            ui.request_repaint();
+        } else if let Some((pid, title)) = open_rename_project {
+            self.open_outline_editor(OutlineEditorMode::RenameProject { project_id: pid }, title);
+            ui.request_repaint();
+        } else if let Some(fid) = move_up_folder {
+            let _ = self.move_folder_up(fid);
+        } else if let Some(fid) = move_down_folder {
+            let _ = self.move_folder_down(fid);
+        } else if let Some(fid) = delete_folder {
+            if self.soft_delete_folder(fid) {
+                ui.request_repaint();
+            }
+        } else if let Some(pid) = toggle_flag_project {
+            if self.toggle_project_flagged(pid) {
+                ui.request_repaint();
+            }
+        } else if let Some(pid) = move_up_project {
+            let _ = self.move_project_up(pid);
+        } else if let Some(pid) = move_down_project {
+            let _ = self.move_project_down(pid);
+        } else if let Some(pid) = delete_project {
+            if self.soft_delete_project(pid) {
+                ui.request_repaint();
+            }
+        } else if let Some(action) = row_action {
+            match action {
+                ProjectOutlineAction::SelectFolder(fid) => self.select_folder(fid),
+                ProjectOutlineAction::SelectProject(pid) => self.select_project(pid),
+                ProjectOutlineAction::ToggleFolderCollapsed(fid) => {
+                    self.toggle_folder_collapsed(fid);
+                }
+            }
+        }
+    }
+
+    fn render_tags_outline(&mut self, ui: &mut Ui<'_>, palette: &Palette, width: f32) {
+        let mut open_new_root_tag = false;
+        let mut open_new_child_tag = false;
+        let mut open_rename_tag: Option<(Uuid, String)> = None;
+        let mut toggle_status_tag: Option<Uuid> = None;
+        let mut move_up_tag: Option<Uuid> = None;
+        let mut move_down_tag: Option<Uuid> = None;
+        let mut delete_tag: Option<Uuid> = None;
+        let mut row_action: Option<TagOutlineAction> = None;
+
+        let rows = flatten_tag_outline(&self.tags, &self.collapsed_tag_ids);
+        let tag_accent = BuiltInView::Tags.accent_color(palette.is_dark);
+        let has_selected_tag = self.selected_tag_id.is_some();
+
+        ui.column()
+            .w(width)
+            .h_fill()
+            .bg(palette.outline_bg)
+            .overflow_hidden()
+            .children(|ui| {
+                // Outline header: title + "+ 新建根标签" & "+ 新建子标签"
+                ui.row()
+                    .w_fill()
+                    .px(12)
+                    .py(10)
+                    .gap(4)
+                    .items_center()
+                    .bg(palette.outline_header_bg)
+                    .children(|ui| {
+                        ui.text("标签树")
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(palette.text_secondary)
+                            .w_fill()
+                            .truncate();
+
+                        if outline_icon_button(
+                            ui,
+                            palette,
+                            IconName::Plus,
+                            "新建根标签",
+                            "新建根级标签",
+                            matches!(
+                                self.outline_editor.as_ref().map(|e| &e.mode),
+                                Some(OutlineEditorMode::CreateTag {
+                                    parent_tag_id: None
+                                })
+                            ),
+                            false,
+                            false,
+                        ) {
+                            open_new_root_tag = true;
+                        }
+                        if outline_icon_button(
+                            ui,
+                            palette,
+                            IconName::ListTree,
+                            "新建子标签",
+                            "在当前选中标签下新建子标签",
+                            matches!(
+                                self.outline_editor.as_ref().map(|e| &e.mode),
+                                Some(OutlineEditorMode::CreateTag {
+                                    parent_tag_id: Some(_)
+                                })
+                            ),
+                            !has_selected_tag,
+                            false,
+                        ) {
+                            open_new_child_tag = true;
+                        }
+                    });
+                ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
+
+                // Optional inline create/rename form for tags
+                if matches!(
+                    self.outline_editor.as_ref().map(|e| &e.mode),
+                    Some(OutlineEditorMode::CreateTag { .. } | OutlineEditorMode::RenameTag { .. })
+                ) {
+                    self.render_outline_inline_editor(ui, palette);
+                    ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
+                }
+
+                // Scrollable hierarchical tag tree
+                ui.scroll().fill().children(|ui| {
+                    if rows.is_empty() {
+                        ui.column().w_fill().p(14).gap(6).children(|ui| {
+                            ui.text("暂无标签")
+                                .text_size(12)
+                                .font_medium()
+                                .text_color(palette.text_secondary);
+                            ui.text("点击上方 + 新建根标签，按场景、人物或精力横向归类任务。")
+                                .text_size(11)
+                                .text_color(palette.text_muted);
+                        });
+                        return;
+                    }
+
+                    ui.column().w_fill().px(6).py(6).gap(2).children(|ui| {
+                        for row in &rows {
+                            let Some(summary) = self.tags.iter().find(|s| s.tag.id == row.tag_id)
+                            else {
+                                continue;
+                            };
+                            let tag = &summary.tag;
+                            let selected = self.selected_tag_id == Some(tag.id);
+                            let is_on_hold = tag.status == TagStatus::OnHold;
+                            let indent = (row.depth.min(5) as f32) * 14.0;
+                            let mut chevron_clicked = false;
+
+                            let (_, resp) = ui.key(("tag", tag.id), |ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .pl(6.0 + indent)
+                                    .pr(8)
+                                    .py(5)
+                                    .gap(4)
+                                    .items_center()
+                                    .rounded(6)
+                                    .when(selected, |s| s.bg(palette.outline_selected_tags_bg))
+                                    .when(!selected, |s| s.hover(|h| h.bg(palette.outline_hover)))
+                                    .children_with_response(|ui| {
+                                        if row.has_children {
+                                            let toggle_label = if row.collapsed {
+                                                format!("展开标签：{}", tag.title)
+                                            } else {
+                                                format!("折叠标签：{}", tag.title)
+                                            };
+                                            if chevron_toggle_button(
+                                                ui,
+                                                palette,
+                                                row.collapsed,
+                                                &toggle_label,
+                                            ) {
+                                                chevron_clicked = true;
+                                            }
+                                        } else {
+                                            ui.container(Style::default().w(18).h(18));
+                                        }
+
+                                        ui.icon(IconName::Tag).size(13).text_color(if is_on_hold {
+                                            palette.status_on_hold
+                                        } else {
+                                            tag_accent
+                                        });
+
+                                        ui.text(&tag.title)
+                                            .text_size(13)
+                                            .when(selected, |t| t.font_semibold())
+                                            .text_color(if is_on_hold && !selected {
+                                                palette.text_muted
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .w_fill()
+                                            .truncate();
+
+                                        if is_on_hold {
+                                            ui.row()
+                                                .px(4)
+                                                .py(1)
+                                                .bg(palette.status_on_hold.alpha(0.16))
+                                                .rounded(4)
+                                                .children(|ui| {
+                                                    ui.text("搁置")
+                                                        .text_size(10)
+                                                        .text_color(palette.status_on_hold);
+                                                });
+                                        }
+
+                                        if summary.active_task_count > 0 {
+                                            ui.row()
+                                                .px(5)
+                                                .py(1)
+                                                .bg(palette.outline_badge_bg)
+                                                .rounded(999)
+                                                .children(|ui| {
+                                                    ui.text(summary.active_task_count)
+                                                        .text_size(10)
+                                                        .text_color(palette.text_muted);
+                                                });
+                                        }
+                                    })
+                            });
+                            if resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            if chevron_clicked {
+                                row_action = Some(TagOutlineAction::ToggleTagCollapsed(tag.id));
+                            } else if resp.clicked() {
+                                row_action = Some(TagOutlineAction::SelectTag(tag.id));
+                            }
+                        }
+                    });
+                });
+
+                // Contextual footer action bar for the currently selected tag
+                if let Some(summary) = self.selected_tag().cloned() {
+                    let tag = &summary.tag;
+                    let is_on_hold = tag.status == TagStatus::OnHold;
+                    let (prev_sib, next_sib) = tag_sibling_neighbors(&self.tags, tag.id);
+                    ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
+                    ui.column()
+                        .w_fill()
+                        .px(10)
+                        .py(8)
+                        .gap(6)
+                        .bg(palette.outline_header_bg)
+                        .children(|ui| {
+                            ui.text(format!(
+                                "标签：{} · {}",
+                                tag.title,
+                                tag_status_label(tag.status)
+                            ))
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(palette.text_secondary)
+                            .truncate();
+                            ui.row().w_fill().gap(2).items_center().children(|ui| {
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Edit,
+                                    "重命名标签",
+                                    "重命名当前选中标签",
+                                    false,
+                                    false,
+                                    false,
+                                ) {
+                                    open_rename_tag = Some((tag.id, tag.title.clone()));
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    if is_on_hold {
+                                        IconName::Play
+                                    } else {
+                                        IconName::Pause
+                                    },
+                                    "切换标签状态",
+                                    if is_on_hold {
+                                        "恢复标签为活跃状态"
+                                    } else {
+                                        "将标签切换为搁置状态"
+                                    },
+                                    is_on_hold,
+                                    false,
+                                    false,
+                                ) {
+                                    toggle_status_tag = Some(tag.id);
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowUp,
+                                    "上移标签",
+                                    "在同级标签中上移",
+                                    false,
+                                    prev_sib.is_none(),
+                                    false,
+                                ) {
+                                    move_up_tag = Some(tag.id);
+                                }
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowDown,
+                                    "下移标签",
+                                    "在同级标签中下移",
+                                    false,
+                                    next_sib.is_none(),
+                                    false,
+                                ) {
+                                    move_down_tag = Some(tag.id);
+                                }
+                                ui.spacer();
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Trash,
+                                    "删除标签",
+                                    "软删除该标签（子标签自动上提，任务关联同步清理）",
+                                    false,
+                                    false,
+                                    true,
+                                ) {
+                                    delete_tag = Some(tag.id);
+                                }
+                            });
+                        });
+                }
+            });
+
+        // Execute deferred tag outline actions cleanly after layout closure.
+        if open_new_root_tag {
+            self.open_outline_editor(
+                OutlineEditorMode::CreateTag {
+                    parent_tag_id: None,
+                },
+                String::new(),
+            );
+            ui.request_repaint();
+        } else if open_new_child_tag {
+            self.open_outline_editor(
+                OutlineEditorMode::CreateTag {
+                    parent_tag_id: self.selected_tag_id,
+                },
+                String::new(),
+            );
+            ui.request_repaint();
+        } else if let Some((tid, title)) = open_rename_tag {
+            self.open_outline_editor(OutlineEditorMode::RenameTag { tag_id: tid }, title);
+            ui.request_repaint();
+        } else if let Some(tid) = toggle_status_tag {
+            if self.toggle_tag_status(tid) {
+                ui.request_repaint();
+            }
+        } else if let Some(tid) = move_up_tag {
+            let _ = self.move_tag_up(tid);
+        } else if let Some(tid) = move_down_tag {
+            let _ = self.move_tag_down(tid);
+        } else if let Some(tid) = delete_tag {
+            if self.soft_delete_tag(tid) {
+                ui.request_repaint();
+            }
+        } else if let Some(action) = row_action {
+            match action {
+                TagOutlineAction::SelectTag(tid) => self.select_tag(tid),
+                TagOutlineAction::ToggleTagCollapsed(tid) => self.toggle_tag_collapsed(tid),
+            }
+        }
+    }
+
+    fn render_outline_inline_editor(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let Some(mode) = self.outline_editor.as_ref().map(|e| e.mode.clone()) else {
+            return;
+        };
+
+        let default_folder = self.default_target_folder_id();
+        let folder_name_of = |fid: Uuid| -> String {
+            self.folders
+                .iter()
+                .find(|f| f.id == fid)
+                .map(|f| f.title.clone())
+                .unwrap_or_else(|| "文件夹".to_string())
+        };
+        let tag_name_of = |tid: Uuid| -> String {
+            self.tags
+                .iter()
+                .find(|s| s.tag.id == tid)
+                .map(|s| s.tag.title.clone())
+                .unwrap_or_else(|| "标签".to_string())
+        };
+
+        let (heading, input_label, placeholder, confirm_label, scope_toggle) = match &mode {
+            OutlineEditorMode::CreateFolder { parent_folder_id } => {
+                let heading = match parent_folder_id {
+                    Some(fid) => format!("在「{}」下新建文件夹", folder_name_of(*fid)),
+                    None => "新建根级文件夹".to_string(),
+                };
+                let toggle = match (parent_folder_id, default_folder) {
+                    (Some(_), _) => Some(("改为根级", None)),
+                    (None, Some(fid)) => Some(("放入当前目录", Some(fid))),
+                    (None, None) => None,
+                };
+                (heading, "新建文件夹标题", "输入文件夹名称…", "创建", toggle)
+            }
+            OutlineEditorMode::CreateProject { folder_id } => {
+                let heading = match folder_id {
+                    Some(fid) => format!("在「{}」下新建项目", folder_name_of(*fid)),
+                    None => "新建根级项目".to_string(),
+                };
+                let toggle = match (folder_id, default_folder) {
+                    (Some(_), _) => Some(("改为根级", None)),
+                    (None, Some(fid)) => Some(("放入当前目录", Some(fid))),
+                    (None, None) => None,
+                };
+                (heading, "新建项目标题", "输入项目名称…", "创建", toggle)
+            }
+            OutlineEditorMode::RenameFolder { .. } => (
+                "重命名文件夹".to_string(),
+                "重命名文件夹输入框",
+                "输入新的文件夹名称…",
+                "保存",
+                None,
+            ),
+            OutlineEditorMode::RenameProject { .. } => (
+                "重命名项目".to_string(),
+                "重命名项目输入框",
+                "输入新的项目名称…",
+                "保存",
+                None,
+            ),
+            OutlineEditorMode::CreateTag { parent_tag_id } => {
+                let heading = match parent_tag_id {
+                    Some(tid) => format!("在「{}」下新建子标签", tag_name_of(*tid)),
+                    None => "新建根标签".to_string(),
+                };
+                (heading, "新建标签标题", "输入标签名称…", "创建", None)
+            }
+            OutlineEditorMode::RenameTag { .. } => (
+                "重命名标签".to_string(),
+                "重命名标签输入框",
+                "输入新的标签名称…",
+                "保存",
+                None,
+            ),
+        };
+
+        let mut submitted = false;
+        let mut cancelled = false;
+        let mut next_scope: Option<Option<Uuid>> = None;
+
+        ui.column()
+            .w_fill()
+            .px(10)
+            .py(8)
+            .gap(6)
+            .bg(palette.stage_bg)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .gap(4)
+                    .items_center()
+                    .justify_between()
+                    .children(|ui| {
+                        ui.text(&heading)
+                            .text_size(11)
+                            .font_semibold()
+                            .text_color(palette.text_secondary)
+                            .w_fill()
+                            .truncate();
+
+                        if let Some((toggle_text, target_opt)) = scope_toggle
+                            && ui
+                                .button(toggle_text)
+                                .ghost()
+                                .small()
+                                .aria_label("切换创建位置")
+                                .clicked()
+                        {
+                            next_scope = Some(target_opt);
+                        }
+                    });
+
+                if let Some(editor) = self.outline_editor.as_mut() {
+                    let resp = ui
+                        .text_input(&mut editor.draft)
+                        .small()
+                        .placeholder(placeholder)
+                        .aria_label(input_label)
+                        .response();
+                    if std::mem::take(&mut self.focus_outline_editor_requested) {
+                        ui.focus(&resp);
+                    }
+                    if resp.submitted() {
+                        submitted = true;
+                    }
+                }
+
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    if ui
+                        .button(confirm_label)
+                        .primary()
+                        .small()
+                        .aria_label("确认大纲编辑")
+                        .clicked()
+                    {
+                        submitted = true;
+                    }
+                    if ui
+                        .button("取消")
+                        .outline()
+                        .small()
+                        .aria_label("取消大纲编辑")
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                });
+            });
+
+        if let Some(target_parent) = next_scope
+            && let Some(editor) = self.outline_editor.as_mut()
+        {
+            match &mut editor.mode {
+                OutlineEditorMode::CreateFolder { parent_folder_id } => {
+                    *parent_folder_id = target_parent;
+                }
+                OutlineEditorMode::CreateProject { folder_id } => {
+                    *folder_id = target_parent;
+                }
+                _ => {}
+            }
+        }
+        if submitted && self.submit_outline_editor() {
+            ui.request_repaint();
+        } else if cancelled {
+            self.cancel_outline_editor();
+            self.last_error = None;
+        }
+    }
+
     fn render_stage_and_inspector(
         &mut self,
         ui: &mut Ui<'_>,
@@ -991,41 +2709,21 @@ impl FoveaApp {
     fn render_stage(&mut self, ui: &mut Ui<'_>, palette: &Palette, now_local: NaiveDateTime) {
         let searching = self.is_searching();
         let view = self.active_view;
-        let heading_color = if searching {
-            if palette.is_dark {
-                Color::hex(0x53A8FF)
-            } else {
-                COLOR_PROJECTS
-            }
-        } else {
-            view.accent_color(palette.is_dark)
-        };
-        let heading_title = if searching {
-            "搜索结果"
-        } else {
-            view.label()
-        };
-        let subtitle = if searching {
-            let trimmed = self.search_query.trim();
-            if self.include_closed {
-                format!(
-                    "找到 {} 个匹配任务（关键词：「{trimmed}」· 含已完成/已放弃）",
-                    self.tasks.len()
-                )
-            } else {
-                format!(
-                    "找到 {} 个匹配任务（关键词：「{trimmed}」）",
-                    self.tasks.len()
-                )
-            }
-        } else {
-            let display_count = match view {
-                BuiltInView::Projects => self.projects.len(),
-                BuiltInView::Tags => self.tags.len(),
-                BuiltInView::Inbox | BuiltInView::Flagged => self.tasks.len(),
-            };
-            view.count_subtitle(display_count, self.include_closed)
-        };
+        let selected_project = (!searching && view == BuiltInView::Projects)
+            .then(|| self.selected_project().cloned())
+            .flatten();
+        let selected_folder =
+            (!searching && view == BuiltInView::Projects && selected_project.is_none())
+                .then(|| self.selected_folder().cloned())
+                .flatten();
+        let selected_tag = (!searching && view == BuiltInView::Tags)
+            .then(|| self.selected_tag().cloned())
+            .flatten();
+
+        let show_quick_capture = searching
+            || matches!(view, BuiltInView::Inbox | BuiltInView::Flagged)
+            || selected_project.is_some()
+            || selected_tag.is_some();
 
         let has_selected_task = self.selected_task().is_some();
         let can_move_up = self.can_move_selected_up();
@@ -1035,175 +2733,695 @@ impl FoveaApp {
         let mut move_down_clicked = false;
         let mut delete_clicked = false;
         let mut clear_search_clicked = false;
-        let mut new_project_selection: Option<Uuid> = None;
-        let mut new_tag_selection: Option<Uuid> = None;
+        let mut quick_submitted = false;
+
+        // Deferred project & tag stage header actions
+        let mut start_edit_project_title: Option<(Uuid, String)> = None;
+        let mut commit_project_title: Option<Uuid> = None;
+        let mut cancel_project_title = false;
+        let mut start_edit_project_note: Option<(Uuid, String)> = None;
+        let mut commit_project_note: Option<Uuid> = None;
+        let mut cancel_project_note = false;
+        let mut set_project_status_req: Option<(Uuid, ProjectStatus)> = None;
+        let mut toggle_project_flag_req: Option<Uuid> = None;
+        let mut toggle_tag_status_req: Option<Uuid> = None;
+        let mut cta_create_project_in: Option<Option<Uuid>> = None;
+        let mut cta_create_folder_in: Option<Option<Uuid>> = None;
+        let mut cta_create_root_tag = false;
+        let mut dismiss_error = false;
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
-            // Stage header: large themed bold title + muted count subtitle + selected-task actions
-            ui.row()
-                .w_fill()
-                .px(24)
-                .pt(16)
-                .pb(10)
-                .gap(12)
-                .items_center()
-                .children(|ui| {
-                    ui.column().w_fill().gap(2).children(|ui| {
-                        ui.text(heading_title)
-                            .text_size(24)
-                            .font_bold()
-                            .text_color(heading_color)
-                            .truncate();
-                        ui.text(&subtitle)
-                            .text_size(12)
-                            .text_color(palette.text_muted)
-                            .truncate();
-                    });
+            // ---------------------------------------------------------------
+            // 1. Contextual stage header
+            // ---------------------------------------------------------------
+            if let Some(summary) = &selected_project {
+                let project = &summary.project;
+                let project_accent = BuiltInView::Projects.accent_color(palette.is_dark);
+                let breadcrumb = folder_breadcrumb_path(&self.folders, project.folder_id);
+                let breadcrumb_text = if breadcrumb.is_empty() {
+                    "根目录".to_string()
+                } else {
+                    breadcrumb.join(" / ")
+                };
 
-                    if searching && ui.button("清除搜索").outline().small().clicked() {
-                        clear_search_clicked = true;
+                ui.column()
+                    .w_fill()
+                    .px(24)
+                    .pt(14)
+                    .pb(10)
+                    .gap(8)
+                    .children(|ui| {
+                        // Breadcrumb path
+                        ui.row().w_fill().gap(5).items_center().children(|ui| {
+                            ui.icon(IconName::Folder)
+                                .size(12)
+                                .text_color(palette.text_muted);
+                            ui.text(&breadcrumb_text)
+                                .text_size(11)
+                                .text_color(palette.text_muted)
+                                .truncate();
+                        });
+
+                        // Blue project title (or inline title editor) + project flag & task controls
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if self.editing_project_title == Some(project.id) {
+                                let title_resp = ui
+                                    .text_input(&mut self.project_title_draft)
+                                    .small()
+                                    .placeholder("输入项目标题…")
+                                    .aria_label("项目标题输入框")
+                                    .response();
+                                if std::mem::take(&mut self.focus_project_title_requested) {
+                                    ui.focus(&title_resp);
+                                }
+                                if title_resp.submitted() {
+                                    commit_project_title = Some(project.id);
+                                }
+                                if ui
+                                    .button("保存")
+                                    .primary()
+                                    .small()
+                                    .aria_label("保存项目标题")
+                                    .clicked()
+                                {
+                                    commit_project_title = Some(project.id);
+                                }
+                                if ui
+                                    .button("取消")
+                                    .outline()
+                                    .small()
+                                    .aria_label("取消编辑项目标题")
+                                    .clicked()
+                                {
+                                    cancel_project_title = true;
+                                }
+                            } else {
+                                let title_resp = ui
+                                    .text(&project.title)
+                                    .text_size(24)
+                                    .font_bold()
+                                    .text_color(project_accent)
+                                    .w_fill()
+                                    .truncate()
+                                    .response();
+                                if title_resp.double_clicked() {
+                                    start_edit_project_title =
+                                        Some((project.id, project.title.clone()));
+                                }
+
+                                if outline_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Edit,
+                                    "编辑项目标题",
+                                    "就地编辑项目标题",
+                                    false,
+                                    false,
+                                    false,
+                                ) {
+                                    start_edit_project_title =
+                                        Some((project.id, project.title.clone()));
+                                }
+                            }
+
+                            if project_flag_button(
+                                ui,
+                                palette,
+                                project.flagged,
+                                &project.title,
+                                "切换当前项目旗标",
+                            ) {
+                                toggle_project_flag_req = Some(project.id);
+                            }
+
+                            if has_selected_task {
+                                ui.row().gap(2).items_center().children(|ui| {
+                                    if stage_action_icon_button(
+                                        ui,
+                                        palette,
+                                        IconName::ArrowUp,
+                                        "上移任务",
+                                        "上移当前选中任务 (Ctrl+Shift+Up)",
+                                        !can_move_up,
+                                        false,
+                                    ) {
+                                        move_up_clicked = true;
+                                    }
+                                    if stage_action_icon_button(
+                                        ui,
+                                        palette,
+                                        IconName::ArrowDown,
+                                        "下移任务",
+                                        "下移当前选中任务 (Ctrl+Shift+Down)",
+                                        !can_move_down,
+                                        false,
+                                    ) {
+                                        move_down_clicked = true;
+                                    }
+                                    if stage_action_icon_button(
+                                        ui,
+                                        palette,
+                                        IconName::Trash,
+                                        "删除任务",
+                                        "删除当前选中任务 (Delete)",
+                                        false,
+                                        true,
+                                    ) {
+                                        delete_clicked = true;
+                                    }
+                                });
+                            }
+                        });
+
+                        // Project status switcher + defer/due schedule summary + count
+                        ui.flow()
+                            .w_fill()
+                            .gap_x(8)
+                            .gap_y(6)
+                            .items_center()
+                            .children(|ui| {
+                                for status in PROJECT_STATUSES {
+                                    let active = project.status == status;
+                                    let label = project_status_label(status);
+                                    let aria = format!("项目状态：{label}");
+                                    let btn = ui.button(label).small().aria_label(&aria);
+                                    let clicked = if active {
+                                        btn.primary().clicked()
+                                    } else {
+                                        btn.outline().clicked()
+                                    };
+                                    if clicked && !active {
+                                        set_project_status_req = Some((project.id, status));
+                                    }
+                                }
+
+                                let ref_year = now_local.year();
+                                if let Some(defer) = &project.defer_at {
+                                    let text = format!(
+                                        "推迟 {}",
+                                        format_compact_schedule(defer, "00:00", ref_year)
+                                    );
+                                    let _ = meta_inline_item(
+                                        ui,
+                                        IconName::Clock,
+                                        &text,
+                                        palette.text_secondary,
+                                        false,
+                                    );
+                                }
+                                if let Some(due) = &project.due_at {
+                                    let overdue = matches!(
+                                        project.status,
+                                        ProjectStatus::Active | ProjectStatus::OnHold
+                                    ) && due.to_naive() < now_local;
+                                    let text = format!(
+                                        "截止 {}",
+                                        format_compact_schedule(due, "23:59", ref_year)
+                                    );
+                                    let _ = meta_inline_item(
+                                        ui,
+                                        IconName::Calendar,
+                                        &text,
+                                        if overdue {
+                                            palette.overdue
+                                        } else {
+                                            palette.text_secondary
+                                        },
+                                        overdue,
+                                    );
+                                }
+
+                                let count_label = if self.include_closed {
+                                    format!("{} 个动作 · 含已完成/已放弃", self.tasks.len())
+                                } else {
+                                    format!("{} 个剩余动作", summary.remaining_task_count)
+                                };
+                                ui.text(&count_label)
+                                    .text_size(12)
+                                    .text_color(palette.text_muted);
+                            });
+
+                        // Inline project note preview or multiline note editor
+                        if self.editing_project_note == Some(project.id) {
+                            ui.column().w_fill().gap(6).children(|ui| {
+                                let note_resp = ui
+                                    .textarea(&mut self.project_note_draft)
+                                    .multiline(2)
+                                    .placeholder("输入项目备注（清空后保存可清除备注）…")
+                                    .aria_label("项目备注输入框")
+                                    .response();
+                                if std::mem::take(&mut self.focus_project_note_requested) {
+                                    ui.focus(&note_resp);
+                                }
+                                ui.row().gap(6).items_center().children(|ui| {
+                                    if ui
+                                        .button("保存备注")
+                                        .primary()
+                                        .small()
+                                        .aria_label("保存项目备注")
+                                        .clicked()
+                                    {
+                                        commit_project_note = Some(project.id);
+                                    }
+                                    if ui
+                                        .button("取消")
+                                        .outline()
+                                        .small()
+                                        .aria_label("取消编辑项目备注")
+                                        .clicked()
+                                    {
+                                        cancel_project_note = true;
+                                    }
+                                });
+                            });
+                        } else {
+                            let note_preview = project
+                                .note
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
+                            ui.row()
+                                .w_fill()
+                                .px(10)
+                                .py(6)
+                                .gap(8)
+                                .items_center()
+                                .bg(palette.row_hover)
+                                .rounded(6)
+                                .children(|ui| {
+                                    ui.icon(IconName::FileText)
+                                        .size(13)
+                                        .text_color(palette.text_muted);
+                                    match note_preview {
+                                        Some(text) => {
+                                            ui.text(text)
+                                                .text_size(12)
+                                                .text_color(palette.text_secondary)
+                                                .w_fill()
+                                                .truncate();
+                                        }
+                                        None => {
+                                            ui.text("添加项目备注…")
+                                                .text_size(12)
+                                                .text_color(palette.text_muted)
+                                                .w_fill()
+                                                .truncate();
+                                        }
+                                    }
+                                    if ui
+                                        .button(if note_preview.is_some() {
+                                            "编辑备注"
+                                        } else {
+                                            "添加备注"
+                                        })
+                                        .ghost()
+                                        .small()
+                                        .aria_label("编辑项目备注")
+                                        .clicked()
+                                    {
+                                        start_edit_project_note = Some((
+                                            project.id,
+                                            project.note.clone().unwrap_or_default(),
+                                        ));
+                                    }
+                                });
+                        }
+                    });
+            } else if let Some(summary) = &selected_tag {
+                let tag = &summary.tag;
+                let tag_accent = BuiltInView::Tags.accent_color(palette.is_dark);
+                let ancestors = tag_ancestor_breadcrumb_path(&self.tags, tag.id);
+                let is_on_hold = tag.status == TagStatus::OnHold;
+                let count_subtitle = if self.include_closed {
+                    format!("{} 个关联任务 · 含已完成/已放弃", self.tasks.len())
+                } else {
+                    format!("{} 个关联活跃任务", summary.active_task_count)
+                };
+
+                ui.column()
+                    .w_fill()
+                    .px(24)
+                    .pt(14)
+                    .pb(10)
+                    .gap(4)
+                    .children(|ui| {
+                        if !ancestors.is_empty() {
+                            ui.row().w_fill().gap(5).items_center().children(|ui| {
+                                ui.icon(IconName::Tag)
+                                    .size(12)
+                                    .text_color(palette.text_muted);
+                                ui.text(ancestors.join(" / "))
+                                    .text_size(11)
+                                    .text_color(palette.text_muted)
+                                    .truncate();
+                            });
+                        }
+
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            ui.column().w_fill().gap(2).children(|ui| {
+                                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                                    ui.text(&tag.title)
+                                        .text_size(24)
+                                        .font_bold()
+                                        .text_color(tag_accent)
+                                        .truncate();
+                                    let status_btn_label = if is_on_hold {
+                                        "状态：搁置"
+                                    } else {
+                                        "状态：活跃"
+                                    };
+                                    let btn = ui
+                                        .button(status_btn_label)
+                                        .small()
+                                        .aria_label("切换当前标签状态");
+                                    let clicked = if is_on_hold {
+                                        btn.outline().clicked()
+                                    } else {
+                                        btn.ghost().clicked()
+                                    };
+                                    if clicked {
+                                        toggle_tag_status_req = Some(tag.id);
+                                    }
+                                });
+                                ui.text(&count_subtitle)
+                                    .text_size(12)
+                                    .text_color(palette.text_muted)
+                                    .truncate();
+                            });
+
+                            if has_selected_task {
+                                ui.row().gap(2).items_center().children(|ui| {
+                                    if stage_action_icon_button(
+                                        ui,
+                                        palette,
+                                        IconName::ArrowUp,
+                                        "上移任务",
+                                        "上移当前选中任务 (Ctrl+Shift+Up)",
+                                        !can_move_up,
+                                        false,
+                                    ) {
+                                        move_up_clicked = true;
+                                    }
+                                    if stage_action_icon_button(
+                                        ui,
+                                        palette,
+                                        IconName::ArrowDown,
+                                        "下移任务",
+                                        "下移当前选中任务 (Ctrl+Shift+Down)",
+                                        !can_move_down,
+                                        false,
+                                    ) {
+                                        move_down_clicked = true;
+                                    }
+                                    if stage_action_icon_button(
+                                        ui,
+                                        palette,
+                                        IconName::Trash,
+                                        "删除任务",
+                                        "删除当前选中任务 (Delete)",
+                                        false,
+                                        true,
+                                    ) {
+                                        delete_clicked = true;
+                                    }
+                                });
+                            }
+                        });
+                    });
+            } else {
+                // Default stage header (Inbox, Flagged, Search, or Projects/Tags without active leaf)
+                let heading_color = if searching {
+                    if palette.is_dark {
+                        Color::hex(0x53A8FF)
+                    } else {
+                        COLOR_PROJECTS
+                    }
+                } else {
+                    view.accent_color(palette.is_dark)
+                };
+                let heading_title = if searching {
+                    "搜索结果".to_string()
+                } else if let Some(folder) = &selected_folder {
+                    folder.title.clone()
+                } else {
+                    view.label().to_string()
+                };
+                let subtitle = if searching {
+                    let trimmed = self.search_query.trim();
+                    if self.include_closed {
+                        format!(
+                            "找到 {} 个匹配任务（关键词：「{trimmed}」· 含已完成/已放弃）",
+                            self.tasks.len()
+                        )
+                    } else {
+                        format!(
+                            "找到 {} 个匹配任务（关键词：「{trimmed}」）",
+                            self.tasks.len()
+                        )
+                    }
+                } else if let Some(folder) = &selected_folder {
+                    let path = folder_breadcrumb_path(&self.folders, Some(folder.id));
+                    let direct_projects = self
+                        .projects
+                        .iter()
+                        .filter(|s| s.project.folder_id == Some(folder.id))
+                        .count();
+                    format!("文件夹路径：{} · 直接包含 {direct_projects} 个项目", path.join(" / "))
+                } else {
+                    let display_count = match view {
+                        BuiltInView::Projects => self.projects.len(),
+                        BuiltInView::Tags => self.tags.len(),
+                        BuiltInView::Inbox | BuiltInView::Flagged => self.tasks.len(),
+                    };
+                    view.count_subtitle(display_count, self.include_closed)
+                };
+
+                ui.row()
+                    .w_fill()
+                    .px(24)
+                    .pt(16)
+                    .pb(10)
+                    .gap(12)
+                    .items_center()
+                    .children(|ui| {
+                        ui.column().w_fill().gap(2).children(|ui| {
+                            ui.text(&heading_title)
+                                .text_size(24)
+                                .font_bold()
+                                .text_color(heading_color)
+                                .truncate();
+                            ui.text(&subtitle)
+                                .text_size(12)
+                                .text_color(palette.text_muted)
+                                .truncate();
+                        });
+
+                        if searching && ui.button("清除搜索").outline().small().clicked() {
+                            clear_search_clicked = true;
+                        }
+
+                        if has_selected_task {
+                            ui.row().gap(2).items_center().children(|ui| {
+                                if stage_action_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowUp,
+                                    "上移任务",
+                                    "上移当前选中任务 (Ctrl+Shift+Up)",
+                                    !can_move_up,
+                                    false,
+                                ) {
+                                    move_up_clicked = true;
+                                }
+                                if stage_action_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::ArrowDown,
+                                    "下移任务",
+                                    "下移当前选中任务 (Ctrl+Shift+Down)",
+                                    !can_move_down,
+                                    false,
+                                ) {
+                                    move_down_clicked = true;
+                                }
+                                if stage_action_icon_button(
+                                    ui,
+                                    palette,
+                                    IconName::Trash,
+                                    "删除任务",
+                                    "删除当前选中任务 (Delete)",
+                                    false,
+                                    true,
+                                ) {
+                                    delete_clicked = true;
+                                }
+                            });
+                        }
+                    });
+            }
+
+            // ---------------------------------------------------------------
+            // 2. Context-aware inline quick-capture bar & friendly error banner
+            // ---------------------------------------------------------------
+            if show_quick_capture || self.last_error.is_some() {
+                let quick_placeholder = if searching {
+                    "快速收集新任务到收件箱… 按 Enter 创建".to_string()
+                } else if let Some(summary) = &selected_project {
+                    format!(
+                        "快速添加动作到「{}」… 输入标题按 Enter 立即创建",
+                        summary.project.title
+                    )
+                } else if let Some(summary) = &selected_tag {
+                    format!(
+                        "快速添加带「{}」标签的动作… 按 Enter 立即创建",
+                        summary.tag.title
+                    )
+                } else {
+                    match view {
+                        BuiltInView::Inbox => {
+                            "快速收集到收件箱… 输入标题按 Enter 立即创建".to_string()
+                        }
+                        BuiltInView::Flagged => {
+                            "快速添加已标注动作… 按 Enter 立即创建（默认带旗标）".to_string()
+                        }
+                        BuiltInView::Projects | BuiltInView::Tags => {
+                            "快速收集新任务到收件箱… 按 Enter 立即创建".to_string()
+                        }
+                    }
+                };
+
+                ui.column().w_fill().px(24).pb(10).gap(8).children(|ui| {
+                    if show_quick_capture {
+                        let qc_resp = ui
+                            .text_input(&mut self.quick_capture_draft)
+                            .icon(IconName::Plus)
+                            .placeholder(&quick_placeholder)
+                            .clearable()
+                            .aria_label("快速收集任务标题")
+                            .response();
+
+                        if std::mem::take(&mut self.focus_quick_capture_requested) {
+                            ui.focus(&qc_resp);
+                        }
+                        if qc_resp.submitted() {
+                            quick_submitted = true;
+                        }
                     }
 
-                    if has_selected_task {
-                        ui.row().gap(2).items_center().children(|ui| {
-                            if stage_action_icon_button(
+                    if let Some(err) = &self.last_error {
+                        ui.row().w_fill().gap(6).items_center().children(|ui| {
+                            ui.column().w_fill().children(|ui| {
+                                ui.alert(err).danger().title("操作提示");
+                            });
+                            if outline_icon_button(
                                 ui,
                                 palette,
-                                IconName::ArrowUp,
-                                "上移任务",
-                                "上移当前选中任务 (Ctrl+Shift+Up)",
-                                !can_move_up,
+                                IconName::Close,
+                                "关闭错误提示",
+                                "关闭提示",
+                                false,
+                                false,
                                 false,
                             ) {
-                                move_up_clicked = true;
-                            }
-                            if stage_action_icon_button(
-                                ui,
-                                palette,
-                                IconName::ArrowDown,
-                                "下移任务",
-                                "下移当前选中任务 (Ctrl+Shift+Down)",
-                                !can_move_down,
-                                false,
-                            ) {
-                                move_down_clicked = true;
-                            }
-                            if stage_action_icon_button(
-                                ui,
-                                palette,
-                                IconName::Trash,
-                                "删除任务",
-                                "删除当前选中任务 (Delete)",
-                                false,
-                                true,
-                            ) {
-                                delete_clicked = true;
+                                dismiss_error = true;
                             }
                         });
                     }
                 });
-
-            // Inline quick-capture bar (always accessible for fast real SQLite entry)
-            let quick_placeholder = if searching {
-                "快速收集新任务到收件箱… 按 Enter 创建"
-            } else {
-                match view {
-                    BuiltInView::Inbox => "快速收集到收件箱… 输入标题按 Enter 立即创建",
-                    BuiltInView::Flagged => "快速添加已标注任务… 按 Enter 立即创建",
-                    BuiltInView::Projects if self.selected_project_id.is_some() => {
-                        "快速添加任务到当前项目… 按 Enter 立即创建"
-                    }
-                    BuiltInView::Tags if self.selected_tag_id.is_some() => {
-                        "快速添加带当前标签的任务… 按 Enter 立即创建"
-                    }
-                    BuiltInView::Projects | BuiltInView::Tags => {
-                        "快速收集新任务到收件箱… 按 Enter 立即创建"
-                    }
-                }
-            };
-
-            let mut quick_submitted = false;
-            ui.column().w_fill().px(24).pb(10).gap(8).children(|ui| {
-                let qc_resp = ui
-                    .text_input(&mut self.quick_capture_draft)
-                    .icon(IconName::Plus)
-                    .placeholder(quick_placeholder)
-                    .clearable()
-                    .aria_label("快速收集任务标题")
-                    .response();
-
-                if std::mem::take(&mut self.focus_quick_capture_requested) {
-                    ui.focus(&qc_resp);
-                }
-                if qc_resp.submitted() {
-                    quick_submitted = true;
-                }
-
-                if let Some(err) = &self.last_error {
-                    ui.alert(err).danger().title("操作异常");
-                }
-            });
+            }
 
             if quick_submitted && self.submit_quick_capture().is_some() {
                 ui.request_repaint();
             }
 
-            // Optional lightweight container selector strip when browsing Projects or Tags in Stage 2
-            if !searching && view == BuiltInView::Projects && !self.projects.is_empty() {
-                ui.flow()
-                    .w_fill()
-                    .px(24)
-                    .pb(8)
-                    .gap(6)
-                    .items_center()
-                    .children(|ui| {
-                        for summary in &self.projects {
-                            let active = self.selected_project_id == Some(summary.project.id);
-                            let chip_label = format!(
-                                "{} ({})",
-                                summary.project.title, summary.remaining_task_count
-                            );
-                            let btn = ui.button(&chip_label).small();
-                            let clicked = if active {
-                                btn.primary().clicked()
-                            } else {
-                                btn.outline().clicked()
-                            };
-                            if clicked {
-                                new_project_selection = Some(summary.project.id);
-                            }
-                        }
-                    });
-            } else if !searching && view == BuiltInView::Tags && !self.tags.is_empty() {
-                ui.flow()
-                    .w_fill()
-                    .px(24)
-                    .pb(8)
-                    .gap(6)
-                    .items_center()
-                    .children(|ui| {
-                        for summary in &self.tags {
-                            let active = self.selected_tag_id == Some(summary.tag.id);
-                            let chip_label =
-                                format!("{} ({})", summary.tag.title, summary.active_task_count);
-                            let btn = ui.button(&chip_label).small();
-                            let clicked = if active {
-                                btn.primary().clicked()
-                            } else {
-                                btn.outline().clicked()
-                            };
-                            if clicked {
-                                new_tag_selection = Some(summary.tag.id);
-                            }
-                        }
-                    });
-            }
-
-            // Scrollable main task list (pure white canvas with OmniFocus fluid selected cards)
+            // ---------------------------------------------------------------
+            // 3. Scrollable task list or contextual empty-state card
+            // ---------------------------------------------------------------
             let mut row_action: Option<TaskRowAction> = None;
             let mut empty_clear_search = false;
 
             ui.scroll().fill().children(|ui| {
+                if !searching && view == BuiltInView::Projects && selected_project.is_none() {
+                    if let Some(folder) = &selected_folder {
+                        ui.empty(format!("文件夹「{}」", folder.title))
+                            .icon(IconName::FolderOpen)
+                            .description(
+                                "在左侧项目大纲中选择子项目查看任务，或直接在此文件夹下创建新项目或子文件夹。",
+                            )
+                            .children(|ui| {
+                                ui.flow().gap(8).items_center().children(|ui| {
+                                    if ui
+                                        .button("在此文件夹新建项目")
+                                        .primary()
+                                        .small()
+                                        .aria_label("在此文件夹新建项目")
+                                        .clicked()
+                                    {
+                                        cta_create_project_in = Some(Some(folder.id));
+                                    }
+                                    if ui
+                                        .button("新建子文件夹")
+                                        .outline()
+                                        .small()
+                                        .aria_label("在此文件夹新建子文件夹")
+                                        .clicked()
+                                    {
+                                        cta_create_folder_in = Some(Some(folder.id));
+                                    }
+                                });
+                            });
+                    } else {
+                        ui.empty("开始创建你的首个项目")
+                            .icon(IconName::Folders)
+                            .description(
+                                "项目按文件夹组织多步骤目标，项目的截止日期与旗标会自动向下继承至子任务。",
+                            )
+                            .children(|ui| {
+                                ui.flow().gap(8).items_center().children(|ui| {
+                                    if ui
+                                        .button("新建首个项目")
+                                        .primary()
+                                        .small()
+                                        .aria_label("新建首个项目")
+                                        .clicked()
+                                    {
+                                        cta_create_project_in = Some(None);
+                                    }
+                                    if ui
+                                        .button("新建文件夹")
+                                        .outline()
+                                        .small()
+                                        .aria_label("新建首个文件夹")
+                                        .clicked()
+                                    {
+                                        cta_create_folder_in = Some(None);
+                                    }
+                                });
+                            });
+                    }
+                    return;
+                }
+
+                if !searching && view == BuiltInView::Tags && selected_tag.is_none() {
+                    ui.empty("创建你的首个标签")
+                        .icon(IconName::Tag)
+                        .description(
+                            "标签支持层级树结构，可用于按场景、人物或精力横向归类与筛选任务。",
+                        )
+                        .children(|ui| {
+                            if ui
+                                .button("新建首个标签")
+                                .primary()
+                                .small()
+                                .aria_label("新建首个标签")
+                                .clicked()
+                            {
+                                cta_create_root_tag = true;
+                            }
+                        });
+                    return;
+                }
+
                 if self.tasks.is_empty() {
                     if searching {
                         ui.empty("未找到匹配任务")
@@ -1216,6 +3434,18 @@ impl FoveaApp {
                                     empty_clear_search = true;
                                 }
                             });
+                    } else if let Some(summary) = &selected_project {
+                        ui.empty(format!("「{}」暂无动作", summary.project.title))
+                            .icon(IconName::Folders)
+                            .description(
+                                "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动归属到本项目。",
+                            );
+                    } else if let Some(summary) = &selected_tag {
+                        ui.empty(format!("标签「{}」暂无关联任务", summary.tag.title))
+                            .icon(IconName::Tag)
+                            .description(
+                                "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动打上该标签。",
+                            );
                     } else {
                         ui.empty(view.empty_title())
                             .icon(view.icon())
@@ -1260,7 +3490,7 @@ impl FoveaApp {
                 clear_search_clicked = true;
             }
 
-            // Execute deferred actions cleanly outside scroll/item borrows.
+            // Execute deferred task row actions cleanly outside scroll/item borrows.
             if let Some(action) = row_action {
                 match action {
                     TaskRowAction::Select(id) => {
@@ -1280,16 +3510,93 @@ impl FoveaApp {
             }
         });
 
+        // Execute deferred stage header & CTA actions.
+        if dismiss_error {
+            self.last_error = None;
+        }
         if clear_search_clicked {
             self.clear_search();
         }
-        if let Some(pid) = new_project_selection {
-            self.selected_project_id = Some(pid);
-            self.reload_current_view_recording_error();
+        if let Some((pid, current_title)) = start_edit_project_title {
+            self.editing_project_title = Some(pid);
+            self.project_title_draft = current_title;
+            self.focus_project_title_requested = true;
+            ui.request_repaint();
         }
-        if let Some(tid) = new_tag_selection {
-            self.selected_tag_id = Some(tid);
-            self.reload_current_view_recording_error();
+        if let Some(pid) = commit_project_title {
+            let next_title = self.project_title_draft.trim().to_string();
+            if self.rename_project(pid, next_title) {
+                self.editing_project_title = None;
+                self.project_title_draft.clear();
+                ui.request_repaint();
+            }
+        }
+        if cancel_project_title {
+            self.editing_project_title = None;
+            self.project_title_draft.clear();
+        }
+        if let Some((pid, current_note)) = start_edit_project_note {
+            self.editing_project_note = Some(pid);
+            self.project_note_draft = current_note;
+            self.focus_project_note_requested = true;
+            ui.request_repaint();
+        }
+        if let Some(pid) = commit_project_note {
+            let next_note = self.project_note_draft.clone();
+            if self.update_project_note(pid, next_note) {
+                self.editing_project_note = None;
+                self.project_note_draft.clear();
+                ui.request_repaint();
+            }
+        }
+        if cancel_project_note {
+            self.editing_project_note = None;
+            self.project_note_draft.clear();
+        }
+        if let Some((pid, status)) = set_project_status_req
+            && self.set_project_status(pid, status)
+        {
+            ui.request_repaint();
+        }
+        if let Some(pid) = toggle_project_flag_req
+            && self.toggle_project_flagged(pid)
+        {
+            ui.request_repaint();
+        }
+        if let Some(tid) = toggle_tag_status_req
+            && self.toggle_tag_status(tid)
+        {
+            ui.request_repaint();
+        }
+        if let Some(folder_opt) = cta_create_project_in {
+            self.show_sidebar = true;
+            self.open_outline_editor(
+                OutlineEditorMode::CreateProject {
+                    folder_id: folder_opt,
+                },
+                String::new(),
+            );
+            ui.request_repaint();
+        }
+        if let Some(parent_opt) = cta_create_folder_in {
+            self.show_sidebar = true;
+            self.open_outline_editor(
+                OutlineEditorMode::CreateFolder {
+                    parent_folder_id: parent_opt,
+                },
+                String::new(),
+            );
+            ui.request_repaint();
+        }
+        if cta_create_root_tag {
+            self.show_sidebar = true;
+            self.open_outline_editor(
+                OutlineEditorMode::CreateTag {
+                    parent_tag_id: None,
+                },
+                String::new(),
+            );
+            ui.request_repaint();
         }
         if move_up_clicked {
             let _ = self.move_selected_task_up();
@@ -1377,6 +3684,10 @@ fn render_task_row(
                         ui.text(status_chip)
                             .text_size(11)
                             .text_color(palette.selected_placeholder_fg);
+                    }
+
+                    if !task.flagged && item.effective.inherited_flagged {
+                        bubble |= inherited_flag_chip(ui, palette, true);
                     }
 
                     if note_indicator_icon(ui, palette, has_note, true) {
@@ -1532,6 +3843,10 @@ fn render_task_row(
                             .text_size(12)
                             .text_color(due_color)
                             .when(overdue, |t| t.font_semibold());
+                    }
+
+                    if !task.flagged && item.effective.inherited_flagged {
+                        bubble |= inherited_flag_chip(ui, palette, false);
                     }
 
                     if has_note && note_indicator_icon(ui, palette, true, false) {
@@ -1838,6 +4153,30 @@ fn same_task_container(a: &TaskItemView, b: &TaskItemView) -> bool {
     a.task.project_id == b.task.project_id && a.task.parent_task_id == b.task.parent_task_id
 }
 
+fn compute_outline_width(window_w: f32, show_sidebar: bool, show_inspector: bool) -> Option<f32> {
+    if !show_sidebar {
+        return None;
+    }
+    let avail_after_rail = window_w - ICON_RAIL_WIDTH - 1.0;
+    let min_stage_and_inspector = if show_inspector {
+        STAGE_MIN_WIDTH + DIVIDER_WIDTH + INSPECTOR_MIN_WIDTH
+    } else {
+        STAGE_MIN_WIDTH
+    };
+    let room_for_outline = avail_after_rail - 1.0 - min_stage_and_inspector;
+    if room_for_outline < OUTLINE_MIN_WIDTH {
+        return None;
+    }
+    let t = ((window_w - 840.0) / 280.0).clamp(0.0, 1.0);
+    let preferred = OUTLINE_COMPACT_WIDTH + (OUTLINE_DEFAULT_WIDTH - OUTLINE_COMPACT_WIDTH) * t;
+    Some(
+        preferred
+            .min(room_for_outline)
+            .max(OUTLINE_MIN_WIDTH)
+            .round(),
+    )
+}
+
 fn compute_stage_max_width(available_width: f32) -> f32 {
     (available_width - DIVIDER_WIDTH - INSPECTOR_MIN_WIDTH).max(STAGE_MIN_WIDTH)
 }
@@ -1865,16 +4204,30 @@ impl App for FoveaApp {
             self.render_toolbar(ui, &palette, window_w);
             ui.container(Style::default().w_fill().h(1).bg(palette.toolbar_divider));
 
-            // 2. Main horizontal shell: optional narrow icon rail + stage (+ optional inspector)
+            // 2. Main horizontal shell: optional narrow icon rail + optional secondary outline
+            //    sidebar (Projects/Tags) + stage (+ optional inspector)
             ui.row().fill().children(|ui| {
-                if self.show_sidebar {
+                let rail_used = if self.show_sidebar {
                     self.render_icon_rail(ui, &palette, view_switched);
                     ui.container(Style::default().w(1).h_fill().bg(palette.rail_divider));
-                }
+                    ICON_RAIL_WIDTH + 1.0
+                } else {
+                    0.0
+                };
 
-                ui.column().fill().overflow_hidden().children(|ui| {
-                    let rest_width = ui.available_width();
-                    self.render_stage_and_inspector(ui, &palette, rest_width, now_local);
+                let outline_used = if let Some(outline_w) = self.active_outline_width(window_w) {
+                    self.render_secondary_outline(ui, &palette, outline_w);
+                    ui.container(Style::default().w(1).h_fill().bg(palette.outline_divider));
+                    outline_w + 1.0
+                } else {
+                    0.0
+                };
+
+                let exact_rest_width = (window_w - rail_used - outline_used).max(0.0);
+                ui.key("stage_inspector_shell", |ui| {
+                    ui.column().fill().overflow_hidden().children(|ui| {
+                        self.render_stage_and_inspector(ui, &palette, exact_rest_width, now_local);
+                    });
                 });
             });
         });
@@ -1886,14 +4239,16 @@ mod tests {
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{Context, Key, Locale, Offscreen, Shortcut, Theme};
     use fovea_core::{
-        CreateProjectInput, CreateTagInput, CreateTaskInput, SCHEMA_VERSION, Storage,
-        TaskLifecycleStatus, normalize_defer_at, normalize_due_at,
+        CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput, ProjectStatus,
+        SCHEMA_VERSION, Storage, TagStatus, TaskLifecycleStatus, normalize_defer_at,
+        normalize_due_at,
     };
     use uuid::Uuid;
 
     use super::{
-        DIVIDER_WIDTH, FoveaApp, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MIN_WIDTH, STAGE_MIN_WIDTH,
-        compute_inspector_max_width, compute_stage_max_width, compute_stage_width,
+        DIVIDER_WIDTH, FoveaApp, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MIN_WIDTH,
+        OUTLINE_COMPACT_WIDTH, OUTLINE_DEFAULT_WIDTH, STAGE_MIN_WIDTH, compute_inspector_max_width,
+        compute_outline_width, compute_stage_max_width, compute_stage_width,
     };
     use crate::views::{BuiltInView, default_keymap};
     use crate::widgets::ICON_RAIL_WIDTH;
@@ -1923,6 +4278,14 @@ mod tests {
             .iter()
             .find(|(_, node)| node.role() == role && node.label() == Some(label))
             .and_then(|(_, node)| node.bounds())
+    }
+
+    fn find_node_value(ctx: &Context, role: Role, label: &str) -> Option<String> {
+        let tree = ctx.accessibility();
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(label))
+            .and_then(|(_, node)| node.value().map(str::to_string))
     }
 
     fn find_text_bounds(ctx: &Context, text: &str) -> Option<AccessRect> {
@@ -2764,5 +5127,568 @@ mod tests {
         assert_eq!(app.tasks().len(), 1);
         assert_eq!(app.tasks()[0].task.id, t1.id);
         assert_eq!(app.selected_task_id(), Some(t1.id));
+    }
+
+    #[test]
+    fn offscreen_projects_view_folder_project_hierarchy_crud_and_context_aware_capture() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Switch to Projects view -> clean onboarding empty state when no project exists.
+        let projects_link = find_node_bounds(&ctx, Role::Link, "项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, projects_link);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_text_bounds(&ctx, "开始创建你的首个项目").is_some(),
+            "empty Projects stage should show first-project onboarding card"
+        );
+        assert!(
+            find_text_bounds(&ctx, "项目大纲").is_some(),
+            "Projects secondary outline sidebar should render"
+        );
+
+        // 2. Create a folder via the outline `+ 新建文件夹` button.
+        let new_folder_btn = find_node_bounds(&ctx, Role::Button, "新建文件夹").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, new_folder_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let folder_input = find_node_bounds(&ctx, Role::TextInput, "新建文件夹标题")
+            .expect("folder creation input should appear");
+        click_bounds(&mut ctx, &mut target, &mut app, folder_input);
+        ctx.input.text.push_str("研发目录");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.folders().len(), 1);
+        let folder_id = app.folders()[0].id;
+        assert_eq!(app.folders()[0].title, "研发目录");
+        assert_eq!(app.selected_folder_id(), Some(folder_id));
+
+        // 3. With folder selected, click `+ 新建项目` -> creates child project inside `研发目录`.
+        let new_project_btn = find_node_bounds(&ctx, Role::Button, "新建项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, new_project_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let proj_input = find_node_bounds(&ctx, Role::TextInput, "新建项目标题")
+            .expect("project creation input should appear");
+        click_bounds(&mut ctx, &mut target, &mut app, proj_input);
+        ctx.input.text.push_str("Fovea 桌面端");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.projects().len(), 1);
+        let project_id = app.projects()[0].project.id;
+        assert_eq!(app.projects()[0].project.title, "Fovea 桌面端");
+        assert_eq!(app.projects()[0].project.folder_id, Some(folder_id));
+        assert_eq!(app.selected_project_id(), Some(project_id));
+        assert_eq!(app.counts().active_projects, 1);
+
+        // Render next frame -> breadcrumb path + blue project heading should be visible.
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_text_bounds(&ctx, "研发目录").is_some(),
+            "selected project stage header should show parent folder path"
+        );
+        assert!(
+            find_text_bounds(&ctx, "Fovea 桌面端").is_some(),
+            "selected project title should render"
+        );
+
+        // 4. Quick-capture inside selected project -> task auto-assigned to `project_id`!
+        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
+            .expect("quick capture should appear for selected project");
+        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        ctx.input.text.push_str("实现大纲树交互");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.title, "实现大纲树交互");
+        assert_eq!(
+            app.tasks()[0].task.project_id,
+            Some(project_id),
+            "quick capture in selected project must assign project_id automatically"
+        );
+        assert_eq!(app.counts().inbox_tasks, 0);
+        assert_eq!(app.projects()[0].remaining_task_count, 1);
+
+        // 5. Toolbar `+ 新建动作` (Ctrl+N) in selected project also assigns `project_id`!
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.tasks().len(), 2);
+        assert!(
+            app.tasks()
+                .iter()
+                .all(|item| item.task.project_id == Some(project_id)),
+            "Ctrl+N in selected project must assign project_id automatically"
+        );
+        assert_eq!(app.projects()[0].remaining_task_count, 2);
+
+        // 6. Inline edit project title and note, toggle project flag, switch status, and verify SQLite.
+        let edit_title_btn = find_node_bounds(&ctx, Role::Button, "编辑项目标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, edit_title_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.project_title_draft = "Fovea v0.1 MVP".to_string();
+        let save_title_btn = find_node_bounds(&ctx, Role::Button, "保存项目标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, save_title_btn);
+        assert_eq!(
+            app.storage()
+                .get_project(project_id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Fovea v0.1 MVP"
+        );
+
+        let edit_note_btn = find_node_bounds(&ctx, Role::Button, "编辑项目备注").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, edit_note_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.project_note_draft = "纯 Rust CPUI 桌面端".to_string();
+        let save_note_btn = find_node_bounds(&ctx, Role::Button, "保存项目备注").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, save_note_btn);
+        assert_eq!(
+            app.storage()
+                .get_project(project_id)
+                .unwrap()
+                .unwrap()
+                .note
+                .as_deref(),
+            Some("纯 Rust CPUI 桌面端")
+        );
+
+        // Toggle project flag -> both project tasks inherit flag immediately!
+        let proj_flag_btn = find_node_bounds(&ctx, Role::Button, "切换当前项目旗标").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, proj_flag_btn);
+        assert!(
+            app.storage()
+                .get_project(project_id)
+                .unwrap()
+                .unwrap()
+                .flagged
+        );
+        assert_eq!(app.counts().flagged_tasks, 2);
+        assert!(
+            app.tasks()
+                .iter()
+                .all(|item| !item.task.flagged && item.effective.inherited_flagged)
+        );
+
+        // Switch project status to `搁置` (OnHold) via stage status button.
+        let hold_btn = find_node_bounds(&ctx, Role::Button, "项目状态：搁置").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, hold_btn);
+        assert_eq!(
+            app.storage()
+                .get_project(project_id)
+                .unwrap()
+                .unwrap()
+                .status,
+            ProjectStatus::OnHold
+        );
+        assert_eq!(app.counts().active_projects, 0);
+
+        // Folder collapse/expand hides and restores nested project row in outline.
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let collapse_btn = find_node_bounds(&ctx, Role::Button, "折叠文件夹：研发目录")
+            .expect("folder with child project should show collapse chevron");
+        click_bounds(&mut ctx, &mut target, &mut app, collapse_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_node_bounds(&ctx, Role::Button, "展开文件夹：研发目录").is_some(),
+            "collapsed folder should show expand chevron"
+        );
+
+        // Create second sibling project in same folder, reorder up, then soft-delete folder -> promotes projects!
+        let second_proj = app
+            .create_project("第二子项目".to_string(), Some(folder_id))
+            .expect("create second sibling project");
+        assert!(app.move_project_up(second_proj));
+        assert_eq!(app.projects()[0].project.id, second_proj);
+        assert!(app.soft_delete_folder(folder_id));
+        assert!(app.folders().is_empty());
+        assert_eq!(
+            app.storage()
+                .get_project(project_id)
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            None,
+            "soft-deleting parent folder must promote child projects to root"
+        );
+    }
+
+    #[test]
+    fn offscreen_tags_view_hierarchy_duplicate_error_status_and_context_aware_capture() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Switch to Tags view -> empty onboarding card appears.
+        let tags_link = find_node_bounds(&ctx, Role::Link, "标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, tags_link);
+        assert_eq!(app.active_view(), BuiltInView::Tags);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(find_text_bounds(&ctx, "创建你的首个标签").is_some());
+        assert!(find_text_bounds(&ctx, "标签树").is_some());
+
+        // 2. Create root tag `地点` via outline `+ 新建根标签` button.
+        let new_root_btn = find_node_bounds(&ctx, Role::Button, "新建根标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, new_root_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let tag_input = find_node_bounds(&ctx, Role::TextInput, "新建标签标题")
+            .expect("tag creation input should appear");
+        click_bounds(&mut ctx, &mut target, &mut app, tag_input);
+        ctx.input.text.push_str("地点");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.tags().len(), 1);
+        let root_tag_id = app.tags()[0].tag.id;
+        assert_eq!(app.selected_tag_id(), Some(root_tag_id));
+        assert_eq!(app.counts().active_tags, 1);
+
+        // 3. Create child tag `办公室` under `地点` via `+ 新建子标签`.
+        let new_child_btn = find_node_bounds(&ctx, Role::Button, "新建子标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, new_child_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let child_input = find_node_bounds(&ctx, Role::TextInput, "新建标签标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, child_input);
+        ctx.input.text.push_str("办公室");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.tags().len(), 2);
+        let child_tag_id = app.selected_tag_id().expect("child tag should be selected");
+        assert_ne!(child_tag_id, root_tag_id);
+        let child_tag = app.storage().get_tag(child_tag_id).unwrap().unwrap();
+        assert_eq!(child_tag.title, "办公室");
+        assert_eq!(child_tag.parent_tag_id, Some(root_tag_id));
+
+        // 4. Duplicate tag name must show friendly validation error without crashing!
+        let new_root_again = find_node_bounds(&ctx, Role::Button, "新建根标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, new_root_again);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let dup_input = find_node_bounds(&ctx, Role::TextInput, "新建标签标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, dup_input);
+        ctx.input.text.push_str("办公室");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("办公室") && msg.contains("已存在")),
+            "duplicate tag must produce friendly Chinese validation error, got: {:?}",
+            app.last_error()
+        );
+        let cancel_btn = find_node_bounds(&ctx, Role::Button, "取消大纲编辑").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, cancel_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 5. Quick-capture inside selected tag `办公室` -> task automatically tagged!
+        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        ctx.input.text.push_str("打印评审材料");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.title, "打印评审材料");
+        assert_eq!(app.tasks()[0].tags.len(), 1);
+        assert_eq!(app.tasks()[0].tags[0].id, child_tag_id);
+
+        // 6. Toolbar `+ 新建动作` in selected tag also automatically attaches `child_tag_id`!
+        let new_action_btn = find_node_bounds(&ctx, Role::Button, "新建动作").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, new_action_btn);
+        assert_eq!(app.tasks().len(), 2);
+        assert!(
+            app.tasks()
+                .iter()
+                .all(|item| item.tags.iter().any(|tg| tg.id == child_tag_id)),
+            "+ 新建动作 in Tags view must attach selected tag automatically"
+        );
+
+        // 7. Toggle tag status to `搁置` (OnHold) -> visible with `搁置` badge, active_tags drops to 1.
+        let toggle_status_btn = find_node_bounds(&ctx, Role::Button, "切换标签状态").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, toggle_status_btn);
+        assert_eq!(
+            app.storage().get_tag(child_tag_id).unwrap().unwrap().status,
+            TagStatus::OnHold
+        );
+        assert_eq!(app.counts().active_tags, 1);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_text_bounds(&ctx, "搁置").is_some(),
+            "on-hold tag should remain visible with a '搁置' badge in the Tags outline"
+        );
+
+        // 8. Soft-delete selected child tag -> removed cleanly from SQLite and outline.
+        let delete_tag_btn = find_node_bounds(&ctx, Role::Button, "删除标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, delete_tag_btn);
+        assert!(app.storage().get_tag(child_tag_id).unwrap().is_none());
+        assert_eq!(app.tags().len(), 1);
+        assert_eq!(app.selected_tag_id(), Some(root_tag_id));
+    }
+
+    #[test]
+    fn offscreen_flagged_view_distinguishes_own_and_inherited_flags_and_defaults_new_tasks_flagged()
+    {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let flagged_project = storage
+            .create_project(CreateProjectInput {
+                title: "季度发布".to_string(),
+                flagged: true,
+                ..CreateProjectInput::default()
+            })
+            .expect("create flagged project");
+        let inherited_task = storage
+            .create_task(CreateTaskInput {
+                title: "审核发布说明".to_string(),
+                project_id: Some(flagged_project.id),
+                flagged: false,
+                ..CreateTaskInput::default()
+            })
+            .expect("create project-inherited flagged task");
+        let _unflagged = storage
+            .create_task(CreateTaskInput {
+                title: "普通收件箱待办".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create unflagged inbox task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Switch to Flagged view -> displays project-inherited flagged task with distinct hint.
+        let flagged_link = find_node_bounds(&ctx, Role::Link, "已标注").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, flagged_link);
+        assert_eq!(app.active_view(), BuiltInView::Flagged);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, inherited_task.id);
+        assert!(!app.tasks()[0].task.flagged);
+        assert!(app.tasks()[0].effective.inherited_flagged);
+        assert!(
+            find_text_bounds(&ctx, "继承自项目").is_some(),
+            "inherited-only flagged task should display '继承自项目' badge"
+        );
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "切换旗标：审核发布说明").as_deref(),
+            Some("继承自项目")
+        );
+
+        // 2. Quick-capture in Flagged view -> defaults `flagged = true` (own solid orange flag)!
+        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        ctx.input.text.push_str("紧急修复脚本");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let own_item = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.title == "紧急修复脚本")
+            .expect("new flagged task should appear in Flagged view");
+        let own_task_id = own_item.task.id;
+        assert!(
+            own_item.task.flagged,
+            "quick capture in Flagged view must default flagged=true"
+        );
+        assert!(
+            app.storage()
+                .get_task(own_task_id)
+                .unwrap()
+                .unwrap()
+                .flagged
+        );
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "切换旗标：紧急修复脚本").as_deref(),
+            Some("自身旗标")
+        );
+
+        // 3. Toolbar `+ 新建动作` in Flagged view also defaults `flagged = true`!
+        let new_btn = find_node_bounds(&ctx, Role::Button, "新建动作").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, new_btn);
+        assert_eq!(app.tasks().len(), 3);
+        let created_action = app.selected_task().expect("new action should be selected");
+        assert!(
+            created_action.task.flagged,
+            "+ 新建动作 in Flagged view must default flagged=true"
+        );
+
+        // 4. Clicking own-flagged task's flag button unflags it and removes it from Flagged list.
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let own_flag_btn = find_node_bounds(&ctx, Role::Button, "切换旗标：紧急修复脚本").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, own_flag_btn);
+        assert!(
+            !app.storage()
+                .get_task(own_task_id)
+                .unwrap()
+                .unwrap()
+                .flagged
+        );
+        assert!(
+            !app.tasks().iter().any(|item| item.task.id == own_task_id),
+            "unflagging an own-flagged task should remove it from Flagged view"
+        );
+
+        // 5. Clicking inherited task's flag promotes it to own flag; clicking again returns to inherited.
+        let inherited_flag_btn =
+            find_node_bounds(&ctx, Role::Button, "切换旗标：审核发布说明").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, inherited_flag_btn);
+        assert!(
+            app.storage()
+                .get_task(inherited_task.id)
+                .unwrap()
+                .unwrap()
+                .flagged
+        );
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "切换旗标：审核发布说明").as_deref(),
+            Some("自身旗标")
+        );
+    }
+
+    #[test]
+    fn offscreen_projects_and_tags_secondary_outlines_render_cleanly_at_840x560_and_2560x1440() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let folder = storage
+            .create_folder(CreateFolderInput {
+                title: "核心产品".to_string(),
+                ..CreateFolderInput::default()
+            })
+            .unwrap();
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "v0.1 里程碑".to_string(),
+                folder_id: Some(folder.id),
+                flagged: true,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "深度专注".to_string(),
+                ..CreateTagInput::default()
+            })
+            .unwrap();
+        storage
+            .create_task(CreateTaskInput {
+                title: "验证窄窗与宽屏二级目录栏".to_string(),
+                project_id: Some(project.id),
+                tag_ids: vec![tag.id],
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+
+        // Verify adaptive outline width math across breakpoints.
+        assert_eq!(
+            compute_outline_width(840.0, true, true),
+            Some(OUTLINE_COMPACT_WIDTH)
+        );
+        assert_eq!(
+            compute_outline_width(2560.0, true, true),
+            Some(OUTLINE_DEFAULT_WIDTH)
+        );
+        assert_eq!(compute_outline_width(840.0, false, true), None);
+        assert_eq!(compute_outline_width(320.0, true, true), None);
+
+        // 1. 840x560 minimum desktop window: Projects & Tags secondary outline + stage + inspector all fit!
+        let mut min_target =
+            Offscreen::new(840.0, 560.0, 1.0).expect("840x560 offscreen should initialize");
+        for (view, outline_heading) in [
+            (BuiltInView::Projects, "项目大纲"),
+            (BuiltInView::Tags, "标签树"),
+        ] {
+            app.set_active_view(view);
+            assert!(ctx.frame(&mut min_target, &mut app).drawn);
+            let outline_title = find_text_bounds(&ctx, outline_heading).unwrap_or_else(|| {
+                panic!("expected outline heading '{outline_heading}' at 840x560")
+            });
+            assert!(
+                outline_title.x0 >= f64::from(ICON_RAIL_WIDTH),
+                "secondary outline should start right of icon rail"
+            );
+            let splitters = splitter_bounds(&ctx);
+            assert_eq!(splitters.len(), 1);
+            let stage_left = ICON_RAIL_WIDTH + 1.0 + OUTLINE_COMPACT_WIDTH + 1.0;
+            let stage_w = (splitters[0].x0 as f32) - stage_left;
+            let inspector_w = 840.0 - splitters[0].x1 as f32;
+            assert!(
+                stage_w >= STAGE_MIN_WIDTH - 0.5,
+                "840x560 {view:?} stage width must stay >= {STAGE_MIN_WIDTH}, got {stage_w}"
+            );
+            assert!(
+                inspector_w >= INSPECTOR_MIN_WIDTH - 0.5,
+                "840x560 {view:?} inspector width must stay >= {INSPECTOR_MIN_WIDTH}, got {inspector_w}"
+            );
+            let inspector_btn = find_node_bounds(&ctx, Role::Button, "检查器").unwrap();
+            assert!(inspector_btn.x1 <= 840.5);
+        }
+
+        // Toggling `边栏` at 840x560 hides both icon rail and secondary outline together.
+        let sidebar_btn = find_node_bounds(&ctx, Role::Button, "边栏").unwrap();
+        click_bounds(&mut ctx, &mut min_target, &mut app, sidebar_btn);
+        assert!(!app.show_sidebar());
+        assert!(find_text_bounds(&ctx, "标签树").is_none());
+        click_bounds(&mut ctx, &mut min_target, &mut app, sidebar_btn);
+        assert!(app.show_sidebar());
+        assert!(find_text_bounds(&ctx, "标签树").is_some());
+
+        // 2. Defensive tiny window (320x240) renders both Projects and Tags without panicking.
+        let mut tiny_target =
+            Offscreen::new(320.0, 240.0, 1.0).expect("320x240 offscreen should initialize");
+        for view in [BuiltInView::Projects, BuiltInView::Tags] {
+            app.set_active_view(view);
+            assert!(ctx.frame(&mut tiny_target, &mut app).drawn);
+        }
+
+        // 3. 2560x1440 widescreen (light & dark): outline stays compact, stage receives excess width.
+        let mut wide_target =
+            Offscreen::new(2560.0, 1440.0, 1.0).expect("2560x1440 offscreen should initialize");
+        for theme in [Theme::light(), Theme::dark()] {
+            ctx.set_theme(theme);
+            for (view, outline_heading) in [
+                (BuiltInView::Projects, "项目大纲"),
+                (BuiltInView::Tags, "标签树"),
+            ] {
+                app.set_active_view(view);
+                assert!(ctx.frame(&mut wide_target, &mut app).drawn);
+                assert!(find_text_bounds(&ctx, outline_heading).is_some());
+                let splitters = splitter_bounds(&ctx);
+                assert_eq!(splitters.len(), 1);
+                let stage_left = ICON_RAIL_WIDTH + 1.0 + OUTLINE_DEFAULT_WIDTH + 1.0;
+                let stage_w = (splitters[0].x0 as f32) - stage_left;
+                let inspector_w = 2560.0 - splitters[0].x1 as f32;
+                assert!(
+                    stage_w > 1900.0,
+                    "2560x1440 {view:?} stage should get excess width (>1900px), got {stage_w}"
+                );
+                assert!(
+                    (inspector_w - INSPECTOR_DEFAULT_WIDTH).abs() <= 1.0,
+                    "2560x1440 {view:?} inspector should stay at {INSPECTOR_DEFAULT_WIDTH}, got {inspector_w}"
+                );
+            }
+        }
     }
 }

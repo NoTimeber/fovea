@@ -1,8 +1,8 @@
 //! OmniFocus 4-inspired visual palette and compact schedule formatting helpers.
 
 use chrono::{Datelike, NaiveDateTime};
-use cpui::{Color, Theme};
-use fovea_core::{FloatingLocalDateTime, Task, TaskLifecycleStatus};
+use cpui::{Color, IconName, Theme};
+use fovea_core::{FloatingLocalDateTime, ProjectStatus, TagStatus, Task, TaskLifecycleStatus};
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
 pub const COLOR_INBOX: Color = Color::hex(0x5E6AD2);
@@ -34,6 +34,14 @@ pub struct Palette {
     pub rail_badge_bg: Color,
     pub rail_badge_fg: Color,
 
+    pub outline_bg: Color,
+    pub outline_header_bg: Color,
+    pub outline_divider: Color,
+    pub outline_hover: Color,
+    pub outline_selected_bg: Color,
+    pub outline_selected_tags_bg: Color,
+    pub outline_badge_bg: Color,
+
     pub stage_bg: Color,
     pub row_hover: Color,
     pub row_divider: Color,
@@ -49,7 +57,14 @@ pub struct Palette {
     pub flag_inactive: Color,
     pub flag_active: Color,
     pub flag_inherited: Color,
+    pub flag_inherited_bg: Color,
+    pub flag_inherited_border: Color,
     pub overdue: Color,
+
+    pub status_active: Color,
+    pub status_on_hold: Color,
+    pub status_completed: Color,
+    pub status_dropped: Color,
 
     pub inspector_bg: Color,
     pub inspector_card_bg: Color,
@@ -87,6 +102,14 @@ impl Palette {
                 rail_badge_bg: Color::hex(0x586074),
                 rail_badge_fg: Color::hex(0xFFFFFF),
 
+                outline_bg: Color::hex(0x1B1D24),
+                outline_header_bg: Color::hex(0x1F2129),
+                outline_divider: Color::hex(0x2B2E37),
+                outline_hover: Color::hex(0x252833),
+                outline_selected_bg: Color::hex(0x223A5E),
+                outline_selected_tags_bg: Color::hex(0x322657),
+                outline_badge_bg: Color::hex(0x2D313D),
+
                 stage_bg: Color::hex(0x121318),
                 row_hover: Color::hex(0x1B1D24),
                 row_divider: Color::hex(0x23262E),
@@ -101,8 +124,15 @@ impl Palette {
                 circle_done_check: Color::hex(0xFFFFFF),
                 flag_inactive: Color::hex(0x646C7C),
                 flag_active: Color::hex(0xFB9E28),
-                flag_inherited: Color::hex(0xFB9E28).alpha(0.65),
+                flag_inherited: Color::hex(0xFB9E28).alpha(0.75),
+                flag_inherited_bg: Color::hex(0xFB9E28).alpha(0.14),
+                flag_inherited_border: Color::hex(0xFB9E28).alpha(0.45),
                 overdue: Color::hex(0xF97066),
+
+                status_active: Color::hex(0x53A8FF),
+                status_on_hold: Color::hex(0xFBBF24),
+                status_completed: Color::hex(0x4ADE80),
+                status_dropped: Color::hex(0x7C8494),
 
                 inspector_bg: Color::hex(0x1A1C22),
                 inspector_card_bg: Color::hex(0x22252D),
@@ -136,6 +166,14 @@ impl Palette {
                 rail_badge_bg: Color::hex(0x8F95A8),
                 rail_badge_fg: Color::hex(0xFFFFFF),
 
+                outline_bg: Color::hex(0xF7F8FA),
+                outline_header_bg: Color::hex(0xF3F4F6),
+                outline_divider: Color::hex(0xE2E5EC),
+                outline_hover: Color::hex(0xECEFF4),
+                outline_selected_bg: Color::hex(0xDCEBFF),
+                outline_selected_tags_bg: Color::hex(0xEFE8FF),
+                outline_badge_bg: Color::hex(0xE5E7EB),
+
                 stage_bg: Color::hex(0xFFFFFF),
                 row_hover: Color::hex(0xF5F7FA),
                 row_divider: Color::hex(0xEFF1F5),
@@ -150,8 +188,15 @@ impl Palette {
                 circle_done_check: Color::hex(0xFFFFFF),
                 flag_inactive: Color::hex(0x9CA3AF),
                 flag_active: COLOR_FLAGGED,
-                flag_inherited: COLOR_FLAGGED.alpha(0.62),
+                flag_inherited: Color::hex(0xF79009).alpha(0.72),
+                flag_inherited_bg: COLOR_FLAGGED.alpha(0.11),
+                flag_inherited_border: COLOR_FLAGGED.alpha(0.42),
                 overdue: COLOR_OVERDUE,
+
+                status_active: COLOR_PROJECTS,
+                status_on_hold: Color::hex(0xD97706),
+                status_completed: Color::hex(0x16A34A),
+                status_dropped: Color::hex(0x9CA3AF),
 
                 inspector_bg: Color::hex(0xF3F4F6),
                 inspector_card_bg: Color::hex(0xFFFFFF),
@@ -164,6 +209,44 @@ impl Palette {
                 text_muted: Color::hex(0x8A919E),
             }
         }
+    }
+
+    /// Returns the semantic color for a project's lifecycle status.
+    pub const fn project_status_color(&self, status: ProjectStatus) -> Color {
+        match status {
+            ProjectStatus::Active => self.status_active,
+            ProjectStatus::OnHold => self.status_on_hold,
+            ProjectStatus::Completed => self.status_completed,
+            ProjectStatus::Dropped => self.status_dropped,
+        }
+    }
+}
+
+/// Simplified Chinese display label for [`ProjectStatus`].
+pub const fn project_status_label(status: ProjectStatus) -> &'static str {
+    match status {
+        ProjectStatus::Active => "进行中",
+        ProjectStatus::OnHold => "搁置",
+        ProjectStatus::Completed => "已完成",
+        ProjectStatus::Dropped => "已放弃",
+    }
+}
+
+/// Semantic icon representing [`ProjectStatus`] in project outline rows and headers.
+pub const fn project_status_icon(status: ProjectStatus) -> IconName {
+    match status {
+        ProjectStatus::Active => IconName::Play,
+        ProjectStatus::OnHold => IconName::Pause,
+        ProjectStatus::Completed => IconName::Check,
+        ProjectStatus::Dropped => IconName::MinusCircle,
+    }
+}
+
+/// Simplified Chinese display label for [`TagStatus`].
+pub const fn tag_status_label(status: TagStatus) -> &'static str {
+    match status {
+        TagStatus::Active => "活跃",
+        TagStatus::OnHold => "搁置",
     }
 }
 
