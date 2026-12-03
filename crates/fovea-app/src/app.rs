@@ -15561,4 +15561,338 @@ mod tests {
             "with no live focused inputs remaining, all 128 deleted task shadow editors must be freed"
         );
     }
+
+    /// Round-8 Item 1 (P2): When a SQLite write lock rejects a minimized close that replayed
+    /// `'a'` in Title `"BASE"` followed by clicking Note and typing `'b'`, unlocking and
+    /// restoring the window must sync main-window CPUI focus and `FrameOutput::ime_area` to the
+    /// Note field (not back to Title) so subsequently typing `'z'` and closing persists Title
+    /// `"BASEa"` and Note `"bz"`. Also verifies that clicking blank space before a lock-rejected
+    /// minimized close restores unfocused (`ime_area == None`).
+    #[test]
+    fn offscreen_round8_lock_rejected_cross_field_minimized_close_syncs_restore_focus_and_ime() {
+        let dir = std::env::temp_dir().join(format!("fovea-r8-min-focus-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        // Test all three restore input shapes:
+        // 0 = empty restore frame (Win32 `PeekMessageW` already drained queue), then next-frame `'z'`
+        // 1 = buffered `"ab"` + stale click on restore frame, then next-frame `'z'`
+        // 2 = empty buffered prefix, `'z'` arrives on the restore frame itself
+        for mode in 0..3u8 {
+            let task_id = {
+                let mut init = Storage::open(&db_path).expect("init storage");
+                init.create_task(CreateTaskInput {
+                    title: "BASE".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+
+            {
+                let mut app = FoveaApp::open(&db_path).expect("open app");
+                app.storage()
+                    .connection()
+                    .busy_timeout(Duration::from_millis(0))
+                    .unwrap();
+                let second_conn = Storage::open(&db_path).expect("second conn");
+                let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+                let mut ctx = headless_context(Theme::light());
+
+                app.selected_task_id = Some(task_id);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+                let note_box =
+                    find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+                let note_center = (
+                    ((note_box.x0 + note_box.x1) / 2.0) as f32,
+                    ((note_box.y0 + note_box.y1) / 2.0) as f32,
+                );
+
+                // Focus Title at End before minimizing.
+                click_bounds(&mut ctx, &mut target, &mut app, title_box);
+                ctx.input.pointer = None;
+                ctx.input.push_key(Key::End);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                // Hold SQLite write lock and replay `'a' -> click Note -> 'b'` on minimized close.
+                second_conn
+                    .connection()
+                    .execute_batch("BEGIN IMMEDIATE;")
+                    .unwrap();
+                app.text_edit.set_unconsumed_close_items_for_test(vec![
+                    CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                    CloseInputItem::LeftClick {
+                        x: note_center.0,
+                        y: note_center.1,
+                        is_logical: true,
+                        shift: false,
+                    },
+                    CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+                ]);
+                assert!(
+                    !app.handle_close_requested(true),
+                    "mode={mode}: write lock must refuse minimized close"
+                );
+                assert_eq!(app.inspector.task_drafts.title, "BASEa");
+                assert_eq!(app.inspector.task_drafts.note, "b");
+
+                // Release write lock and restore window.
+                second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+                let restore_out = match mode {
+                    0 => ctx.frame(&mut target, &mut app),
+                    1 => {
+                        ctx.input.text.push_str("ab");
+                        ctx.input.pointer = Some(note_center);
+                        ctx.input.pressed = true;
+                        ctx.input.released = true;
+                        ctx.input.down = false;
+                        let out = ctx.frame(&mut target, &mut app);
+                        ctx.input.pointer = None;
+                        out
+                    }
+                    _ => {
+                        ctx.input.text.push('z');
+                        ctx.frame(&mut target, &mut app)
+                    }
+                };
+                assert!(restore_out.drawn);
+                let ime = restore_out
+                    .ime_area
+                    .expect("restored frame must report ime_area on the newly focused Note");
+                assert!(
+                    ime.y >= note_box.y0 as f32 && ime.y <= note_box.y1 as f32,
+                    "mode={mode}: restored IME y ({}) must be inside Note box ({}..{}), not Title ({}..{})",
+                    ime.y,
+                    note_box.y0,
+                    note_box.y1,
+                    title_box.y0,
+                    title_box.y1
+                );
+                assert!(
+                    ime.x > note_box.x0 as f32,
+                    "mode={mode}: restored IME x ({}) must sit after typed note text inside Note box ({})",
+                    ime.x,
+                    note_box.x0
+                );
+
+                if mode != 2 {
+                    ctx.input.text.push('z');
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                }
+                assert_eq!(app.inspector.task_drafts.title, "BASEa");
+                assert_eq!(app.inspector.task_drafts.note, "bz");
+
+                assert!(!app.handle_close_requested(false));
+                let close_out = ctx.frame(&mut target, &mut app);
+                assert!(close_out.close_window);
+                drop(app);
+                drop(second_conn);
+            }
+
+            let reopened = Storage::open(&db_path).expect("reopen storage");
+            let saved = reopened.get_task(task_id).unwrap().unwrap();
+            assert_eq!(saved.title, "BASEa", "mode={mode}: title must stay BASEa");
+            assert_eq!(
+                saved.note.as_deref(),
+                Some("bz"),
+                "mode={mode}: note must persist bz"
+            );
+        }
+
+        // Also verify clicking blank space before lock-rejected minimized close restores unfocused.
+        {
+            let task_id = {
+                let mut init = Storage::open(&db_path).expect("init storage blur");
+                init.create_task(CreateTaskInput {
+                    title: "BASE".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+            let mut app = FoveaApp::open(&db_path).expect("open app blur");
+            app.storage()
+                .connection()
+                .busy_timeout(Duration::from_millis(0))
+                .unwrap();
+            let second_conn = Storage::open(&db_path).expect("second conn blur");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            app.selected_task_id = Some(task_id);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            second_conn
+                .connection()
+                .execute_batch("BEGIN IMMEDIATE;")
+                .unwrap();
+            app.text_edit.set_unconsumed_close_items_for_test(vec![
+                CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                CloseInputItem::LeftClick {
+                    x: 4.0,
+                    y: 4.0,
+                    is_logical: true,
+                    shift: false,
+                },
+            ]);
+            assert!(!app.handle_close_requested(true));
+            second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+
+            let restore_out = ctx.frame(&mut target, &mut app);
+            assert!(
+                restore_out.ime_area.is_none(),
+                "clicking blank space during lock-rejected minimized close must restore unfocused (got {:?})",
+                restore_out.ime_area
+            );
+            ctx.input.text.push('z');
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.inspector.task_drafts.title, "BASEa");
+            drop(app);
+            drop(second_conn);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-8 Item 2 (P2): Typing `'a'` at the end of `"Alpha Beta"` in the same frame as
+    /// pressing and holding the mouse after `"Al"` (`pressed = true, down = true, released = false`)
+    /// must keep both CPUI's `ctx.active` and the `ShadowField` drag anchor alive so dragging
+    /// across `"pha "` on the next frame selects `"pha "`, `Key::Copy` outputs `Some("pha ")`,
+    /// and releasing + typing `'z'` persists `"AlzBetaa"`.
+    #[test]
+    fn offscreen_round8_same_frame_type_and_drag_hold_preserves_cross_frame_selection_and_copy() {
+        let theme = Theme::light();
+        let pad_x = theme.spacing * 1.75 * 10.0 / 14.0;
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "Alpha Beta".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(theme);
+
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+        let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+        let mid_y = ((title_box.y0 + title_box.y1) / 2.0) as f32;
+        let w_al = measure_ui_text_width(&mut target, theme, false, "Al");
+        let w_alpha_sp = measure_ui_text_width(&mut target, theme, false, "Alpha ");
+        let after_al = (title_box.x0 as f32 + pad_x + w_al, mid_y);
+        let after_alpha_sp = (title_box.x0 as f32 + pad_x + w_alpha_sp, mid_y);
+
+        // 1. Split-frame baseline: type `'a'`, press after `"Al"`, drag to `"Alpha "`, copy, release, type `'z'` -> `"AlzBetaa"`.
+        click_bounds(&mut ctx, &mut target, &mut app, title_box);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::End);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push('a');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = Some(after_al);
+        ctx.input.pressed = true;
+        ctx.input.released = false;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = Some(after_alpha_sp);
+        ctx.input.pressed = false;
+        ctx.input.released = false;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = Some(after_alpha_sp);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        ctx.input.push_key(Key::Copy);
+        let baseline_copy = ctx.frame(&mut target, &mut app);
+        assert_eq!(baseline_copy.clipboard.as_deref(), Some("pha "));
+        ctx.input.pointer = None;
+        ctx.input.text.push('z');
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        click_bounds(&mut ctx, &mut target, &mut app, note_box);
+        ctx.input.pointer = None;
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "AlzBetaa"
+        );
+
+        // 2. Same-frame reproduction (repeated twice: once copying while dragging, once after release):
+        for copy_during_drag in [true, false] {
+            assert!(app.update_task_title(task.id, "Alpha Beta".to_string()));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            click_bounds(&mut ctx, &mut target, &mut app, title_box);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::End);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Frame 1: type `'a'` AND press mouse down after `"Al"` without releasing!
+            ctx.input.text.push('a');
+            ctx.input.pointer = Some(after_al);
+            ctx.input.pressed = true;
+            ctx.input.released = false;
+            ctx.input.down = true;
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.inspector.task_drafts.title, "Alpha Betaa");
+
+            // Frame 2: drag across `"pha "` while keeping mouse held down!
+            ctx.input.pointer = Some(after_alpha_sp);
+            ctx.input.pressed = false;
+            ctx.input.released = false;
+            ctx.input.down = true;
+            if copy_during_drag {
+                ctx.input.push_key(Key::Copy);
+            }
+            let drag_out = ctx.frame(&mut target, &mut app);
+            if copy_during_drag {
+                assert_eq!(
+                    drag_out.clipboard.as_deref(),
+                    Some("pha "),
+                    "Key::Copy during cross-frame drag after same-frame type+press must copy \"pha \""
+                );
+            }
+
+            // Frame 3: release mouse button (and verify Key::Copy on released selection).
+            ctx.input.pointer = Some(after_alpha_sp);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            let _ = ctx.frame(&mut target, &mut app);
+            ctx.input.pointer = None;
+
+            ctx.input.push_key(Key::Copy);
+            let copy_after_release = ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                copy_after_release.clipboard.as_deref(),
+                Some("pha "),
+                "copy_during_drag={copy_during_drag}: Key::Copy after releasing drag must copy \"pha \""
+            );
+
+            // Frame 4: type `'z'` -> must replace `"pha "` producing `"AlzBetaa"`!
+            ctx.input.text.push('z');
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(
+                app.inspector.task_drafts.title, "AlzBetaa",
+                "copy_during_drag={copy_during_drag}: typing 'z' must replace dragged selection \"pha \""
+            );
+
+            // Blur to commit and verify SQLite persistence.
+            click_bounds(&mut ctx, &mut target, &mut app, note_box);
+            ctx.input.pointer = None;
+            assert_eq!(
+                app.storage().get_task(task.id).unwrap().unwrap().title,
+                "AlzBetaa"
+            );
+        }
+    }
 }
