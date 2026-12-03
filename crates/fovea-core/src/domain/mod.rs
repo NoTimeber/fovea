@@ -5,22 +5,27 @@
 //! and orthogonal task state / attribute inheritance types.
 
 pub mod models;
+pub mod sort_key;
 pub mod state;
 pub mod time;
 
 use serde::{Deserialize, Serialize};
 
 pub use models::{
-    Folder, OrderMode, Perspective, Project, ProjectStatus, ProjectType, Setting, SortOrder, Tag,
-    TagStatus, Task, TaskTag, WorkspaceCounts,
+    Folder, OrderMode, Perspective, Project, ProjectStatus, ProjectSummary, ProjectType, Setting,
+    SortOrder, Tag, TagStatus, TagSummary, Task, TaskItemView, TaskLifecycleStatus, TaskTag,
+    WorkspaceCounts,
+};
+pub use sort_key::{
+    INITIAL_SORT_KEY, generate_n_sort_keys_between, is_valid_sort_key, sort_key_between,
 };
 pub use state::{
     ComputedTaskState, EffectiveTaskAttributes, InheritableAttributes, TaskAvailability,
     TaskUrgency,
 };
 pub use time::{
-    FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, UtcTimestamp, normalize_defer_at,
-    normalize_due_at, normalize_schedule_time,
+    FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, ScheduleQuickOffset, UtcTimestamp,
+    apply_quick_offset, normalize_defer_at, normalize_due_at, normalize_schedule_time,
 };
 
 /// Health snapshot reported by the pure Rust core crate.

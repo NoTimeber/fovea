@@ -12,7 +12,10 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, Utc};
+use chrono::{
+    DateTime, Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeDelta,
+    Timelike, Utc,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 use crate::error::{CoreError, CoreResult};
@@ -170,6 +173,31 @@ pub enum ScheduleKind {
     Due,
 }
 
+impl ScheduleKind {
+    /// Returns the default `(hour, minute)` wall-clock time for date-only schedules.
+    pub const fn default_time(self) -> (u32, u32) {
+        match self {
+            Self::Defer => (0, 0),
+            Self::Due => (23, 59),
+        }
+    }
+}
+
+/// Quick schedule adjustment options matching the inspector's segmented offset buttons
+/// (`今天 | +1 天 | +1 周 | +1 个月`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleQuickOffset {
+    /// Set schedule date to `today`.
+    Today,
+    /// Advance (or shift) schedule date by `n` calendar days.
+    PlusDays(i64),
+    /// Advance (or shift) schedule date by `n` weeks (`n * 7` days).
+    PlusWeeks(i64),
+    /// Advance schedule date by `n` calendar months (clamping month-end days, e.g. Jan 31 -> Feb 28/29).
+    PlusMonths(u32),
+}
+
 /// Floating local date-time without any timezone offset (`YYYY-MM-DDTHH:MM`).
 ///
 /// Interpreted in the device's current local timezone wherever the user opens Fovea.
@@ -278,6 +306,82 @@ impl FloatingLocalDateTime {
         NaiveDateTime::parse_from_str(&self.0, "%Y-%m-%dT%H:%M")
             .expect("FloatingLocalDateTime always stores a valid YYYY-MM-DDTHH:MM string")
     }
+
+    /// Returns the calendar date portion as a `chrono::NaiveDate`.
+    pub fn date(&self) -> NaiveDate {
+        self.to_naive().date()
+    }
+
+    /// Returns the wall-clock time portion as a `chrono::NaiveTime`.
+    pub fn time(&self) -> NaiveTime {
+        self.to_naive().time()
+    }
+}
+
+/// Applies an inspector quick schedule adjustment (`今天`, `+1 天`, `+1 周`, `+1 个月`).
+///
+/// Semantics:
+/// - **Time of day**: if `current` is present, its existing `HH:MM` wall-clock time is preserved
+///   (so custom times such as `09:30` are not overwritten by clicking `+1 天` or `今天`);
+///   if `current` is `None`, the default time for `kind` is used (`00:00` for `Defer`, `23:59` for `Due`).
+/// - **Base date**:
+///   - [`ScheduleQuickOffset::Today`] always targets `today`.
+///   - Relative offsets (`PlusDays`, `PlusWeeks`, `PlusMonths`) start from `current.date()`
+///     when `current` exists and is strictly after `today`, otherwise from `today`.
+/// - **Month clamping & bounds**: `PlusMonths` clamps month-end overflow to the last valid day
+///   of the target month (e.g., Jan 31 + 1 month -> Feb 28 in common years, Feb 29 in leap years).
+///   The resulting year is validated to lie within `0000..=9999`.
+pub fn apply_quick_offset(
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+    offset: ScheduleQuickOffset,
+    kind: ScheduleKind,
+) -> CoreResult<FloatingLocalDateTime> {
+    let (hour, minute) = match current {
+        Some(dt) => {
+            let t = dt.time();
+            (t.hour(), t.minute())
+        }
+        None => kind.default_time(),
+    };
+
+    let base_date = match current {
+        Some(dt) if dt.date() > today => dt.date(),
+        _ => today,
+    };
+
+    let target_date = match offset {
+        ScheduleQuickOffset::Today => today,
+        ScheduleQuickOffset::PlusDays(days) => {
+            let delta = TimeDelta::try_days(days).ok_or_else(|| {
+                CoreError::Validation(format!("quick offset days out of range: {days}"))
+            })?;
+            base_date.checked_add_signed(delta).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "date overflow applying +{days} days to {base_date}"
+                ))
+            })?
+        }
+        ScheduleQuickOffset::PlusWeeks(weeks) => {
+            let delta = TimeDelta::try_weeks(weeks).ok_or_else(|| {
+                CoreError::Validation(format!("quick offset weeks out of range: {weeks}"))
+            })?;
+            base_date.checked_add_signed(delta).ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "date overflow applying +{weeks} weeks to {base_date}"
+                ))
+            })?
+        }
+        ScheduleQuickOffset::PlusMonths(months) => base_date
+            .checked_add_months(Months::new(months))
+            .ok_or_else(|| {
+                CoreError::Validation(format!(
+                    "date overflow applying +{months} months to {base_date}"
+                ))
+            })?,
+    };
+
+    FloatingLocalDateTime::from_date_and_time(target_date, hour, minute)
 }
 
 /// Normalizes a user-supplied defer schedule string to canonical `YYYY-MM-DDTHH:MM`.
@@ -577,6 +681,203 @@ mod tests {
         ));
         assert!(matches!(
             UtcTimestamp::parse("0000-01-01T00:00:00.000+01:00"),
+            Err(CoreError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn quick_offset_today_applies_default_time_or_preserves_custom_time() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+
+        let defer_today =
+            apply_quick_offset(None, today, ScheduleQuickOffset::Today, ScheduleKind::Defer)
+                .unwrap();
+        assert_eq!(defer_today.as_str(), "2026-12-03T00:00");
+
+        let due_today =
+            apply_quick_offset(None, today, ScheduleQuickOffset::Today, ScheduleKind::Due).unwrap();
+        assert_eq!(due_today.as_str(), "2026-12-03T23:59");
+
+        // Preserves explicit non-default custom time when rescheduling to Today.
+        let custom = normalize_due_at("2026-12-10T14:30").unwrap();
+        let moved_today = apply_quick_offset(
+            Some(&custom),
+            today,
+            ScheduleQuickOffset::Today,
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(moved_today.as_str(), "2026-12-03T14:30");
+    }
+
+    #[test]
+    fn quick_offset_advances_from_future_current_or_falls_back_to_today() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+
+        // None -> starts from today with kind default time.
+        let tomorrow_due = apply_quick_offset(
+            None,
+            today,
+            ScheduleQuickOffset::PlusDays(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(tomorrow_due.as_str(), "2026-12-04T23:59");
+
+        let next_week_defer = apply_quick_offset(
+            None,
+            today,
+            ScheduleQuickOffset::PlusWeeks(1),
+            ScheduleKind::Defer,
+        )
+        .unwrap();
+        assert_eq!(next_week_defer.as_str(), "2026-12-10T00:00");
+
+        // Past current date -> rebases on today, preserving custom HH:MM.
+        let past_due = normalize_due_at("2026-11-20T09:45").unwrap();
+        let rebased = apply_quick_offset(
+            Some(&past_due),
+            today,
+            ScheduleQuickOffset::PlusDays(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(rebased.as_str(), "2026-12-04T09:45");
+
+        // Future current date -> advances from current date, preserving HH:MM.
+        let future_due = normalize_due_at("2026-12-10T16:15").unwrap();
+        let plus_day = apply_quick_offset(
+            Some(&future_due),
+            today,
+            ScheduleQuickOffset::PlusDays(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(plus_day.as_str(), "2026-12-11T16:15");
+
+        let plus_week = apply_quick_offset(
+            Some(&future_due),
+            today,
+            ScheduleQuickOffset::PlusWeeks(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(plus_week.as_str(), "2026-12-17T16:15");
+    }
+
+    #[test]
+    fn quick_offset_plus_months_clamps_month_end_for_common_and_leap_years() {
+        // Common year: Jan 31 + 1 month -> Feb 28
+        let jan31_2026 = NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+        let feb_common = apply_quick_offset(
+            None,
+            jan31_2026,
+            ScheduleQuickOffset::PlusMonths(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(feb_common.as_str(), "2026-02-28T23:59");
+
+        // Leap year: Jan 31 + 1 month -> Feb 29
+        let jan31_2028 = NaiveDate::from_ymd_opt(2028, 1, 31).unwrap();
+        let feb_leap = apply_quick_offset(
+            None,
+            jan31_2028,
+            ScheduleQuickOffset::PlusMonths(1),
+            ScheduleKind::Defer,
+        )
+        .unwrap();
+        assert_eq!(feb_leap.as_str(), "2028-02-29T00:00");
+
+        // Leap day + 12 months -> Feb 28 of next year
+        let leap_day_dt = normalize_due_at("2028-02-29T18:00").unwrap();
+        let next_year = apply_quick_offset(
+            Some(&leap_day_dt),
+            NaiveDate::from_ymd_opt(2028, 2, 1).unwrap(),
+            ScheduleQuickOffset::PlusMonths(12),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(next_year.as_str(), "2029-02-28T18:00");
+
+        // March 31 + 1 month -> April 30
+        let mar31 = NaiveDate::from_ymd_opt(2026, 3, 31).unwrap();
+        let apr30 = apply_quick_offset(
+            None,
+            mar31,
+            ScheduleQuickOffset::PlusMonths(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(apr30.as_str(), "2026-04-30T23:59");
+    }
+
+    #[test]
+    fn quick_offset_enforces_four_digit_year_bounds_and_overflow_safety() {
+        let max_day = NaiveDate::from_ymd_opt(9999, 12, 31).unwrap();
+        let min_day = NaiveDate::from_ymd_opt(0, 1, 1).unwrap();
+
+        assert!(matches!(
+            apply_quick_offset(
+                None,
+                max_day,
+                ScheduleQuickOffset::PlusDays(1),
+                ScheduleKind::Due
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            apply_quick_offset(
+                None,
+                max_day,
+                ScheduleQuickOffset::PlusWeeks(1),
+                ScheduleKind::Due
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            apply_quick_offset(
+                None,
+                max_day,
+                ScheduleQuickOffset::PlusMonths(1),
+                ScheduleKind::Due
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            apply_quick_offset(
+                None,
+                min_day,
+                ScheduleQuickOffset::PlusDays(-1),
+                ScheduleKind::Defer
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            apply_quick_offset(
+                None,
+                NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                ScheduleQuickOffset::PlusDays(i64::MAX),
+                ScheduleKind::Due
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            apply_quick_offset(
+                None,
+                NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                ScheduleQuickOffset::PlusWeeks(i64::MAX),
+                ScheduleKind::Due
+            ),
+            Err(CoreError::Validation(_))
+        ));
+        assert!(matches!(
+            apply_quick_offset(
+                None,
+                NaiveDate::from_ymd_opt(2026, 12, 3).unwrap(),
+                ScheduleQuickOffset::PlusMonths(u32::MAX),
+                ScheduleKind::Due
+            ),
             Err(CoreError::Validation(_))
         ));
     }

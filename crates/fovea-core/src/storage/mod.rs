@@ -3,7 +3,12 @@
 //! Manages SQLite WAL connections, transactional schema migrations for the 7 core tables,
 //! WAL-safe online backups via SQLite's Backup API, and workspace summary queries.
 
+pub mod folders;
+mod helpers;
 pub mod migrations;
+pub mod projects;
+pub mod tags;
+pub mod tasks;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,13 +16,71 @@ use std::time::Duration;
 
 use rusqlite::Connection;
 use rusqlite::backup::Backup;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::WorkspaceCounts;
 use crate::error::{CoreError, CoreResult};
 
+pub use folders::{CreateFolderInput, UpdateFolderInput};
+pub use projects::{CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, UpdateProjectInput};
+pub use tags::{CreateTagInput, UpdateTagInput};
+pub use tasks::{CreateTaskInput, UpdateTaskInput};
+
 /// Current logical schema version used by SQLite `PRAGMA user_version` and JSON exports.
 pub const SCHEMA_VERSION: u32 = migrations::CURRENT_SCHEMA_VERSION;
+
+/// Placement choice when auto-generating a fractional `sort_key` for newly inserted items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InsertPosition {
+    /// Append after the last existing sibling (default).
+    #[default]
+    Back,
+    /// Prepend before the first existing sibling.
+    Front,
+}
+
+/// Identifier argument accepted by [`Storage`] repository methods.
+///
+/// Implemented for [`Uuid`], `&Uuid`, `&str`, `String`, and `&String` so callers holding
+/// either strongly-typed domain [`Uuid`] values or string UUIDs can query and mutate
+/// entities with zero boilerplate.
+pub trait EntityId {
+    /// Parses or returns the canonical [`Uuid`] value.
+    fn parse_uuid(&self) -> CoreResult<Uuid>;
+}
+
+impl EntityId for Uuid {
+    fn parse_uuid(&self) -> CoreResult<Uuid> {
+        Ok(*self)
+    }
+}
+
+impl EntityId for &Uuid {
+    fn parse_uuid(&self) -> CoreResult<Uuid> {
+        Ok(**self)
+    }
+}
+
+impl EntityId for &str {
+    fn parse_uuid(&self) -> CoreResult<Uuid> {
+        Uuid::parse_str(self.trim())
+            .map_err(|err| CoreError::Validation(format!("invalid entity UUID '{self}': {err}")))
+    }
+}
+
+impl EntityId for String {
+    fn parse_uuid(&self) -> CoreResult<Uuid> {
+        self.as_str().parse_uuid()
+    }
+}
+
+impl EntityId for &String {
+    fn parse_uuid(&self) -> CoreResult<Uuid> {
+        self.as_str().parse_uuid()
+    }
+}
 
 /// SQLite storage engine handle for Fovea.
 pub struct Storage {
@@ -176,15 +239,30 @@ impl Storage {
 
         let flagged_tasks = query_count(
             &self.conn,
-            "SELECT COUNT(*)
+            "WITH RECURSIVE flagged_subtrees(id, depth) AS (
+                 SELECT id, 0
+                 FROM tasks
+                 WHERE deleted_at IS NULL AND flagged = 1
+                 UNION ALL
+                 SELECT child.id, fs.depth + 1
+                 FROM tasks child
+                 JOIN flagged_subtrees fs ON child.parent_task_id = fs.id
+                 WHERE child.deleted_at IS NULL AND fs.depth < 256
+             )
+             SELECT COUNT(*)
              FROM tasks t
              LEFT JOIN projects p
                ON t.project_id = p.id
               AND p.deleted_at IS NULL
+              AND p.status IN ('active', 'on_hold')
              WHERE t.deleted_at IS NULL
                AND t.completed_at IS NULL
                AND t.dropped_at IS NULL
-               AND (t.flagged = 1 OR COALESCE(p.flagged, 0) = 1)",
+               AND (
+                   t.flagged = 1
+                   OR COALESCE(p.flagged, 0) = 1
+                   OR t.id IN (SELECT id FROM flagged_subtrees)
+               )",
         )?;
 
         let schema_version = self.schema_version()?;

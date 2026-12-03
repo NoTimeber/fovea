@@ -9,6 +9,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::domain::state::EffectiveTaskAttributes;
 use crate::domain::time::{FloatingLocalDateTime, UtcTimestamp};
 use crate::error::CoreError;
 
@@ -251,6 +252,51 @@ pub struct Project {
     pub deleted_at: Option<UtcTimestamp>,
 }
 
+/// Explicit task lifecycle status corresponding to the inspector's 3-way segmented control
+/// (`活跃 / 完成 / 放弃`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskLifecycleStatus {
+    /// Neither completed nor dropped (`completed_at IS NULL AND dropped_at IS NULL`).
+    #[default]
+    Active,
+    /// Marked completed (`completed_at IS NOT NULL`, `dropped_at IS NULL`).
+    Completed,
+    /// Marked dropped (`dropped_at IS NOT NULL`, `completed_at IS NULL`).
+    Dropped,
+}
+
+impl TaskLifecycleStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Completed => "completed",
+            Self::Dropped => "dropped",
+        }
+    }
+}
+
+impl fmt::Display for TaskLifecycleStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for TaskLifecycleStatus {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "active" => Ok(Self::Active),
+            "completed" => Ok(Self::Completed),
+            "dropped" => Ok(Self::Dropped),
+            other => Err(CoreError::Validation(format!(
+                "invalid task lifecycle status '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Atomic executable action or parent action group (`tasks` table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -272,6 +318,19 @@ pub struct Task {
     pub created_at: UtcTimestamp,
     pub modified_at: UtcTimestamp,
     pub deleted_at: Option<UtcTimestamp>,
+}
+
+impl Task {
+    /// Derives the task's explicit lifecycle status from `completed_at` and `dropped_at`.
+    pub fn lifecycle_status(&self) -> TaskLifecycleStatus {
+        if self.completed_at.is_some() {
+            TaskLifecycleStatus::Completed
+        } else if self.dropped_at.is_some() {
+            TaskLifecycleStatus::Dropped
+        } else {
+            TaskLifecycleStatus::Active
+        }
+    }
 }
 
 /// Cross-cutting label for context, person, or energy (`tags` table).
@@ -341,4 +400,35 @@ pub struct WorkspaceCounts {
     pub flagged_tasks: u64,
     /// Current SQLite schema version (`PRAGMA user_version`).
     pub schema_version: u32,
+}
+
+/// Project entity paired with its active (non-deleted, uncompleted, undropped) remaining task count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub project: Project,
+    /// Count of active remaining tasks assigned to this project.
+    pub remaining_task_count: u64,
+}
+
+/// Tag entity paired with its active (non-deleted, uncompleted, undropped) task count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TagSummary {
+    pub tag: Tag,
+    /// Count of active remaining tasks carrying this tag.
+    pub active_task_count: u64,
+}
+
+/// Hydrated task view item returned by zero-N+1 list and detail queries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskItemView {
+    pub task: Task,
+    /// Title of the task's non-deleted project, or `None` when in Inbox.
+    pub project_title: Option<String>,
+    /// Active tags currently attached to this task, ordered deterministically by `task_tags.sort_key`.
+    pub tags: Vec<Tag>,
+    /// Effective schedule and flag attributes resolved along `Project -> Ancestor Tasks -> Task`.
+    pub effective: EffectiveTaskAttributes,
 }
