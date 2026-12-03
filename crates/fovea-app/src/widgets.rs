@@ -477,7 +477,7 @@ pub fn completion_circle_button(
 }
 
 /// Draws a crisp OmniFocus-style solid filled flag inside `rect`.
-fn paint_solid_flag(p: &mut Painter<'_>, rect: Rect, color: Color) {
+pub(crate) fn paint_solid_flag(p: &mut Painter<'_>, rect: Rect, color: Color) {
     let pole_x = rect.x + rect.w * 0.24;
     let pole_top = rect.y + rect.h * 0.14;
     let pole_bottom = rect.y + rect.h * 0.88;
@@ -848,7 +848,7 @@ pub fn note_indicator_icon(
 }
 
 /// Compact inline icon + label pair for selected task metadata (project, tags, schedule).
-/// Returns `true` if the icon was clicked so the enclosing task card handles selection.
+/// Returns `true` if either the icon or label was clicked.
 pub fn meta_inline_item(
     ui: &mut Ui<'_>,
     icon: IconName,
@@ -856,7 +856,7 @@ pub fn meta_inline_item(
     color: Color,
     bold: bool,
 ) -> bool {
-    ui.row().gap(4).items_center().children(|ui| {
+    let (icon_clicked, row_resp) = ui.row().gap(4).items_center().children_with_response(|ui| {
         let icon_resp = ui.canvas(13, 13).paint(|p| {
             p.icon(icon, Rect::new(0.5, 0.5, 12.0, 12.0), color);
         });
@@ -866,5 +866,43 @@ pub fn meta_inline_item(
             .when(bold, |t| t.font_semibold())
             .truncate();
         icon_resp.clicked()
-    })
+    });
+    icon_clicked || row_resp.clicked()
+}
+
+/// Interactive inline icon + label pair on a selected task card that reveals a pointer cursor
+/// on hover and opens the corresponding inspector section when clicked anywhere on the chip.
+pub fn clickable_meta_inline_item(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    icon: IconName,
+    text: &str,
+    color: Color,
+    bold: bool,
+    tooltip: &str,
+) -> bool {
+    let (icon_clicked, row_resp) = ui
+        .row()
+        .px(4)
+        .py(1)
+        .gap(4)
+        .items_center()
+        .rounded(4)
+        .hover(|s| s.bg(palette.toolbar_active_fg.alpha(0.12)))
+        .children_with_response(|ui| {
+            let icon_resp = ui.canvas(13, 13).paint(|p| {
+                p.icon(icon, Rect::new(0.5, 0.5, 12.0, 12.0), color);
+            });
+            ui.text(text)
+                .text_size(12)
+                .text_color(color)
+                .when(bold, |t| t.font_semibold())
+                .truncate();
+            icon_resp.clicked()
+        });
+    if row_resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&row_resp, tooltip);
+    icon_clicked || row_resp.clicked()
 }

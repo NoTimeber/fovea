@@ -10,29 +10,34 @@ use std::path::Path;
 use chrono::{Datelike, Local, NaiveDateTime};
 use cpui::{App, Color, CursorIcon, IconName, Key, Response, Style, Ui};
 use fovea_core::{
-    CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput, Folder,
-    ProjectStatus, ProjectSummary, Storage, TagStatus, TagSummary, TaskItemView,
-    TaskLifecycleStatus, UpdateFolderInput, UpdateProjectInput, UpdateTagInput, WorkspaceCounts,
+    CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
+    FloatingLocalDateTime, Folder, ProjectStatus, ProjectSummary, ProjectType, Storage, TagStatus,
+    TagSummary, TaskItemView, TaskLifecycleStatus, UpdateFolderInput, UpdateProjectInput,
+    UpdateTagInput, UpdateTaskInput, WorkspaceCounts,
 };
 use uuid::Uuid;
 
 use crate::error::AppResult;
+use crate::inspector::{
+    InspectorAction, InspectorFocusRequest, InspectorRenderContext, InspectorState,
+    render_inspector_panel,
+};
 use crate::outline::{
     ProjectOutlineRowKind, flatten_project_outline, flatten_tag_outline, folder_breadcrumb_path,
     folder_sibling_neighbors, format_core_error, project_sibling_neighbors,
     tag_ancestor_breadcrumb_path, tag_sibling_neighbors,
 };
 use crate::theme::{
-    COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, is_task_overdue,
-    project_status_icon, project_status_label, tag_status_label,
+    COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
+    is_task_overdue, project_status_icon, project_status_label, tag_status_label,
 };
 use crate::views::{AppCommand, BuiltInView};
 use crate::widgets::{
     ICON_RAIL_WIDTH, TOP_TOOLBAR_HEIGHT, canvas_activated, chevron_toggle_button,
-    completion_circle_button, flag_button, inherited_flag_chip, meta_inline_item,
-    mini_solid_flag_indicator, note_indicator_icon, outline_icon_button, project_flag_button,
-    rail_nav_item, stage_action_icon_button, toolbar_button, toolbar_history_control,
-    toolbar_quick_entry_button,
+    clickable_meta_inline_item, completion_circle_button, flag_button, inherited_flag_chip,
+    meta_inline_item, mini_solid_flag_indicator, note_indicator_icon, outline_icon_button,
+    project_flag_button, rail_nav_item, stage_action_icon_button, toolbar_button,
+    toolbar_history_control, toolbar_quick_entry_button,
 };
 
 /// Logical pixel width of CPUI's resizable divider handle (`HANDLE` in `cpui::ui::resizable`).
@@ -91,6 +96,7 @@ struct OutlineEditorState {
 /// exiting the scroll closure.
 enum TaskRowAction {
     Select(Uuid),
+    OpenInspectorField(Uuid, InspectorFocusRequest),
     ToggleComplete(Uuid),
     ToggleFlag(Uuid),
 }
@@ -127,6 +133,8 @@ pub struct FoveaApp {
     journal_mode: String,
     tasks: Vec<TaskItemView>,
     folders: Vec<Folder>,
+    /// All non-soft-deleted projects (active, on-hold, completed, dropped) for inspector dropdowns.
+    all_projects: Vec<ProjectSummary>,
     projects: Vec<ProjectSummary>,
     tags: Vec<TagSummary>,
     collapsed_folder_ids: HashSet<Uuid>,
@@ -136,7 +144,8 @@ pub struct FoveaApp {
     selected_project_id: Option<Uuid>,
     selected_tag_id: Option<Uuid>,
 
-    // In-memory inline editor states (no SQLite I/O on keystrokes).
+    // In-memory inspector & inline editor states (no SQLite I/O on idle frames).
+    inspector: InspectorState,
     outline_editor: Option<OutlineEditorState>,
     focus_outline_editor_requested: bool,
     editing_project_title: Option<Uuid>,
@@ -150,6 +159,8 @@ pub struct FoveaApp {
     focus_quick_capture_requested: bool,
     focus_search_requested: bool,
     last_error: Option<String>,
+    /// Monotonic counter of SQLite query/mutation batches executed by [`FoveaApp`].
+    sqlite_io_count: u64,
 }
 
 impl FoveaApp {
@@ -186,6 +197,7 @@ impl FoveaApp {
             journal_mode,
             tasks: Vec::new(),
             folders: Vec::new(),
+            all_projects: Vec::new(),
             projects: Vec::new(),
             tags: Vec::new(),
             collapsed_folder_ids: HashSet::new(),
@@ -194,6 +206,7 @@ impl FoveaApp {
             selected_folder_id: None,
             selected_project_id: None,
             selected_tag_id: None,
+            inspector: InspectorState::default(),
             outline_editor: None,
             focus_outline_editor_requested: false,
             editing_project_title: None,
@@ -206,6 +219,7 @@ impl FoveaApp {
             focus_quick_capture_requested: false,
             focus_search_requested: false,
             last_error: None,
+            sqlite_io_count: 1,
         };
         app.load_current_view()?;
         Ok(app)
@@ -370,6 +384,18 @@ impl FoveaApp {
         &mut self.storage
     }
 
+    /// Returns all cached non-soft-deleted projects (including closed projects) used by inspector
+    /// selectors.
+    pub fn all_projects(&self) -> &[ProjectSummary] {
+        &self.all_projects
+    }
+
+    /// Returns the total number of SQLite query/mutation batches executed by [`FoveaApp`].
+    /// Used in tests to assert strictly zero SQLite I/O on idle rendering frames.
+    pub const fn sqlite_io_count(&self) -> u64 {
+        self.sqlite_io_count
+    }
+
     /// Re-queries [`WorkspaceCounts`], SQLite `journal_mode`, and the current view from [`Storage`].
     pub fn refresh(&mut self) -> CoreResult<()> {
         match self.reload_all() {
@@ -391,11 +417,15 @@ impl FoveaApp {
 
     /// Toggles visibility of the right-hand inspector panel.
     pub fn toggle_inspector(&mut self) {
+        if self.show_inspector {
+            self.flush_inspector_drafts();
+        }
         self.show_inspector = !self.show_inspector;
     }
 
     /// Toggles `include_closed` (whether completed/dropped items are shown) and reloads the view.
     pub fn toggle_include_closed(&mut self) {
+        self.flush_inspector_drafts();
         self.include_closed = !self.include_closed;
         self.reload_current_view_recording_error();
     }
@@ -403,8 +433,10 @@ impl FoveaApp {
     /// Navigates backward in view history if possible.
     pub fn go_back(&mut self) {
         if self.history_index > 0 {
+            self.flush_inspector_drafts();
             self.history_index -= 1;
             self.active_view = self.view_history[self.history_index];
+            self.inspector.inspect_project_override = false;
             self.clear_search_buffers();
             self.cancel_all_inline_editors();
             self.reload_current_view_recording_error();
@@ -414,8 +446,10 @@ impl FoveaApp {
     /// Navigates forward in view history if possible.
     pub fn go_forward(&mut self) {
         if self.history_index + 1 < self.view_history.len() {
+            self.flush_inspector_drafts();
             self.history_index += 1;
             self.active_view = self.view_history[self.history_index];
+            self.inspector.inspect_project_override = false;
             self.clear_search_buffers();
             self.cancel_all_inline_editors();
             self.reload_current_view_recording_error();
@@ -425,6 +459,7 @@ impl FoveaApp {
     /// Navigates to `view`, pushing onto view history when changing view, exiting active search,
     /// and reloading the view cache from SQLite.
     fn navigate_to_view(&mut self, view: BuiltInView) {
+        self.flush_inspector_drafts();
         let was_searching = self.is_searching();
         self.clear_search_buffers();
         if self.active_view != view {
@@ -432,6 +467,7 @@ impl FoveaApp {
             self.view_history.push(view);
             self.history_index = self.view_history.len() - 1;
             self.active_view = view;
+            self.inspector.inspect_project_override = false;
             self.cancel_all_inline_editors();
             self.reload_current_view_recording_error();
         } else if was_searching {
@@ -464,6 +500,7 @@ impl FoveaApp {
     }
 
     fn reload_all(&mut self) -> CoreResult<()> {
+        self.sqlite_io_count += 1;
         self.counts = self.storage.get_workspace_counts()?;
         self.journal_mode = self.storage.journal_mode()?.to_ascii_uppercase();
         self.load_current_view()?;
@@ -485,6 +522,25 @@ impl FoveaApp {
     }
 
     fn load_current_view(&mut self) -> CoreResult<()> {
+        self.sqlite_io_count += 1;
+        self.folders = self.storage.list_active_folders()?;
+        self.all_projects = self.storage.list_projects(true)?;
+        self.projects = if self.include_closed {
+            self.all_projects.clone()
+        } else {
+            self.all_projects
+                .iter()
+                .filter(|s| {
+                    matches!(
+                        s.project.status,
+                        ProjectStatus::Active | ProjectStatus::OnHold
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+        self.tags = self.storage.list_tags(true)?;
+
         let search = self.search_query.trim();
         if !search.is_empty() {
             self.tasks = self.storage.search_tasks(search, self.include_closed)?;
@@ -500,8 +556,6 @@ impl FoveaApp {
                 self.tasks = self.storage.list_flagged_tasks(self.include_closed)?;
             }
             BuiltInView::Projects => {
-                self.folders = self.storage.list_active_folders()?;
-                self.projects = self.storage.list_projects(self.include_closed)?;
                 if let Some(fid) = self.selected_folder_id
                     && !self.folders.iter().any(|folder| folder.id == fid)
                 {
@@ -532,7 +586,6 @@ impl FoveaApp {
                 };
             }
             BuiltInView::Tags => {
-                self.tags = self.storage.list_tags(true)?;
                 let valid_tag = self
                     .selected_tag_id
                     .filter(|tid| self.tags.iter().any(|summary| summary.tag.id == *tid));
@@ -552,6 +605,7 @@ impl FoveaApp {
             && !self.tasks.iter().any(|item| item.task.id == id)
         {
             self.selected_task_id = None;
+            self.inspector.task_drafts.clear();
         }
     }
 
@@ -561,29 +615,36 @@ impl FoveaApp {
 
     /// Selects `folder_id` in the Projects outline sidebar (clearing any active project selection).
     pub fn select_folder(&mut self, folder_id: Uuid) {
+        self.flush_inspector_drafts();
         self.clear_search_buffers();
         self.cancel_project_inline_editors();
         self.selected_folder_id = Some(folder_id);
         self.selected_project_id = None;
         self.selected_task_id = None;
+        self.inspector.inspect_project_override = false;
         self.reload_current_view_recording_error();
     }
 
     /// Selects `project_id` in the Projects outline sidebar and loads its task list from SQLite.
     pub fn select_project(&mut self, project_id: Uuid) {
+        self.flush_inspector_drafts();
         self.clear_search_buffers();
         if self.selected_project_id != Some(project_id) {
             self.cancel_project_inline_editors();
         }
         self.selected_folder_id = None;
         self.selected_project_id = Some(project_id);
+        self.selected_task_id = None;
+        self.inspector.inspect_project_override = false;
         self.reload_current_view_recording_error();
     }
 
     /// Selects `tag_id` in the Tags outline sidebar and loads its associated tasks from SQLite.
     pub fn select_tag(&mut self, tag_id: Uuid) {
+        self.flush_inspector_drafts();
         self.clear_search_buffers();
         self.selected_tag_id = Some(tag_id);
+        self.inspector.inspect_project_override = false;
         self.reload_current_view_recording_error();
     }
 
@@ -842,7 +903,7 @@ impl FoveaApp {
     /// task flags immediately.
     pub fn toggle_project_flagged(&mut self, project_id: Uuid) -> bool {
         let current = self
-            .projects
+            .all_projects
             .iter()
             .find(|s| s.project.id == project_id)
             .map(|s| s.project.flagged)
@@ -851,6 +912,95 @@ impl FoveaApp {
             project_id,
             UpdateProjectInput {
                 flagged: Some(!current),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Switches `project_id`'s execution type (`Sequential | Parallel | SingleActions`).
+    pub fn set_project_type(&mut self, project_id: Uuid, project_type: ProjectType) -> bool {
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                project_type: Some(project_type),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Moves `project_id` to `folder_id` (`None` = root) and expands any ancestor folders.
+    pub fn assign_project_folder(&mut self, project_id: Uuid, folder_id: Option<Uuid>) -> bool {
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                folder_id: Some(folder_id),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.expand_folder_ancestors(folder_id);
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Updates `project_id`'s project-level defer schedule and refreshes child task inheritance.
+    pub fn set_project_defer_at(
+        &mut self,
+        project_id: Uuid,
+        defer_at: Option<FloatingLocalDateTime>,
+    ) -> bool {
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                defer_at: Some(defer_at),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Updates `project_id`'s project-level due schedule and refreshes child task inheritance.
+    pub fn set_project_due_at(
+        &mut self,
+        project_id: Uuid,
+        due_at: Option<FloatingLocalDateTime>,
+    ) -> bool {
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                due_at: Some(due_at),
                 ..UpdateProjectInput::default()
             },
         ) {
@@ -1145,6 +1295,7 @@ impl FoveaApp {
             Ok(task) => {
                 let id = task.id;
                 self.selected_task_id = Some(id);
+                self.inspector.inspect_project_override = false;
                 self.reload_all_recording_error();
                 if self.tasks.iter().any(|item| item.task.id == id) {
                     self.selected_task_id = Some(id);
@@ -1167,6 +1318,394 @@ impl FoveaApp {
         }
     }
 
+    /// Updates `task_id`'s title in SQLite and refreshes caches.
+    pub fn update_task_title(&mut self, task_id: Uuid, new_title: String) -> bool {
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                title: Some(new_title),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Sets `task_id`'s lifecycle status (`Active | Completed | Dropped`) in SQLite and
+    /// immediately synchronizes workspace counts and visible task rows.
+    pub fn set_task_status(&mut self, task_id: Uuid, status: TaskLifecycleStatus) -> bool {
+        let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
+        let was_selected = self.selected_task_id == Some(task_id);
+        match self.storage.set_task_status(task_id, status) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                if was_selected && self.selected_task_id.is_none() {
+                    self.select_neighbor_at(current_idx);
+                }
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Assigns `task_id` to `project_id` (`None` moves it back to Inbox) and immediately refreshes
+    /// Inbox/Project counts and cached task rows.
+    pub fn assign_task_project(&mut self, task_id: Uuid, project_id: Option<Uuid>) -> bool {
+        let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
+        let was_selected = self.selected_task_id == Some(task_id);
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                project_id: Some(project_id),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                if was_selected && self.selected_task_id.is_none() {
+                    self.select_neighbor_at(current_idx);
+                }
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Navigates to the `Projects` view, expands ancestor folders, selects `project_id`, and
+    /// focuses `task_id`.
+    pub fn jump_to_task_project(&mut self, project_id: Uuid, task_id: Uuid) {
+        self.flush_inspector_drafts();
+        self.clear_search_buffers();
+        self.cancel_all_inline_editors();
+
+        let project_is_closed = self
+            .all_projects
+            .iter()
+            .find(|s| s.project.id == project_id)
+            .is_some_and(|s| {
+                matches!(
+                    s.project.status,
+                    ProjectStatus::Completed | ProjectStatus::Dropped
+                )
+            });
+        let task_is_closed = self
+            .tasks
+            .iter()
+            .find(|item| item.task.id == task_id)
+            .is_some_and(|item| item.task.lifecycle_status() != TaskLifecycleStatus::Active);
+        if (project_is_closed || task_is_closed) && !self.include_closed {
+            self.include_closed = true;
+        }
+
+        if let Some(folder_id) = self
+            .all_projects
+            .iter()
+            .find(|s| s.project.id == project_id)
+            .and_then(|s| s.project.folder_id)
+        {
+            self.expand_folder_ancestors(Some(folder_id));
+        }
+
+        self.push_view_history(BuiltInView::Projects);
+        self.selected_folder_id = None;
+        self.selected_project_id = Some(project_id);
+        self.selected_task_id = Some(task_id);
+        self.inspector.inspect_project_override = false;
+        self.reload_current_view_recording_error();
+    }
+
+    /// Attaches an existing active tag to `task_id` and refreshes counts and hydrated tasks.
+    pub fn add_task_tag(&mut self, task_id: Uuid, tag_id: Uuid) -> bool {
+        match self.storage.add_task_tag(task_id, tag_id) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Removes an attached tag from `task_id` (soft-deleting the `task_tags` link) and refreshes
+    /// counts and hydrated tasks.
+    pub fn remove_task_tag(&mut self, task_id: Uuid, tag_id: Uuid) -> bool {
+        let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
+        let was_selected = self.selected_task_id == Some(task_id);
+        match self.storage.remove_task_tag(task_id, tag_id) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                if was_selected && self.selected_task_id.is_none() {
+                    self.select_neighbor_at(current_idx);
+                }
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Creates a new root tag with `title` (or reuses an existing exact-match tag) and attaches it
+    /// to `task_id` in one seamless inspector interaction.
+    pub fn create_and_attach_tag(&mut self, task_id: Uuid, title: String) -> Option<Uuid> {
+        let trimmed = title.trim().to_string();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let tag_id = if let Some(existing) = self.tags.iter().find(|s| s.tag.title == trimmed) {
+            existing.tag.id
+        } else {
+            match self.storage.create_tag(CreateTagInput {
+                title: trimmed,
+                ..CreateTagInput::default()
+            }) {
+                Ok(tag) => tag.id,
+                Err(err) => {
+                    self.last_error = Some(format_core_error(&err));
+                    return None;
+                }
+            }
+        };
+        match self.storage.add_task_tag(task_id, tag_id) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                Some(tag_id)
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                None
+            }
+        }
+    }
+
+    /// Updates `task_id`'s own defer date/time (`None` clears it) and refreshes caches.
+    pub fn set_task_defer_at(
+        &mut self,
+        task_id: Uuid,
+        defer_at: Option<FloatingLocalDateTime>,
+    ) -> bool {
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                defer_at: Some(defer_at),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Updates `task_id`'s own due date/time (`None` clears it) and refreshes caches.
+    pub fn set_task_due_at(
+        &mut self,
+        task_id: Uuid,
+        due_at: Option<FloatingLocalDateTime>,
+    ) -> bool {
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                due_at: Some(due_at),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Updates `task_id`'s estimated duration in minutes (`None` clears it) and refreshes caches.
+    pub fn set_task_estimated_minutes(&mut self, task_id: Uuid, minutes: Option<u32>) -> bool {
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                estimated_minutes: Some(minutes),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Updates `task_id`'s multiline note (`empty/whitespace` clears it in SQLite) and refreshes
+    /// caches so the main stage blue card preview updates immediately.
+    pub fn update_task_note(&mut self, task_id: Uuid, note: String) -> bool {
+        let normalized = if note.trim().is_empty() {
+            None
+        } else {
+            Some(note)
+        };
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                note: Some(normalized),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.last_error = Some(format_core_error(&err));
+                false
+            }
+        }
+    }
+
+    /// Flushes any dirty unsaved inspector drafts to SQLite before switching selection or views.
+    /// Does zero SQLite I/O when all inspector drafts match their last synced values.
+    fn flush_inspector_drafts(&mut self) {
+        let pending = self.inspector.collect_all_dirty_actions();
+        if !pending.is_empty() {
+            let _ = self.apply_inspector_actions(pending);
+        }
+    }
+
+    /// Executes deferred actions emitted by the right-hand inspector and returns `true` when
+    /// another repaint should be requested.
+    fn apply_inspector_actions(&mut self, actions: Vec<InspectorAction>) -> bool {
+        let mut needs_repaint = false;
+        for action in actions {
+            match action {
+                InspectorAction::SwitchToTaskMode => {
+                    self.flush_inspector_drafts();
+                    self.inspector.inspect_project_override = false;
+                    needs_repaint = true;
+                }
+                InspectorAction::SwitchToProjectMode => {
+                    self.flush_inspector_drafts();
+                    self.inspector.inspect_project_override = true;
+                    needs_repaint = true;
+                }
+                InspectorAction::UpdateTaskTitle { task_id, title } => {
+                    needs_repaint |= self.update_task_title(task_id, title);
+                }
+                InspectorAction::RevertEmptyTaskTitle => {
+                    self.last_error = Some("任务标题不能为空，已恢复原标题。".to_string());
+                    needs_repaint = true;
+                }
+                InspectorAction::SetTaskStatus { task_id, status } => {
+                    needs_repaint |= self.set_task_status(task_id, status);
+                }
+                InspectorAction::ToggleTaskFlagged { task_id } => {
+                    needs_repaint |= self.toggle_task_flagged(task_id);
+                }
+                InspectorAction::AssignTaskProject {
+                    task_id,
+                    project_id,
+                } => {
+                    needs_repaint |= self.assign_task_project(task_id, project_id);
+                }
+                InspectorAction::JumpToTaskProject {
+                    project_id,
+                    task_id,
+                } => {
+                    self.jump_to_task_project(project_id, task_id);
+                    needs_repaint = true;
+                }
+                InspectorAction::AddTaskTag { task_id, tag_id } => {
+                    needs_repaint |= self.add_task_tag(task_id, tag_id);
+                }
+                InspectorAction::RemoveTaskTag { task_id, tag_id } => {
+                    needs_repaint |= self.remove_task_tag(task_id, tag_id);
+                }
+                InspectorAction::CreateAndAttachTag { task_id, title } => {
+                    needs_repaint |= self.create_and_attach_tag(task_id, title).is_some();
+                }
+                InspectorAction::SetTaskDefer { task_id, defer_at } => {
+                    needs_repaint |= self.set_task_defer_at(task_id, defer_at);
+                }
+                InspectorAction::SetTaskDue { task_id, due_at } => {
+                    needs_repaint |= self.set_task_due_at(task_id, due_at);
+                }
+                InspectorAction::SetTaskEstimatedMinutes { task_id, minutes } => {
+                    needs_repaint |= self.set_task_estimated_minutes(task_id, minutes);
+                }
+                InspectorAction::UpdateTaskNote { task_id, note } => {
+                    needs_repaint |= self.update_task_note(task_id, note);
+                }
+                InspectorAction::UpdateProjectTitle { project_id, title } => {
+                    needs_repaint |= self.rename_project(project_id, title);
+                }
+                InspectorAction::RevertEmptyProjectTitle => {
+                    self.last_error = Some("项目标题不能为空，已恢复原标题。".to_string());
+                    needs_repaint = true;
+                }
+                InspectorAction::SetProjectType {
+                    project_id,
+                    project_type,
+                } => {
+                    needs_repaint |= self.set_project_type(project_id, project_type);
+                }
+                InspectorAction::SetProjectStatus { project_id, status } => {
+                    needs_repaint |= self.set_project_status(project_id, status);
+                }
+                InspectorAction::ToggleProjectFlagged { project_id } => {
+                    needs_repaint |= self.toggle_project_flagged(project_id);
+                }
+                InspectorAction::AssignProjectFolder {
+                    project_id,
+                    folder_id,
+                } => {
+                    needs_repaint |= self.assign_project_folder(project_id, folder_id);
+                }
+                InspectorAction::SetProjectDefer {
+                    project_id,
+                    defer_at,
+                } => {
+                    needs_repaint |= self.set_project_defer_at(project_id, defer_at);
+                }
+                InspectorAction::SetProjectDue { project_id, due_at } => {
+                    needs_repaint |= self.set_project_due_at(project_id, due_at);
+                }
+                InspectorAction::UpdateProjectNote { project_id, note } => {
+                    needs_repaint |= self.update_project_note(project_id, note);
+                }
+                InspectorAction::ReportValidationError(msg) => {
+                    self.last_error = Some(msg);
+                    needs_repaint = true;
+                }
+            }
+        }
+        needs_repaint
+    }
+
     /// Toggles `Completed` / `Active` status for `task_id` in SQLite and refreshes caches.
     pub fn toggle_task_completion(&mut self, task_id: Uuid) -> bool {
         let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
@@ -1179,21 +1718,7 @@ impl FoveaApp {
                 TaskLifecycleStatus::Active
             }
         };
-
-        let was_selected = self.selected_task_id == Some(task_id);
-        match self.storage.set_task_status(task_id, next_status) {
-            Ok(_) => {
-                self.reload_all_recording_error();
-                if was_selected && self.selected_task_id.is_none() {
-                    self.select_neighbor_at(current_idx);
-                }
-                true
-            }
-            Err(err) => {
-                self.last_error = Some(err.to_string());
-                false
-            }
-        }
+        self.set_task_status(task_id, next_status)
     }
 
     /// Toggles `flagged` for `task_id` in SQLite and refreshes caches.
@@ -1326,6 +1851,7 @@ impl FoveaApp {
     }
 
     fn select_adjacent_task(&mut self, delta: isize) {
+        self.flush_inspector_drafts();
         if self.tasks.is_empty() {
             self.selected_task_id = None;
             return;
@@ -1347,6 +1873,7 @@ impl FoveaApp {
             }
         };
         self.selected_task_id = Some(self.tasks[next_idx].task.id);
+        self.inspector.inspect_project_override = false;
     }
 
     fn handle_commands(&mut self, ui: &mut Ui<'_>) -> bool {
@@ -2744,6 +3271,7 @@ impl FoveaApp {
         let mut cancel_project_note = false;
         let mut set_project_status_req: Option<(Uuid, ProjectStatus)> = None;
         let mut toggle_project_flag_req: Option<Uuid> = None;
+        let mut inspect_project_req = false;
         let mut toggle_tag_status_req: Option<Uuid> = None;
         let mut cta_create_project_in: Option<Option<Uuid>> = None;
         let mut cta_create_folder_in: Option<Option<Uuid>> = None;
@@ -2852,6 +3380,21 @@ impl FoveaApp {
                                 "切换当前项目旗标",
                             ) {
                                 toggle_project_flag_req = Some(project.id);
+                            }
+
+                            if outline_icon_button(
+                                ui,
+                                palette,
+                                IconName::InfoLetter,
+                                "检查当前项目",
+                                "在右侧检查器中查看并编辑项目属性",
+                                self.show_inspector
+                                    && (self.selected_task_id.is_none()
+                                        || self.inspector.inspect_project_override),
+                                false,
+                                false,
+                            ) {
+                                inspect_project_req = true;
                             }
 
                             if has_selected_task {
@@ -3494,7 +4037,21 @@ impl FoveaApp {
             if let Some(action) = row_action {
                 match action {
                     TaskRowAction::Select(id) => {
-                        self.selected_task_id = Some(id);
+                        if self.selected_task_id != Some(id) {
+                            self.flush_inspector_drafts();
+                            self.selected_task_id = Some(id);
+                        }
+                        self.inspector.inspect_project_override = false;
+                    }
+                    TaskRowAction::OpenInspectorField(id, field) => {
+                        if self.selected_task_id != Some(id) {
+                            self.flush_inspector_drafts();
+                            self.selected_task_id = Some(id);
+                        }
+                        self.show_inspector = true;
+                        self.inspector.inspect_project_override = false;
+                        self.inspector.focus_request = Some(field);
+                        ui.request_repaint();
                     }
                     TaskRowAction::ToggleComplete(id) => {
                         if self.toggle_task_completion(id) {
@@ -3516,6 +4073,12 @@ impl FoveaApp {
         }
         if clear_search_clicked {
             self.clear_search();
+        }
+        if inspect_project_req {
+            self.flush_inspector_drafts();
+            self.show_inspector = true;
+            self.inspector.inspect_project_override = true;
+            ui.request_repaint();
         }
         if let Some((pid, current_title)) = start_edit_project_title {
             self.editing_project_title = Some(pid);
@@ -3609,18 +4172,35 @@ impl FoveaApp {
         }
     }
 
-    fn render_inspector(&self, ui: &mut Ui<'_>, palette: &Palette, now_local: NaiveDateTime) {
-        ui.column().fill().bg(palette.inspector_bg).children(|ui| {
-            ui.scroll().fill().children(|ui| {
-                ui.column().w_fill().p(14).gap(12).children(|ui| {
-                    if let Some(item) = self.selected_task() {
-                        render_selected_task_inspector(ui, palette, item, now_local);
-                    } else {
-                        render_empty_inspector(ui, palette, &self.counts, &self.journal_mode);
-                    }
-                });
-            });
-        });
+    fn render_inspector(&mut self, ui: &mut Ui<'_>, palette: &Palette, now_local: NaiveDateTime) {
+        let selected_task = self
+            .selected_task_id
+            .and_then(|id| self.tasks.iter().find(|item| item.task.id == id));
+        let context_project = if let Some(item) = selected_task
+            && let Some(pid) = item.task.project_id
+        {
+            self.all_projects.iter().find(|s| s.project.id == pid)
+        } else if !self.is_searching() && self.active_view == BuiltInView::Projects {
+            self.selected_project_id
+                .and_then(|pid| self.projects.iter().find(|s| s.project.id == pid))
+        } else {
+            None
+        };
+
+        let ctx = InspectorRenderContext {
+            selected_task,
+            context_project,
+            all_projects: &self.all_projects,
+            folders: &self.folders,
+            tags: &self.tags,
+            counts: &self.counts,
+            journal_mode: &self.journal_mode,
+            now_local,
+        };
+        let actions = render_inspector_panel(ui, palette, &mut self.inspector, &ctx);
+        if !actions.is_empty() && self.apply_inspector_actions(actions) {
+            ui.request_repaint();
+        }
     }
 }
 
@@ -3699,11 +4279,11 @@ fn render_task_row(
                     }
                 });
 
-                // Row 2: inline compact metadata (project, tags, due/defer dates)
+                // Row 2: inline compact metadata (project, tags, estimate, due/defer dates)
                 ui.flow()
                     .w_fill()
                     .pl(32)
-                    .gap_x(12)
+                    .gap_x(10)
                     .gap_y(3)
                     .items_center()
                     .children(|ui| {
@@ -3711,8 +4291,20 @@ fn render_task_row(
                             Some(title) => (title, palette.selected_meta_fg),
                             None => ("项目", palette.selected_placeholder_fg),
                         };
-                        bubble |=
-                            meta_inline_item(ui, IconName::Folders, proj_label, proj_color, false);
+                        if clickable_meta_inline_item(
+                            ui,
+                            palette,
+                            IconName::Folders,
+                            proj_label,
+                            proj_color,
+                            false,
+                            "点击在右侧检查器中设置所属项目",
+                        ) {
+                            action = Some(TaskRowAction::OpenInspectorField(
+                                task.id,
+                                InspectorFocusRequest::Project,
+                            ));
+                        }
 
                         let (tags_label, tags_color) = if item.tags.is_empty() {
                             ("标签".to_string(), palette.selected_placeholder_fg)
@@ -3725,8 +4317,31 @@ fn render_task_row(
                                 .join("、");
                             (joined, palette.selected_meta_fg)
                         };
-                        bubble |=
-                            meta_inline_item(ui, IconName::Tag, &tags_label, tags_color, false);
+                        if clickable_meta_inline_item(
+                            ui,
+                            palette,
+                            IconName::Tag,
+                            &tags_label,
+                            tags_color,
+                            false,
+                            "点击在右侧检查器中管理任务标签",
+                        ) {
+                            action = Some(TaskRowAction::OpenInspectorField(
+                                task.id,
+                                InspectorFocusRequest::Tags,
+                            ));
+                        }
+
+                        if let Some(mins) = task.estimated_minutes {
+                            let formatted = format_duration_short(mins);
+                            bubble |= meta_inline_item(
+                                ui,
+                                IconName::Timer,
+                                &formatted,
+                                palette.selected_meta_fg,
+                                false,
+                            );
+                        }
 
                         let ref_year = now_local.year();
                         if let Some(due) = &item.effective.effective_due_at {
@@ -3770,20 +4385,38 @@ fn render_task_row(
                         }
                     });
 
-                // Row 3: first note line preview or muted placeholder "添加备注"
-                ui.row().w_fill().pl(32).children(|ui| {
-                    if let Some(preview) = first_note_line(task.note.as_deref()) {
-                        ui.text(preview)
-                            .text_size(12)
-                            .text_color(palette.selected_meta_fg)
-                            .truncate();
-                    } else {
-                        ui.text("添加备注")
-                            .text_size(12)
-                            .text_color(palette.selected_placeholder_fg)
-                            .truncate();
-                    }
-                });
+                // Row 3: clickable first note line preview or muted placeholder "添加备注"
+                let (_, note_row_resp) = ui
+                    .row()
+                    .w_fill()
+                    .pl(32)
+                    .pr(4)
+                    .py(1)
+                    .rounded(4)
+                    .hover(|s| s.bg(palette.toolbar_active_fg.alpha(0.08)))
+                    .children_with_response(|ui| {
+                        if let Some(preview) = first_note_line(task.note.as_deref()) {
+                            ui.text(preview)
+                                .text_size(12)
+                                .text_color(palette.selected_meta_fg)
+                                .truncate();
+                        } else {
+                            ui.text("添加备注")
+                                .text_size(12)
+                                .text_color(palette.selected_placeholder_fg)
+                                .truncate();
+                        }
+                    });
+                if note_row_resp.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                ui.tooltip(&note_row_resp, "点击在右侧检查器中编辑备注");
+                if note_row_resp.clicked() && action.is_none() {
+                    action = Some(TaskRowAction::OpenInspectorField(
+                        task.id,
+                        InspectorFocusRequest::Note,
+                    ));
+                }
 
                 bubble
             });
@@ -3869,284 +4502,6 @@ fn render_task_row(
     }
 
     action
-}
-
-fn render_selected_task_inspector(
-    ui: &mut Ui<'_>,
-    palette: &Palette,
-    item: &TaskItemView,
-    now_local: NaiveDateTime,
-) {
-    let task = &item.task;
-    let status = task.lifecycle_status();
-    let overdue = is_task_overdue(task, item.effective.effective_due_at.as_ref(), now_local);
-
-    // Top white title card matching OmniFocus 4 inspector header
-    ui.column()
-        .w_fill()
-        .p(12)
-        .min_h(56)
-        .bg(palette.inspector_card_bg)
-        .border(1, palette.inspector_border)
-        .rounded(8)
-        .children(|ui| {
-            ui.text(&task.title)
-                .text_size(15)
-                .font_semibold()
-                .text_color(palette.text_primary);
-        });
-
-    inspector_divider(ui, palette);
-
-    // Status & Flag section
-    ui.column().w_fill().gap(6).children(|ui| {
-        let status_label = match status {
-            TaskLifecycleStatus::Active => "活跃",
-            TaskLifecycleStatus::Completed => "已完成",
-            TaskLifecycleStatus::Dropped => "已放弃",
-        };
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .children(|ui| {
-                ui.text("状态")
-                    .text_size(13)
-                    .font_semibold()
-                    .text_color(palette.text_primary);
-                ui.text(status_label)
-                    .text_size(12)
-                    .text_color(palette.text_secondary);
-            });
-
-        ui.row()
-            .w_fill()
-            .px(10)
-            .py(7)
-            .gap(8)
-            .items_center()
-            .bg(palette.inspector_field_bg)
-            .rounded(6)
-            .children(|ui| {
-                ui.text(if item.effective.effective_flagged {
-                    if task.flagged {
-                        "已标注（任务自身旗标）"
-                    } else {
-                        "已标注（继承自项目）"
-                    }
-                } else {
-                    "未标注旗标"
-                })
-                .text_size(12)
-                .text_color(if item.effective.effective_flagged {
-                    palette.flag_active
-                } else {
-                    palette.text_secondary
-                });
-            });
-    });
-
-    inspector_divider(ui, palette);
-
-    // Project section
-    inspector_field_summary(
-        ui,
-        palette,
-        "项目",
-        item.project_title.as_deref().unwrap_or("无（收件箱）"),
-        item.project_title.is_some(),
-        false,
-    );
-
-    // Tags section
-    ui.column().w_fill().gap(6).children(|ui| {
-        ui.text("标签")
-            .text_size(13)
-            .font_semibold()
-            .text_color(palette.text_primary);
-        ui.flow()
-            .w_fill()
-            .p(10)
-            .gap(6)
-            .bg(palette.inspector_card_bg)
-            .border(1, palette.inspector_border)
-            .rounded(8)
-            .children(|ui| {
-                if item.tags.is_empty() {
-                    ui.text("无标签")
-                        .text_size(12)
-                        .text_color(palette.text_muted);
-                } else {
-                    for tag in &item.tags {
-                        ui.badge(&tag.title);
-                    }
-                }
-            });
-    });
-
-    inspector_divider(ui, palette);
-
-    // Schedule summary (Defer & Due)
-    let defer_display = item
-        .effective
-        .effective_defer_at
-        .as_ref()
-        .map(|dt| format!("{} {}", dt.date_part(), dt.time_part()));
-    inspector_field_summary(
-        ui,
-        palette,
-        "推迟",
-        defer_display.as_deref().unwrap_or("无"),
-        defer_display.is_some(),
-        false,
-    );
-
-    let due_display = item
-        .effective
-        .effective_due_at
-        .as_ref()
-        .map(|dt| format!("{} {}", dt.date_part(), dt.time_part()));
-    inspector_field_summary(
-        ui,
-        palette,
-        "截止",
-        due_display.as_deref().unwrap_or("无"),
-        due_display.is_some(),
-        overdue,
-    );
-
-    inspector_divider(ui, palette);
-
-    // Note preview section
-    ui.column().w_fill().gap(6).children(|ui| {
-        ui.text("备注")
-            .text_size(13)
-            .font_semibold()
-            .text_color(palette.text_primary);
-        ui.column()
-            .w_fill()
-            .p(10)
-            .min_h(52)
-            .bg(palette.inspector_card_bg)
-            .border(1, palette.inspector_border)
-            .rounded(8)
-            .children(|ui| match task.note.as_deref() {
-                Some(note) if !note.trim().is_empty() => {
-                    ui.text(note)
-                        .text_size(12)
-                        .text_color(palette.text_secondary);
-                }
-                _ => {
-                    ui.text("暂无备注")
-                        .text_size(12)
-                        .text_color(palette.text_muted);
-                }
-            });
-    });
-}
-
-fn inspector_field_summary(
-    ui: &mut Ui<'_>,
-    palette: &Palette,
-    heading: &str,
-    value: &str,
-    has_value: bool,
-    danger: bool,
-) {
-    ui.column().w_fill().gap(5).children(|ui| {
-        ui.text(heading)
-            .text_size(13)
-            .font_semibold()
-            .text_color(palette.text_primary);
-        ui.row()
-            .w_fill()
-            .px(10)
-            .py(7)
-            .bg(palette.inspector_field_bg)
-            .rounded(6)
-            .children(|ui| {
-                let color = if danger {
-                    palette.overdue
-                } else if has_value {
-                    palette.text_primary
-                } else {
-                    palette.text_muted
-                };
-                ui.text(value)
-                    .text_size(12)
-                    .text_color(color)
-                    .when(danger, |t| t.font_semibold())
-                    .truncate();
-            });
-    });
-}
-
-fn inspector_divider(ui: &mut Ui<'_>, palette: &Palette) {
-    ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
-}
-
-fn render_empty_inspector(
-    ui: &mut Ui<'_>,
-    palette: &Palette,
-    counts: &WorkspaceCounts,
-    journal_mode: &str,
-) {
-    ui.column()
-        .w_fill()
-        .p(14)
-        .gap(6)
-        .bg(palette.inspector_card_bg)
-        .border(1, palette.inspector_border)
-        .rounded(8)
-        .children(|ui| {
-            ui.text("检查器")
-                .text_size(14)
-                .font_semibold()
-                .text_color(palette.text_primary);
-            ui.text("在中间任务列表中点击任意任务，可在此查看标题、状态、归属项目、标签、排期与备注摘要。")
-                .text_size(12)
-                .text_color(palette.text_secondary);
-        });
-
-    ui.column()
-        .w_fill()
-        .p(12)
-        .gap(6)
-        .bg(palette.inspector_card_bg)
-        .border(1, palette.inspector_border)
-        .rounded(8)
-        .children(|ui| {
-            ui.text("工作区概览")
-                .text_size(12)
-                .font_semibold()
-                .text_color(palette.text_secondary);
-            summary_kv_row(ui, palette, "收件箱活跃任务", counts.inbox_tasks);
-            summary_kv_row(ui, palette, "活跃项目", counts.active_projects);
-            summary_kv_row(ui, palette, "活跃标签", counts.active_tags);
-            summary_kv_row(ui, palette, "已标注任务", counts.flagged_tasks);
-            summary_kv_row(
-                ui,
-                palette,
-                "本地存储",
-                format_args!("SQLite {journal_mode} · v{}", counts.schema_version),
-            );
-        });
-}
-
-fn summary_kv_row(ui: &mut Ui<'_>, palette: &Palette, label: &str, value: impl std::fmt::Display) {
-    ui.row()
-        .w_fill()
-        .gap(8)
-        .justify_between()
-        .items_center()
-        .children(|ui| {
-            ui.text(label).text_size(12).text_color(palette.text_muted);
-            ui.text(value)
-                .text_size(12)
-                .mono()
-                .text_color(palette.text_secondary)
-                .truncate();
-        });
 }
 
 fn same_task_container(a: &TaskItemView, b: &TaskItemView) -> bool {
@@ -4236,12 +4591,13 @@ impl App for FoveaApp {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Local;
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{Context, Key, Locale, Offscreen, Shortcut, Theme};
     use fovea_core::{
         CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput, ProjectStatus,
-        SCHEMA_VERSION, Storage, TagStatus, TaskLifecycleStatus, normalize_defer_at,
-        normalize_due_at,
+        ProjectType, SCHEMA_VERSION, ScheduleKind, ScheduleQuickOffset, Storage, TagStatus,
+        TaskLifecycleStatus, apply_quick_offset, normalize_defer_at, normalize_due_at,
     };
     use uuid::Uuid;
 
@@ -4286,6 +4642,14 @@ mod tests {
             .iter()
             .find(|(_, node)| node.role() == role && node.label() == Some(label))
             .and_then(|(_, node)| node.value().map(str::to_string))
+    }
+
+    fn find_label_bounds(ctx: &Context, value: &str) -> Option<AccessRect> {
+        let tree = ctx.accessibility();
+        tree.nodes
+            .iter()
+            .find(|(_, node)| node.role() == Role::Label && node.value() == Some(value))
+            .and_then(|(_, node)| node.bounds())
     }
 
     fn find_text_bounds(ctx: &Context, text: &str) -> Option<AccessRect> {
@@ -5690,5 +6054,934 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn offscreen_inspector_assigns_inbox_task_to_project_updates_counts_and_jumps_to_project() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "研发主线".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create target project");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "重构右侧检查器".to_string(),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("create inbox task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Select the inbox task via click on its row text.
+        let row_bounds = find_text_bounds(&ctx, "重构右侧检查器").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, row_bounds);
+        assert_eq!(app.selected_task_id(), Some(task.id));
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert_eq!(
+            app.all_projects()
+                .iter()
+                .find(|s| s.project.id == project.id)
+                .unwrap()
+                .remaining_task_count,
+            0
+        );
+
+        // Jump button must be disabled while task is in Inbox.
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "跳转到所属项目").as_deref(),
+            Some("不可用")
+        );
+
+        // Open Project Select dropdown and assign task to `研发主线`.
+        let proj_select = find_node_bounds(&ctx, Role::ComboBox, "检查器归属项目")
+            .expect("inspector project Select should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, proj_select);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let proj_option = find_node_bounds(&ctx, Role::ListBoxOption, "研发主线")
+            .expect("project option '研发主线' should appear in dropdown");
+        click_bounds(&mut ctx, &mut target, &mut app, proj_option);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Assert task moved out of Inbox into `研发主线` and both counts synchronized!
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().project_id,
+            Some(project.id)
+        );
+        assert_eq!(app.counts().inbox_tasks, 0);
+        assert!(
+            app.tasks().is_empty(),
+            "task moved to project must leave Inbox task list"
+        );
+        assert_eq!(
+            app.all_projects()
+                .iter()
+                .find(|s| s.project.id == project.id)
+                .unwrap()
+                .remaining_task_count,
+            1
+        );
+
+        // Switch to Flagged view, select the moved task, and click `↪` Jump-to-Project button!
+        app.set_active_view(BuiltInView::Flagged);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let flagged_row = find_text_bounds(&ctx, "重构右侧检查器").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, flagged_row);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "跳转到所属项目").as_deref(),
+            Some("可用")
+        );
+
+        let jump_btn = find_node_bounds(&ctx, Role::Button, "跳转到所属项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, jump_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert_eq!(app.selected_project_id(), Some(project.id));
+        assert_eq!(app.selected_task_id(), Some(task.id));
+
+        // Move task back to Inbox by choosing `无` from the Project dropdown.
+        let proj_select = find_node_bounds(&ctx, Role::ComboBox, "检查器归属项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, proj_select);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let none_option = find_node_bounds(&ctx, Role::ListBoxOption, "无")
+            .expect("'无' option should return task to Inbox");
+        click_bounds(&mut ctx, &mut target, &mut app, none_option);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().project_id,
+            None
+        );
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert_eq!(
+            app.all_projects()
+                .iter()
+                .find(|s| s.project.id == project.id)
+                .unwrap()
+                .remaining_task_count,
+            0
+        );
+    }
+
+    #[test]
+    fn offscreen_inspector_edits_title_tri_state_status_tags_estimate_note_and_stage_shortcuts() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let existing_tag = storage
+            .create_tag(CreateTagInput {
+                title: "深度工作".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create seed tag");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "初始任务标题".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create inbox task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        app.toggle_include_closed();
+        app.selected_task_id = Some(task.id);
+
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Edit title via top white card (Enter commit + blur commit + empty rollback)!
+        let title_bounds = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector title input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, title_bounds);
+        app.inspector.task_drafts.title.clear();
+        ctx.input.text.push_str("更新后的任务标题");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "更新后的任务标题"
+        );
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_text_bounds(&ctx, "更新后的任务标题").is_some(),
+            "main stage card must reflect updated title immediately"
+        );
+
+        // Verify blur-to-save (edit title without pressing Enter, then click outside).
+        let title_bounds = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, title_bounds);
+        ctx.input.push_key(Key::End);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("（失焦保存）");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let stage_card_bounds = find_text_bounds(&ctx, "更新后的任务标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, stage_card_bounds);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "更新后的任务标题（失焦保存）"
+        );
+
+        // Attempt saving whitespace-only title -> rolls back to previous title with friendly error.
+        let title_bounds = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, title_bounds);
+        app.inspector.task_drafts.title = "   ".to_string();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "更新后的任务标题（失焦保存）"
+        );
+        assert_eq!(
+            app.inspector.task_drafts.title,
+            "更新后的任务标题（失焦保存）"
+        );
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("不能为空") && msg.contains("恢复")),
+            "empty title must set friendly rollback hint, got: {:?}",
+            app.last_error()
+        );
+
+        // 2. Tri-state lifecycle status transitions: Active -> Completed -> Dropped -> Active.
+        let completed_btn = find_node_bounds(&ctx, Role::Button, "任务状态：已完成").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, completed_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let t_comp = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(t_comp.lifecycle_status(), TaskLifecycleStatus::Completed);
+        assert!(t_comp.completed_at.is_some() && t_comp.dropped_at.is_none());
+        assert_eq!(app.counts().inbox_tasks, 0);
+
+        let dropped_btn = find_node_bounds(&ctx, Role::Button, "任务状态：已放弃").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, dropped_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let t_drop = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(t_drop.lifecycle_status(), TaskLifecycleStatus::Dropped);
+        assert!(t_drop.completed_at.is_none() && t_drop.dropped_at.is_some());
+        assert_eq!(app.counts().inbox_tasks, 0);
+
+        let active_btn = find_node_bounds(&ctx, Role::Button, "任务状态：活跃").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, active_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let t_act = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(t_act.lifecycle_status(), TaskLifecycleStatus::Active);
+        assert!(t_act.completed_at.is_none() && t_act.dropped_at.is_none());
+        assert_eq!(app.counts().inbox_tasks, 1);
+
+        // 3. Toggle own flag in inspector.
+        let flag_btn = find_node_bounds(&ctx, Role::Button, "检查器切换旗标").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, flag_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(task.id).unwrap().unwrap().flagged);
+        assert_eq!(app.counts().flagged_tasks, 1);
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "检查器切换旗标").as_deref(),
+            Some("已标注（任务自身旗标）")
+        );
+
+        // 4. Tags: open `+` Popover -> attach existing tag `深度工作`, create & attach new tag
+        //    `高优先` via Enter, then remove `深度工作` via its pill `×` button!
+        let add_tag_btn = find_node_bounds(&ctx, Role::Button, "添加任务标签").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, add_tag_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let existing_tag_row = find_node_bounds(&ctx, Role::Button, "选择标签：深度工作")
+            .expect("existing tag row should appear in tag picker popover");
+        click_bounds(&mut ctx, &mut target, &mut app, existing_tag_row);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task().unwrap().tags.len(), 1);
+        assert_eq!(app.selected_task().unwrap().tags[0].id, existing_tag.id);
+
+        // Create and attach brand-new tag `高优先` via popover input Enter!
+        let tag_input = find_node_bounds(&ctx, Role::TextInput, "检查器标签输入")
+            .expect("tag picker input should exist inside popover");
+        click_bounds(&mut ctx, &mut target, &mut app, tag_input);
+        ctx.input.text.push_str("高优先");
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().active_tags, 2);
+        let tag_titles: Vec<&str> = app
+            .selected_task()
+            .unwrap()
+            .tags
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(tag_titles, vec!["深度工作", "高优先"]);
+
+        // Remove `深度工作` via inline pill `×` button.
+        let remove_btn = find_node_bounds(&ctx, Role::Button, "移除标签：深度工作")
+            .expect("attached tag pill should expose remove button");
+        click_bounds(&mut ctx, &mut target, &mut app, remove_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let remaining_tags: Vec<&str> = app
+            .selected_task()
+            .unwrap()
+            .tags
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(remaining_tags, vec!["高优先"]);
+
+        // 5. Estimated duration: click `30m` preset -> verify SQLite & main stage `30m` chip,
+        //    then edit manually to `45`, then clear via `✕`!
+        let est_30 = find_node_bounds(&ctx, Role::Button, "预计时长：30m").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, est_30);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .estimated_minutes,
+            Some(30)
+        );
+        assert!(
+            find_text_bounds(&ctx, "30m").is_some(),
+            "main stage selected blue card should display estimated duration chip '30m'"
+        );
+
+        let est_input = find_node_bounds(&ctx, Role::TextInput, "检查器预计时长分钟数").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, est_input);
+        app.inspector.task_drafts.estimate_text = "45".to_string();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .estimated_minutes,
+            Some(45)
+        );
+
+        let clear_est = find_node_bounds(&ctx, Role::Button, "清除预计时长").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, clear_est);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .estimated_minutes,
+            None
+        );
+
+        // 6. Multiline note Textarea -> live persistence & main stage card first-line preview!
+        let note_bounds = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注")
+            .expect("inspector multiline note Textarea should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, note_bounds);
+        ctx.input.text.push_str("第一行备注预览");
+        ctx.input.push_key(Key::Enter);
+        ctx.input.text.push_str("第二行详细说明");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .note
+                .as_deref(),
+            Some("第一行备注预览\n第二行详细说明")
+        );
+        assert!(
+            find_text_bounds(&ctx, "第一行备注预览").is_some(),
+            "main stage blue card must live-preview first line of multiline note"
+        );
+
+        // 7. Clicking `项目`/`标签`/note on main stage blue card auto-expands hidden inspector!
+        app.toggle_inspector();
+        assert!(!app.show_inspector());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let stage_proj_chip = find_label_bounds(&ctx, "项目")
+            .expect("selected blue card should show clickable '项目' placeholder");
+        click_bounds(&mut ctx, &mut target, &mut app, stage_proj_chip);
+        assert!(
+            app.show_inspector(),
+            "clicking '项目' on selected task card must auto-expand hidden inspector"
+        );
+
+        app.toggle_inspector();
+        assert!(!app.show_inspector());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let stage_tag_chip = find_label_bounds(&ctx, "高优先")
+            .expect("selected blue card should show clickable attached tag chip");
+        click_bounds(&mut ctx, &mut target, &mut app, stage_tag_chip);
+        assert!(
+            app.show_inspector(),
+            "clicking tags chip on selected task card must auto-expand hidden inspector"
+        );
+
+        app.toggle_inspector();
+        assert!(!app.show_inspector());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let stage_note_row = find_label_bounds(&ctx, "第一行备注预览")
+            .expect("selected blue card should show clickable note preview");
+        click_bounds(&mut ctx, &mut target, &mut app, stage_note_row);
+        assert!(
+            app.show_inspector(),
+            "clicking note preview on selected task card must auto-expand hidden inspector"
+        );
+    }
+
+    #[test]
+    fn offscreen_inspector_quick_date_bars_normalize_accumulate_and_clear_defer_and_due() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "排期快捷按钮条测试".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        app.selected_task_id = Some(task.id);
+
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let today = Local::now().date_naive();
+
+        // When unset, `✕` clear buttons must report disabled state and do nothing.
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "清除推迟").as_deref(),
+            Some("禁用")
+        );
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "清除截止").as_deref(),
+            Some("禁用")
+        );
+
+        // 1. Defer quick bar: Today (00:00) -> +1 day -> +1 week (accumulates!) -> +1 month -> Clear.
+        let defer_today_btn = find_node_bounds(&ctx, Role::Button, "推迟：今天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_today_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_d0 =
+            apply_quick_offset(None, today, ScheduleQuickOffset::Today, ScheduleKind::Defer)
+                .unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().defer_at,
+            Some(expected_d0.clone())
+        );
+        assert_eq!(expected_d0.time_part(), "00:00");
+
+        let defer_p1d_btn = find_node_bounds(&ctx, Role::Button, "推迟：+1 天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_p1d_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_d1 = apply_quick_offset(
+            Some(&expected_d0),
+            today,
+            ScheduleQuickOffset::PlusDays(1),
+            ScheduleKind::Defer,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().defer_at,
+            Some(expected_d1.clone())
+        );
+
+        let defer_p1w_btn = find_node_bounds(&ctx, Role::Button, "推迟：+1 周").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_p1w_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_d2 = apply_quick_offset(
+            Some(&expected_d1),
+            today,
+            ScheduleQuickOffset::PlusWeeks(1),
+            ScheduleKind::Defer,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().defer_at,
+            Some(expected_d2.clone())
+        );
+
+        let defer_p1m_btn = find_node_bounds(&ctx, Role::Button, "推迟：+1 个月").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_p1m_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_d3 = apply_quick_offset(
+            Some(&expected_d2),
+            today,
+            ScheduleQuickOffset::PlusMonths(1),
+            ScheduleKind::Defer,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().defer_at,
+            Some(expected_d3)
+        );
+
+        let defer_clear_btn = find_node_bounds(&ctx, Role::Button, "清除推迟").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_clear_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().defer_at,
+            None
+        );
+
+        // 2. Due quick bar: Today (23:59) -> +1 day -> +1 week -> +1 month -> Clear.
+        let due_today_btn = find_node_bounds(&ctx, Role::Button, "截止：今天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_today_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_u0 =
+            apply_quick_offset(None, today, ScheduleQuickOffset::Today, ScheduleKind::Due).unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            Some(expected_u0.clone())
+        );
+        assert_eq!(expected_u0.time_part(), "23:59");
+
+        let due_p1d_btn = find_node_bounds(&ctx, Role::Button, "截止：+1 天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_p1d_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_u1 = apply_quick_offset(
+            Some(&expected_u0),
+            today,
+            ScheduleQuickOffset::PlusDays(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            Some(expected_u1.clone())
+        );
+
+        let due_p1w_btn = find_node_bounds(&ctx, Role::Button, "截止：+1 周").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_p1w_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_u2 = apply_quick_offset(
+            Some(&expected_u1),
+            today,
+            ScheduleQuickOffset::PlusWeeks(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            Some(expected_u2.clone())
+        );
+
+        let due_p1m_btn = find_node_bounds(&ctx, Role::Button, "截止：+1 个月").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_p1m_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_u3 = apply_quick_offset(
+            Some(&expected_u2),
+            today,
+            ScheduleQuickOffset::PlusMonths(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            Some(expected_u3)
+        );
+
+        let due_clear_btn = find_node_bounds(&ctx, Role::Button, "清除截止").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_clear_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            None
+        );
+
+        // 3. Manual date-only entry normalizes Defer -> 00:00 and overdue Due -> 23:59 with badge.
+        let defer_input = find_node_bounds(&ctx, Role::TextInput, "检查器推迟日期").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, defer_input);
+        app.inspector.task_drafts.defer_text = "2026-12-20".to_string();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .defer_at
+                .as_ref()
+                .map(|d| d.as_str()),
+            Some("2026-12-20T00:00")
+        );
+
+        let due_input = find_node_bounds(&ctx, Role::TextInput, "检查器截止日期").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_input);
+        app.inspector.task_drafts.due_text = "2020-01-05".to_string();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .as_ref()
+                .map(|d| d.as_str()),
+            Some("2020-01-05T23:59")
+        );
+        assert!(
+            find_text_bounds(&ctx, "已逾期 · 2020-01-05 23:59").is_some(),
+            "overdue due date should display red overdue highlight in inspector"
+        );
+
+        // 4. Calendar popover picker selects a day and normalizes Due to 23:59!
+        let cal_btn = find_node_bounds(&ctx, Role::Button, "选择截止日期")
+            .expect("due calendar trigger button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, cal_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let day_btn = find_node_bounds(&ctx, Role::Button, "2020-01-15")
+            .expect("calendar popover should display selectable day button 2020-01-15");
+        click_bounds(&mut ctx, &mut target, &mut app, day_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .as_ref()
+                .map(|d| d.as_str()),
+            Some("2020-01-15T23:59")
+        );
+
+        // 5. Invalid manual date reverts cleanly and reports friendly Chinese validation error.
+        let due_input = find_node_bounds(&ctx, Role::TextInput, "检查器截止日期").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, due_input);
+        app.inspector.task_drafts.due_text = "invalid-date".to_string();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .as_ref()
+                .map(|d| d.as_str()),
+            Some("2020-01-15T23:59")
+        );
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("日期格式无效")),
+            "invalid date must surface friendly validation error, got: {:?}",
+            app.last_error()
+        );
+    }
+
+    #[test]
+    fn offscreen_project_inspector_edits_attributes_and_propagates_effective_inheritance() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let folder = storage
+            .create_folder(CreateFolderInput {
+                title: "产品研发".to_string(),
+                ..CreateFolderInput::default()
+            })
+            .expect("create folder");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "Q4 版本发布".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let child_task = storage
+            .create_task(CreateTaskInput {
+                title: "执行发布清单".to_string(),
+                project_id: Some(project.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("create child task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Verify Project Inspector is shown automatically when project is selected with no task.
+        assert!(
+            find_text_bounds(&ctx, "项目属性").is_some(),
+            "Project Inspector should render automatically when a project is selected with no task"
+        );
+
+        let today = Local::now().date_naive();
+
+        // 1. Edit project title & switch project type (Sequential -> SingleActions).
+        let proj_title = find_node_bounds(&ctx, Role::TextInput, "检查器项目标题").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, proj_title);
+        app.inspector.project_drafts.title = "Q4 正式里程碑".to_string();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .title,
+            "Q4 正式里程碑"
+        );
+
+        let seq_btn = find_node_bounds(&ctx, Role::Button, "检查器项目类型：顺序").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, seq_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .project_type,
+            ProjectType::Sequential
+        );
+
+        let single_btn =
+            find_node_bounds(&ctx, Role::Button, "检查器项目类型：单项行动列表").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, single_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .project_type,
+            ProjectType::SingleActions
+        );
+
+        // 2. Assign folder via Project Inspector dropdown.
+        let folder_select = find_node_bounds(&ctx, Role::ComboBox, "检查器项目文件夹").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, folder_select);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let folder_opt = find_node_bounds(&ctx, Role::ListBoxOption, "产品研发").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, folder_opt);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .folder_id,
+            Some(folder.id)
+        );
+
+        // 3. Set project-level Defer (+1 day), Due (+1 week), and Flag -> child task's effective
+        //    inherited attributes must update immediately in memory & SQLite!
+        let p_defer_btn = find_node_bounds(&ctx, Role::Button, "项目推迟：+1 天").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, p_defer_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_defer = apply_quick_offset(
+            None,
+            today,
+            ScheduleQuickOffset::PlusDays(1),
+            ScheduleKind::Defer,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .defer_at,
+            Some(expected_defer.clone())
+        );
+        assert_eq!(
+            app.tasks()[0].effective.effective_defer_at,
+            Some(expected_defer.clone()),
+            "child task must immediately inherit project defer_at"
+        );
+
+        let p_due_btn = find_node_bounds(&ctx, Role::Button, "项目截止：+1 周").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, p_due_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let expected_due = apply_quick_offset(
+            None,
+            today,
+            ScheduleQuickOffset::PlusWeeks(1),
+            ScheduleKind::Due,
+        )
+        .unwrap();
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .due_at,
+            Some(expected_due.clone())
+        );
+        assert_eq!(
+            app.tasks()[0].effective.effective_due_at,
+            Some(expected_due.clone()),
+            "child task must immediately inherit project due_at"
+        );
+
+        let p_flag_btn = find_node_bounds(&ctx, Role::Button, "检查器切换项目旗标").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, p_flag_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .flagged
+        );
+        assert_eq!(app.counts().flagged_tasks, 1);
+        assert!(!app.tasks()[0].task.flagged);
+        assert!(app.tasks()[0].effective.inherited_flagged);
+        assert!(app.tasks()[0].effective.effective_flagged);
+
+        // 4. Edit project multiline note.
+        let p_note = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器项目备注").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, p_note);
+        ctx.input.text.push_str("项目级备注内容");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .note
+                .as_deref(),
+            Some("项目级备注内容")
+        );
+
+        // 5. Select child task -> verify Task Inspector shows inherited defer/due & inherited flag,
+        //    and top mode switcher toggles cleanly back to Project Inspector!
+        let child_row = find_text_bounds(&ctx, "执行发布清单").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, child_row);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(child_task.id));
+        assert_eq!(
+            find_node_value(&ctx, Role::Button, "检查器切换旗标").as_deref(),
+            Some("已标注（继承自项目）")
+        );
+        assert!(
+            find_text_bounds(&ctx, "旗标继承自所属项目（点击旗标设为自身标注）").is_some(),
+            "task inspector must render inherited flag hint"
+        );
+
+        let switch_to_proj = find_node_bounds(&ctx, Role::Button, "切换到项目检查器").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, switch_to_proj);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(find_text_bounds(&ctx, "项目属性").is_some());
+
+        // 6. Change project status to OnHold from Project Inspector.
+        let hold_btn = find_node_bounds(&ctx, Role::Button, "检查器项目状态：搁置").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, hold_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_project(project.id)
+                .unwrap()
+                .unwrap()
+                .status,
+            ProjectStatus::OnHold
+        );
+        assert_eq!(app.counts().active_projects, 0);
+    }
+
+    #[test]
+    fn offscreen_idle_frames_with_task_and_project_inspectors_perform_zero_sqlite_io() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "聚焦".to_string(),
+                ..CreateTagInput::default()
+            })
+            .unwrap();
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "零 I/O 验证项目".to_string(),
+                flagged: true,
+                defer_at: Some(normalize_defer_at("2026-12-01").unwrap()),
+                due_at: Some(normalize_due_at("2026-12-20").unwrap()),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "空闲帧零 SQLite I/O 验证任务".to_string(),
+                note: Some("备注内容".to_string()),
+                project_id: Some(project.id),
+                estimated_minutes: Some(30),
+                tag_ids: vec![tag.id],
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+        app.selected_task_id = Some(task.id);
+
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+
+        // Warm-up frames for Task Inspector.
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let io_before_task = app.sqlite_io_count();
+        let changes_before_task = app.storage().connection().total_changes();
+        for step in 0..10 {
+            ctx.input.pointer = Some((900.0, 100.0 + (step as f32) * 35.0));
+            if step == 5 {
+                ctx.set_theme(Theme::dark());
+            }
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        assert_eq!(
+            app.sqlite_io_count(),
+            io_before_task,
+            "idle Task Inspector frames must execute zero SQLite queries/writes"
+        );
+        assert_eq!(
+            app.storage().connection().total_changes(),
+            changes_before_task
+        );
+
+        // Warm-up frames for Project Inspector.
+        app.selected_task_id = None;
+        ctx.set_theme(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let io_before_proj = app.sqlite_io_count();
+        let changes_before_proj = app.storage().connection().total_changes();
+        for step in 0..10 {
+            ctx.input.pointer = Some((900.0, 120.0 + (step as f32) * 35.0));
+            if step == 5 {
+                ctx.set_theme(Theme::dark());
+            }
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        assert_eq!(
+            app.sqlite_io_count(),
+            io_before_proj,
+            "idle Project Inspector frames must execute zero SQLite queries/writes"
+        );
+        assert_eq!(
+            app.storage().connection().total_changes(),
+            changes_before_proj
+        );
     }
 }

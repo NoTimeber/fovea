@@ -2,7 +2,9 @@
 
 use chrono::{Datelike, NaiveDateTime};
 use cpui::{Color, IconName, Theme};
-use fovea_core::{FloatingLocalDateTime, ProjectStatus, TagStatus, Task, TaskLifecycleStatus};
+use fovea_core::{
+    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, Task, TaskLifecycleStatus,
+};
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
 pub const COLOR_INBOX: Color = Color::hex(0x5E6AD2);
@@ -71,6 +73,12 @@ pub struct Palette {
     pub inspector_field_bg: Color,
     pub inspector_border: Color,
     pub inspector_divider: Color,
+    pub inspector_seg_active_bg: Color,
+    pub inspector_seg_active_fg: Color,
+    pub inspector_seg_hover_bg: Color,
+    pub inspector_seg_pressed_bg: Color,
+    pub inspector_seg_divider: Color,
+    pub inspector_pill_bg: Color,
 
     pub text_primary: Color,
     pub text_secondary: Color,
@@ -139,6 +147,12 @@ impl Palette {
                 inspector_field_bg: Color::hex(0x292D36),
                 inspector_border: Color::hex(0x323743),
                 inspector_divider: Color::hex(0x2C303A),
+                inspector_seg_active_bg: Color::hex(0x4E5566),
+                inspector_seg_active_fg: Color::hex(0xF9FAFB),
+                inspector_seg_hover_bg: Color::hex(0x333846),
+                inspector_seg_pressed_bg: Color::hex(0x3C4252),
+                inspector_seg_divider: Color::hex(0x383E4C),
+                inspector_pill_bg: Color::hex(0x2E3340),
 
                 text_primary: Color::hex(0xF3F4F6),
                 text_secondary: Color::hex(0xCBD5E1),
@@ -198,11 +212,17 @@ impl Palette {
                 status_completed: Color::hex(0x16A34A),
                 status_dropped: Color::hex(0x9CA3AF),
 
-                inspector_bg: Color::hex(0xF3F4F6),
+                inspector_bg: Color::hex(0xF5F6F8),
                 inspector_card_bg: Color::hex(0xFFFFFF),
-                inspector_field_bg: Color::hex(0xE7E9EE),
+                inspector_field_bg: Color::hex(0xE6E8ED),
                 inspector_border: Color::hex(0xE0E3E8),
                 inspector_divider: Color::hex(0xE1E4EA),
+                inspector_seg_active_bg: Color::hex(0x9EA2AA),
+                inspector_seg_active_fg: Color::hex(0xFFFFFF),
+                inspector_seg_hover_bg: Color::hex(0xDBDDE4),
+                inspector_seg_pressed_bg: Color::hex(0xCFD2DA),
+                inspector_seg_divider: Color::hex(0xD1D5DE),
+                inspector_pill_bg: Color::hex(0xECEEF2),
 
                 text_primary: Color::hex(0x111827),
                 text_secondary: Color::hex(0x4B5563),
@@ -219,6 +239,33 @@ impl Palette {
             ProjectStatus::Completed => self.status_completed,
             ProjectStatus::Dropped => self.status_dropped,
         }
+    }
+}
+
+/// Simplified Chinese display label for [`TaskLifecycleStatus`].
+pub const fn task_status_label(status: TaskLifecycleStatus) -> &'static str {
+    match status {
+        TaskLifecycleStatus::Active => "活跃",
+        TaskLifecycleStatus::Completed => "已完成",
+        TaskLifecycleStatus::Dropped => "已放弃",
+    }
+}
+
+/// Simplified Chinese display label for [`ProjectType`].
+pub const fn project_type_label(project_type: ProjectType) -> &'static str {
+    match project_type {
+        ProjectType::Sequential => "顺序",
+        ProjectType::Parallel => "并行",
+        ProjectType::SingleActions => "单项行动列表",
+    }
+}
+
+/// Compact Simplified Chinese label for [`ProjectType`] inside segmented pills.
+pub const fn project_type_short_label(project_type: ProjectType) -> &'static str {
+    match project_type {
+        ProjectType::Sequential => "顺序",
+        ProjectType::Parallel => "并行",
+        ProjectType::SingleActions => "单项行动",
     }
 }
 
@@ -285,6 +332,41 @@ pub fn format_compact_schedule(
         date_label
     } else {
         format!("{date_label} {time_part}")
+    }
+}
+
+/// Returns whether a project's own due date is overdue relative to `now_local`.
+///
+/// Completed and dropped projects are never marked overdue.
+pub fn is_project_overdue(
+    status: ProjectStatus,
+    due_at: Option<&FloatingLocalDateTime>,
+    now_local: NaiveDateTime,
+) -> bool {
+    if !matches!(status, ProjectStatus::Active | ProjectStatus::OnHold) {
+        return false;
+    }
+    due_at.is_some_and(|due| due.to_naive() < now_local)
+}
+
+/// Formats a floating local schedule timestamp for inspector input fields (`YYYY-MM-DD HH:MM`).
+pub fn format_inspector_schedule(dt: &FloatingLocalDateTime) -> String {
+    format!("{} {}", dt.date_part(), dt.time_part())
+}
+
+/// Formats an estimated duration concisely for selected task cards (e.g., `30m`, `60m`).
+pub fn format_duration_short(minutes: u32) -> String {
+    format!("{minutes}m")
+}
+
+/// Formats an estimated duration cleanly for inspector headers (e.g., `30 分钟`, `1 小时 30 分钟`).
+pub fn format_duration_long(minutes: u32) -> String {
+    if minutes < 60 {
+        format!("{minutes} 分钟")
+    } else if minutes.is_multiple_of(60) {
+        format!("{} 小时", minutes / 60)
+    } else {
+        format!("{} 小时 {} 分钟", minutes / 60, minutes % 60)
     }
 }
 

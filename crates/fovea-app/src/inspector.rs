@@ -1,0 +1,2937 @@
+//! OmniFocus 4-inspired grouped card inspector for editing tasks and projects.
+//!
+//! Renders strictly from cached in-memory read models (`TaskItemView`, `ProjectSummary`,
+//! `Folder`, `TagSummary`, `WorkspaceCounts`) with zero SQLite I/O during frame rendering.
+//! Every user interaction emits a typed [`InspectorAction`] executed by [`crate::FoveaApp`]
+//! right after exiting the UI layout closures.
+
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use cpui::accesskit::Role;
+use cpui::{
+    Align, Color, CursorIcon, Date, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
+};
+use fovea_core::{
+    CoreError, CoreResult, FloatingLocalDateTime, Folder, Project, ProjectStatus, ProjectSummary,
+    ProjectType, ScheduleKind, ScheduleQuickOffset, TagSummary, Task, TaskItemView,
+    TaskLifecycleStatus, WorkspaceCounts, apply_quick_offset, normalize_schedule_time,
+};
+use uuid::Uuid;
+
+use crate::outline::{flatten_project_outline, folder_breadcrumb_path};
+use crate::theme::{
+    Palette, format_duration_long, format_inspector_schedule, is_project_overdue, is_task_overdue,
+    project_status_label, project_type_label, project_type_short_label, tag_status_label,
+    task_status_label,
+};
+use crate::widgets::{canvas_activated, paint_solid_flag};
+
+/// Quick estimated-duration presets rendered in the inspector's 5-segment capsule bar.
+const QUICK_DURATION_PRESETS: [u32; 4] = [5, 15, 30, 60];
+
+/// Maximum accepted manual estimate in minutes (supports multi-week budgets while preventing typos).
+const MAX_ESTIMATED_MINUTES: u32 = 99_999;
+
+const COLOR_TRANSPARENT: Color = Color::hex(0x000000).alpha(0.0);
+const COLOR_WHITE: Color = Color::hex(0xFFFFFF);
+const COLOR_BLACK: Color = Color::hex(0x000000);
+
+/// Requested focus target when expanding the inspector from a main-stage card shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorFocusRequest {
+    Title,
+    Project,
+    Tags,
+    Note,
+}
+
+/// Which entity the right-hand inspector currently targets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorTarget {
+    Task(Uuid),
+    Project(Uuid),
+    Empty,
+}
+
+/// Deferred CRUD or navigation action emitted by the inspector during a frame.
+#[derive(Debug, Clone)]
+pub enum InspectorAction {
+    SwitchToTaskMode,
+    SwitchToProjectMode,
+
+    // Task editing actions
+    UpdateTaskTitle {
+        task_id: Uuid,
+        title: String,
+    },
+    RevertEmptyTaskTitle,
+    SetTaskStatus {
+        task_id: Uuid,
+        status: TaskLifecycleStatus,
+    },
+    ToggleTaskFlagged {
+        task_id: Uuid,
+    },
+    AssignTaskProject {
+        task_id: Uuid,
+        project_id: Option<Uuid>,
+    },
+    JumpToTaskProject {
+        project_id: Uuid,
+        task_id: Uuid,
+    },
+    AddTaskTag {
+        task_id: Uuid,
+        tag_id: Uuid,
+    },
+    RemoveTaskTag {
+        task_id: Uuid,
+        tag_id: Uuid,
+    },
+    CreateAndAttachTag {
+        task_id: Uuid,
+        title: String,
+    },
+    SetTaskDefer {
+        task_id: Uuid,
+        defer_at: Option<FloatingLocalDateTime>,
+    },
+    SetTaskDue {
+        task_id: Uuid,
+        due_at: Option<FloatingLocalDateTime>,
+    },
+    SetTaskEstimatedMinutes {
+        task_id: Uuid,
+        minutes: Option<u32>,
+    },
+    UpdateTaskNote {
+        task_id: Uuid,
+        note: String,
+    },
+
+    // Project editing actions
+    UpdateProjectTitle {
+        project_id: Uuid,
+        title: String,
+    },
+    RevertEmptyProjectTitle,
+    SetProjectType {
+        project_id: Uuid,
+        project_type: ProjectType,
+    },
+    SetProjectStatus {
+        project_id: Uuid,
+        status: ProjectStatus,
+    },
+    ToggleProjectFlagged {
+        project_id: Uuid,
+    },
+    AssignProjectFolder {
+        project_id: Uuid,
+        folder_id: Option<Uuid>,
+    },
+    SetProjectDefer {
+        project_id: Uuid,
+        defer_at: Option<FloatingLocalDateTime>,
+    },
+    SetProjectDue {
+        project_id: Uuid,
+        due_at: Option<FloatingLocalDateTime>,
+    },
+    UpdateProjectNote {
+        project_id: Uuid,
+        note: String,
+    },
+
+    /// Friendly Chinese validation message surfaced in the stage alert banner.
+    ReportValidationError(String),
+}
+
+/// In-memory editable draft buffers for the currently inspected task (zero SQLite I/O on typing).
+#[derive(Debug, Clone, Default)]
+pub struct TaskInspectorDrafts {
+    pub task_id: Option<Uuid>,
+
+    pub title: String,
+    pub last_synced_title: String,
+    pub title_was_focused: bool,
+
+    pub defer_text: String,
+    pub last_synced_defer: Option<FloatingLocalDateTime>,
+    pub defer_was_focused: bool,
+
+    pub due_text: String,
+    pub last_synced_due: Option<FloatingLocalDateTime>,
+    pub due_was_focused: bool,
+
+    pub estimate_text: String,
+    pub last_synced_estimate: Option<u32>,
+    pub estimate_was_focused: bool,
+
+    pub note: String,
+    pub last_synced_note: String,
+    pub note_was_focused: bool,
+
+    pub new_tag_draft: String,
+}
+
+impl TaskInspectorDrafts {
+    /// Synchronizes draft buffers with `task` without clobbering actively focused fields.
+    pub fn sync_from(&mut self, task: &Task) {
+        if self.task_id != Some(task.id) {
+            self.task_id = Some(task.id);
+            self.title = task.title.clone();
+            self.last_synced_title = task.title.clone();
+            self.title_was_focused = false;
+
+            self.defer_text = task
+                .defer_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_defer = task.defer_at.clone();
+            self.defer_was_focused = false;
+
+            self.due_text = task
+                .due_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_due = task.due_at.clone();
+            self.due_was_focused = false;
+
+            self.estimate_text = task
+                .estimated_minutes
+                .map(|m| m.to_string())
+                .unwrap_or_default();
+            self.last_synced_estimate = task.estimated_minutes;
+            self.estimate_was_focused = false;
+
+            let note = task.note.clone().unwrap_or_default();
+            self.note = note.clone();
+            self.last_synced_note = note;
+            self.note_was_focused = false;
+
+            self.new_tag_draft.clear();
+            return;
+        }
+
+        if !self.title_was_focused && self.last_synced_title != task.title {
+            self.title = task.title.clone();
+            self.last_synced_title = task.title.clone();
+        }
+        if !self.defer_was_focused && self.last_synced_defer != task.defer_at {
+            self.defer_text = task
+                .defer_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_defer = task.defer_at.clone();
+        }
+        if !self.due_was_focused && self.last_synced_due != task.due_at {
+            self.due_text = task
+                .due_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_due = task.due_at.clone();
+        }
+        if !self.estimate_was_focused && self.last_synced_estimate != task.estimated_minutes {
+            self.estimate_text = task
+                .estimated_minutes
+                .map(|m| m.to_string())
+                .unwrap_or_default();
+            self.last_synced_estimate = task.estimated_minutes;
+        }
+        let persisted_note = task.note.clone().unwrap_or_default();
+        if !self.note_was_focused && self.last_synced_note != persisted_note {
+            self.note = persisted_note.clone();
+            self.last_synced_note = persisted_note;
+        }
+    }
+
+    /// Forces the title draft back to `title` (used after rejecting empty input).
+    pub fn reset_title(&mut self, title: &str) {
+        self.title = title.to_string();
+        self.last_synced_title = title.to_string();
+    }
+
+    /// Forces the defer draft to match `defer_at`.
+    pub fn reset_defer(&mut self, defer_at: Option<&FloatingLocalDateTime>) {
+        self.defer_text = defer_at.map(format_inspector_schedule).unwrap_or_default();
+        self.last_synced_defer = defer_at.cloned();
+    }
+
+    /// Forces the due draft to match `due_at`.
+    pub fn reset_due(&mut self, due_at: Option<&FloatingLocalDateTime>) {
+        self.due_text = due_at.map(format_inspector_schedule).unwrap_or_default();
+        self.last_synced_due = due_at.cloned();
+    }
+
+    /// Forces the estimate draft to match `minutes`.
+    pub fn reset_estimate(&mut self, minutes: Option<u32>) {
+        self.estimate_text = minutes.map(|m| m.to_string()).unwrap_or_default();
+        self.last_synced_estimate = minutes;
+    }
+
+    /// Collects pending dirty draft commits before switching away from the current task.
+    pub fn collect_dirty_actions(&mut self) -> Vec<InspectorAction> {
+        let Some(task_id) = self.task_id else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+
+        if self.title != self.last_synced_title {
+            let trimmed = self.title.trim().to_string();
+            if trimmed.is_empty() {
+                self.title = self.last_synced_title.clone();
+                actions.push(InspectorAction::RevertEmptyTaskTitle);
+            } else if trimmed != self.last_synced_title {
+                self.title = trimmed.clone();
+                self.last_synced_title = trimmed.clone();
+                actions.push(InspectorAction::UpdateTaskTitle {
+                    task_id,
+                    title: trimmed,
+                });
+            } else {
+                self.title = self.last_synced_title.clone();
+            }
+        }
+
+        let synced_defer_str = self
+            .last_synced_defer
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if self.defer_text != synced_defer_str {
+            match parse_schedule_input(&self.defer_text, ScheduleKind::Defer) {
+                Ok(parsed) => {
+                    if parsed != self.last_synced_defer {
+                        self.defer_text = parsed
+                            .as_ref()
+                            .map(format_inspector_schedule)
+                            .unwrap_or_default();
+                        self.last_synced_defer = parsed.clone();
+                        actions.push(InspectorAction::SetTaskDefer {
+                            task_id,
+                            defer_at: parsed,
+                        });
+                    } else {
+                        self.defer_text = synced_defer_str;
+                    }
+                }
+                Err(msg) => {
+                    self.defer_text = synced_defer_str;
+                    actions.push(InspectorAction::ReportValidationError(msg));
+                }
+            }
+        }
+
+        let synced_due_str = self
+            .last_synced_due
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if self.due_text != synced_due_str {
+            match parse_schedule_input(&self.due_text, ScheduleKind::Due) {
+                Ok(parsed) => {
+                    if parsed != self.last_synced_due {
+                        self.due_text = parsed
+                            .as_ref()
+                            .map(format_inspector_schedule)
+                            .unwrap_or_default();
+                        self.last_synced_due = parsed.clone();
+                        actions.push(InspectorAction::SetTaskDue {
+                            task_id,
+                            due_at: parsed,
+                        });
+                    } else {
+                        self.due_text = synced_due_str;
+                    }
+                }
+                Err(msg) => {
+                    self.due_text = synced_due_str;
+                    actions.push(InspectorAction::ReportValidationError(msg));
+                }
+            }
+        }
+
+        let synced_est_str = self
+            .last_synced_estimate
+            .map(|m| m.to_string())
+            .unwrap_or_default();
+        if self.estimate_text != synced_est_str {
+            match parse_estimated_minutes_input(&self.estimate_text) {
+                Ok(parsed) => {
+                    if parsed != self.last_synced_estimate {
+                        self.estimate_text = parsed.map(|m| m.to_string()).unwrap_or_default();
+                        self.last_synced_estimate = parsed;
+                        actions.push(InspectorAction::SetTaskEstimatedMinutes {
+                            task_id,
+                            minutes: parsed,
+                        });
+                    } else {
+                        self.estimate_text = synced_est_str;
+                    }
+                }
+                Err(msg) => {
+                    self.estimate_text = synced_est_str;
+                    actions.push(InspectorAction::ReportValidationError(msg));
+                }
+            }
+        }
+
+        if self.note != self.last_synced_note {
+            self.last_synced_note = self.note.clone();
+            actions.push(InspectorAction::UpdateTaskNote {
+                task_id,
+                note: self.note.clone(),
+            });
+        }
+
+        self.title_was_focused = false;
+        self.defer_was_focused = false;
+        self.due_was_focused = false;
+        self.estimate_was_focused = false;
+        self.note_was_focused = false;
+        actions
+    }
+
+    /// Clears cached task drafts when no task is selected.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// In-memory editable draft buffers for the currently inspected project.
+#[derive(Debug, Clone, Default)]
+pub struct ProjectInspectorDrafts {
+    pub project_id: Option<Uuid>,
+
+    pub title: String,
+    pub last_synced_title: String,
+    pub title_was_focused: bool,
+
+    pub defer_text: String,
+    pub last_synced_defer: Option<FloatingLocalDateTime>,
+    pub defer_was_focused: bool,
+
+    pub due_text: String,
+    pub last_synced_due: Option<FloatingLocalDateTime>,
+    pub due_was_focused: bool,
+
+    pub note: String,
+    pub last_synced_note: String,
+    pub note_was_focused: bool,
+}
+
+impl ProjectInspectorDrafts {
+    /// Synchronizes draft buffers with `project` without clobbering actively focused fields.
+    pub fn sync_from(&mut self, project: &Project) {
+        if self.project_id != Some(project.id) {
+            self.project_id = Some(project.id);
+            self.title = project.title.clone();
+            self.last_synced_title = project.title.clone();
+            self.title_was_focused = false;
+
+            self.defer_text = project
+                .defer_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_defer = project.defer_at.clone();
+            self.defer_was_focused = false;
+
+            self.due_text = project
+                .due_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_due = project.due_at.clone();
+            self.due_was_focused = false;
+
+            let note = project.note.clone().unwrap_or_default();
+            self.note = note.clone();
+            self.last_synced_note = note;
+            self.note_was_focused = false;
+            return;
+        }
+
+        if !self.title_was_focused && self.last_synced_title != project.title {
+            self.title = project.title.clone();
+            self.last_synced_title = project.title.clone();
+        }
+        if !self.defer_was_focused && self.last_synced_defer != project.defer_at {
+            self.defer_text = project
+                .defer_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_defer = project.defer_at.clone();
+        }
+        if !self.due_was_focused && self.last_synced_due != project.due_at {
+            self.due_text = project
+                .due_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_due = project.due_at.clone();
+        }
+        let persisted_note = project.note.clone().unwrap_or_default();
+        if !self.note_was_focused && self.last_synced_note != persisted_note {
+            self.note = persisted_note.clone();
+            self.last_synced_note = persisted_note;
+        }
+    }
+
+    /// Forces the title draft back to `title`.
+    pub fn reset_title(&mut self, title: &str) {
+        self.title = title.to_string();
+        self.last_synced_title = title.to_string();
+    }
+
+    /// Forces the defer draft to match `defer_at`.
+    pub fn reset_defer(&mut self, defer_at: Option<&FloatingLocalDateTime>) {
+        self.defer_text = defer_at.map(format_inspector_schedule).unwrap_or_default();
+        self.last_synced_defer = defer_at.cloned();
+    }
+
+    /// Forces the due draft to match `due_at`.
+    pub fn reset_due(&mut self, due_at: Option<&FloatingLocalDateTime>) {
+        self.due_text = due_at.map(format_inspector_schedule).unwrap_or_default();
+        self.last_synced_due = due_at.cloned();
+    }
+
+    /// Collects pending dirty draft commits before switching away from the current project.
+    pub fn collect_dirty_actions(&mut self) -> Vec<InspectorAction> {
+        let Some(project_id) = self.project_id else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+
+        if self.title != self.last_synced_title {
+            let trimmed = self.title.trim().to_string();
+            if trimmed.is_empty() {
+                self.title = self.last_synced_title.clone();
+                actions.push(InspectorAction::RevertEmptyProjectTitle);
+            } else if trimmed != self.last_synced_title {
+                self.title = trimmed.clone();
+                self.last_synced_title = trimmed.clone();
+                actions.push(InspectorAction::UpdateProjectTitle {
+                    project_id,
+                    title: trimmed,
+                });
+            } else {
+                self.title = self.last_synced_title.clone();
+            }
+        }
+
+        let synced_defer_str = self
+            .last_synced_defer
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if self.defer_text != synced_defer_str {
+            match parse_schedule_input(&self.defer_text, ScheduleKind::Defer) {
+                Ok(parsed) => {
+                    if parsed != self.last_synced_defer {
+                        self.defer_text = parsed
+                            .as_ref()
+                            .map(format_inspector_schedule)
+                            .unwrap_or_default();
+                        self.last_synced_defer = parsed.clone();
+                        actions.push(InspectorAction::SetProjectDefer {
+                            project_id,
+                            defer_at: parsed,
+                        });
+                    } else {
+                        self.defer_text = synced_defer_str;
+                    }
+                }
+                Err(msg) => {
+                    self.defer_text = synced_defer_str;
+                    actions.push(InspectorAction::ReportValidationError(msg));
+                }
+            }
+        }
+
+        let synced_due_str = self
+            .last_synced_due
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if self.due_text != synced_due_str {
+            match parse_schedule_input(&self.due_text, ScheduleKind::Due) {
+                Ok(parsed) => {
+                    if parsed != self.last_synced_due {
+                        self.due_text = parsed
+                            .as_ref()
+                            .map(format_inspector_schedule)
+                            .unwrap_or_default();
+                        self.last_synced_due = parsed.clone();
+                        actions.push(InspectorAction::SetProjectDue {
+                            project_id,
+                            due_at: parsed,
+                        });
+                    } else {
+                        self.due_text = synced_due_str;
+                    }
+                }
+                Err(msg) => {
+                    self.due_text = synced_due_str;
+                    actions.push(InspectorAction::ReportValidationError(msg));
+                }
+            }
+        }
+
+        if self.note != self.last_synced_note {
+            self.last_synced_note = self.note.clone();
+            actions.push(InspectorAction::UpdateProjectNote {
+                project_id,
+                note: self.note.clone(),
+            });
+        }
+
+        self.title_was_focused = false;
+        self.defer_was_focused = false;
+        self.due_was_focused = false;
+        self.note_was_focused = false;
+        actions
+    }
+}
+
+/// Complete in-memory state owned by [`crate::FoveaApp`] for the right-hand inspector.
+#[derive(Debug, Clone, Default)]
+pub struct InspectorState {
+    /// When `true` and a context project exists alongside a selected task, shows Project Inspector.
+    pub inspect_project_override: bool,
+    /// One-shot focus target triggered by clicking `项目`/`标签`/`添加备注` on the blue task card.
+    pub focus_request: Option<InspectorFocusRequest>,
+    pub task_drafts: TaskInspectorDrafts,
+    pub project_drafts: ProjectInspectorDrafts,
+}
+
+impl InspectorState {
+    /// Collects all dirty pending draft commits across both task and project inspectors.
+    pub fn collect_all_dirty_actions(&mut self) -> Vec<InspectorAction> {
+        let mut actions = self.task_drafts.collect_dirty_actions();
+        actions.extend(self.project_drafts.collect_dirty_actions());
+        actions
+    }
+}
+
+/// Read-only cached context passed into [`render_inspector_panel`] on every frame.
+pub struct InspectorRenderContext<'a> {
+    pub selected_task: Option<&'a TaskItemView>,
+    pub context_project: Option<&'a ProjectSummary>,
+    pub all_projects: &'a [ProjectSummary],
+    pub folders: &'a [Folder],
+    pub tags: &'a [TagSummary],
+    pub counts: &'a WorkspaceCounts,
+    pub journal_mode: &'a str,
+    pub now_local: NaiveDateTime,
+}
+
+/// Resolves which entity should currently be inspected given the selected task, associated/selected
+/// project, and the user's explicit project-inspect override flag.
+pub fn resolve_inspector_target(
+    selected_task: Option<&TaskItemView>,
+    context_project: Option<&ProjectSummary>,
+    inspect_project_override: bool,
+) -> InspectorTarget {
+    match (selected_task, context_project) {
+        (Some(_), Some(proj)) if inspect_project_override => {
+            InspectorTarget::Project(proj.project.id)
+        }
+        (Some(item), _) => InspectorTarget::Task(item.task.id),
+        (None, Some(proj)) => InspectorTarget::Project(proj.project.id),
+        (None, None) => InspectorTarget::Empty,
+    }
+}
+
+/// Renders the entire right-hand grouped card inspector panel and returns any deferred actions.
+pub fn render_inspector_panel(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    state: &mut InspectorState,
+    ctx: &InspectorRenderContext<'_>,
+) -> Vec<InspectorAction> {
+    let mut actions = Vec::new();
+    let target = resolve_inspector_target(
+        ctx.selected_task,
+        ctx.context_project,
+        state.inspect_project_override,
+    );
+    let can_switch_mode = ctx.selected_task.is_some() && ctx.context_project.is_some();
+
+    ui.column().fill().bg(palette.inspector_bg).children(|ui| {
+        ui.scroll().fill().children(|ui| {
+            ui.column().w_fill().p(12).gap(8).children(|ui| {
+                if can_switch_mode {
+                    let is_project_mode = matches!(target, InspectorTarget::Project(_));
+                    render_inspector_mode_switcher(
+                        ui,
+                        palette,
+                        is_project_mode,
+                        ctx.context_project
+                            .map(|p| p.project.title.as_str())
+                            .unwrap_or("项目"),
+                        &mut actions,
+                    );
+                }
+
+                match target {
+                    InspectorTarget::Task(_) => {
+                        if let Some(item) = ctx.selected_task {
+                            state.task_drafts.sync_from(&item.task);
+                            ui.key(("inspector_task", item.task.id), |ui| {
+                                render_task_inspector(
+                                    ui,
+                                    palette,
+                                    &mut state.task_drafts,
+                                    &mut state.focus_request,
+                                    item,
+                                    ctx.all_projects,
+                                    ctx.tags,
+                                    ctx.now_local,
+                                    &mut actions,
+                                );
+                            });
+                        }
+                    }
+                    InspectorTarget::Project(_) => {
+                        if let Some(summary) = ctx.context_project {
+                            state.project_drafts.sync_from(&summary.project);
+                            ui.key(("inspector_project", summary.project.id), |ui| {
+                                render_project_inspector(
+                                    ui,
+                                    palette,
+                                    &mut state.project_drafts,
+                                    summary,
+                                    ctx.folders,
+                                    ctx.now_local,
+                                    &mut actions,
+                                );
+                            });
+                        }
+                    }
+                    InspectorTarget::Empty => {
+                        render_empty_inspector(ui, palette, ctx.counts, ctx.journal_mode);
+                    }
+                }
+            });
+        });
+    });
+
+    actions
+}
+
+// ---------------------------------------------------------------------------
+// Task Inspector (Sections 1..=7 matching OmniFocus 4 reference screenshot)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn render_task_inspector(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    drafts: &mut TaskInspectorDrafts,
+    focus_request: &mut Option<InspectorFocusRequest>,
+    item: &TaskItemView,
+    all_projects: &[ProjectSummary],
+    all_tags: &[TagSummary],
+    now_local: NaiveDateTime,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let task = &item.task;
+    let task_id = task.id;
+    let status = task.lifecycle_status();
+    let today = now_local.date();
+    let overdue = is_task_overdue(task, item.effective.effective_due_at.as_ref(), now_local);
+
+    // -----------------------------------------------------------------------
+    // 1. Top white rounded title editing card
+    // -----------------------------------------------------------------------
+    ui.column()
+        .w_fill()
+        .p(8)
+        .bg(palette.inspector_card_bg)
+        .border(1, palette.inspector_border)
+        .rounded(8)
+        .children(|ui| {
+            let resp = ui
+                .text_input(&mut drafts.title)
+                .placeholder("输入任务标题…")
+                .aria_label("检查器任务标题")
+                .w_fill()
+                .response();
+            if *focus_request == Some(InspectorFocusRequest::Title) {
+                *focus_request = None;
+                ui.focus(&resp);
+            }
+            let blurred = drafts.title_was_focused && !resp.focused();
+            drafts.title_was_focused = resp.focused();
+
+            if resp.submitted() || blurred {
+                commit_task_title(task, drafts, actions);
+            }
+        });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 2. `状态` section: 3-segment capsule (Active | Completed | Dropped) + Flag
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .children(|ui| {
+                section_heading(ui, palette, "状态");
+                ui.text(task_status_label(status))
+                    .text_size(12)
+                    .text_color(palette.text_secondary);
+            });
+
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if let Some(next_status) = task_status_segmented_control(ui, palette, status)
+                && next_status != status
+            {
+                actions.push(InspectorAction::SetTaskStatus {
+                    task_id,
+                    status: next_status,
+                });
+            }
+
+            if inspector_task_flag_button(
+                ui,
+                palette,
+                task.flagged,
+                item.effective.inherited_flagged,
+            ) {
+                actions.push(InspectorAction::ToggleTaskFlagged { task_id });
+            }
+        });
+
+        if !task.flagged && item.effective.inherited_flagged {
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                ui.icon(IconName::Flag)
+                    .size(11)
+                    .text_color(palette.flag_active);
+                ui.text("旗标继承自所属项目（点击旗标设为自身标注）")
+                    .text_size(11)
+                    .text_color(palette.flag_active)
+                    .truncate();
+            });
+        }
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 3. `项目` section: Select dropdown (`无` + all projects) + Jump button `↪`
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        section_heading(ui, palette, "项目");
+        let project_options = build_project_select_options(all_projects);
+        let mut selected_project = task.project_id;
+
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            let select_resp = ui
+                .select(&mut selected_project, &project_options)
+                .small()
+                .w_fill()
+                .aria_label("检查器归属项目")
+                .response();
+            if *focus_request == Some(InspectorFocusRequest::Project) {
+                *focus_request = None;
+                ui.focus(&select_resp);
+            }
+            if select_resp.changed() && selected_project != task.project_id {
+                actions.push(InspectorAction::AssignTaskProject {
+                    task_id,
+                    project_id: selected_project,
+                });
+            }
+
+            let can_jump = task.project_id.is_some();
+            if jump_to_project_button(ui, palette, !can_jump)
+                && let Some(project_id) = task.project_id
+            {
+                actions.push(InspectorAction::JumpToTaskProject {
+                    project_id,
+                    task_id,
+                });
+            }
+        });
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 4. `标签` section: white rounded card with inline tag pills (`×`) + `+` Popover
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        section_heading(ui, palette, "标签");
+
+        ui.column()
+            .w_fill()
+            .p(8)
+            .min_h(44)
+            .bg(palette.inspector_card_bg)
+            .border(1, palette.inspector_border)
+            .rounded(8)
+            .children(|ui| {
+                let plus_resp = ui.flow().w_fill().gap(6).items_center().children(|ui| {
+                    for tag in &item.tags {
+                        if tag_pill_chip(ui, palette, &tag.title) {
+                            actions.push(InspectorAction::RemoveTaskTag {
+                                task_id,
+                                tag_id: tag.id,
+                            });
+                        }
+                    }
+
+                    let resp = ui
+                        .button("添加标签")
+                        .icon(IconName::Plus)
+                        .icon_only()
+                        .outline()
+                        .small()
+                        .aria_label("添加任务标签")
+                        .tooltip("选择已有标签或输入新建标签")
+                        .response();
+                    if *focus_request == Some(InspectorFocusRequest::Tags) {
+                        *focus_request = None;
+                        ui.focus(&resp);
+                    }
+                    resp
+                });
+
+                ui.popover(&plus_resp)
+                    .w(244)
+                    .align(Align::Start)
+                    .children(|ui| {
+                        render_tag_picker_popover(ui, palette, drafts, item, all_tags, actions);
+                    });
+            });
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 5. `推迟` (Defer) section: input + calendar + 5-segment quick bar
+    // -----------------------------------------------------------------------
+    let defer_inherited_hint = (item.effective.effective_defer_at != task.defer_at)
+        .then_some(item.effective.effective_defer_at.as_ref())
+        .flatten()
+        .map(|eff| {
+            if task.defer_at.is_none() {
+                format!(
+                    "有效继承推迟：{}（来自所属项目）",
+                    format_inspector_schedule(eff)
+                )
+            } else {
+                format!(
+                    "有效继承推迟：{}（项目推迟更晚）",
+                    format_inspector_schedule(eff)
+                )
+            }
+        });
+
+    let defer_labels = ScheduleSectionLabels {
+        heading: "推迟",
+        input_aria: "检查器推迟日期",
+        calendar_aria: "选择推迟日期",
+        today_aria: "推迟：今天",
+        plus_day_aria: "推迟：+1 天",
+        plus_week_aria: "推迟：+1 周",
+        plus_month_aria: "推迟：+1 个月",
+        clear_aria: "清除推迟",
+    };
+
+    if let Some(next_defer) = render_schedule_section(
+        ui,
+        palette,
+        ScheduleKind::Defer,
+        &defer_labels,
+        &mut drafts.defer_text,
+        &mut drafts.defer_was_focused,
+        task.defer_at.as_ref(),
+        defer_inherited_hint.as_deref(),
+        false,
+        today,
+        actions,
+    ) {
+        drafts.reset_defer(next_defer.as_ref());
+        actions.push(InspectorAction::SetTaskDefer {
+            task_id,
+            defer_at: next_defer,
+        });
+    }
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 6. `截止` (Due) section: input + calendar + overdue red highlight + quick bar
+    // -----------------------------------------------------------------------
+    let due_inherited_hint = (item.effective.effective_due_at != task.due_at)
+        .then_some(item.effective.effective_due_at.as_ref())
+        .flatten()
+        .map(|eff| {
+            if task.due_at.is_none() {
+                format!(
+                    "有效继承截止：{}（来自所属项目）",
+                    format_inspector_schedule(eff)
+                )
+            } else {
+                format!(
+                    "有效继承截止：{}（项目截止更早）",
+                    format_inspector_schedule(eff)
+                )
+            }
+        });
+
+    let due_labels = ScheduleSectionLabels {
+        heading: "截止",
+        input_aria: "检查器截止日期",
+        calendar_aria: "选择截止日期",
+        today_aria: "截止：今天",
+        plus_day_aria: "截止：+1 天",
+        plus_week_aria: "截止：+1 周",
+        plus_month_aria: "截止：+1 个月",
+        clear_aria: "清除截止",
+    };
+
+    if let Some(next_due) = render_schedule_section(
+        ui,
+        palette,
+        ScheduleKind::Due,
+        &due_labels,
+        &mut drafts.due_text,
+        &mut drafts.due_was_focused,
+        task.due_at.as_ref(),
+        due_inherited_hint.as_deref(),
+        overdue,
+        today,
+        actions,
+    ) {
+        drafts.reset_due(next_due.as_ref());
+        actions.push(InspectorAction::SetTaskDue {
+            task_id,
+            due_at: next_due,
+        });
+    }
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 7A. `预计时长` section: minutes input + quick presets (5m|15m|30m|60m|✕)
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .children(|ui| {
+                section_heading(ui, palette, "预计时长");
+                let summary = task
+                    .estimated_minutes
+                    .map(format_duration_long)
+                    .unwrap_or_else(|| "未设置".to_string());
+                ui.text(&summary)
+                    .text_size(12)
+                    .text_color(if task.estimated_minutes.is_some() {
+                        palette.text_secondary
+                    } else {
+                        palette.text_muted
+                    });
+            });
+
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            let est_resp = ui
+                .text_input(&mut drafts.estimate_text)
+                .small()
+                .placeholder("输入分钟数，如 30")
+                .aria_label("检查器预计时长分钟数")
+                .w_fill()
+                .response();
+            let blurred = drafts.estimate_was_focused && !est_resp.focused();
+            drafts.estimate_was_focused = est_resp.focused();
+
+            if est_resp.submitted() || blurred {
+                commit_task_estimate(task, drafts, actions);
+            }
+
+            ui.text("分钟").text_size(12).text_color(palette.text_muted);
+        });
+
+        if let Some(next_minutes) = quick_duration_bar(ui, palette, task.estimated_minutes) {
+            drafts.reset_estimate(next_minutes);
+            actions.push(InspectorAction::SetTaskEstimatedMinutes {
+                task_id,
+                minutes: next_minutes,
+            });
+        }
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 7B. `备注` section: white rounded multiline Textarea
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        section_heading(ui, palette, "备注");
+        ui.column()
+            .w_fill()
+            .p(6)
+            .bg(palette.inspector_card_bg)
+            .border(1, palette.inspector_border)
+            .rounded(8)
+            .children(|ui| {
+                let note_resp = ui
+                    .textarea(&mut drafts.note)
+                    .multiline(3)
+                    .placeholder("添加备注…")
+                    .aria_label("检查器任务备注")
+                    .w_fill()
+                    .response();
+                if *focus_request == Some(InspectorFocusRequest::Note) {
+                    *focus_request = None;
+                    ui.focus(&note_resp);
+                }
+                let blurred = drafts.note_was_focused && !note_resp.focused();
+                drafts.note_was_focused = note_resp.focused();
+
+                if note_resp.changed() || (blurred && drafts.note != drafts.last_synced_note) {
+                    drafts.last_synced_note = drafts.note.clone();
+                    actions.push(InspectorAction::UpdateTaskNote {
+                        task_id,
+                        note: drafts.note.clone(),
+                    });
+                }
+            });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Project Inspector (Full project attribute editing & quick date bars)
+// ---------------------------------------------------------------------------
+
+fn render_project_inspector(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    drafts: &mut ProjectInspectorDrafts,
+    summary: &ProjectSummary,
+    folders: &[Folder],
+    now_local: NaiveDateTime,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let project = &summary.project;
+    let project_id = project.id;
+    let today = now_local.date();
+    let overdue = is_project_overdue(project.status, project.due_at.as_ref(), now_local);
+
+    // -----------------------------------------------------------------------
+    // 1. Top white rounded project title card
+    // -----------------------------------------------------------------------
+    ui.column()
+        .w_fill()
+        .p(8)
+        .gap(4)
+        .bg(palette.inspector_card_bg)
+        .border(1, palette.inspector_border)
+        .rounded(8)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .justify_between()
+                .items_center()
+                .children(|ui| {
+                    ui.row().gap(4).items_center().children(|ui| {
+                        ui.icon(IconName::Folders)
+                            .size(12)
+                            .text_color(palette.status_active);
+                        ui.text("项目属性")
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(palette.status_active);
+                    });
+                    ui.text(format!("{} 个剩余动作", summary.remaining_task_count))
+                        .text_size(11)
+                        .text_color(palette.text_muted);
+                });
+
+            let resp = ui
+                .text_input(&mut drafts.title)
+                .placeholder("输入项目标题…")
+                .aria_label("检查器项目标题")
+                .w_fill()
+                .response();
+            let blurred = drafts.title_was_focused && !resp.focused();
+            drafts.title_was_focused = resp.focused();
+
+            if resp.submitted() || blurred {
+                commit_project_title(project, drafts, actions);
+            }
+        });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 2. `类型` section: 3-segment capsule (`顺序 | 并行 | 单项行动`)
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .children(|ui| {
+                section_heading(ui, palette, "类型");
+                ui.text(project_type_label(project.project_type))
+                    .text_size(12)
+                    .text_color(palette.text_secondary);
+            });
+
+        if let Some(next_type) = project_type_segmented_control(ui, palette, project.project_type)
+            && next_type != project.project_type
+        {
+            actions.push(InspectorAction::SetProjectType {
+                project_id,
+                project_type: next_type,
+            });
+        }
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 3. `状态` + Project Flag section
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .children(|ui| {
+                section_heading(ui, palette, "状态");
+                ui.text(project_status_label(project.status))
+                    .text_size(12)
+                    .text_color(palette.text_secondary);
+            });
+
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            if let Some(next_status) = project_status_segmented_control(ui, palette, project.status)
+                && next_status != project.status
+            {
+                actions.push(InspectorAction::SetProjectStatus {
+                    project_id,
+                    status: next_status,
+                });
+            }
+
+            if inspector_project_flag_button(ui, palette, project.flagged) {
+                actions.push(InspectorAction::ToggleProjectFlagged { project_id });
+            }
+        });
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 4. `文件夹` section: folder selector dropdown
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        section_heading(ui, palette, "文件夹");
+        let folder_options = build_folder_select_options(folders);
+        let mut selected_folder = project.folder_id;
+        let resp = ui
+            .select(&mut selected_folder, &folder_options)
+            .small()
+            .w_fill()
+            .aria_label("检查器项目文件夹")
+            .response();
+        if resp.changed() && selected_folder != project.folder_id {
+            actions.push(InspectorAction::AssignProjectFolder {
+                project_id,
+                folder_id: selected_folder,
+            });
+        }
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 5. Project-level `推迟` (Defer) + quick offset bar
+    // -----------------------------------------------------------------------
+    let defer_labels = ScheduleSectionLabels {
+        heading: "推迟",
+        input_aria: "检查器项目推迟日期",
+        calendar_aria: "选择项目推迟日期",
+        today_aria: "项目推迟：今天",
+        plus_day_aria: "项目推迟：+1 天",
+        plus_week_aria: "项目推迟：+1 周",
+        plus_month_aria: "项目推迟：+1 个月",
+        clear_aria: "清除项目推迟",
+    };
+
+    if let Some(next_defer) = render_schedule_section(
+        ui,
+        palette,
+        ScheduleKind::Defer,
+        &defer_labels,
+        &mut drafts.defer_text,
+        &mut drafts.defer_was_focused,
+        project.defer_at.as_ref(),
+        Some("项目推迟日期会自动向下继承至所有子任务"),
+        false,
+        today,
+        actions,
+    ) {
+        drafts.reset_defer(next_defer.as_ref());
+        actions.push(InspectorAction::SetProjectDefer {
+            project_id,
+            defer_at: next_defer,
+        });
+    }
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 6. Project-level `截止` (Due) + quick offset bar
+    // -----------------------------------------------------------------------
+    let due_labels = ScheduleSectionLabels {
+        heading: "截止",
+        input_aria: "检查器项目截止日期",
+        calendar_aria: "选择项目截止日期",
+        today_aria: "项目截止：今天",
+        plus_day_aria: "项目截止：+1 天",
+        plus_week_aria: "项目截止：+1 周",
+        plus_month_aria: "项目截止：+1 个月",
+        clear_aria: "清除项目截止",
+    };
+
+    if let Some(next_due) = render_schedule_section(
+        ui,
+        palette,
+        ScheduleKind::Due,
+        &due_labels,
+        &mut drafts.due_text,
+        &mut drafts.due_was_focused,
+        project.due_at.as_ref(),
+        Some("项目截止日期与旗标会自动向下继承至所有子任务"),
+        overdue,
+        today,
+        actions,
+    ) {
+        drafts.reset_due(next_due.as_ref());
+        actions.push(InspectorAction::SetProjectDue {
+            project_id,
+            due_at: next_due,
+        });
+    }
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 7. Project `备注` multiline Textarea
+    // -----------------------------------------------------------------------
+    ui.column().w_fill().gap(5).children(|ui| {
+        section_heading(ui, palette, "备注");
+        ui.column()
+            .w_fill()
+            .p(6)
+            .bg(palette.inspector_card_bg)
+            .border(1, palette.inspector_border)
+            .rounded(8)
+            .children(|ui| {
+                let note_resp = ui
+                    .textarea(&mut drafts.note)
+                    .multiline(3)
+                    .placeholder("添加项目备注…")
+                    .aria_label("检查器项目备注")
+                    .w_fill()
+                    .response();
+                let blurred = drafts.note_was_focused && !note_resp.focused();
+                drafts.note_was_focused = note_resp.focused();
+
+                if note_resp.changed() || (blurred && drafts.note != drafts.last_synced_note) {
+                    drafts.last_synced_note = drafts.note.clone();
+                    actions.push(InspectorAction::UpdateProjectNote {
+                        project_id,
+                        note: drafts.note.clone(),
+                    });
+                }
+            });
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Empty Inspector (Workspace overview when neither task nor project selected)
+// ---------------------------------------------------------------------------
+
+fn render_empty_inspector(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    counts: &WorkspaceCounts,
+    journal_mode: &str,
+) {
+    ui.column()
+        .w_fill()
+        .p(14)
+        .gap(6)
+        .bg(palette.inspector_card_bg)
+        .border(1, palette.inspector_border)
+        .rounded(8)
+        .children(|ui| {
+            ui.text("检查器")
+                .text_size(14)
+                .font_semibold()
+                .text_color(palette.text_primary);
+            ui.text("选中任意任务或项目后，可在此直接编辑标题、状态、归属、标签、排期、预计时长与备注。")
+                .text_size(12)
+                .text_color(palette.text_secondary);
+        });
+
+    ui.column()
+        .w_fill()
+        .p(12)
+        .gap(6)
+        .bg(palette.inspector_card_bg)
+        .border(1, palette.inspector_border)
+        .rounded(8)
+        .children(|ui| {
+            ui.text("工作区概览")
+                .text_size(12)
+                .font_semibold()
+                .text_color(palette.text_secondary);
+            summary_kv_row(ui, palette, "收件箱活跃任务", counts.inbox_tasks);
+            summary_kv_row(ui, palette, "活跃项目", counts.active_projects);
+            summary_kv_row(ui, palette, "活跃标签", counts.active_tags);
+            summary_kv_row(ui, palette, "已标注任务", counts.flagged_tasks);
+            summary_kv_row(
+                ui,
+                palette,
+                "本地存储",
+                format_args!("SQLite {journal_mode} · v{}", counts.schema_version),
+            );
+        });
+}
+
+// ---------------------------------------------------------------------------
+// Shared Inspector Widgets & Helpers
+// ---------------------------------------------------------------------------
+
+fn render_inspector_mode_switcher(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    is_project_mode: bool,
+    project_title: &str,
+    actions: &mut Vec<InspectorAction>,
+) {
+    ui.row()
+        .w_fill()
+        .h(26)
+        .p(2)
+        .bg(palette.inspector_field_bg)
+        .rounded(7)
+        .items_center()
+        .children(|ui| {
+            if segment_text_button(
+                ui,
+                palette,
+                "任务属性",
+                "切换到任务检查器",
+                "查看并编辑当前选中任务的属性",
+                !is_project_mode,
+                false,
+                110.0,
+                22.0,
+            ) && is_project_mode
+            {
+                actions.push(InspectorAction::SwitchToTaskMode);
+            }
+
+            if segment_text_button(
+                ui,
+                palette,
+                "检查项目",
+                "切换到项目检查器",
+                &format!("查看并编辑所属项目「{project_title}」的属性"),
+                is_project_mode,
+                false,
+                110.0,
+                22.0,
+            ) && !is_project_mode
+            {
+                actions.push(InspectorAction::SwitchToProjectMode);
+            }
+        });
+}
+
+fn section_heading(ui: &mut Ui<'_>, palette: &Palette, title: &str) {
+    ui.text(title)
+        .text_size(13)
+        .font_semibold()
+        .text_color(palette.text_primary);
+}
+
+fn inspector_divider(ui: &mut Ui<'_>, palette: &Palette) {
+    ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+}
+
+fn summary_kv_row(ui: &mut Ui<'_>, palette: &Palette, label: &str, value: impl std::fmt::Display) {
+    ui.row()
+        .w_fill()
+        .gap(8)
+        .justify_between()
+        .items_center()
+        .children(|ui| {
+            ui.text(label).text_size(12).text_color(palette.text_muted);
+            ui.text(value)
+                .text_size(12)
+                .mono()
+                .text_color(palette.text_secondary)
+                .truncate();
+        });
+}
+
+fn commit_task_title(
+    task: &Task,
+    drafts: &mut TaskInspectorDrafts,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let trimmed = drafts.title.trim().to_string();
+    if trimmed.is_empty() {
+        drafts.reset_title(&task.title);
+        actions.push(InspectorAction::RevertEmptyTaskTitle);
+    } else if trimmed != task.title {
+        drafts.title = trimmed.clone();
+        drafts.last_synced_title = trimmed.clone();
+        actions.push(InspectorAction::UpdateTaskTitle {
+            task_id: task.id,
+            title: trimmed,
+        });
+    } else {
+        drafts.reset_title(&task.title);
+    }
+}
+
+fn commit_task_estimate(
+    task: &Task,
+    drafts: &mut TaskInspectorDrafts,
+    actions: &mut Vec<InspectorAction>,
+) {
+    match parse_estimated_minutes_input(&drafts.estimate_text) {
+        Ok(parsed) => {
+            if parsed != task.estimated_minutes {
+                drafts.reset_estimate(parsed);
+                actions.push(InspectorAction::SetTaskEstimatedMinutes {
+                    task_id: task.id,
+                    minutes: parsed,
+                });
+            } else {
+                drafts.reset_estimate(task.estimated_minutes);
+            }
+        }
+        Err(msg) => {
+            drafts.reset_estimate(task.estimated_minutes);
+            actions.push(InspectorAction::ReportValidationError(msg));
+        }
+    }
+}
+
+fn commit_project_title(
+    project: &Project,
+    drafts: &mut ProjectInspectorDrafts,
+    actions: &mut Vec<InspectorAction>,
+) {
+    let trimmed = drafts.title.trim().to_string();
+    if trimmed.is_empty() {
+        drafts.reset_title(&project.title);
+        actions.push(InspectorAction::RevertEmptyProjectTitle);
+    } else if trimmed != project.title {
+        drafts.title = trimmed.clone();
+        drafts.last_synced_title = trimmed.clone();
+        actions.push(InspectorAction::UpdateProjectTitle {
+            project_id: project.id,
+            title: trimmed,
+        });
+    } else {
+        drafts.reset_title(&project.title);
+    }
+}
+
+/// Tag picker popover content: search/create input + scrollable toggleable tag list.
+fn render_tag_picker_popover(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    drafts: &mut TaskInspectorDrafts,
+    item: &TaskItemView,
+    all_tags: &[TagSummary],
+    actions: &mut Vec<InspectorAction>,
+) {
+    let task_id = item.task.id;
+    let input_resp = ui
+        .text_input(&mut drafts.new_tag_draft)
+        .small()
+        .placeholder("搜索或输入新标签名回车…")
+        .aria_label("检查器标签输入")
+        .w_fill()
+        .response();
+
+    let trimmed = drafts.new_tag_draft.trim().to_string();
+    let needle = trimmed.to_lowercase();
+    let exact_existing = all_tags.iter().find(|s| s.tag.title == trimmed);
+
+    if input_resp.submitted() && !trimmed.is_empty() {
+        if let Some(existing) = exact_existing {
+            actions.push(InspectorAction::AddTaskTag {
+                task_id,
+                tag_id: existing.tag.id,
+            });
+        } else {
+            actions.push(InspectorAction::CreateAndAttachTag {
+                task_id,
+                title: trimmed.clone(),
+            });
+        }
+        drafts.new_tag_draft.clear();
+        ui.close_popover();
+        return;
+    }
+
+    if !trimmed.is_empty()
+        && exact_existing.is_none()
+        && ui
+            .button(format!("创建并贴上「{trimmed}」"))
+            .primary()
+            .small()
+            .w_fill()
+            .aria_label("创建并添加新标签")
+            .clicked()
+    {
+        actions.push(InspectorAction::CreateAndAttachTag {
+            task_id,
+            title: trimmed.clone(),
+        });
+        drafts.new_tag_draft.clear();
+        ui.close_popover();
+        return;
+    }
+
+    let matching: Vec<&TagSummary> = all_tags
+        .iter()
+        .filter(|s| needle.is_empty() || s.tag.title.to_lowercase().contains(&needle))
+        .collect();
+
+    if matching.is_empty() {
+        ui.text(if all_tags.is_empty() {
+            "暂无标签，输入名称按回车立即创建。"
+        } else {
+            "无匹配标签，按回车即可新建并贴上。"
+        })
+        .text_size(11)
+        .text_color(palette.text_muted);
+        return;
+    }
+
+    ui.scroll().w_fill().max_h(176).children(|ui| {
+        ui.column().w_fill().gap(2).children(|ui| {
+            for summary in matching {
+                let tag = &summary.tag;
+                let attached = item.tags.iter().any(|t| t.id == tag.id);
+                let is_on_hold = tag.status == fovea_core::TagStatus::OnHold;
+                let row_aria = format!("选择标签：{}", tag.title);
+                let resp = ui.key(("tag_pick", tag.id), |ui| {
+                    ui.canvas(Sizing::FILL, 26)
+                        .focusable()
+                        .keys(&[Key::Space, Key::Enter])
+                        .aria_role(Role::Button)
+                        .aria_label(&row_aria)
+                        .aria_value(if attached { "已贴上" } else { "未贴上" })
+                        .rounded(5)
+                        .paint(|p| {
+                            let (raw_w, raw_h) = p.size();
+                            let w = if raw_w > 1.0 { raw_w } else { 210.0 };
+                            let h = if raw_h > 1.0 { raw_h } else { 26.0 };
+                            let hovered = p.response().hovered();
+                            let pressed = p.response().pressed();
+                            if attached {
+                                let bg = if pressed {
+                                    palette
+                                        .outline_selected_tags_bg
+                                        .mix(crate::theme::COLOR_TAGS, 0.14)
+                                } else if hovered {
+                                    palette
+                                        .outline_selected_tags_bg
+                                        .mix(crate::theme::COLOR_TAGS, 0.08)
+                                } else {
+                                    palette.outline_selected_tags_bg
+                                };
+                                p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
+                            } else if pressed {
+                                p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, palette.toolbar_pressed);
+                            } else if hovered {
+                                p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, palette.outline_hover);
+                            }
+
+                            let icon = if attached {
+                                IconName::Check
+                            } else {
+                                IconName::Tag
+                            };
+                            let icon_color = if attached {
+                                crate::theme::COLOR_TAGS
+                            } else if is_on_hold {
+                                palette.status_on_hold
+                            } else {
+                                palette.text_muted
+                            };
+                            p.icon(
+                                icon,
+                                Rect::new(8.0, (h - 12.0) / 2.0, 12.0, 12.0),
+                                icon_color,
+                            );
+
+                            let font = if attached {
+                                Font::ui(12.0).weight(FontWeight::SEMIBOLD)
+                            } else {
+                                Font::ui(12.0)
+                            };
+                            p.text(
+                                font,
+                                (26.0, (h - 14.0) / 2.0),
+                                &tag.title,
+                                palette.text_primary,
+                            );
+
+                            if is_on_hold {
+                                let hold_label = tag_status_label(tag.status);
+                                let hold_font = Font::ui(10.0);
+                                let hw = p.measure(hold_font, hold_label);
+                                p.text(
+                                    hold_font,
+                                    ((w - hw - 8.0).max(120.0), (h - 12.0) / 2.0),
+                                    hold_label,
+                                    palette.status_on_hold,
+                                );
+                            }
+                        })
+                });
+                if resp.rect().w <= 0.0 {
+                    ui.request_repaint();
+                }
+                if resp.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if canvas_activated(ui, &resp, false) {
+                    if attached {
+                        actions.push(InspectorAction::RemoveTaskTag {
+                            task_id,
+                            tag_id: tag.id,
+                        });
+                    } else {
+                        actions.push(InspectorAction::AddTaskTag {
+                            task_id,
+                            tag_id: tag.id,
+                        });
+                    }
+                }
+            }
+        });
+    });
+}
+
+/// Tag capsule pill with inline `×` remove button inside the white Tags card.
+fn tag_pill_chip(ui: &mut Ui<'_>, palette: &Palette, title: &str) -> bool {
+    let mut removed = false;
+    ui.row()
+        .pl(7)
+        .pr(3)
+        .py(3)
+        .gap(4)
+        .items_center()
+        .bg(palette.inspector_pill_bg)
+        .border(1, palette.inspector_border)
+        .rounded(6)
+        .children(|ui| {
+            ui.icon(IconName::Tag)
+                .size(11)
+                .text_color(crate::theme::COLOR_TAGS);
+            ui.text(title)
+                .text_size(12)
+                .text_color(palette.text_primary);
+
+            let close_label = format!("移除标签：{title}");
+            let resp = ui
+                .canvas(16, 16)
+                .focusable()
+                .keys(&[Key::Space, Key::Enter])
+                .aria_role(Role::Button)
+                .aria_label(&close_label)
+                .rounded(4)
+                .paint(|p| {
+                    let hovered = p.response().hovered();
+                    if hovered {
+                        p.rounded(
+                            Rect::new(0.0, 0.0, 16.0, 16.0),
+                            4.0,
+                            palette.overdue.alpha(0.15),
+                        );
+                    }
+                    let color = if hovered {
+                        palette.overdue
+                    } else {
+                        palette.text_muted
+                    };
+                    p.icon(IconName::Close, Rect::new(3.0, 3.0, 10.0, 10.0), color);
+                });
+            if resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            ui.tooltip(&resp, "移除此标签");
+            if canvas_activated(ui, &resp, false) {
+                removed = true;
+            }
+        });
+    removed
+}
+
+/// 3-segment OmniFocus capsule for Task lifecycle status (`活跃 | 完成 | 放弃`).
+fn task_status_segmented_control(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: TaskLifecycleStatus,
+) -> Option<TaskLifecycleStatus> {
+    const SEGMENTS: [(TaskLifecycleStatus, &str, &str); 3] = [
+        (TaskLifecycleStatus::Active, "任务状态：活跃", "设为活跃"),
+        (
+            TaskLifecycleStatus::Completed,
+            "任务状态：已完成",
+            "设为已完成",
+        ),
+        (
+            TaskLifecycleStatus::Dropped,
+            "任务状态：已放弃",
+            "设为已放弃",
+        ),
+    ];
+
+    let mut chosen = None;
+    ui.row()
+        .w_fill()
+        .h(30)
+        .p(2)
+        .bg(palette.inspector_field_bg)
+        .rounded(7)
+        .items_center()
+        .children(|ui| {
+            for (idx, &(status, aria, tip)) in SEGMENTS.iter().enumerate() {
+                if idx > 0 {
+                    let prev_active = SEGMENTS[idx - 1].0 == current;
+                    let this_active = status == current;
+                    let div_color = if prev_active || this_active {
+                        COLOR_TRANSPARENT
+                    } else {
+                        palette.inspector_seg_divider
+                    };
+                    ui.container(Style::default().w(1).h(14).bg(div_color));
+                }
+
+                let active = status == current;
+                let resp = ui
+                    .canvas(Sizing::FILL, 26)
+                    .focusable()
+                    .keys(&[Key::Space, Key::Enter])
+                    .aria_role(Role::Button)
+                    .aria_label(aria)
+                    .aria_value(if active { "已选中" } else { "未选中" })
+                    .rounded(5)
+                    .paint(|p| {
+                        let (raw_w, raw_h) = p.size();
+                        let w = if raw_w > 1.0 { raw_w } else { 70.0 };
+                        let h = if raw_h > 1.0 { raw_h } else { 26.0 };
+                        let hovered = p.response().hovered();
+                        let pressed = p.response().pressed();
+                        if active {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                5.0,
+                                palette.inspector_seg_active_bg,
+                            );
+                        } else if pressed {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                5.0,
+                                palette.inspector_seg_pressed_bg,
+                            );
+                        } else if hovered {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                5.0,
+                                palette.inspector_seg_hover_bg,
+                            );
+                        }
+
+                        let fg = if active {
+                            palette.inspector_seg_active_fg
+                        } else {
+                            palette.text_primary
+                        };
+                        let cx = w / 2.0;
+                        let cy = h / 2.0;
+                        match status {
+                            TaskLifecycleStatus::Active => {
+                                paint_play_circle_icon(p, cx, cy, fg);
+                            }
+                            TaskLifecycleStatus::Completed => {
+                                p.icon(
+                                    IconName::Success,
+                                    Rect::new(cx - 7.5, cy - 7.5, 15.0, 15.0),
+                                    fg,
+                                );
+                            }
+                            TaskLifecycleStatus::Dropped => {
+                                p.icon(
+                                    IconName::MinusCircle,
+                                    Rect::new(cx - 7.5, cy - 7.5, 15.0, 15.0),
+                                    fg,
+                                );
+                            }
+                        }
+                    });
+                if resp.rect().w <= 0.0 {
+                    ui.request_repaint();
+                }
+                if resp.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                ui.tooltip(&resp, tip);
+                if canvas_activated(ui, &resp, false) {
+                    chosen = Some(status);
+                }
+            }
+        });
+    chosen
+}
+
+/// 4-segment OmniFocus capsule for Project status (`进行中 | 搁置 | 已完成 | 已放弃`).
+fn project_status_segmented_control(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: ProjectStatus,
+) -> Option<ProjectStatus> {
+    const SEGMENTS: [(ProjectStatus, &str, &str); 4] = [
+        (
+            ProjectStatus::Active,
+            "检查器项目状态：进行中",
+            "设为进行中",
+        ),
+        (ProjectStatus::OnHold, "检查器项目状态：搁置", "设为搁置"),
+        (
+            ProjectStatus::Completed,
+            "检查器项目状态：已完成",
+            "设为已完成",
+        ),
+        (
+            ProjectStatus::Dropped,
+            "检查器项目状态：已放弃",
+            "设为已放弃",
+        ),
+    ];
+
+    let mut chosen = None;
+    ui.row()
+        .w_fill()
+        .h(30)
+        .p(2)
+        .bg(palette.inspector_field_bg)
+        .rounded(7)
+        .items_center()
+        .children(|ui| {
+            for (idx, &(status, aria, tip)) in SEGMENTS.iter().enumerate() {
+                if idx > 0 {
+                    let prev_active = SEGMENTS[idx - 1].0 == current;
+                    let this_active = status == current;
+                    let div_color = if prev_active || this_active {
+                        COLOR_TRANSPARENT
+                    } else {
+                        palette.inspector_seg_divider
+                    };
+                    ui.container(Style::default().w(1).h(14).bg(div_color));
+                }
+
+                let active = status == current;
+                let resp = ui
+                    .canvas(Sizing::FILL, 26)
+                    .focusable()
+                    .keys(&[Key::Space, Key::Enter])
+                    .aria_role(Role::Button)
+                    .aria_label(aria)
+                    .aria_value(if active { "已选中" } else { "未选中" })
+                    .rounded(5)
+                    .paint(|p| {
+                        let (raw_w, raw_h) = p.size();
+                        let w = if raw_w > 1.0 { raw_w } else { 52.0 };
+                        let h = if raw_h > 1.0 { raw_h } else { 26.0 };
+                        let hovered = p.response().hovered();
+                        let pressed = p.response().pressed();
+                        if active {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                5.0,
+                                palette.inspector_seg_active_bg,
+                            );
+                        } else if pressed {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                5.0,
+                                palette.inspector_seg_pressed_bg,
+                            );
+                        } else if hovered {
+                            p.rounded(
+                                Rect::new(0.0, 0.0, w, h),
+                                5.0,
+                                palette.inspector_seg_hover_bg,
+                            );
+                        }
+
+                        let fg = if active {
+                            palette.inspector_seg_active_fg
+                        } else {
+                            palette.text_primary
+                        };
+                        let cx = w / 2.0;
+                        let cy = h / 2.0;
+                        match status {
+                            ProjectStatus::Active => paint_play_circle_icon(p, cx, cy, fg),
+                            ProjectStatus::OnHold => {
+                                p.icon(
+                                    IconName::Pause,
+                                    Rect::new(cx - 7.0, cy - 7.0, 14.0, 14.0),
+                                    fg,
+                                );
+                            }
+                            ProjectStatus::Completed => {
+                                p.icon(
+                                    IconName::Success,
+                                    Rect::new(cx - 7.5, cy - 7.5, 15.0, 15.0),
+                                    fg,
+                                );
+                            }
+                            ProjectStatus::Dropped => {
+                                p.icon(
+                                    IconName::MinusCircle,
+                                    Rect::new(cx - 7.5, cy - 7.5, 15.0, 15.0),
+                                    fg,
+                                );
+                            }
+                        }
+                    });
+                if resp.rect().w <= 0.0 {
+                    ui.request_repaint();
+                }
+                if resp.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                ui.tooltip(&resp, tip);
+                if canvas_activated(ui, &resp, false) {
+                    chosen = Some(status);
+                }
+            }
+        });
+    chosen
+}
+
+/// 3-segment capsule for Project execution type (`顺序 | 并行 | 单项行动`).
+fn project_type_segmented_control(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: ProjectType,
+) -> Option<ProjectType> {
+    const TYPES: [(ProjectType, &str, &str); 3] = [
+        (
+            ProjectType::Sequential,
+            "检查器项目类型：顺序",
+            "顺序项目：仅首个未完成子任务可用",
+        ),
+        (
+            ProjectType::Parallel,
+            "检查器项目类型：并行",
+            "并行项目：子任务可同时推进",
+        ),
+        (
+            ProjectType::SingleActions,
+            "检查器项目类型：单项行动列表",
+            "单项行动列表：汇集独立零散行动",
+        ),
+    ];
+
+    let mut chosen = None;
+    ui.row()
+        .w_fill()
+        .h(28)
+        .p(2)
+        .bg(palette.inspector_field_bg)
+        .rounded(7)
+        .items_center()
+        .children(|ui| {
+            for (idx, &(ty, aria, tip)) in TYPES.iter().enumerate() {
+                if idx > 0 {
+                    let prev_active = TYPES[idx - 1].0 == current;
+                    let this_active = ty == current;
+                    let div_color = if prev_active || this_active {
+                        COLOR_TRANSPARENT
+                    } else {
+                        palette.inspector_seg_divider
+                    };
+                    ui.container(Style::default().w(1).h(14).bg(div_color));
+                }
+                if segment_text_button(
+                    ui,
+                    palette,
+                    project_type_short_label(ty),
+                    aria,
+                    tip,
+                    ty == current,
+                    false,
+                    72.0,
+                    24.0,
+                ) {
+                    chosen = Some(ty);
+                }
+            }
+        });
+    chosen
+}
+
+/// Standalone rounded inspector flag button for tasks (distinguishing own vs inherited flag).
+fn inspector_task_flag_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    own_flagged: bool,
+    inherited_flagged: bool,
+) -> bool {
+    const W: f32 = 38.0;
+    const H: f32 = 30.0;
+
+    let aria_val = if own_flagged {
+        "已标注（任务自身旗标）"
+    } else if inherited_flagged {
+        "已标注（继承自项目）"
+    } else {
+        "未标注旗标"
+    };
+
+    let resp = ui
+        .canvas(W, H)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label("检查器切换旗标")
+        .aria_value(aria_val)
+        .rounded(7)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            let rect = Rect::new(0.0, 0.0, W, H);
+            if own_flagged {
+                let bg = if pressed {
+                    palette.flag_active.mix(COLOR_BLACK, 0.14)
+                } else if hovered {
+                    palette.flag_active.mix(COLOR_WHITE, 0.1)
+                } else {
+                    palette.flag_active
+                };
+                p.rounded(rect, 7.0, bg);
+                paint_solid_flag(p, Rect::new(10.5, 6.5, 17.0, 17.0), COLOR_WHITE);
+            } else if inherited_flagged {
+                // Draw subtle orange border frame around light-orange tinted background.
+                p.rounded(rect, 7.0, palette.flag_active);
+                let fill = if pressed {
+                    palette.flag_active.alpha(0.24)
+                } else if hovered {
+                    palette.flag_active.alpha(0.18)
+                } else {
+                    palette.inspector_card_bg.mix(palette.flag_active, 0.12)
+                };
+                p.rounded(Rect::new(1.5, 1.5, W - 3.0, H - 3.0), 5.5, fill);
+                p.icon(
+                    IconName::Flag,
+                    Rect::new(11.5, 7.5, 15.0, 15.0),
+                    palette.flag_active,
+                );
+            } else {
+                let bg = if pressed {
+                    palette.inspector_seg_pressed_bg
+                } else if hovered {
+                    palette.inspector_seg_hover_bg
+                } else {
+                    palette.inspector_field_bg
+                };
+                p.rounded(rect, 7.0, bg);
+                let icon_color = if hovered {
+                    palette.flag_active
+                } else {
+                    palette.text_primary
+                };
+                p.icon(IconName::Flag, Rect::new(11.5, 7.5, 15.0, 15.0), icon_color);
+            }
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    let tip = if own_flagged {
+        "任务自身已标注旗标 · 点击取消"
+    } else if inherited_flagged {
+        "继承自所属项目旗标 · 点击为任务自身添加橙色旗标"
+    } else {
+        "为任务添加旗标"
+    };
+    ui.tooltip(&resp, tip);
+    canvas_activated(ui, &resp, false)
+}
+
+/// Standalone rounded inspector flag button for projects.
+fn inspector_project_flag_button(ui: &mut Ui<'_>, palette: &Palette, flagged: bool) -> bool {
+    const W: f32 = 38.0;
+    const H: f32 = 30.0;
+
+    let resp = ui
+        .canvas(W, H)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label("检查器切换项目旗标")
+        .aria_value(if flagged { "已标注" } else { "未标注" })
+        .rounded(7)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            let rect = Rect::new(0.0, 0.0, W, H);
+            if flagged {
+                let bg = if pressed {
+                    palette.flag_active.mix(COLOR_BLACK, 0.14)
+                } else if hovered {
+                    palette.flag_active.mix(COLOR_WHITE, 0.1)
+                } else {
+                    palette.flag_active
+                };
+                p.rounded(rect, 7.0, bg);
+                paint_solid_flag(p, Rect::new(10.5, 6.5, 17.0, 17.0), COLOR_WHITE);
+            } else {
+                let bg = if pressed {
+                    palette.inspector_seg_pressed_bg
+                } else if hovered {
+                    palette.inspector_seg_hover_bg
+                } else {
+                    palette.inspector_field_bg
+                };
+                p.rounded(rect, 7.0, bg);
+                let icon_color = if hovered {
+                    palette.flag_active
+                } else {
+                    palette.text_primary
+                };
+                p.icon(IconName::Flag, Rect::new(11.5, 7.5, 15.0, 15.0), icon_color);
+            }
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(
+        &resp,
+        if flagged {
+            "取消项目旗标（子任务继承也将解除）"
+        } else {
+            "为项目添加旗标（所有子任务自动继承）"
+        },
+    );
+    canvas_activated(ui, &resp, false)
+}
+
+/// Standalone rounded Jump-to-Project button `↪` placed beside the Project dropdown.
+fn jump_to_project_button(ui: &mut Ui<'_>, palette: &Palette, disabled: bool) -> bool {
+    const W: f32 = 38.0;
+    const H: f32 = 28.0;
+
+    let resp = ui
+        .canvas(W, H)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label("跳转到所属项目")
+        .aria_value(if disabled { "不可用" } else { "可用" })
+        .rounded(7)
+        .paint(|p| {
+            let hovered = !disabled && p.response().hovered();
+            let pressed = !disabled && p.response().pressed();
+            let bg = if pressed {
+                palette.inspector_seg_pressed_bg
+            } else if hovered {
+                palette.inspector_seg_hover_bg
+            } else {
+                palette.inspector_field_bg
+            };
+            p.rounded(Rect::new(0.0, 0.0, W, H), 7.0, bg);
+
+            let fg = if disabled {
+                palette.toolbar_icon_muted
+            } else if hovered {
+                palette.toolbar_active_fg
+            } else {
+                palette.text_secondary
+            };
+            // Crisp `↪` curved jump-forward arrow matching the OmniFocus reference icon.
+            let mid_y = H / 2.0;
+            p.line((12.0, mid_y + 4.0), (12.0, mid_y - 1.5), 1.6, fg);
+            p.line((12.0, mid_y - 1.5), (24.5, mid_y - 1.5), 1.6, fg);
+            p.line((20.5, mid_y - 5.2), (24.8, mid_y - 1.5), 1.6, fg);
+            p.line((20.5, mid_y + 2.2), (24.8, mid_y - 1.5), 1.6, fg);
+        });
+    if !disabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(
+        &resp,
+        if disabled {
+            "当前任务在收件箱中，尚未归属项目"
+        } else {
+            "跳转到「项目」视图并定位该项目与任务"
+        },
+    );
+    canvas_activated(ui, &resp, disabled)
+}
+
+/// Accessible labels for a reusable schedule section (`推迟` or `截止`).
+struct ScheduleSectionLabels<'a> {
+    heading: &'a str,
+    input_aria: &'a str,
+    calendar_aria: &'a str,
+    today_aria: &'a str,
+    plus_day_aria: &'a str,
+    plus_week_aria: &'a str,
+    plus_month_aria: &'a str,
+    clear_aria: &'a str,
+}
+
+/// Reusable schedule editing section featuring a text input (`YYYY-MM-DD` / `YYYY-MM-DD HH:MM`),
+/// a CPUI `Calendar` popover picker, optional inheritance hint, and the 5-segment quick offset bar
+/// (`今天 | +1 天 | +1 周 | +1 个月 | ✕`).
+///
+/// Returns `Some(new_value)` when the user modified or cleared the schedule this frame.
+#[allow(clippy::too_many_arguments)]
+fn render_schedule_section(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    kind: ScheduleKind,
+    labels: &ScheduleSectionLabels<'_>,
+    draft: &mut String,
+    was_focused: &mut bool,
+    own_value: Option<&FloatingLocalDateTime>,
+    hint: Option<&str>,
+    overdue: bool,
+    today: NaiveDate,
+    actions: &mut Vec<InspectorAction>,
+) -> Option<Option<FloatingLocalDateTime>> {
+    let mut result: Option<Option<FloatingLocalDateTime>> = None;
+
+    ui.column().w_fill().gap(4).children(|ui| {
+        // Section header (with red overdue highlight for overdue Due dates)
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .children(|ui| {
+                section_heading(ui, palette, labels.heading);
+                if overdue {
+                    let badge = own_value
+                        .map(|dt| format!("已逾期 · {}", format_inspector_schedule(dt)))
+                        .unwrap_or_else(|| "已逾期".to_string());
+                    ui.text(&badge)
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(palette.overdue)
+                        .truncate();
+                } else if let Some(dt) = own_value {
+                    let default_time = match kind {
+                        ScheduleKind::Defer => "00:00",
+                        ScheduleKind::Due => "23:59",
+                    };
+                    if dt.time_part() != default_time {
+                        ui.text(dt.time_part())
+                            .text_size(11)
+                            .text_color(palette.text_muted);
+                    }
+                }
+            });
+
+        // Date text input (`无` placeholder) + Calendar Popover trigger button
+        ui.row()
+            .w_fill()
+            .gap(6)
+            .items_center()
+            .when(overdue, |r| {
+                r.p(1)
+                    .rounded(6)
+                    .border(1, palette.overdue.alpha(0.65))
+                    .bg(palette.overdue.alpha(0.06))
+            })
+            .children(|ui| {
+                let input_resp = ui
+                    .text_input(draft)
+                    .small()
+                    .placeholder("无")
+                    .aria_label(labels.input_aria)
+                    .w_fill()
+                    .response();
+                let blurred = *was_focused && !input_resp.focused();
+                *was_focused = input_resp.focused();
+
+                if input_resp.submitted() || blurred {
+                    match parse_schedule_input(draft, kind) {
+                        Ok(parsed) => {
+                            if parsed.as_ref() != own_value {
+                                result = Some(parsed);
+                            } else {
+                                *draft =
+                                    own_value.map(format_inspector_schedule).unwrap_or_default();
+                            }
+                        }
+                        Err(msg) => {
+                            *draft = own_value.map(format_inspector_schedule).unwrap_or_default();
+                            actions.push(InspectorAction::ReportValidationError(msg));
+                        }
+                    }
+                }
+
+                let cal_btn = ui
+                    .button("选择日期")
+                    .icon(IconName::Calendar)
+                    .icon_only()
+                    .outline()
+                    .small()
+                    .aria_label(labels.calendar_aria)
+                    .tooltip("打开日历选择日期")
+                    .response();
+
+                ui.popover(&cal_btn).align(Align::End).children(|ui| {
+                    let mut picked_date = own_value.and_then(to_cpui_date);
+                    if ui.calendar(&mut picked_date).changed()
+                        && let Some(date) = picked_date
+                    {
+                        match date_from_calendar(date, own_value, kind) {
+                            Ok(dt) => {
+                                result = Some(Some(dt));
+                                ui.close_popover();
+                            }
+                            Err(err) => {
+                                actions
+                                    .push(InspectorAction::ReportValidationError(err.to_string()));
+                            }
+                        }
+                    }
+                });
+            });
+
+        // Optional inherited schedule or propagation micro-hint
+        if let Some(hint_text) = hint {
+            ui.text(hint_text)
+                .text_size(11)
+                .text_color(if overdue {
+                    palette.overdue
+                } else {
+                    palette.text_muted
+                })
+                .truncate();
+        }
+
+        // 5-segment OmniFocus quick offset bar: `今天 | +1 天 | +1 周 | +1 个月 | ✕`
+        if let Some(quick_result) =
+            quick_date_offset_bar(ui, palette, own_value, today, kind, labels, actions)
+        {
+            result = Some(quick_result);
+        }
+    });
+
+    result
+}
+
+/// 5-segment quick schedule adjustment bar matching the reference screenshot:
+/// `今天 | +1 天 | +1 周 | +1 个月 | ✕`.
+fn quick_date_offset_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+    kind: ScheduleKind,
+    labels: &ScheduleSectionLabels<'_>,
+    actions: &mut Vec<InspectorAction>,
+) -> Option<Option<FloatingLocalDateTime>> {
+    let items: [(&str, ScheduleQuickOffset, &str, &str); 4] = [
+        (
+            "今天",
+            ScheduleQuickOffset::Today,
+            labels.today_aria,
+            "设为今天",
+        ),
+        (
+            "+1 天",
+            ScheduleQuickOffset::PlusDays(1),
+            labels.plus_day_aria,
+            "延后 1 天",
+        ),
+        (
+            "+1 周",
+            ScheduleQuickOffset::PlusWeeks(1),
+            labels.plus_week_aria,
+            "延后 1 周",
+        ),
+        (
+            "+1 个月",
+            ScheduleQuickOffset::PlusMonths(1),
+            labels.plus_month_aria,
+            "延后 1 个月",
+        ),
+    ];
+
+    let mut next_value: Option<Option<FloatingLocalDateTime>> = None;
+    let has_value = current.is_some();
+
+    ui.row()
+        .w_fill()
+        .h(26)
+        .p(1)
+        .bg(palette.inspector_field_bg)
+        .rounded(6)
+        .items_center()
+        .children(|ui| {
+            for (idx, &(text, offset, aria, tip)) in items.iter().enumerate() {
+                if idx > 0 {
+                    ui.container(
+                        Style::default()
+                            .w(1)
+                            .h(12)
+                            .bg(palette.inspector_seg_divider),
+                    );
+                }
+                if segment_text_button(ui, palette, text, aria, tip, false, false, 50.0, 24.0) {
+                    match apply_quick_offset(current, today, offset, kind) {
+                        Ok(dt) => next_value = Some(Some(dt)),
+                        Err(err) => {
+                            actions.push(InspectorAction::ReportValidationError(err.to_string()));
+                        }
+                    }
+                }
+            }
+
+            ui.container(
+                Style::default()
+                    .w(1)
+                    .h(12)
+                    .bg(palette.inspector_seg_divider),
+            );
+
+            if quick_clear_segment_button(ui, palette, labels.clear_aria, "清除日期", !has_value)
+            {
+                next_value = Some(None);
+            }
+        });
+
+    next_value
+}
+
+/// 5-segment quick estimated-duration capsule bar: `5m | 15m | 30m | 60m | ✕`.
+fn quick_duration_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: Option<u32>,
+) -> Option<Option<u32>> {
+    let mut next_value: Option<Option<u32>> = None;
+
+    ui.row()
+        .w_fill()
+        .h(26)
+        .p(1)
+        .bg(palette.inspector_field_bg)
+        .rounded(6)
+        .items_center()
+        .children(|ui| {
+            for (idx, &mins) in QUICK_DURATION_PRESETS.iter().enumerate() {
+                if idx > 0 {
+                    let prev_active = current == Some(QUICK_DURATION_PRESETS[idx - 1]);
+                    let this_active = current == Some(mins);
+                    let div_color = if prev_active || this_active {
+                        COLOR_TRANSPARENT
+                    } else {
+                        palette.inspector_seg_divider
+                    };
+                    ui.container(Style::default().w(1).h(12).bg(div_color));
+                }
+
+                let label = format!("{mins}m");
+                let aria = format!("预计时长：{mins}m");
+                let tip = format!("将预计时长设为 {mins} 分钟");
+                let active = current == Some(mins);
+                if segment_text_button(ui, palette, &label, &aria, &tip, active, false, 48.0, 24.0)
+                {
+                    next_value = Some(Some(mins));
+                }
+            }
+
+            let last_active = current == Some(*QUICK_DURATION_PRESETS.last().unwrap());
+            ui.container(Style::default().w(1).h(12).bg(if last_active {
+                COLOR_TRANSPARENT
+            } else {
+                palette.inspector_seg_divider
+            }));
+
+            if quick_clear_segment_button(
+                ui,
+                palette,
+                "清除预计时长",
+                "清除预计时长",
+                current.is_none(),
+            ) {
+                next_value = Some(None);
+            }
+        });
+
+    next_value
+}
+
+/// Clickable flexible text segment inside an inspector pill bar.
+#[allow(clippy::too_many_arguments)]
+fn segment_text_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    text: &str,
+    aria_label: &str,
+    tooltip: &str,
+    active: bool,
+    disabled: bool,
+    fallback_w: f32,
+    height: f32,
+) -> bool {
+    let resp = ui
+        .canvas(Sizing::FILL, height)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(aria_label)
+        .aria_value(if active { "已选中" } else { text })
+        .rounded(5)
+        .paint(|p| {
+            let (raw_w, raw_h) = p.size();
+            let w = if raw_w > 1.0 { raw_w } else { fallback_w };
+            let h = if raw_h > 1.0 { raw_h } else { height };
+            let hovered = !disabled && p.response().hovered();
+            let pressed = !disabled && p.response().pressed();
+            if active {
+                p.rounded(
+                    Rect::new(0.0, 0.0, w, h),
+                    5.0,
+                    palette.inspector_seg_active_bg,
+                );
+            } else if pressed {
+                p.rounded(
+                    Rect::new(0.0, 0.0, w, h),
+                    5.0,
+                    palette.inspector_seg_pressed_bg,
+                );
+            } else if hovered {
+                p.rounded(
+                    Rect::new(0.0, 0.0, w, h),
+                    5.0,
+                    palette.inspector_seg_hover_bg,
+                );
+            }
+
+            let fg = if disabled {
+                palette.toolbar_icon_muted
+            } else if active {
+                palette.inspector_seg_active_fg
+            } else {
+                palette.text_primary
+            };
+            let font = if active {
+                Font::ui(11.0).weight(FontWeight::SEMIBOLD)
+            } else {
+                Font::ui(11.0).weight(FontWeight::MEDIUM)
+            };
+            let tw = p.measure(font, text);
+            let tx = ((w - tw) / 2.0).max(2.0);
+            let ty = ((h - 13.0) / 2.0).max(2.0);
+            p.text(font, (tx, ty), text, fg);
+        });
+    if resp.rect().w <= 0.0 {
+        ui.request_repaint();
+    }
+    if !disabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    canvas_activated(ui, &resp, disabled)
+}
+
+/// Trailing `✕` clear segment inside a 5-segment quick offset or duration bar.
+fn quick_clear_segment_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    aria_label: &str,
+    tooltip: &str,
+    disabled: bool,
+) -> bool {
+    const W: f32 = 30.0;
+    const H: f32 = 24.0;
+    let resp = ui
+        .canvas(W, H)
+        .focusable()
+        .keys(&[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(aria_label)
+        .aria_value(if disabled { "禁用" } else { "清除" })
+        .rounded(5)
+        .paint(|p| {
+            let hovered = !disabled && p.response().hovered();
+            let pressed = !disabled && p.response().pressed();
+            if pressed {
+                p.rounded(Rect::new(0.0, 0.0, W, H), 5.0, palette.overdue.alpha(0.22));
+            } else if hovered {
+                p.rounded(Rect::new(0.0, 0.0, W, H), 5.0, palette.overdue.alpha(0.12));
+            }
+
+            let color = if disabled {
+                palette.toolbar_icon_muted
+            } else if hovered || pressed {
+                palette.overdue
+            } else {
+                palette.text_secondary
+            };
+
+            // Subtle boxed `✕` glyph matching the OmniFocus reference screenshot.
+            let bx = (W - 13.0) / 2.0;
+            let by = (H - 13.0) / 2.0;
+            p.rounded(Rect::new(bx, by, 13.0, 13.0), 2.5, color.alpha(0.32));
+            let inner_bg = if pressed {
+                palette.inspector_field_bg.mix(palette.overdue, 0.16)
+            } else if hovered {
+                palette.inspector_field_bg.mix(palette.overdue, 0.08)
+            } else {
+                palette.inspector_field_bg
+            };
+            p.rounded(Rect::new(bx + 1.1, by + 1.1, 10.8, 10.8), 1.8, inner_bg);
+            p.icon(
+                IconName::Close,
+                Rect::new(bx + 2.5, by + 2.5, 8.0, 8.0),
+                color,
+            );
+        });
+    if !disabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, if disabled { "当前未设置" } else { tooltip });
+    canvas_activated(ui, &resp, disabled)
+}
+
+/// Paints a crisp circle containing a centered play triangle (matching OmniFocus's Active icon).
+fn paint_play_circle_icon(p: &mut cpui::Painter<'_>, cx: f32, cy: f32, color: Color) {
+    p.circle((cx, cy), 6.5, 1.4, color);
+    // Centered play triangle inside the circle.
+    let left_x = cx - 2.0;
+    let right_x = cx + 3.2;
+    let top_y = cy - 3.0;
+    let bot_y = cy + 3.0;
+    p.line((left_x, top_y), (left_x, bot_y), 1.35, color);
+    p.line((left_x, top_y), (right_x, cy), 1.35, color);
+    p.line((left_x, bot_y), (right_x, cy), 1.35, color);
+}
+
+// ---------------------------------------------------------------------------
+// Pure parsing, date conversion, and dropdown option builders
+// ---------------------------------------------------------------------------
+
+/// Parses a user-typed defer/due schedule string (`""` -> `None`, `YYYY-MM-DD` -> default time,
+/// `YYYY-MM-DD HH:MM` or `YYYY-MM-DDTHH:MM` -> exact minute precision).
+pub fn parse_schedule_input(
+    raw: &str,
+    kind: ScheduleKind,
+) -> Result<Option<FloatingLocalDateTime>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    normalize_schedule_time(trimmed, kind)
+        .map(Some)
+        .map_err(|_| {
+            "日期格式无效，请输入 YYYY-MM-DD 或 YYYY-MM-DD HH:MM（如 2026-12-05）。".to_string()
+        })
+}
+
+/// Converts a `cpui::Date` selected from a calendar popup into a [`FloatingLocalDateTime`],
+/// preserving any existing custom `HH:MM` or falling back to `kind.default_time()`.
+pub fn date_from_calendar(
+    cpui_date: Date,
+    current: Option<&FloatingLocalDateTime>,
+    kind: ScheduleKind,
+) -> CoreResult<FloatingLocalDateTime> {
+    let naive = NaiveDate::from_ymd_opt(
+        cpui_date.year(),
+        u32::from(cpui_date.month()),
+        u32::from(cpui_date.day()),
+    )
+    .ok_or_else(|| CoreError::Validation(format!("invalid calendar date: {cpui_date}")))?;
+    let (hour, minute) = match current {
+        Some(existing) => {
+            let t = existing.time();
+            (t.hour(), t.minute())
+        }
+        None => kind.default_time(),
+    };
+    FloatingLocalDateTime::from_date_and_time(naive, hour, minute)
+}
+
+/// Converts a [`FloatingLocalDateTime`]'s date part to a [`cpui::Date`] for calendar pre-selection.
+pub fn to_cpui_date(dt: &FloatingLocalDateTime) -> Option<Date> {
+    let d = dt.date();
+    let month = u8::try_from(d.month()).ok()?;
+    let day = u8::try_from(d.day()).ok()?;
+    Date::new(d.year(), month, day)
+}
+
+/// Parses a manual estimated-minutes input string (`""` or `"0"` -> `None`, positive integer -> `Some`).
+pub fn parse_estimated_minutes_input(raw: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let cleaned = trimmed
+        .strip_suffix("分钟")
+        .or_else(|| trimmed.strip_suffix('分'))
+        .or_else(|| trimmed.strip_suffix('m'))
+        .or_else(|| trimmed.strip_suffix('M'))
+        .unwrap_or(trimmed)
+        .trim();
+    let parsed: u32 = cleaned
+        .parse()
+        .map_err(|_| "预计时长请输入正整数分钟数（如 15、30）。".to_string())?;
+    if parsed == 0 {
+        return Ok(None);
+    }
+    if parsed > MAX_ESTIMATED_MINUTES {
+        return Err(format!("预计时长不能超过 {MAX_ESTIMATED_MINUTES} 分钟。"));
+    }
+    Ok(Some(parsed))
+}
+
+/// Builds `(Option<Uuid>, String)` options for the Task Inspector's Project selector dropdown.
+pub fn build_project_select_options(
+    all_projects: &[ProjectSummary],
+) -> Vec<(Option<Uuid>, String)> {
+    let mut options = Vec::with_capacity(all_projects.len() + 1);
+    options.push((None, "无".to_string()));
+    for summary in all_projects {
+        let project = &summary.project;
+        let label = match project.status {
+            ProjectStatus::Active => project.title.clone(),
+            other => format!("{}（{}）", project.title, project_status_label(other)),
+        };
+        options.push((Some(project.id), label));
+    }
+    options
+}
+
+/// Builds `(Option<Uuid>, String)` options for the Project Inspector's Folder selector dropdown,
+/// ordered hierarchically with full breadcrumb labels for nested folders.
+pub fn build_folder_select_options(folders: &[Folder]) -> Vec<(Option<Uuid>, String)> {
+    let mut options = Vec::with_capacity(folders.len() + 1);
+    options.push((None, "无（根目录）".to_string()));
+
+    let flat_rows = flatten_project_outline(folders, &[], &std::collections::HashSet::new());
+    for row in flat_rows {
+        if let crate::outline::ProjectOutlineRowKind::Folder { folder_id, .. } = row.kind {
+            let path = folder_breadcrumb_path(folders, Some(folder_id));
+            let label = if path.is_empty() {
+                "文件夹".to_string()
+            } else {
+                path.join(" / ")
+            };
+            options.push((Some(folder_id), label));
+        }
+    }
+    options
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::Date;
+    use fovea_core::{ScheduleKind, normalize_defer_at, normalize_due_at};
+
+    use super::{
+        date_from_calendar, parse_estimated_minutes_input, parse_schedule_input, to_cpui_date,
+    };
+
+    #[test]
+    fn parses_schedule_inputs_with_defer_and_due_default_times() {
+        assert_eq!(parse_schedule_input("", ScheduleKind::Defer).unwrap(), None);
+        assert_eq!(
+            parse_schedule_input("   ", ScheduleKind::Due).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_schedule_input("2026-12-10", ScheduleKind::Defer)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2026-12-10T00:00"
+        );
+        assert_eq!(
+            parse_schedule_input("2026-12-10", ScheduleKind::Due)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2026-12-10T23:59"
+        );
+        assert_eq!(
+            parse_schedule_input("2026-12-10 14:30", ScheduleKind::Due)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2026-12-10T14:30"
+        );
+        assert!(parse_schedule_input("2026/12/10", ScheduleKind::Defer).is_err());
+        assert!(parse_schedule_input("not-a-date", ScheduleKind::Due).is_err());
+    }
+
+    #[test]
+    fn calendar_conversion_preserves_custom_time_or_applies_kind_default() {
+        let picked = Date::new(2026, 12, 20).unwrap();
+        let fresh_defer = date_from_calendar(picked, None, ScheduleKind::Defer).unwrap();
+        assert_eq!(fresh_defer.as_str(), "2026-12-20T00:00");
+        assert_eq!(to_cpui_date(&fresh_defer), Some(picked));
+
+        let fresh_due = date_from_calendar(picked, None, ScheduleKind::Due).unwrap();
+        assert_eq!(fresh_due.as_str(), "2026-12-20T23:59");
+
+        let existing = normalize_due_at("2026-12-05T09:15").unwrap();
+        let moved = date_from_calendar(picked, Some(&existing), ScheduleKind::Due).unwrap();
+        assert_eq!(moved.as_str(), "2026-12-20T09:15");
+
+        let existing_defer = normalize_defer_at("2026-12-05T08:30").unwrap();
+        let moved_defer =
+            date_from_calendar(picked, Some(&existing_defer), ScheduleKind::Defer).unwrap();
+        assert_eq!(moved_defer.as_str(), "2026-12-20T08:30");
+    }
+
+    #[test]
+    fn parses_estimated_minutes_and_rejects_invalid_values() {
+        assert_eq!(parse_estimated_minutes_input("").unwrap(), None);
+        assert_eq!(parse_estimated_minutes_input("0").unwrap(), None);
+        assert_eq!(parse_estimated_minutes_input("30").unwrap(), Some(30));
+        assert_eq!(parse_estimated_minutes_input("45m").unwrap(), Some(45));
+        assert_eq!(parse_estimated_minutes_input("60 分钟").unwrap(), Some(60));
+        assert!(parse_estimated_minutes_input("-10").is_err());
+        assert!(parse_estimated_minutes_input("abc").is_err());
+        assert!(parse_estimated_minutes_input("100000").is_err());
+    }
+}
