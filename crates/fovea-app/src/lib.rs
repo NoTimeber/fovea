@@ -7,6 +7,7 @@
 //! `fovea-core` with zero IPC overhead.
 
 pub mod app;
+mod appear;
 pub mod error;
 mod inspector;
 mod outline;
