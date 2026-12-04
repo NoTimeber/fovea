@@ -35,8 +35,9 @@ use uuid::Uuid;
 pub use app::FoveaApp;
 pub use error::{AppError, AppResult};
 pub use paths::{
-    DATABASE_FILENAME, LEGACY_DATA_DIR_NAME, default_data_dir, default_database_path,
-    default_legacy_database_path, legacy_database_path_from,
+    BACKUP_DIR_NAME, DATABASE_FILENAME, LEGACY_DATA_DIR_NAME, backup_dir_for_database,
+    default_data_dir, default_database_path, default_legacy_database_path,
+    legacy_database_path_from,
 };
 pub use views::{AppCommand, BuiltInView, default_keymap};
 
@@ -322,6 +323,11 @@ pub fn open_app_for_data_root(data_root: &Path, target_os: &str) -> AppResult<Fo
 pub fn run() -> AppResult<()> {
     let (db_path, legacy_path) = paths::default_database_paths()?;
     let mut app = open_app_with_migration(&db_path, &legacy_path)?;
+    // A failed backup must never keep the user out of their data: the failure is surfaced in
+    // the app's error banner instead of aborting startup.
+    if let Some(backup_dir) = backup_dir_for_database(&db_path) {
+        let _ = app.enable_daily_backups(backup_dir);
+    }
     let wake_slot = app.attach_desktop_wake_slot();
     let _wake_guard = DesktopWakeGuard::start(wake_slot);
     cpui::run(window_options(), app)?;

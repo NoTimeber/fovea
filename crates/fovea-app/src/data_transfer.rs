@@ -1,15 +1,17 @@
-//! Toolbar entry point for JSON export (`F-70`) and import-merge (`F-71`).
+//! Toolbar entry point for JSON export (`F-70`), import-merge (`F-71`), and the status of the
+//! daily automatic backups (`F-72`).
 //!
-//! This module owns everything about the feature that is independent of [`crate::FoveaApp`]'s
-//! state: the system file dialog descriptions, export file naming, the Simplified Chinese result
-//! and error messages, and the popover panel. The SQLite work itself lives in `fovea-core`
-//! (`Storage::export_json_to_file` / `Storage::import_json_from_file`).
+//! This module owns everything about these features that is independent of
+//! [`crate::FoveaApp`]'s state: the system file dialog descriptions, export file naming, the
+//! Simplified Chinese result and error messages, and the popover panel. The SQLite work itself
+//! lives in `fovea-core` (`Storage::export_json_to_file`, `Storage::import_json_from_file`,
+//! `Storage::run_daily_backup`).
 
 use std::path::{Path, PathBuf};
 
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 use cpui::{FileDialog, IconName, Style, Ui};
-use fovea_core::{CoreError, ExportSummary, ImportReport};
+use fovea_core::{CoreError, DAILY_BACKUP_RETENTION, ExportSummary, ImportReport};
 
 use crate::outline::format_core_error;
 use crate::theme::Palette;
@@ -47,6 +49,40 @@ pub struct DataTransferNotice {
     pub title: String,
     /// One-sentence detail, e.g. how many records were merged.
     pub detail: String,
+}
+
+/// What the data panel shows about the daily automatic backups (`F-72`).
+///
+/// Cached by [`crate::FoveaApp`] after each backup attempt so rendering never touches the disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DailyBackupStatus {
+    /// Directory holding the `fovea-YYYY-MM-DD.db` snapshots.
+    pub directory: PathBuf,
+    /// Calendar day of the newest snapshot, if any exists.
+    pub latest: Option<NaiveDate>,
+    /// Number of snapshots currently kept.
+    pub snapshot_count: usize,
+}
+
+impl DailyBackupStatus {
+    /// One-line summary such as `最近一次：2026-12-04 · 共 3 份`.
+    pub fn summary(&self) -> String {
+        match self.latest {
+            Some(latest) => format!(
+                "最近一次：{} · 共 {} 份",
+                latest.format("%Y-%m-%d"),
+                self.snapshot_count
+            ),
+            None => "尚未生成备份".to_string(),
+        }
+    }
+}
+
+pub(crate) fn format_daily_backup_error(err: &CoreError) -> String {
+    match err {
+        CoreError::Io(io_err) => format!("自动备份失败：无法写入备份目录（{io_err}）。"),
+        other => format!("自动备份失败：{}", format_core_error(other)),
+    }
 }
 
 /// Default export file name for an export started at `now_local`, e.g.
@@ -162,12 +198,13 @@ pub(crate) fn format_import_error(err: &CoreError) -> String {
     }
 }
 
-/// Renders the "数据" toolbar popover: one export button, one import button, and the outcome of
-/// the most recent transfer in this session.
+/// Renders the "数据" toolbar popover: one export button, one import button, the outcome of the
+/// most recent transfer in this session, and the daily backup status when backups are enabled.
 pub(crate) fn render_data_transfer_panel(
     ui: &mut Ui<'_>,
     palette: &Palette,
     last_notice: Option<&DataTransferNotice>,
+    backup_status: Option<&DailyBackupStatus>,
 ) -> Option<DataPanelAction> {
     let mut action = None;
 
@@ -247,6 +284,39 @@ pub(crate) fn render_data_transfer_panel(
                         .text_color(palette.text_secondary);
                 });
         }
+
+        if let Some(status) = backup_status {
+            ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+            ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .justify_between()
+                    .items_center()
+                    .gap(8)
+                    .children(|ui| {
+                        ui.text("自动备份")
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(palette.text_primary);
+                        ui.text(status.summary())
+                            .text_size(11)
+                            .font_medium()
+                            .text_color(palette.toolbar_active_fg);
+                    });
+                ui.text(format!(
+                    "每天首次打开或跨过午夜时自动备份一次，保留最近 {DAILY_BACKUP_RETENTION} 份。"
+                ))
+                .w_fill()
+                .text_size(11)
+                .text_color(palette.text_secondary);
+                ui.text(format!("位置：{}", status.directory.display()))
+                    .w_fill()
+                    .text_size(11)
+                    .text_color(palette.text_secondary);
+            });
+        }
     });
 
     action
@@ -262,8 +332,9 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        DataTransferKind, default_export_file_name, export_notice, format_export_error,
-        format_import_error, import_notice, resolve_export_destination,
+        DailyBackupStatus, DataTransferKind, default_export_file_name, export_notice,
+        format_daily_backup_error, format_export_error, format_import_error, import_notice,
+        resolve_export_destination,
     };
 
     struct TempDir(PathBuf);
@@ -403,6 +474,25 @@ mod tests {
             .unwrap_err();
         let msg = format_import_error(&missing);
         assert!(msg.contains("无法读取文件"), "msg: {msg}");
+    }
+
+    #[test]
+    fn daily_backup_status_and_errors_read_naturally() {
+        let mut status = DailyBackupStatus {
+            directory: PathBuf::from("backups"),
+            latest: None,
+            snapshot_count: 0,
+        };
+        assert_eq!(status.summary(), "尚未生成备份");
+
+        status.latest = NaiveDate::from_ymd_opt(2026, 12, 4);
+        status.snapshot_count = 3;
+        assert_eq!(status.summary(), "最近一次：2026-12-04 · 共 3 份");
+
+        let io_err = CoreError::Io(std::io::Error::other("disk full"));
+        let msg = format_daily_backup_error(&io_err);
+        assert!(msg.starts_with("自动备份失败"), "msg: {msg}");
+        assert!(msg.contains("disk full"), "msg: {msg}");
     }
 
     #[test]

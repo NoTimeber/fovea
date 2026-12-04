@@ -1,9 +1,10 @@
 //! Local SQLite persistence module inside `fovea-core` (zero UI dependencies).
 //!
 //! Manages SQLite WAL connections, transactional schema migrations for the 7 core tables,
-//! WAL-safe online backups via SQLite's Backup API, whole-workspace JSON export and
-//! import-merge, and workspace summary queries.
+//! WAL-safe online backups via SQLite's Backup API with daily rotation, whole-workspace JSON
+//! export and import-merge, and workspace summary queries.
 
+pub mod backup;
 pub mod folders;
 pub mod forecast;
 mod helpers;
@@ -28,6 +29,10 @@ use uuid::Uuid;
 use crate::domain::{DEFAULT_DUE_SOON_DAYS, TaskViewFilter, UtcTimestamp, WorkspaceCounts};
 use crate::error::{CoreError, CoreResult};
 
+pub use backup::{
+    DAILY_BACKUP_RETENTION, DailyBackupFile, DailyBackupReport, daily_backup_file_name,
+    list_daily_backups, parse_daily_backup_date,
+};
 pub use folders::{CreateFolderInput, UpdateFolderInput};
 pub use helpers::MAX_HIERARCHY_DEPTH;
 pub use notifications::{SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_NOTIFICATIONS};

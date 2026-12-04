@@ -15,20 +15,21 @@ use cpui::{
 };
 use fovea_core::{
     BlockReason, CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput,
-    CreateTaskInput, DueNotification, DueNotificationKind, ExportSummary, FloatingLocalDateTime,
-    Folder, ForecastEntryKind as CoreForecastEntryKind, ImportReport, MAX_HIERARCHY_DEPTH,
-    OrderMode, ProjectStatus, ProjectSummary, ProjectType, RepeatRule, Storage, TagStatus,
-    TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter,
-    UpdateFolderInput, UpdateProjectInput, UpdateTagInput, UpdateTaskInput, UtcTimestamp,
-    WorkspaceCounts, normalize_due_at,
+    CreateTaskInput, DAILY_BACKUP_RETENTION, DueNotification, DueNotificationKind, ExportSummary,
+    FloatingLocalDateTime, Folder, ForecastEntryKind as CoreForecastEntryKind, ImportReport,
+    MAX_HIERARCHY_DEPTH, OrderMode, ProjectStatus, ProjectSummary, ProjectType, RepeatRule,
+    Storage, TagStatus, TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus,
+    TaskUrgency, TaskViewFilter, UpdateFolderInput, UpdateProjectInput, UpdateTagInput,
+    UpdateTaskInput, UtcTimestamp, WorkspaceCounts, normalize_due_at,
 };
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
 use crate::data_transfer::{
-    DataPanelAction, DataTransferNotice, EXPORT_DIALOG_KEY, IMPORT_DIALOG_KEY, export_file_dialog,
-    export_notice, format_export_error, format_import_error, import_file_dialog, import_notice,
-    render_data_transfer_panel, resolve_export_destination,
+    DailyBackupStatus, DataPanelAction, DataTransferNotice, EXPORT_DIALOG_KEY, IMPORT_DIALOG_KEY,
+    export_file_dialog, export_notice, format_daily_backup_error, format_export_error,
+    format_import_error, import_file_dialog, import_notice, render_data_transfer_panel,
+    resolve_export_destination,
 };
 use crate::display_popover::{
     AvailabilityBadgeKind, DisplayOptionsState, DisplayPanelAction, ViewAvailabilityFilter,
@@ -308,6 +309,15 @@ fn local_naive_to_utc(
     now_utc + local.signed_duration_since(now_local)
 }
 
+/// In-memory bookkeeping for the daily automatic backups (`F-72`).
+struct DailyBackupState {
+    /// Local calendar day of the most recent attempt. A day is attempted once, whether or not
+    /// it succeeded, so a full disk cannot turn every frame into a failing backup.
+    last_attempt_date: Option<NaiveDate>,
+    /// Snapshot of the backup directory taken after the most recent attempt.
+    status: DailyBackupStatus,
+}
+
 /// Main CPUI application holding Fovea's in-process SQLite storage and cached view state.
 pub struct FoveaApp {
     storage: Storage,
@@ -403,6 +413,8 @@ pub struct FoveaApp {
     last_error: Option<String>,
     /// Outcome of the most recent successful JSON export or import in this session.
     last_data_transfer_notice: Option<DataTransferNotice>,
+    /// Daily automatic backups (`F-72`); `None` until [`FoveaApp::enable_daily_backups`].
+    daily_backup: Option<DailyBackupState>,
     /// Tracks the most recently observed logical window width for outline visibility checks.
     last_window_w: f32,
     /// Virtualized main-stage task list viewport & inner content rects from the last layout pass.
@@ -549,6 +561,7 @@ impl FoveaApp {
             pending_close_window: false,
             last_error: None,
             last_data_transfer_notice: None,
+            daily_backup: None,
             last_window_w: 1120.0,
             task_list_viewport_rect: Rect::default(),
             task_list_content_rect: Rect::default(),
@@ -1026,6 +1039,64 @@ impl FoveaApp {
             Err(err) => {
                 self.last_error = Some(format_import_error(&err));
                 None
+            }
+        }
+    }
+
+    /// Turns on daily automatic backups into `backup_dir` (`F-72`) and takes today's snapshot
+    /// right away if the day does not have one yet.
+    ///
+    /// From then on a snapshot is also taken the first time a frame runs on a new local
+    /// calendar day, and only the newest [`DAILY_BACKUP_RETENTION`] snapshots are kept. Returns
+    /// `false` and records a user-facing error when today's snapshot could not be ensured; the
+    /// app keeps working either way.
+    pub fn enable_daily_backups(&mut self, backup_dir: impl Into<PathBuf>) -> bool {
+        self.daily_backup = Some(DailyBackupState {
+            last_attempt_date: None,
+            status: DailyBackupStatus {
+                directory: backup_dir.into(),
+                latest: None,
+                snapshot_count: 0,
+            },
+        });
+        self.run_daily_backup_if_due(self.now_local().date())
+    }
+
+    /// Current state of the daily automatic backups, or `None` when they are not enabled.
+    pub fn daily_backup_status(&self) -> Option<&DailyBackupStatus> {
+        self.daily_backup.as_ref().map(|state| &state.status)
+    }
+
+    /// Ensures `today` has a snapshot unless this session already tried for that day.
+    ///
+    /// Costs one date comparison on every other call, so it is safe to call each frame. Returns
+    /// `false` only when an attempt was made and failed.
+    fn run_daily_backup_if_due(&mut self, today: NaiveDate) -> bool {
+        let Some(state) = self.daily_backup.as_mut() else {
+            return true;
+        };
+        if state.last_attempt_date == Some(today) {
+            return true;
+        }
+        state.last_attempt_date = Some(today);
+        let directory = state.status.directory.clone();
+
+        self.sqlite_io_count += 1;
+        let outcome = self
+            .storage
+            .run_daily_backup(&directory, today, DAILY_BACKUP_RETENTION);
+        // Refresh what the data panel shows from the directory itself, so it is accurate after
+        // a failed attempt too.
+        let snapshots = fovea_core::list_daily_backups(&directory).unwrap_or_default();
+        if let Some(state) = self.daily_backup.as_mut() {
+            state.status.latest = snapshots.first().map(|snapshot| snapshot.date);
+            state.status.snapshot_count = snapshots.len();
+        }
+        match outcome {
+            Ok(_) => true,
+            Err(err) => {
+                self.last_error = Some(format_daily_backup_error(&err));
+                false
             }
         }
     }
@@ -5510,6 +5581,7 @@ impl FoveaApp {
                                 ui,
                                 palette,
                                 self.last_data_transfer_notice.as_ref(),
+                                self.daily_backup.as_ref().map(|state| &state.status),
                             );
                             if let Some(action) = action {
                                 self.deferred_shell_actions.push(match action {
@@ -9831,7 +9903,11 @@ impl App for FoveaApp {
         let palette = Palette::from_theme(&theme);
         let now_utc = self.now_utc();
         let now_local = now_utc.with_timezone(&Local).naive_local();
-        let temporal_changed = self.maybe_refresh_temporal_and_due_on_frame(now_local, now_utc);
+        let mut temporal_changed = self.maybe_refresh_temporal_and_due_on_frame(now_local, now_utc);
+        if !self.run_daily_backup_if_due(now_local.date()) {
+            // Repaint so the error banner for the failed backup shows without further input.
+            temporal_changed = true;
+        }
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
             // 1. Unified OmniFocus 4 top toolbar
@@ -21328,6 +21404,177 @@ mod tests {
             .list_inbox_tasks(false)
             .expect("query inbox tasks");
         assert_eq!(persisted[0].task.title, "未失焦的新标题");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_daily_backup_runs_on_enable_once_per_day_and_again_after_midnight() {
+        let dir = std::env::temp_dir().join(format!("fovea-app-daily-backup-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated test temp dir");
+        let db_path = dir.join("fovea.db");
+        let backup_dir = crate::paths::backup_dir_for_database(&db_path).expect("backup dir");
+        assert_eq!(backup_dir, dir.join("backups"));
+
+        let mut app = FoveaApp::open(&db_path).expect("open file-backed app");
+        app.storage_mut()
+            .create_task(CreateTaskInput {
+                title: "第一天的任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+
+        // Noon local time, so adding 24 hours always lands on the next local calendar day.
+        let day1_local = NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        let day1_utc = local_naive_to_utc(day1_local, None);
+        app.set_test_clock(Some(day1_utc));
+        let day1 = day1_utc.with_timezone(&Local).date_naive();
+
+        assert!(app.daily_backup_status().is_none());
+        assert!(app.enable_daily_backups(&backup_dir));
+        let day1_file = backup_dir.join(fovea_core::daily_backup_file_name(day1));
+        assert!(day1_file.is_file(), "enabling must take today's snapshot");
+        let status = app.daily_backup_status().expect("status after enabling");
+        assert_eq!(status.directory, backup_dir);
+        assert_eq!(status.latest, Some(day1));
+        assert_eq!(status.snapshot_count, 1);
+        assert!(app.last_error().is_none(), "{:?}", app.last_error());
+
+        // The snapshot is a real database holding the data as of the backup.
+        {
+            let snapshot = Storage::open(&day1_file).expect("snapshot opens");
+            let titles: Vec<String> = snapshot
+                .list_inbox_tasks(true)
+                .unwrap()
+                .into_iter()
+                .map(|item| item.task.title)
+                .collect();
+            assert_eq!(titles, vec!["第一天的任务"]);
+        }
+
+        // Frames later on the same day never touch SQLite or the backup again.
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let snapshot_bytes = std::fs::read(&day1_file).unwrap();
+        let io_before = app.sqlite_io_count();
+        for _ in 0..3 {
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        assert_eq!(
+            app.sqlite_io_count(),
+            io_before,
+            "idle same-day frames must not run another backup"
+        );
+        // Later the same day (the due-reminder scheduler may poll, the backup must not rerun).
+        app.set_test_clock(Some(day1_utc + TimeDelta::hours(1)));
+        for _ in 0..3 {
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        assert_eq!(std::fs::read(&day1_file).unwrap(), snapshot_bytes);
+        assert_eq!(app.daily_backup_status().unwrap().snapshot_count, 1);
+
+        // The data panel reports the backup.
+        let data_btn = find_node_bounds(&ctx, Role::Button, "数据").expect("数据 button");
+        click_bounds(&mut ctx, &mut target, &mut app, data_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let texts = all_access_texts(&ctx);
+        let expected = format!("最近一次：{} · 共 1 份", day1.format("%Y-%m-%d"));
+        assert!(
+            texts.iter().any(|t| t == &expected),
+            "data panel must show the backup status; texts={texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("保留最近 7 份")));
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Crossing local midnight while the app stays open takes the next day's snapshot.
+        app.storage_mut()
+            .create_task(CreateTaskInput {
+                title: "第二天前新增的任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let day2_utc = day1_utc + TimeDelta::hours(24);
+        let day2 = day2_utc.with_timezone(&Local).date_naive();
+        assert_ne!(day2, day1);
+        app.set_test_clock(Some(day2_utc));
+        let _ = ctx.frame(&mut target, &mut app);
+
+        let day2_file = backup_dir.join(fovea_core::daily_backup_file_name(day2));
+        assert!(day2_file.is_file(), "a new day must get its own snapshot");
+        assert!(day1_file.is_file());
+        let status = app.daily_backup_status().unwrap();
+        assert_eq!(status.latest, Some(day2));
+        assert_eq!(status.snapshot_count, 2);
+        {
+            let snapshot = Storage::open(&day2_file).expect("snapshot opens");
+            assert_eq!(snapshot.list_inbox_tasks(true).unwrap().len(), 2);
+        }
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_failed_daily_backup_is_reported_once_and_never_blocks_the_app() {
+        let dir = std::env::temp_dir().join(format!("fovea-app-backup-fail-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated test temp dir");
+        // A regular file sits where the backup directory should be.
+        let blocked_dir = dir.join("backups");
+        std::fs::write(&blocked_dir, "not a directory").unwrap();
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        storage
+            .create_task(CreateTaskInput {
+                title: "照常可用的任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+
+        assert!(!app.enable_daily_backups(&blocked_dir));
+        let err = app
+            .last_error()
+            .expect("failure must be surfaced")
+            .to_string();
+        assert!(err.starts_with("自动备份失败"), "unexpected error: {err}");
+        let status = app
+            .daily_backup_status()
+            .expect("status is still available");
+        assert_eq!(status.latest, None);
+        assert_eq!(status.snapshot_count, 0);
+        assert_eq!(
+            std::fs::read_to_string(&blocked_dir).unwrap(),
+            "not a directory"
+        );
+
+        // The app renders and works normally, shows the failure, and does not retry every frame.
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let texts = all_access_texts(&ctx);
+        assert!(
+            texts.iter().any(|t| t.contains("自动备份失败")),
+            "error banner must explain the failed backup; texts={texts:?}"
+        );
+        assert!(texts.iter().any(|t| t.contains("照常可用的任务")));
+
+        let io_before = app.sqlite_io_count();
+        for _ in 0..3 {
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        assert_eq!(
+            app.sqlite_io_count(),
+            io_before,
+            "a failed backup must not be retried on every frame"
+        );
+        assert!(app.create_new_action().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

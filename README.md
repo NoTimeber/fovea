@@ -35,7 +35,7 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
     │       ├── search_ui.rs             # 跨视图全局搜索分组舞台（项目/标签/动作）与虚拟滚动（F-54）
     │       ├── notifier.rs              # 零空闲开销到期提醒调度器、防风暴横幅与跨午夜刷新（F-60）
     │       ├── display_popover.rs       # 顶栏「显示」弹出面板、项目顺序/自动完成与子任务控制条
-    │       ├── data_transfer.rs         # 顶栏「数据」弹出面板：JSON 导出与导入合并入口（F-70 / F-71）
+    │       ├── data_transfer.rs         # 顶栏「数据」弹出面板：JSON 导出与导入合并入口、每日自动备份状态（F-70 / F-71 / F-72）
     │       ├── repeat_ui.rs             # 重复规则检查器卡片与列表胶囊（F-42 / F-43）
     │       ├── inspector.rs             # 右侧分组卡片检查器（任务/项目双向编辑、检查周期与快捷加期）
     │       ├── outline.rs               # 项目/文件夹与标签树扁平化、面包屑与同级排序工具
@@ -49,8 +49,8 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
         ├── Cargo.toml
         ├── src/
         │   ├── domain/                  # models.rs / state.rs / repeat.rs / time.rs / sort_key.rs
-        │   └── storage/                 # folders.rs / projects.rs / tasks.rs / tags.rs / forecast.rs / search.rs / notifications.rs / migrations.rs / transfer.rs（JSON 导出与导入合并）
-        └── tests/                       # storage_tests.rs / repository_tests.rs / v02_core_tests.rs / transfer_tests.rs
+        │   └── storage/                 # folders.rs / projects.rs / tasks.rs / tags.rs / forecast.rs / search.rs / notifications.rs / migrations.rs / transfer.rs（JSON 导出与导入合并）/ backup.rs（每日自动备份）
+        └── tests/                       # storage_tests.rs / repository_tests.rs / v02_core_tests.rs / transfer_tests.rs / backup_tests.rs
 ```
 
 ## 本地数据库位置
@@ -97,6 +97,14 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
 - **导出**：把 7 张表的全部记录（含软删除记录）写入一个 JSON 文件，顶层带 `schema_version` 与 `exported_at`；先写同目录临时文件再原子替换，不会留下半截文件。
 - **导入合并**：按 `id` 比较 `modified_at`，较新的一方生效，时间相同时保留本地；整个导入在一个事务内完成，文件无效或由更新版本导出时整体拒绝，本地数据不变。合并后无法撤销，建议先导出一份。
 - **引用修复**：任务所属项目缺失或已删除时回到收件箱；父任务缺失、已删除或跨项目时升为顶层任务；项目/文件夹/标签的上级缺失时移到根层级；任务或标签已删除的标签关联做软删除。此外，同名的活跃标签会并入创建最早的一个，由互相移动造成的父子环会在最近修改的节点处断开。
+
+### 每日自动备份（`F-72`）
+- **时机**：每天首次启动时，以及应用保持打开跨过本地午夜时，各自动备份一次；同一天只保留当天第一份快照。
+- **位置与命名**：数据库同级的 `backups` 目录（Windows 为 `%APPDATA%\Fovea\backups`），文件名 `fovea-YYYY-MM-DD.db`，是可直接用 SQLite 打开的完整数据库。
+- **方式**：通过 SQLite 在线 Backup API 生成一致性快照，数据库处于 WAL 模式、正在使用时也安全；先写临时文件再原子改名。
+- **保留**：只保留最近 7 份；清理时只删除文件名严格符合上述格式的普通文件，目录里的其他文件不会被动。
+- **失败处理**：备份失败不影响启动和使用，会在错误横幅中提示，当天不再重试；顶栏「数据」面板显示最近一次备份日期、份数与目录。
+- **恢复**：目前需手动操作——退出应用后，用某一天的快照替换 `fovea.db`（并删除同目录的 `fovea.db-wal` / `fovea.db-shm`）。
 
 ## 桌面快捷键
 
