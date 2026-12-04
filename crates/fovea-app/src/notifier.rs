@@ -4,14 +4,15 @@
 //! Normal render and scroll frames call [`DueNotificationScheduler::should_poll`] or
 //! [`DueNotificationScheduler::poll_if_due`] in `O(1)` time without executing any SQLite query or
 //! system call. Scans run strictly when data has changed, once per throttle interval (default 30s),
-//! or immediately upon crossing local midnight (`00:00` / wake from sleep on a new date).
+//! immediately upon crossing a calendar minute boundary (including local midnight `00:00`), or
+//! when a snoozed reminder expires.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeDelta};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike, Utc};
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Style, Ui};
 use fovea_core::{TaskItemView, TaskUrgency};
@@ -272,15 +273,571 @@ impl SystemNotifier for RecordingSystemNotifier {
     }
 }
 
-type DesktopNotificationHook = Box<dyn Fn(&DesktopNotification) + Send + Sync>;
+/// Encodes `text` into a fixed-capacity NUL-terminated UTF-16 buffer `dst`.
+///
+/// Guarantees:
+/// - Embedded NUL characters (`'\0'`) are replaced with spaces so Win32 never truncates early.
+/// - Complete Unicode scalar values (including UTF-16 surrogate pairs such as Emoji) are never
+///   split across the capacity boundary.
+/// - Every unused slot and the final slot (`dst[N - 1]`) are zeroed (`0`).
+pub(crate) fn encode_utf16_fixed<const N: usize>(text: &str, dst: &mut [u16; N]) -> usize {
+    dst.fill(0);
+    if N <= 1 {
+        return 0;
+    }
+
+    let max_units = N - 1;
+    let mut written = 0usize;
+    let mut buf = [0u16; 2];
+
+    for ch in text.chars() {
+        let sanitized = if ch == '\0' { ' ' } else { ch };
+        let encoded = sanitized.encode_utf16(&mut buf);
+        if written + encoded.len() > max_units {
+            break;
+        }
+        for &unit in encoded.iter() {
+            dst[written] = unit;
+            written += 1;
+        }
+    }
+
+    dst[written] = 0;
+    written
+}
+
+fn env_flag_enabled(var_name: &str) -> bool {
+    std::env::var_os(var_name).is_some_and(|val| {
+        let s = val.to_string_lossy();
+        let trimmed = s.trim();
+        !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("0")
+            && !trimmed.eq_ignore_ascii_case("false")
+            && !trimmed.eq_ignore_ascii_case("no")
+            && !trimmed.eq_ignore_ascii_case("off")
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn os_notifications_disabled_by_env() -> bool {
+    env_flag_enabled("FOVEA_DISABLE_OS_NOTIFICATIONS")
+}
+
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod win32_notifier {
+    use std::ffi::c_void;
+    use std::fmt;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut, without_provenance, without_provenance_mut};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
+
+    use super::{
+        DesktopNotification, DueAlertKind, SystemNotifier, encode_utf16_fixed, env_flag_enabled,
+        os_notifications_disabled_by_env,
+    };
+
+    type Bool = i32;
+    type Dword = u32;
+    type Uint = u32;
+    type Atom = u16;
+    type Handle = *mut c_void;
+    type Hwnd = Handle;
+    type Hinstance = Handle;
+    type Hicon = Handle;
+    type Hcursor = Handle;
+    type Hbrush = Handle;
+    type Hmenu = Handle;
+    type Wparam = usize;
+    type Lparam = isize;
+    type Lresult = isize;
+    type WndProc = unsafe extern "system" fn(Hwnd, Uint, Wparam, Lparam) -> Lresult;
+
+    const NIM_ADD: Dword = 0x0000_0000;
+    const NIM_MODIFY: Dword = 0x0000_0001;
+    const NIM_DELETE: Dword = 0x0000_0002;
+
+    const NIF_ICON: Uint = 0x0000_0002;
+    const NIF_TIP: Uint = 0x0000_0004;
+    const NIF_INFO: Uint = 0x0000_0010;
+
+    const NIIF_INFO: Dword = 0x0000_0001;
+    const NIIF_WARNING: Dword = 0x0000_0002;
+
+    const ERROR_CLASS_ALREADY_EXISTS: Dword = 1410;
+    const IDI_INFORMATION_ID: usize = 32516;
+
+    static NEXT_ICON_ID: AtomicU32 = AtomicU32::new(1);
+
+    fn hwnd_message() -> Hwnd {
+        without_provenance_mut((-3isize) as usize)
+    }
+
+    fn idi_information() -> *const u16 {
+        without_provenance(IDI_INFORMATION_ID)
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct NotifyIconDataW {
+        pub(super) cb_size: Dword,
+        pub(super) h_wnd: Hwnd,
+        pub(super) u_id: Uint,
+        pub(super) u_flags: Uint,
+        pub(super) u_callback_message: Uint,
+        pub(super) h_icon: Hicon,
+        pub(super) sz_tip: [u16; 128],
+        pub(super) dw_state: Dword,
+        pub(super) dw_state_mask: Dword,
+        pub(super) sz_info: [u16; 256],
+        pub(super) u_timeout_or_version: Uint,
+        pub(super) sz_info_title: [u16; 64],
+        pub(super) dw_info_flags: Dword,
+        guid_item: Guid,
+        h_balloon_icon: Hicon,
+    }
+
+    #[repr(C)]
+    struct WndClassW {
+        style: Uint,
+        lpfn_wnd_proc: Option<WndProc>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: Hinstance,
+        h_icon: Hicon,
+        h_cursor: Hcursor,
+        hbr_background: Hbrush,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+        fn GetLastError() -> Dword;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn DefWindowProcW(h_wnd: Hwnd, msg: Uint, w_param: Wparam, l_param: Lparam) -> Lresult;
+        fn RegisterClassW(lp_wnd_class: *const WndClassW) -> Atom;
+        fn CreateWindowExW(
+            dw_ex_style: Dword,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: Dword,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            h_wnd_parent: Hwnd,
+            h_menu: Hmenu,
+            h_instance: Hinstance,
+            lp_param: *mut c_void,
+        ) -> Hwnd;
+        fn DestroyWindow(h_wnd: Hwnd) -> Bool;
+        fn LoadIconW(h_instance: Hinstance, lp_icon_name: *const u16) -> Hicon;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn Shell_NotifyIconW(dw_message: Dword, lp_data: *mut NotifyIconDataW) -> Bool;
+    }
+
+    unsafe extern "system" fn notifier_wnd_proc(
+        hwnd: Hwnd,
+        msg: Uint,
+        wparam: Wparam,
+        lparam: Lparam,
+    ) -> Lresult {
+        // SAFETY: Delegates all window messages for the hidden message-only window to Win32's
+        // default window procedure.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    pub(super) fn build_notify_icon_data(
+        hwnd: Hwnd,
+        icon_id: u32,
+        h_icon: Hicon,
+        notification: &DesktopNotification,
+    ) -> NotifyIconDataW {
+        // SAFETY: `NotifyIconDataW` is a `#[repr(C)]` plain-old-data Win32 struct where all-zero
+        // bit patterns are valid.
+        let mut nid: NotifyIconDataW = unsafe { zeroed() };
+        nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
+        nid.h_wnd = hwnd;
+        nid.u_id = icon_id;
+        nid.u_flags = NIF_TIP | NIF_INFO | if h_icon.is_null() { 0 } else { NIF_ICON };
+        nid.h_icon = h_icon;
+
+        encode_utf16_fixed("Fovea", &mut nid.sz_tip);
+
+        let title_text = if notification.title.trim().is_empty() {
+            "Fovea"
+        } else {
+            notification.title.as_str()
+        };
+        encode_utf16_fixed(title_text, &mut nid.sz_info_title);
+
+        // Win32 `Shell_NotifyIconW` suppresses the balloon if `szInfo` is empty; fall back to
+        // the title so notifications are never silently dropped.
+        let body_text = if notification.body.trim().is_empty() {
+            title_text
+        } else {
+            notification.body.as_str()
+        };
+        encode_utf16_fixed(body_text, &mut nid.sz_info);
+
+        nid.dw_info_flags = match notification.kind {
+            DueAlertKind::Overdue => NIIF_WARNING,
+            DueAlertKind::DueSoon => NIIF_INFO,
+        };
+        nid
+    }
+
+    struct Win32ShellSession {
+        hwnd: Hwnd,
+        h_icon: Hicon,
+        icon_id: u32,
+        icon_added: bool,
+    }
+
+    impl Win32ShellSession {
+        fn create(icon_id: u32) -> Option<Self> {
+            let mut class_name = [0u16; 64];
+            encode_utf16_fixed("FoveaDesktopNotifierMsgWindow", &mut class_name);
+            let mut window_name = [0u16; 32];
+            encode_utf16_fixed("Fovea Notifier", &mut window_name);
+
+            // SAFETY: Calling `GetModuleHandleW(null)` returns the current executable's module
+            // handle without transferring ownership.
+            let h_instance = unsafe { GetModuleHandleW(null()) };
+
+            let wc = WndClassW {
+                style: 0,
+                lpfn_wnd_proc: Some(notifier_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance,
+                h_icon: null_mut(),
+                h_cursor: null_mut(),
+                hbr_background: null_mut(),
+                lpsz_menu_name: null(),
+                lpsz_class_name: class_name.as_ptr(),
+            };
+
+            // SAFETY: `wc` and `class_name` remain alive and valid for the duration of
+            // `RegisterClassW`. Duplicate class registration in the same process is tolerated via
+            // `ERROR_CLASS_ALREADY_EXISTS`.
+            let atom = unsafe { RegisterClassW(&wc) };
+            if atom == 0 {
+                // SAFETY: `GetLastError` is always safe to call after a failed Win32 API call.
+                let err = unsafe { GetLastError() };
+                if err != ERROR_CLASS_ALREADY_EXISTS {
+                    return None;
+                }
+            }
+
+            // SAFETY: `class_name` and `window_name` are valid NUL-terminated UTF-16 buffers.
+            // Prefer a message-only window (`HWND_MESSAGE`), falling back to a hidden top-level
+            // window if needed.
+            let mut hwnd = unsafe {
+                CreateWindowExW(
+                    0,
+                    class_name.as_ptr(),
+                    window_name.as_ptr(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    hwnd_message(),
+                    null_mut(),
+                    h_instance,
+                    null_mut(),
+                )
+            };
+            if hwnd.is_null() {
+                // SAFETY: Fallback hidden top-level window with identical NUL-terminated strings.
+                hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        window_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        null_mut(),
+                        null_mut(),
+                        h_instance,
+                        null_mut(),
+                    )
+                };
+            }
+            if hwnd.is_null() {
+                return None;
+            }
+
+            // SAFETY: Loading a predefined shared system icon (`IDI_INFORMATION`) with null
+            // `hInstance` returns a shared handle that does not require `DestroyIcon`.
+            let h_icon = unsafe { LoadIconW(null_mut(), idi_information()) };
+
+            Some(Self {
+                hwnd,
+                h_icon,
+                icon_id,
+                icon_added: false,
+            })
+        }
+
+        fn deliver(&mut self, notification: &DesktopNotification) -> bool {
+            let mut nid =
+                build_notify_icon_data(self.hwnd, self.icon_id, self.h_icon, notification);
+            if !self.icon_added {
+                // SAFETY: `nid` has `cb_size == size_of::<NotifyIconDataW>()` and valid UTF-16
+                // buffers plus live `hwnd` owned by this worker thread.
+                let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid) } != 0;
+                if ok {
+                    self.icon_added = true;
+                }
+                ok
+            } else {
+                // SAFETY: `nid` is initialized with valid size, handle, and NUL-terminated strings.
+                let mut ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut nid) } != 0;
+                if !ok {
+                    // Explorer may have restarted and dropped existing tray entries; retry NIM_ADD.
+                    // SAFETY: Same valid `nid` buffer.
+                    ok = unsafe { Shell_NotifyIconW(NIM_ADD, &mut nid) } != 0;
+                    self.icon_added = ok;
+                }
+                ok
+            }
+        }
+    }
+
+    impl Drop for Win32ShellSession {
+        fn drop(&mut self) {
+            if self.icon_added {
+                // SAFETY: Zeroed `NotifyIconDataW` with valid `cb_size`, `h_wnd`, and `u_id` is
+                // the exact payload expected by `Shell_NotifyIconW(NIM_DELETE, ...)`.
+                let mut nid: NotifyIconDataW = unsafe { zeroed() };
+                nid.cb_size = size_of::<NotifyIconDataW>() as Dword;
+                nid.h_wnd = self.hwnd;
+                nid.u_id = self.icon_id;
+                // SAFETY: Best-effort icon cleanup on shutdown; failure is harmless.
+                unsafe {
+                    let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
+                }
+                self.icon_added = false;
+            }
+            if !self.hwnd.is_null() {
+                // SAFETY: `hwnd` was created on this worker thread and is destroyed once on drop.
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                self.hwnd = null_mut();
+            }
+        }
+    }
+
+    /// Production Windows desktop [`SystemNotifier`] backed by a non-blocking background worker
+    /// thread and Win32 `Shell_NotifyIconW` (`shell32.dll` / `user32.dll` / `kernel32.dll`).
+    ///
+    /// Calling [`SystemNotifier::notify`] on the UI thread performs only an `mpsc::Sender::send`
+    /// (`< 1 µs`), never blocking rendering or opening focus-stealing modal dialogs. Dropping the
+    /// notifier gracefully shuts down the worker thread and deletes any registered tray icon via
+    /// `Shell_NotifyIconW(NIM_DELETE, ...)`.
+    pub struct WindowsSystemNotifier {
+        enabled: AtomicBool,
+        sender: Mutex<Option<mpsc::Sender<DesktopNotification>>>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+        delivered_count: Arc<AtomicUsize>,
+        error_count: Arc<AtomicUsize>,
+    }
+
+    impl Default for WindowsSystemNotifier {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl fmt::Debug for WindowsSystemNotifier {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("WindowsSystemNotifier")
+                .field("enabled", &self.enabled.load(Ordering::Relaxed))
+                .field("delivered_count", &self.delivered_count())
+                .field("error_count", &self.error_count())
+                .finish()
+        }
+    }
+
+    impl WindowsSystemNotifier {
+        /// Starts a lightweight background worker thread for non-blocking native Windows desktop
+        /// notifications.
+        pub fn new() -> Self {
+            let (tx, rx) = mpsc::channel::<DesktopNotification>();
+            let delivered_count = Arc::new(AtomicUsize::new(0));
+            let error_count = Arc::new(AtomicUsize::new(0));
+            let delivered_ref = Arc::clone(&delivered_count);
+            let error_ref = Arc::clone(&error_count);
+            let icon_id = NEXT_ICON_ID.fetch_add(1, Ordering::Relaxed);
+
+            // In production binaries (`!cfg!(test)`), deliver directly to the Windows Shell unless
+            // explicitly suppressed via `FOVEA_DISABLE_OS_NOTIFICATIONS`. Under `cargo test`, the
+            // full worker thread and `NOTIFYICONDATAW` payload builder still execute without
+            // popping up real desktop balloons unless `FOVEA_ENABLE_OS_NOTIFICATIONS_IN_TESTS=1`.
+            let suppress_shell_popup = os_notifications_disabled_by_env()
+                || (cfg!(test) && !env_flag_enabled("FOVEA_ENABLE_OS_NOTIFICATIONS_IN_TESTS"));
+
+            let worker = thread::Builder::new()
+                .name("fovea-win-notifier".to_string())
+                .spawn(move || {
+                    let mut session: Option<Win32ShellSession> = None;
+
+                    while let Ok(notification) = rx.recv() {
+                        if suppress_shell_popup || os_notifications_disabled_by_env() {
+                            let _ = build_notify_icon_data(
+                                null_mut(),
+                                icon_id,
+                                null_mut(),
+                                &notification,
+                            );
+                            delivered_ref.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+
+                        if session.is_none() {
+                            session = Win32ShellSession::create(icon_id);
+                        }
+
+                        if let Some(shell) = session.as_mut() {
+                            if shell.deliver(&notification) {
+                                delivered_ref.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                error_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                        } else {
+                            error_ref.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+
+                    // Explicit drop ensures `NIM_DELETE` and `DestroyWindow` complete before
+                    // the worker thread exits.
+                    drop(session);
+                })
+                .ok();
+
+            let sender = if worker.is_some() { Some(tx) } else { None };
+            if worker.is_none() {
+                error_count.fetch_add(1, Ordering::Relaxed);
+            }
+
+            Self {
+                enabled: AtomicBool::new(true),
+                sender: Mutex::new(sender),
+                worker: Mutex::new(worker),
+                delivered_count,
+                error_count,
+            }
+        }
+
+        /// Enables or disables delivery at runtime.
+        pub fn set_enabled(&self, enabled: bool) {
+            self.enabled.store(enabled, Ordering::Relaxed);
+        }
+
+        /// Returns the number of notifications processed/delivered by the background worker.
+        pub fn delivered_count(&self) -> usize {
+            self.delivered_count.load(Ordering::Relaxed)
+        }
+
+        /// Returns the number of Win32 delivery or channel errors safely absorbed without panic.
+        pub fn error_count(&self) -> usize {
+            self.error_count.load(Ordering::Relaxed)
+        }
+    }
+
+    impl SystemNotifier for WindowsSystemNotifier {
+        fn is_enabled(&self) -> bool {
+            self.enabled.load(Ordering::Relaxed)
+        }
+
+        fn notify(&self, notification: &DesktopNotification) {
+            if !self.is_enabled() {
+                return;
+            }
+            let guard = self
+                .sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(tx) = guard.as_ref() {
+                if tx.send(notification.clone()).is_err() {
+                    self.error_count.fetch_add(1, Ordering::Relaxed);
+                }
+            } else {
+                self.error_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl Drop for WindowsSystemNotifier {
+        fn drop(&mut self) {
+            // Close the channel first so the worker thread breaks out of `rx.recv()` immediately
+            // and runs `Win32ShellSession::drop` (`NIM_DELETE` + `DestroyWindow`).
+            self.sender
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+
+            if let Some(handle) = self
+                .worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win32_notifier::WindowsSystemNotifier;
+
+struct FnSystemNotifier<F>(F);
+
+impl<F> SystemNotifier for FnSystemNotifier<F>
+where
+    F: Fn(&DesktopNotification) + Send + Sync,
+{
+    fn notify(&self, notification: &DesktopNotification) {
+        (self.0)(notification);
+    }
+}
 
 /// Production-safe, zero-dependency, non-blocking desktop notifier.
 ///
-/// Guarantees that no focus-stealing modal dialog (e.g. Win32 `MessageBoxW`) is ever shown while
-/// allowing future platform toast bridges to attach an optional non-blocking handler hook.
+/// Guarantees that no focus-stealing modal dialog (e.g. Win32 `MessageBoxW`) is ever shown. On
+/// Windows, [`SafeDesktopNotifier::new(true)`](Self::new) automatically attaches a background
+/// [`WindowsSystemNotifier`] (unless suppressed via `FOVEA_DISABLE_OS_NOTIFICATIONS`) while still
+/// allowing callers to attach custom non-blocking handlers via [`Self::with_handler`] or
+/// [`Self::with_system_notifier`].
 pub struct SafeDesktopNotifier {
     enabled: AtomicBool,
-    handler: Option<DesktopNotificationHook>,
+    handler: Option<Box<dyn SystemNotifier>>,
 }
 
 impl Default for SafeDesktopNotifier {
@@ -290,12 +847,41 @@ impl Default for SafeDesktopNotifier {
 }
 
 impl SafeDesktopNotifier {
-    /// Creates a silent, non-blocking notifier suitable for desktop shells and headless runs.
+    /// Creates a non-blocking desktop notifier.
+    ///
+    /// On Windows, passing `enabled = true` initializes a real background
+    /// [`WindowsSystemNotifier`] unless `FOVEA_DISABLE_OS_NOTIFICATIONS` is set. Passing
+    /// `enabled = false` creates an inert notifier with no background thread or platform handler.
     pub fn new(enabled: bool) -> Self {
+        #[cfg(target_os = "windows")]
+        let handler: Option<Box<dyn SystemNotifier>> =
+            if enabled && !os_notifications_disabled_by_env() {
+                Some(Box::new(WindowsSystemNotifier::new()))
+            } else {
+                None
+            };
+
+        #[cfg(not(target_os = "windows"))]
+        let handler: Option<Box<dyn SystemNotifier>> = None;
+
         Self {
             enabled: AtomicBool::new(enabled),
-            handler: None,
+            handler,
         }
+    }
+
+    /// Returns `true` when a backing platform or custom notification handler is attached.
+    pub fn has_system_handler(&self) -> bool {
+        self.handler.is_some()
+    }
+
+    /// Attaches a custom [`SystemNotifier`] implementation, replacing any default platform bridge.
+    pub fn with_system_notifier<N>(mut self, notifier: N) -> Self
+    where
+        N: SystemNotifier + 'static,
+    {
+        self.handler = Some(Box::new(notifier));
+        self
     }
 
     /// Attaches an optional non-blocking platform sink callback.
@@ -303,7 +889,7 @@ impl SafeDesktopNotifier {
     where
         F: Fn(&DesktopNotification) + Send + Sync + 'static,
     {
-        self.handler = Some(Box::new(handler));
+        self.handler = Some(Box::new(FnSystemNotifier(handler)));
         self
     }
 
@@ -322,8 +908,10 @@ impl SystemNotifier for SafeDesktopNotifier {
         if !self.is_enabled() {
             return;
         }
-        if let Some(handler) = &self.handler {
-            handler(notification);
+        if let Some(handler) = &self.handler
+            && handler.is_enabled()
+        {
+            handler.notify(notification);
         }
     }
 }
@@ -334,16 +922,17 @@ struct NotifiedRecord {
     kind: DueAlertKind,
 }
 
-/// Throttled due-notification scheduler with midnight date-rollover detection and anti-storm
-/// deduplication.
+/// Throttled due-notification scheduler with minute-boundary precision, midnight date-rollover
+/// detection, snooze expiry tracking, and anti-storm deduplication.
 ///
 /// Designed for immediate-mode UI loops: ordinary frames pay only an `O(1)` timestamp comparison
-/// (`should_poll`) with zero SQLite reads and zero syscalls.
+/// (`should_poll` / `should_poll_at`) with zero SQLite reads and zero syscalls.
 #[derive(Debug, Clone)]
 pub struct DueNotificationScheduler {
     poll_interval: Duration,
     snooze_duration: Duration,
     last_poll_at: Option<Instant>,
+    last_polled_local: Option<NaiveDateTime>,
     last_checked_date: Option<NaiveDate>,
     dirty: bool,
     midnight_rollover_pending: bool,
@@ -370,6 +959,7 @@ impl DueNotificationScheduler {
             poll_interval,
             snooze_duration: DEFAULT_SNOOZE_DURATION,
             last_poll_at: None,
+            last_polled_local: None,
             last_checked_date: None,
             dirty: true,
             midnight_rollover_pending: false,
@@ -418,6 +1008,29 @@ impl DueNotificationScheduler {
             .is_some_and(|prev_date| prev_date != now_local.date())
     }
 
+    /// Returns `true` when `now_local`'s minute granularity `(year, month, day, hour, minute)`
+    /// differs from the most recent poll timestamp.
+    pub fn has_minute_changed(&self, now_local: NaiveDateTime) -> bool {
+        self.last_polled_local
+            .is_some_and(|prev| minute_bucket(prev) != minute_bucket(now_local))
+    }
+
+    /// Returns `true` when at least one snoozed notification has reached or passed its expiry
+    /// timestamp (`snoozed_until <= now_local`).
+    pub fn has_expired_snooze(&self, now_local: NaiveDateTime) -> bool {
+        self.snoozed_until.values().any(|&until| until <= now_local)
+    }
+
+    fn has_wall_interval_elapsed(&self, now_local: NaiveDateTime) -> bool {
+        let Some(prev) = self.last_polled_local else {
+            return false;
+        };
+        let Ok(interval) = TimeDelta::from_std(self.poll_interval) else {
+            return false;
+        };
+        now_local.signed_duration_since(prev) >= interval
+    }
+
     /// `O(1)` throttle guard checked on every render/scroll frame.
     ///
     /// Returns `false` on normal idle or scrolling frames inside the 30-second throttle window,
@@ -429,14 +1042,182 @@ impl DueNotificationScheduler {
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= self.poll_interval)
     }
 
-    /// Combined `O(1)` guard returning `true` when either [`Self::should_poll`] is due or the
-    /// local calendar date crossed midnight (`last_checked_date != now_local.date()`).
+    /// Combined `O(1)` guard returning `true` when any polling admission condition is met:
+    /// - Marked dirty after a local mutation;
+    /// - Never polled yet (initial launch);
+    /// - Elapsed time since last poll reached `poll_interval` (default `30s`, never blocked by
+    ///   being within the same calendar minute);
+    /// - Calendar minute `(year, month, day, hour, minute)` entered a new minute (including local
+    ///   midnight rollover);
+    /// - At least one snoozed notification has expired (`earliest_snoozed_until <= Some(now_local)`).
     pub fn should_poll_at(&self, now_monotonic: Instant, now_local: NaiveDateTime) -> bool {
-        self.should_poll(now_monotonic) || self.has_date_changed(now_local)
+        self.should_poll(now_monotonic)
+            || self.has_wall_interval_elapsed(now_local)
+            || self.has_date_changed(now_local)
+            || self.has_minute_changed(now_local)
+            || self.has_expired_snooze(now_local)
+    }
+
+    /// Computes the earliest future timestamp when the host window loop should wake from idle to
+    /// re-check due notifications:
+    /// `min(next_minute_boundary + 20ms, last_polled_at + poll_interval, earliest_snoozed_until)`.
+    ///
+    /// Always returns a timestamp strictly greater than `now` (lower-bounded by `now + 50ms` to
+    /// prevent zero-delay wake spin). Callers should pass `now` in the same clock epoch used for
+    /// [`Self::poll_if_due`] and [`Self::snooze`] (for example `now_local.and_utc()` or UTC
+    /// consistently).
+    pub fn next_wakeup_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        let min_wakeup = now + TimeDelta::milliseconds(50);
+        if self.dirty {
+            return min_wakeup;
+        }
+        let Some(last_polled) = self.last_polled_local else {
+            return min_wakeup;
+        };
+
+        let now_naive = now.naive_utc();
+        if minute_bucket(now_naive) != minute_bucket(last_polled) {
+            return min_wakeup;
+        }
+
+        let truncated_minute = now
+            .with_second(0)
+            .and_then(|dt| dt.with_nanosecond(0))
+            .unwrap_or(now);
+        let next_minute_wakeup =
+            truncated_minute + TimeDelta::seconds(60) + TimeDelta::milliseconds(20);
+
+        let mut earliest = next_minute_wakeup;
+
+        if let Ok(interval) = TimeDelta::from_std(self.poll_interval)
+            && let Some(interval_wakeup) = last_polled.checked_add_signed(interval)
+        {
+            earliest = earliest.min(interval_wakeup.and_utc());
+        }
+
+        for &snooze_until in self.snoozed_until.values() {
+            earliest = earliest.min(snooze_until.and_utc());
+        }
+
+        earliest.max(min_wakeup)
+    }
+
+    /// Returns the scheduled snooze expiry timestamp for `task_id`, if currently snoozed.
+    pub fn snoozed_until_for(&self, task_id: Uuid) -> Option<DateTime<Utc>> {
+        self.snoozed_until.get(&task_id).map(|dt| dt.and_utc())
+    }
+
+    /// Removes and returns all task IDs whose snooze window has expired at or before `now`
+    /// (`snoozed_until <= now`), ordered chronologically by expiry timestamp (then UUID).
+    ///
+    /// Clears deduplication records for expired tasks and marks the scheduler dirty when at least
+    /// one snooze expired so the next poll immediately re-surfaces them.
+    pub fn take_expired_snoozes(&mut self, now: DateTime<Utc>) -> Vec<Uuid> {
+        let now_naive = now.naive_utc();
+        let mut expired: Vec<(NaiveDateTime, Uuid)> = self
+            .snoozed_until
+            .iter()
+            .filter_map(|(&id, &until)| (until <= now_naive).then_some((until, id)))
+            .collect();
+        expired.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let ids: Vec<Uuid> = expired.into_iter().map(|(_, id)| id).collect();
+        for id in &ids {
+            self.snoozed_until.remove(id);
+            self.notified_records.remove(id);
+        }
+        if !ids.is_empty() {
+            self.dirty = true;
+        }
+        ids
+    }
+
+    /// Reconciles active in-app banners, deduplication memory, and snooze entries against the
+    /// caller's authoritative snapshot of currently valid due/due-soon tasks
+    /// (`(task_id, kind, title, due_at)`).
+    ///
+    /// - Removes stale banners, dedup records, and snoozes for tasks whose deadline was cleared,
+    ///   completed/dropped, or rescheduled outside the due window.
+    /// - Updates renamed titles, changed deadlines, and urgency changes (including `DueSoon` ->
+    ///   `Overdue` escalation) on surviving active banners.
+    /// - Re-surfaces previously dismissed tasks whose urgency escalated (unless currently snoozed).
+    pub fn reconcile_with_valid_candidates(
+        &mut self,
+        valid_task_alerts: &[(Uuid, DueAlertKind, String, DateTime<Utc>)],
+    ) {
+        let mut valid_map: HashMap<Uuid, (DueAlertKind, &str, DateTime<Utc>)> =
+            HashMap::with_capacity(valid_task_alerts.len());
+        for (task_id, kind, title, due_at) in valid_task_alerts {
+            valid_map
+                .entry(*task_id)
+                .and_modify(|existing| {
+                    if *kind >= existing.0 {
+                        *existing = (*kind, title.as_str(), *due_at);
+                    }
+                })
+                .or_insert((*kind, title.as_str(), *due_at));
+        }
+
+        self.active_toasts
+            .retain(|toast| valid_map.contains_key(&toast.task_id));
+        self.notified_records
+            .retain(|task_id, _| valid_map.contains_key(task_id));
+        self.snoozed_until
+            .retain(|task_id, _| valid_map.contains_key(task_id));
+
+        let mut active_ids: HashSet<Uuid> = HashSet::with_capacity(self.active_toasts.len());
+        for toast in &mut self.active_toasts {
+            active_ids.insert(toast.task_id);
+            if let Some(&(new_kind, new_title, new_due_at)) = valid_map.get(&toast.task_id) {
+                let new_due_key = format_utc_due_key(new_due_at);
+                if toast.due_key != new_due_key {
+                    toast.due_key = new_due_key.clone();
+                    toast.due_label = format_utc_due_label(new_due_at, self.last_checked_date);
+                }
+                toast.title = new_title.to_string();
+                toast.kind = new_kind;
+
+                if let Some(record) = self.notified_records.get_mut(&toast.task_id) {
+                    record.kind = new_kind;
+                    record.due_key = new_due_key;
+                }
+            }
+        }
+
+        for (task_id, &(new_kind, new_title, new_due_at)) in &valid_map {
+            if active_ids.contains(task_id) || self.snoozed_until.contains_key(task_id) {
+                continue;
+            }
+            let escalated = self
+                .notified_records
+                .get(task_id)
+                .is_some_and(|prev| new_kind > prev.kind);
+            if escalated {
+                let new_due_key = format_utc_due_key(new_due_at);
+                let new_due_label = format_utc_due_label(new_due_at, self.last_checked_date);
+                self.notified_records.insert(
+                    *task_id,
+                    NotifiedRecord {
+                        due_key: new_due_key.clone(),
+                        kind: new_kind,
+                    },
+                );
+                self.active_toasts.push(ActiveDueToast {
+                    task_id: *task_id,
+                    title: new_title.to_string(),
+                    project_name: None,
+                    kind: new_kind,
+                    due_label: new_due_label,
+                    due_key: new_due_key,
+                });
+            }
+        }
+
+        sort_toasts_by_priority(&mut self.active_toasts);
     }
 
     /// Executes `scan` only when polling is due (first run, after [`Self::mark_dirty`], after
-    /// `poll_interval` elapsed, or upon crossing midnight).
+    /// `poll_interval` elapsed, upon crossing a calendar minute or midnight boundary, or when a
+    /// snoozed reminder expires).
     ///
     /// On throttled frames, returns [`DuePollOutcome::default()`] (`polled: false`) in `O(1)`
     /// without invoking `scan`.
@@ -459,6 +1240,7 @@ impl DueNotificationScheduler {
             self.midnight_rollover_pending = true;
         }
         self.last_poll_at = Some(now_monotonic);
+        self.last_polled_local = Some(now_local);
         self.last_checked_date = Some(now_local.date());
         self.dirty = false;
 
@@ -622,6 +1404,38 @@ impl DueNotificationScheduler {
         }
 
         triggered_count
+    }
+}
+
+fn minute_bucket(dt: NaiveDateTime) -> (i32, u32, u32, u32, u32) {
+    (dt.year(), dt.month(), dt.day(), dt.hour(), dt.minute())
+}
+
+fn format_utc_due_key(due_at: DateTime<Utc>) -> String {
+    due_at.format("%Y-%m-%dT%H:%M").to_string()
+}
+
+fn format_utc_due_label(due_at: DateTime<Utc>, reference_date: Option<NaiveDate>) -> String {
+    let ref_year = reference_date
+        .map(|d| d.year())
+        .unwrap_or_else(|| due_at.year());
+    if due_at.year() == ref_year {
+        format!(
+            "{}/{} {:02}:{:02}",
+            due_at.month(),
+            due_at.day(),
+            due_at.hour(),
+            due_at.minute()
+        )
+    } else {
+        format!(
+            "{}/{}/{} {:02}:{:02}",
+            due_at.year(),
+            due_at.month(),
+            due_at.day(),
+            due_at.hour(),
+            due_at.minute()
+        )
     }
 }
 
@@ -1016,7 +1830,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use chrono::{NaiveDate, NaiveDateTime};
+    use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{App, Context, Locale, Offscreen, Theme, Ui};
     use fovea_core::{
@@ -1026,10 +1840,17 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        ActiveDueToast, DEFAULT_DUE_POLL_INTERVAL, DueAlertKind, DueBannerDisplay,
-        DueNotificationScheduler, NotificationUiAction, RecordingSystemNotifier,
-        SafeDesktopNotifier, SystemNotifier, render_due_notification_banner, summarize_due_toasts,
+        ActiveDueToast, DEFAULT_DUE_POLL_INTERVAL, DesktopNotification, DueAlertKind,
+        DueBannerDisplay, DueNotificationScheduler, NotificationUiAction, RecordingSystemNotifier,
+        SafeDesktopNotifier, SystemNotifier, encode_utf16_fixed, render_due_notification_banner,
+        summarize_due_toasts,
     };
+
+    fn utc(iso: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(iso)
+            .expect("valid RFC3339 test timestamp")
+            .with_timezone(&Utc)
+    }
 
     fn dt(year: i32, month: u32, day: u32, h: u32, m: u32) -> NaiveDateTime {
         NaiveDate::from_ymd_opt(year, month, day)
@@ -1632,5 +2453,368 @@ mod tests {
             Some(&NotificationUiAction::SnoozeAll)
         );
         assert!(!harness.scheduler.has_active_toasts());
+    }
+
+    #[test]
+    fn windows_safe_desktop_notifier_has_system_handler_and_utf16_truncation_is_surrogate_safe() {
+        #[cfg(target_os = "windows")]
+        {
+            if !super::os_notifications_disabled_by_env() {
+                let enabled = SafeDesktopNotifier::new(true);
+                assert!(
+                    enabled.has_system_handler(),
+                    "SafeDesktopNotifier::new(true) must attach WindowsSystemNotifier on Windows"
+                );
+                assert!(enabled.is_enabled());
+            }
+
+            let disabled = SafeDesktopNotifier::new(false);
+            assert!(
+                !disabled.has_system_handler(),
+                "SafeDesktopNotifier::new(false) must not attach a platform handler"
+            );
+            assert!(!disabled.is_enabled());
+
+            // Verify exact Win32 NOTIFYICONDATAW ABI size and payload fields.
+            #[cfg(target_pointer_width = "64")]
+            assert_eq!(
+                std::mem::size_of::<super::win32_notifier::NotifyIconDataW>(),
+                976
+            );
+            #[cfg(target_pointer_width = "32")]
+            assert_eq!(
+                std::mem::size_of::<super::win32_notifier::NotifyIconDataW>(),
+                956
+            );
+
+            let sample = DesktopNotification {
+                task_id: Some(Uuid::new_v4()),
+                title: "已逾期：发布评审🚀🔥".repeat(12),
+                body: "核心项目 · 截止 12/4 12:54 🎯📌".repeat(25),
+                kind: DueAlertKind::Overdue,
+            };
+            let nid = super::win32_notifier::build_notify_icon_data(
+                std::ptr::null_mut(),
+                1,
+                std::ptr::null_mut(),
+                &sample,
+            );
+            assert_eq!(
+                nid.cb_size as usize,
+                std::mem::size_of::<super::win32_notifier::NotifyIconDataW>()
+            );
+            assert_eq!(nid.sz_info_title[63], 0);
+            assert_eq!(nid.sz_info[255], 0);
+            let title_len = nid
+                .sz_info_title
+                .iter()
+                .position(|&u| u == 0)
+                .expect("szInfoTitle must be NUL-terminated");
+            let body_len = nid
+                .sz_info
+                .iter()
+                .position(|&u| u == 0)
+                .expect("szInfo must be NUL-terminated");
+            assert!(String::from_utf16(&nid.sz_info_title[..title_len]).is_ok());
+            assert!(String::from_utf16(&nid.sz_info[..body_len]).is_ok());
+        }
+
+        // Exact surrogate-pair boundary test for 64-unit title buffer (`max_units = 63`):
+        // 62 BMP chars ('中') + 1 Emoji ('🚀' = 2 UTF-16 units) would need 64 units > 63.
+        // Encoder must stop at 62 units instead of writing an unpaired high surrogate!
+        let mut title_buf = [0xFFFFu16; 64];
+        let boundary_title = format!("{}🚀额外内容", "中".repeat(62));
+        let title_written = encode_utf16_fixed(&boundary_title, &mut title_buf);
+        assert_eq!(title_written, 62);
+        assert_eq!(title_buf[62], 0);
+        assert_eq!(title_buf[63], 0);
+        let decoded_title = String::from_utf16(&title_buf[..title_written])
+            .expect("truncated UTF-16 title must never split a surrogate pair");
+        assert_eq!(decoded_title, "中".repeat(62));
+
+        // Exact surrogate-pair boundary test for 256-unit body buffer (`max_units = 255`):
+        // 254 BMP chars ('待') + 1 Emoji ('🎯' = 2 UTF-16 units) + trailing text.
+        let mut body_buf = [0xFFFFu16; 256];
+        let boundary_body = format!("{}🎯溢出正文", "待".repeat(254));
+        let body_written = encode_utf16_fixed(&boundary_body, &mut body_buf);
+        assert_eq!(body_written, 254);
+        assert_eq!(body_buf[254], 0);
+        assert_eq!(body_buf[255], 0);
+        let decoded_body = String::from_utf16(&body_buf[..body_written])
+            .expect("truncated UTF-16 body must never split a surrogate pair");
+        assert_eq!(decoded_body, "待".repeat(254));
+
+        // Embedded NUL sanitization check.
+        let mut nul_buf = [0u16; 32];
+        let nul_written = encode_utf16_fixed("Fovea\0提醒🚀", &mut nul_buf);
+        assert_eq!(nul_buf[nul_written], 0);
+        assert!(!nul_buf[..nul_written].contains(&0));
+        assert_eq!(
+            String::from_utf16(&nul_buf[..nul_written]).unwrap(),
+            "Fovea 提醒🚀"
+        );
+    }
+
+    #[test]
+    fn scheduler_minute_boundary_same_minute_30s_and_steady_frames_zero_triggers() {
+        let mut scheduler = DueNotificationScheduler::new();
+        let base_mono = Instant::now();
+        let mut scan_calls = 0usize;
+
+        // 1. First poll at 12:53:58Z triggers immediately.
+        let t0 = utc("2026-12-04T12:53:58Z");
+        let first = scheduler.poll_if_due(base_mono, t0.naive_utc(), None, || {
+            scan_calls += 1;
+            Vec::new()
+        });
+        assert!(first.polled);
+        assert_eq!(scan_calls, 1);
+
+        // Next wakeup should target 12:54:00.020Z (next whole minute + 20ms, earlier than +30s).
+        assert_eq!(
+            scheduler.next_wakeup_at(t0),
+            utc("2026-12-04T12:54:00.020Z")
+        );
+
+        // 2. Only 2 seconds later at 12:54:00Z, crossing into a new minute triggers immediately!
+        let t1 = utc("2026-12-04T12:54:00Z");
+        assert!(scheduler.has_minute_changed(t1.naive_utc()));
+        assert!(scheduler.should_poll_at(base_mono + Duration::from_secs(2), t1.naive_utc()));
+        let cross_min = scheduler.poll_if_due(
+            base_mono + Duration::from_secs(2),
+            t1.naive_utc(),
+            None,
+            || {
+                scan_calls += 1;
+                Vec::new()
+            },
+        );
+        assert!(cross_min.polled);
+        assert!(!cross_min.date_changed);
+        assert_eq!(scan_calls, 2);
+
+        // Next wakeup after 12:54:00Z poll should target 12:54:30Z (+30s, earlier than 12:55:00.020Z).
+        assert_eq!(scheduler.next_wakeup_at(t1), utc("2026-12-04T12:54:30Z"));
+
+        // 3. 30 consecutive steady frames across 12:54:00.100Z..=12:54:00.900Z -> 0 triggers!
+        for i in 0..30u64 {
+            let offset_ms = 100 + (i * 800) / 29;
+            let frame_utc = t1 + TimeDelta::milliseconds(offset_ms as i64);
+            let frame_mono = base_mono + Duration::from_millis(2_000 + offset_ms);
+            assert!(
+                !scheduler.should_poll_at(frame_mono, frame_utc.naive_utc()),
+                "steady frame {i} at +{offset_ms}ms must stay throttled"
+            );
+            let out = scheduler.poll_if_due(frame_mono, frame_utc.naive_utc(), None, || {
+                scan_calls += 1;
+                Vec::new()
+            });
+            assert!(
+                !out.polled,
+                "steady frame {i} must not invoke scan callback"
+            );
+        }
+        assert_eq!(scan_calls, 2, "30 steady frames must invoke 0 scans");
+
+        // 4. Same minute (12:54) at 12:54:30Z (full 30s elapsed) -> allowed, NOT blocked!
+        let t2 = utc("2026-12-04T12:54:30Z");
+        let same_min_30s = scheduler.poll_if_due(
+            base_mono + Duration::from_secs(32),
+            t2.naive_utc(),
+            None,
+            || {
+                scan_calls += 1;
+                Vec::new()
+            },
+        );
+        assert!(
+            same_min_30s.polled,
+            "30s poll within the same calendar minute must not be blocked"
+        );
+        assert_eq!(scan_calls, 3);
+
+        // Near-boundary wakeup stays strictly > now with >= 50ms floor to avoid zero-delay spin.
+        let near_edge = utc("2026-12-04T12:54:59.980Z");
+        let wakeup = scheduler.next_wakeup_at(near_edge);
+        assert!(wakeup >= near_edge + TimeDelta::milliseconds(50));
+    }
+
+    #[test]
+    fn scheduler_snooze_suppresses_for_15_minutes_and_releases_on_minute_16() {
+        let mut scheduler = DueNotificationScheduler::new();
+        let sink = RecordingSystemNotifier::new(true);
+        let task_id = Uuid::new_v4();
+        let toast = ActiveDueToast {
+            task_id,
+            title: "提交版本发布单".to_string(),
+            project_name: Some("v0.2 联调".to_string()),
+            kind: DueAlertKind::Overdue,
+            due_label: "12/4 12:50".to_string(),
+            due_key: "2026-12-04T12:50".to_string(),
+        };
+
+        let base_mono = Instant::now();
+        let t0 = utc("2026-12-04T12:54:20Z");
+        let first = scheduler.poll_if_due(base_mono, t0.naive_utc(), Some(&sink), || {
+            vec![toast.clone()]
+        });
+        assert_eq!(first.newly_triggered, 1);
+        assert_eq!(scheduler.active_count(), 1);
+        assert_eq!(sink.count(), 1);
+
+        // Snooze for default 15 minutes -> expires at 13:09:20Z.
+        scheduler.snooze(task_id, t0.naive_utc());
+        assert_eq!(scheduler.active_count(), 0);
+        let expected_expiry = utc("2026-12-04T13:09:20Z");
+        assert_eq!(scheduler.snoozed_until_for(task_id), Some(expected_expiry));
+
+        // Within 15 minutes (at 13:08:59Z / 13:09:00Z): still suppressed, 0 expired snoozes.
+        let t_min14 = utc("2026-12-04T13:08:59Z");
+        assert!(scheduler.take_expired_snoozes(t_min14).is_empty());
+        let suppressed = scheduler.poll_if_due(
+            base_mono + Duration::from_secs(14 * 60 + 39),
+            t_min14.naive_utc(),
+            Some(&sink),
+            || vec![toast.clone()],
+        );
+        assert!(suppressed.polled);
+        assert_eq!(suppressed.newly_triggered, 0);
+        assert_eq!(scheduler.active_count(), 0);
+
+        // Poll at 13:09:00Z (20s before snooze expires): next_wakeup_at must pick 13:09:20Z!
+        let t_before_expiry = utc("2026-12-04T13:09:00Z");
+        let before_out = scheduler.poll_if_due(
+            base_mono + Duration::from_secs(14 * 60 + 40),
+            t_before_expiry.naive_utc(),
+            Some(&sink),
+            || vec![toast.clone()],
+        );
+        assert!(before_out.polled);
+        assert_eq!(before_out.newly_triggered, 0);
+        assert_eq!(
+            scheduler.next_wakeup_at(t_before_expiry),
+            expected_expiry,
+            "next_wakeup_at must wake on earliest snooze expiry before 30s/minute boundary"
+        );
+
+        // Same minute (13:09) and only 20s since 13:09:00Z (< 30s): exact snooze expiry at
+        // 13:09:20Z must immediately admit polling via condition (d)!
+        assert!(!scheduler.should_poll_at(
+            base_mono + Duration::from_secs(14 * 60 + 59),
+            utc("2026-12-04T13:09:19Z").naive_utc()
+        ));
+        assert!(scheduler.should_poll_at(
+            base_mono + Duration::from_secs(15 * 60),
+            expected_expiry.naive_utc()
+        ));
+
+        // Minute 16 (13:10:00Z): `take_expired_snoozes` returns the task and next poll re-alerts.
+        let t_min16 = utc("2026-12-04T13:10:00Z");
+        let expired = scheduler.take_expired_snoozes(t_min16);
+        assert_eq!(expired, vec![task_id]);
+        assert_eq!(scheduler.snoozed_until_for(task_id), None);
+
+        let retriggered = scheduler.poll_if_due(
+            base_mono + Duration::from_secs(15 * 60 + 40),
+            t_min16.naive_utc(),
+            Some(&sink),
+            || vec![toast],
+        );
+        assert!(retriggered.polled);
+        assert_eq!(retriggered.newly_triggered, 1);
+        assert_eq!(scheduler.active_count(), 1);
+        assert_eq!(sink.count(), 2);
+    }
+
+    #[test]
+    fn reconcile_with_valid_candidates_clears_removed_due_date_and_syncs_updates_and_escalations() {
+        let mut scheduler = DueNotificationScheduler::new();
+        let overdue_id = Uuid::new_v4();
+        let due_soon_id = Uuid::new_v4();
+        let dismissed_id = Uuid::new_v4();
+
+        let overdue_toast = ActiveDueToast {
+            task_id: overdue_id,
+            title: "已清除截止的旧逾期任务".to_string(),
+            project_name: Some("收件箱".to_string()),
+            kind: DueAlertKind::Overdue,
+            due_label: "12/3 18:00".to_string(),
+            due_key: "2026-12-03T18:00".to_string(),
+        };
+        let due_soon_toast = ActiveDueToast {
+            task_id: due_soon_id,
+            title: "原始标题".to_string(),
+            project_name: Some("核心项目".to_string()),
+            kind: DueAlertKind::DueSoon,
+            due_label: "12/4 18:00".to_string(),
+            due_key: "2026-12-04T18:00".to_string(),
+        };
+        let dismissed_toast = ActiveDueToast {
+            task_id: dismissed_id,
+            title: "曾忽略的即将到期任务".to_string(),
+            project_name: None,
+            kind: DueAlertKind::DueSoon,
+            due_label: "12/4 14:00".to_string(),
+            due_key: "2026-12-04T14:00".to_string(),
+        };
+
+        let base = Instant::now();
+        let now = utc("2026-12-04T13:00:00Z");
+        let _ = scheduler.poll_if_due(base, now.naive_utc(), None, || {
+            vec![overdue_toast, due_soon_toast, dismissed_toast]
+        });
+        assert_eq!(scheduler.active_count(), 3);
+
+        // User dismisses `dismissed_id` while it is DueSoon.
+        scheduler.dismiss(dismissed_id);
+        assert_eq!(scheduler.active_count(), 2);
+
+        // Reconcile against authoritative DB snapshot:
+        // - `overdue_id` cleared its due_at (absent from snapshot -> stale Overdue banner removed!)
+        // - `due_soon_id` renamed & escalated to Overdue
+        // - `dismissed_id` escalated from DueSoon -> Overdue (re-surfaces!)
+        scheduler.reconcile_with_valid_candidates(&[
+            (
+                due_soon_id,
+                DueAlertKind::Overdue,
+                "重命名且已逾期".to_string(),
+                utc("2026-12-04T12:30:00Z"),
+            ),
+            (
+                dismissed_id,
+                DueAlertKind::Overdue,
+                "曾忽略的即将到期任务".to_string(),
+                utc("2026-12-04T14:00:00Z"),
+            ),
+        ]);
+
+        assert!(
+            !scheduler
+                .active_toasts()
+                .iter()
+                .any(|t| t.task_id == overdue_id),
+            "cleared due_at task must be removed from active banners immediately"
+        );
+        assert_eq!(scheduler.active_count(), 2);
+
+        let updated = scheduler
+            .active_toasts()
+            .iter()
+            .find(|t| t.task_id == due_soon_id)
+            .expect("surviving task should remain active");
+        assert_eq!(updated.title, "重命名且已逾期");
+        assert_eq!(updated.kind, DueAlertKind::Overdue);
+        assert_eq!(updated.due_key, "2026-12-04T12:30");
+
+        let resurfaced = scheduler
+            .active_toasts()
+            .iter()
+            .find(|t| t.task_id == dismissed_id)
+            .expect("escalated dismissed task should re-surface");
+        assert_eq!(resurfaced.kind, DueAlertKind::Overdue);
+
+        // Clearing all valid candidates empties active banners immediately.
+        scheduler.reconcile_with_valid_candidates(&[]);
+        assert!(!scheduler.has_active_toasts());
     }
 }
