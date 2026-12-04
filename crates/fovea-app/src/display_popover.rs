@@ -199,22 +199,31 @@ pub(crate) fn render_display_options_panel_with_palette(
 ) -> Vec<DisplayPanelAction> {
     let mut actions = Vec::new();
 
-    ui.column().w_fill().p(10).gap(10).children(|ui| {
+    ui.column().w_fill().min_w(0).p(10).gap(10).children(|ui| {
         // Panel title row
         ui.row()
             .w_fill()
+            .min_w(0)
             .justify_between()
             .items_center()
+            .gap(8)
             .children(|ui| {
-                ui.row().gap(6).items_center().children(|ui| {
-                    ui.icon(IconName::Eye)
-                        .size(14)
-                        .text_color(palette.toolbar_active_fg);
-                    ui.text("显示选项")
-                        .text_size(13)
-                        .font_semibold()
-                        .text_color(palette.text_primary);
-                });
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Eye)
+                            .size(14)
+                            .text_color(palette.toolbar_active_fg);
+                        ui.text("显示选项")
+                            .w_fill()
+                            .text_size(13)
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .truncate();
+                    });
                 ui.text(state.filter.label())
                     .text_size(11)
                     .font_medium()
@@ -222,8 +231,9 @@ pub(crate) fn render_display_options_panel_with_palette(
             });
 
         // Section 1: Availability 3-level filter (`仅可执行 | 剩余 | 全部`)
-        ui.column().w_fill().gap(5).children(|ui| {
+        ui.column().w_fill().min_w(0).gap(5).children(|ui| {
             ui.text("任务状态过滤")
+                .w_fill()
                 .text_size(12)
                 .font_semibold()
                 .text_color(palette.text_primary);
@@ -236,8 +246,9 @@ pub(crate) fn render_display_options_panel_with_palette(
                 actions.push(DisplayPanelAction::SetViewFilter(next_filter));
             }
 
-            ui.row()
+            ui.column()
                 .w_fill()
+                .min_w(0)
                 .px(8)
                 .py(6)
                 .bg(palette.inspector_pill_bg)
@@ -245,6 +256,7 @@ pub(crate) fn render_display_options_panel_with_palette(
                 .rounded(6)
                 .children(|ui| {
                     ui.text(state.filter.description())
+                        .w_fill()
                         .text_size(11)
                         .text_color(palette.text_secondary);
                 });
@@ -253,16 +265,20 @@ pub(crate) fn render_display_options_panel_with_palette(
         ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
 
         // Section 2: Due-soon threshold presets (`1 天 | 2 天 | 3 天 | 7 天 | 14 天`) + custom
-        ui.column().w_fill().gap(6).children(|ui| {
+        ui.column().w_fill().min_w(0).gap(6).children(|ui| {
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .justify_between()
                 .items_center()
+                .gap(8)
                 .children(|ui| {
                     ui.text("即将到期高亮阈值")
+                        .w_fill()
                         .text_size(12)
                         .font_semibold()
-                        .text_color(palette.text_primary);
+                        .text_color(palette.text_primary)
+                        .truncate();
                     ui.text(format!("未来 {} 天内", state.due_soon_days))
                         .text_size(11)
                         .font_semibold()
@@ -280,13 +296,16 @@ pub(crate) fn render_display_options_panel_with_palette(
             // Custom stepper + text input
             ui.row()
                 .w_fill()
-                .gap(6)
+                .min_w(0)
+                .gap(8)
                 .items_center()
                 .justify_between()
                 .children(|ui| {
                     ui.text("自定义天数")
+                        .w_fill()
                         .text_size(11)
-                        .text_color(palette.text_secondary);
+                        .text_color(palette.text_secondary)
+                        .truncate();
 
                     ui.row().gap(5).items_center().children(|ui| {
                         if mini_stepper_button(
@@ -348,6 +367,7 @@ pub(crate) fn render_display_options_panel_with_palette(
                 });
 
             ui.text("截止日期落入此窗口的未终结任务将以暖琥珀色高亮提醒。")
+                .w_fill()
                 .text_size(11)
                 .text_color(palette.text_muted);
         });
@@ -447,6 +467,7 @@ pub(crate) fn render_project_execution_card_with_palette(
 
     ui.column()
         .w_fill()
+        .min_w(0)
         .p(8)
         .gap(6)
         .bg(palette.inspector_card_bg)
@@ -456,21 +477,30 @@ pub(crate) fn render_project_execution_card_with_palette(
             // Header row
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .justify_between()
                 .items_center()
+                .gap(8)
                 .children(|ui| {
                     let type_icon = match state.project_type {
                         ProjectType::Parallel => IconName::List,
                         ProjectType::Sequential => IconName::ListOrdered,
                         ProjectType::SingleActions => IconName::Layers,
                     };
-                    ui.row().gap(5).items_center().children(|ui| {
-                        ui.icon(type_icon).size(13).text_color(accent);
-                        ui.text("项目执行方式")
-                            .text_size(13)
-                            .font_semibold()
-                            .text_color(palette.text_primary);
-                    });
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(5)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(type_icon).size(13).text_color(accent);
+                            ui.text("项目执行方式")
+                                .w_fill()
+                                .text_size(13)
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .truncate();
+                        });
                     ui.text(project_execution_type_label(state.project_type))
                         .text_size(11)
                         .font_medium()
@@ -487,6 +517,7 @@ pub(crate) fn render_project_execution_card_with_palette(
 
             // Semantic explanation
             ui.text(project_execution_type_hint(state.project_type))
+                .w_fill()
                 .text_size(11)
                 .text_color(palette.text_muted);
 
@@ -568,6 +599,7 @@ pub(crate) fn render_subtask_control_bar_with_palette(
 
     ui.column()
         .w_fill()
+        .min_w(0)
         .p(10)
         .gap(8)
         .bg(palette.inspector_card_bg)
@@ -577,16 +609,25 @@ pub(crate) fn render_subtask_control_bar_with_palette(
             // Header row
             ui.row()
                 .w_fill()
+                .min_w(0)
                 .justify_between()
                 .items_center()
+                .gap(8)
                 .children(|ui| {
-                    ui.row().gap(5).items_center().children(|ui| {
-                        ui.icon(IconName::ListTree).size(13).text_color(accent);
-                        ui.text("行动组与子动作")
-                            .text_size(13)
-                            .font_semibold()
-                            .text_color(palette.text_primary);
-                    });
+                    ui.row()
+                        .w_fill()
+                        .min_w(0)
+                        .gap(5)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::ListTree).size(13).text_color(accent);
+                            ui.text("行动组与子动作")
+                                .w_fill()
+                                .text_size(13)
+                                .font_semibold()
+                                .text_color(palette.text_primary)
+                                .truncate();
+                        });
                     let count_label = if state.child_count == 0 {
                         "无子动作".to_string()
                     } else {
@@ -612,6 +653,7 @@ pub(crate) fn render_subtask_control_bar_with_palette(
                 }
             };
             ui.text(order_hint)
+                .w_fill()
                 .text_size(11)
                 .text_color(palette.text_muted);
 
@@ -1076,7 +1118,10 @@ fn auto_complete_switch_row(
     disabled: bool,
     subtitle: &str,
 ) -> bool {
-    const HEIGHT: f32 = 38.0;
+    const TRACK_W: f32 = 30.0;
+    const TRACK_H: f32 = 16.0;
+    const KNOB_SIZE: f32 = 12.0;
+
     let aria_val = if disabled {
         "已禁用"
     } else if active {
@@ -1084,97 +1129,126 @@ fn auto_complete_switch_row(
     } else {
         "已关闭"
     };
-    let resp = focusable_button_canvas(ui, Sizing::FILL, HEIGHT, &[Key::Space, Key::Enter])
-        .aria_role(Role::Switch)
-        .aria_label("完成最后一个动作时自动完成项目")
-        .aria_value(aria_val)
+    let base_bg = if disabled {
+        palette.inspector_pill_bg.alpha(0.65)
+    } else if active {
+        accent.alpha(0.10)
+    } else {
+        palette.inspector_pill_bg
+    };
+    let hover_bg = if disabled {
+        base_bg
+    } else if active {
+        accent.alpha(0.15)
+    } else {
+        palette.inspector_seg_hover_bg
+    };
+    let pressed_bg = if disabled {
+        base_bg
+    } else if active {
+        accent.alpha(0.20)
+    } else {
+        palette.inspector_seg_pressed_bg
+    };
+    let title_fg = if disabled {
+        palette.text_muted
+    } else {
+        palette.text_primary
+    };
+    let sub_fg = if disabled {
+        palette.status_on_hold.alpha(0.88)
+    } else {
+        palette.text_muted
+    };
+
+    let (switch_activated, card_resp) = ui
+        .column()
+        .w_fill()
+        .min_w(0)
+        .px(8)
+        .py(7)
+        .gap(5)
+        .bg(base_bg)
+        .hover(|s| s.bg(hover_bg))
+        .active(|s| s.bg(pressed_bg))
         .rounded(6)
-        .paint(|p| {
-            let (raw_w, raw_h) = p.size();
-            let w = if raw_w > 1.0 { raw_w } else { 256.0 };
-            let h = if raw_h > 1.0 { raw_h } else { HEIGHT };
-            let hovered = !disabled && p.response().hovered();
-            let pressed = !disabled && p.response().pressed();
+        .children_with_response(|ui| {
+            // Header row: flexible wrapping title on the left + fixed-width switch on the right.
+            let switch_activated = ui
+                .row()
+                .w_fill()
+                .min_w(0)
+                .justify_between()
+                .items_center()
+                .gap(12)
+                .children(|ui| {
+                    ui.column().w_fill().min_w(0).children(|ui| {
+                        ui.text("完成最后一个动作时自动完成项目")
+                            .w_fill()
+                            .text_size(11.5)
+                            .font_medium()
+                            .text_color(title_fg);
+                    });
 
-            let bg = if disabled {
-                palette.inspector_pill_bg.alpha(0.65)
-            } else if active {
-                if pressed {
-                    accent.alpha(0.20)
-                } else if hovered {
-                    accent.alpha(0.15)
-                } else {
-                    accent.alpha(0.10)
-                }
-            } else if pressed {
-                palette.inspector_seg_pressed_bg
-            } else if hovered {
-                palette.inspector_seg_hover_bg
-            } else {
-                palette.inspector_pill_bg
-            };
-            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
+                    let switch_resp =
+                        focusable_button_canvas(ui, TRACK_W, TRACK_H, &[Key::Space, Key::Enter])
+                            .aria_role(Role::Switch)
+                            .aria_label("完成最后一个动作时自动完成项目")
+                            .aria_value(aria_val)
+                            .rounded(TRACK_H / 2.0)
+                            .paint(|p| {
+                                let track_color = if disabled {
+                                    palette.inspector_seg_divider.alpha(0.55)
+                                } else if active {
+                                    accent
+                                } else {
+                                    palette.inspector_seg_divider
+                                };
+                                p.rounded(
+                                    Rect::new(0.0, 0.0, TRACK_W, TRACK_H),
+                                    TRACK_H / 2.0,
+                                    track_color,
+                                );
+                                let knob_x = if active && !disabled {
+                                    TRACK_W - KNOB_SIZE - 2.0
+                                } else {
+                                    2.0
+                                };
+                                let knob_color = if disabled {
+                                    COLOR_WHITE.alpha(0.65)
+                                } else {
+                                    COLOR_WHITE
+                                };
+                                p.rounded(
+                                    Rect::new(knob_x, 2.0, KNOB_SIZE, KNOB_SIZE),
+                                    KNOB_SIZE / 2.0,
+                                    knob_color,
+                                );
+                            });
+                    if !disabled && switch_resp.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    ui.tooltip(&switch_resp, subtitle);
+                    canvas_activated(ui, &switch_resp, disabled)
+                });
 
-            let title_fg = if disabled {
-                palette.text_muted
-            } else {
-                palette.text_primary
-            };
-            let sub_fg = if disabled {
-                palette.status_on_hold.alpha(0.88)
-            } else {
-                palette.text_muted
-            };
-            p.text(
-                Font::ui(11.5).weight(FontWeight::MEDIUM),
-                (8.0, 5.0),
-                "完成最后一个动作时自动完成项目",
-                title_fg,
-            );
-            p.text(Font::ui(10.0), (8.0, 21.0), subtitle, sub_fg);
+            // Description row: full-width independent container below the header row so long
+            // Simplified Chinese explanations wrap cleanly without colliding with the switch.
+            ui.column().w_fill().min_w(0).children(|ui| {
+                ui.text(subtitle)
+                    .w_fill()
+                    .text_size(10.0)
+                    .text_color(sub_fg);
+            });
 
-            // Compact capsule switch on the right
-            let track_w = 30.0;
-            let track_h = 16.0;
-            let track_x = (w - track_w - 8.0).max(188.0);
-            let track_y = (h - track_h) / 2.0;
-            let track_color = if disabled {
-                palette.inspector_seg_divider.alpha(0.55)
-            } else if active {
-                accent
-            } else {
-                palette.inspector_seg_divider
-            };
-            p.rounded(
-                Rect::new(track_x, track_y, track_w, track_h),
-                track_h / 2.0,
-                track_color,
-            );
-            let knob_size = 12.0;
-            let knob_x = if active && !disabled {
-                track_x + track_w - knob_size - 2.0
-            } else {
-                track_x + 2.0
-            };
-            let knob_color = if disabled {
-                COLOR_WHITE.alpha(0.65)
-            } else {
-                COLOR_WHITE
-            };
-            p.rounded(
-                Rect::new(knob_x, track_y + 2.0, knob_size, knob_size),
-                knob_size / 2.0,
-                knob_color,
-            );
+            switch_activated
         });
-    if resp.rect().w <= 0.0 {
-        ui.request_repaint();
-    }
-    if !disabled && resp.hovered() {
+
+    if !disabled && card_resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    ui.tooltip(&resp, subtitle);
-    canvas_activated(ui, &resp, disabled)
+    ui.tooltip(&card_resp, subtitle);
+    switch_activated || (!disabled && card_resp.clicked())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1829,5 +1903,166 @@ mod tests {
         state.sync_from(ViewAvailabilityFilter::Remaining, 3);
         assert_eq!(state.due_soon_days, 3);
         assert_eq!(state.due_soon_text, "3");
+    }
+
+    #[test]
+    fn offscreen_narrow_inspector_150_dpi_project_card_auto_complete_no_overlap_and_toggles() {
+        struct NarrowProjectCardHarness {
+            width: f32,
+            state: ProjectExecutionState,
+            actions: Vec<ProjectExecutionAction>,
+        }
+
+        impl App for NarrowProjectCardHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w(self.width).p(10).gap(8).children(|ui| {
+                    self.actions
+                        .extend(render_project_execution_card(ui, &mut self.state));
+                });
+            }
+        }
+
+        fn find_label_bounds(ctx: &Context, text: &str) -> Option<AccessRect> {
+            let tree = ctx.accessibility();
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Label && node.value() == Some(text))
+                .and_then(|(_, node)| node.bounds())
+        }
+
+        fn settle_narrow(
+            ctx: &mut Context,
+            target: &mut Offscreen,
+            app: &mut NarrowProjectCardHarness,
+        ) {
+            ctx.input.pointer = None;
+            ctx.input.pressed = false;
+            ctx.input.released = false;
+            ctx.input.down = false;
+            for _ in 0..2 {
+                assert!(ctx.frame(target, app).drawn);
+            }
+        }
+
+        fn click_switch(
+            ctx: &mut Context,
+            target: &mut Offscreen,
+            app: &mut NarrowProjectCardHarness,
+        ) {
+            let bounds = find_node_bounds(ctx, Role::Switch, "完成最后一个动作时自动完成项目")
+                .expect("auto-complete switch must exist");
+            let center = (
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ctx.input.pointer = Some(center);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(target, app).drawn);
+            settle_narrow(ctx, target, app);
+        }
+
+        fn assert_auto_complete_geometry(ctx: &Context, container_width: f64, subtitle: &str) {
+            let title_bounds = find_label_bounds(ctx, "完成最后一个动作时自动完成项目")
+                .expect("auto-complete title label must render");
+            let switch_bounds =
+                find_node_bounds(ctx, Role::Switch, "完成最后一个动作时自动完成项目")
+                    .expect("auto-complete switch must render");
+            let desc_bounds = find_label_bounds(ctx, subtitle)
+                .unwrap_or_else(|| panic!("expected description label '{subtitle}' to render"));
+
+            let switch_w = switch_bounds.x1 - switch_bounds.x0;
+            assert!(
+                switch_w >= 29.0,
+                "switch must keep its fixed 30px width without shrinking, got {switch_w}"
+            );
+            assert!(
+                switch_bounds.x1 <= container_width + 0.5,
+                "switch right edge ({}) must stay inside narrow inspector ({container_width})",
+                switch_bounds.x1
+            );
+            assert!(
+                title_bounds.x1 <= switch_bounds.x0 + 0.5,
+                "header title right ({}) must not overlap right-hand switch left ({})",
+                title_bounds.x1,
+                switch_bounds.x0
+            );
+            assert!(
+                desc_bounds.y0 >= title_bounds.y1 - 0.5,
+                "description top ({}) must be below header title bottom ({})",
+                desc_bounds.y0,
+                title_bounds.y1
+            );
+            assert!(
+                desc_bounds.y0 >= switch_bounds.y1 - 0.5,
+                "description top ({}) must be below switch bottom ({}) so switch never covers text",
+                desc_bounds.y0,
+                switch_bounds.y1
+            );
+            assert!(
+                desc_bounds.x1 <= container_width + 0.5,
+                "description right edge ({}) must wrap within inspector width ({container_width})",
+                desc_bounds.x1
+            );
+        }
+
+        for width in [260.0_f32, 280.0_f32] {
+            let mut ctx = new_headless_context(Theme::light());
+            // Simulate 150% DPI scaling (`scale_factor = 1.5`) at narrow inspector widths.
+            let mut target = Offscreen::new(width, 420.0, 1.5).expect("150% DPI offscreen init");
+            let mut app = NarrowProjectCardHarness {
+                width,
+                state: ProjectExecutionState {
+                    project_type: ProjectType::Parallel,
+                    completed_by_children: false,
+                },
+                actions: Vec::new(),
+            };
+            settle_narrow(&mut ctx, &mut target, &mut app);
+
+            // OFF state: long description wraps cleanly below the switch with zero overlap.
+            assert_eq!(
+                find_node_value(&ctx, Role::Switch, "完成最后一个动作时自动完成项目").as_deref(),
+                Some("已关闭")
+            );
+            assert_auto_complete_geometry(
+                &ctx,
+                f64::from(width),
+                "所有动作完成后仍保留项目进行中，待回顾时手动收尾",
+            );
+
+            // Click switch -> ON state toggles cleanly and remains geometrically overlap-free.
+            click_switch(&mut ctx, &mut target, &mut app);
+            assert!(app.state.completed_by_children);
+            assert_eq!(
+                app.actions.last(),
+                Some(&ProjectExecutionAction::SetCompletedByChildren(true))
+            );
+            assert_eq!(
+                find_node_value(&ctx, Role::Switch, "完成最后一个动作时自动完成项目").as_deref(),
+                Some("已开启")
+            );
+            assert_auto_complete_geometry(
+                &ctx,
+                f64::from(width),
+                "最后一个动作完成后，项目将自动标记为已完成",
+            );
+
+            // Click switch again -> returns to OFF state cleanly.
+            click_switch(&mut ctx, &mut target, &mut app);
+            assert!(!app.state.completed_by_children);
+            assert_eq!(
+                app.actions.last(),
+                Some(&ProjectExecutionAction::SetCompletedByChildren(false))
+            );
+            assert_auto_complete_geometry(
+                &ctx,
+                f64::from(width),
+                "所有动作完成后仍保留项目进行中，待回顾时手动收尾",
+            );
+        }
     }
 }

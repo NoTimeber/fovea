@@ -326,6 +326,99 @@ impl ForecastUiModel {
         }
     }
 
+    /// Returns `true` if `task_id` exists anywhere in this Forecast model (overdue or scheduled),
+    /// regardless of the active date-strip filter.
+    pub fn contains_task(&self, task_id: Uuid) -> bool {
+        self.overdue_tasks.iter().any(|r| r.task_id == task_id)
+            || self.scheduled_tasks.iter().any(|r| r.task_id == task_id)
+    }
+
+    /// Returns `true` if `task_id` is currently visible in the timeline under the active
+    /// [`Self::filter`] and [`Self::show_deferred`] settings.
+    pub fn contains_visible_task(&self, task_id: Uuid) -> bool {
+        let strip_days = self.strip_days.clamp(7, 10);
+        let strip_end_exclusive = self.today + Duration::days(strip_days as i64);
+
+        let include_overdue = matches!(
+            self.filter,
+            ForecastFilterSelection::All | ForecastFilterSelection::PastOverdue
+        );
+        if include_overdue && self.overdue_tasks.iter().any(|r| r.task_id == task_id) {
+            return true;
+        }
+        if self.filter == ForecastFilterSelection::PastOverdue {
+            return false;
+        }
+        self.scheduled_tasks.iter().any(|row| {
+            if row.task_id != task_id {
+                return false;
+            }
+            if !self.show_deferred && row.entry_kind == ForecastEntryKind::DeferredOnDate {
+                return false;
+            }
+            match self.filter {
+                ForecastFilterSelection::All => true,
+                ForecastFilterSelection::PastOverdue => false,
+                ForecastFilterSelection::Day(target_date) => row.schedule_date == target_date,
+                ForecastFilterSelection::Future => row.schedule_date >= strip_end_exclusive,
+            }
+        })
+    }
+
+    /// Returns the first chronological date-strip bucket (`PastOverdue`, `Day(date)`, or `Future`)
+    /// containing `task_id`, or `None` if `task_id` is not present in this Forecast model.
+    pub fn first_date_for_task(&self, task_id: Uuid) -> Option<ForecastFilterSelection> {
+        if self.overdue_tasks.iter().any(|r| r.task_id == task_id) {
+            return Some(ForecastFilterSelection::PastOverdue);
+        }
+
+        let earliest_visible = self
+            .scheduled_tasks
+            .iter()
+            .filter(|r| {
+                r.task_id == task_id
+                    && (self.show_deferred || r.entry_kind != ForecastEntryKind::DeferredOnDate)
+            })
+            .map(|r| r.schedule_date)
+            .min();
+        let earliest = earliest_visible.or_else(|| {
+            self.scheduled_tasks
+                .iter()
+                .filter(|r| r.task_id == task_id)
+                .map(|r| r.schedule_date)
+                .min()
+        })?;
+
+        let strip_days = self.strip_days.clamp(7, 10);
+        let strip_end_exclusive = self.today + Duration::days(strip_days as i64);
+        if earliest >= strip_end_exclusive {
+            Some(ForecastFilterSelection::Future)
+        } else {
+            Some(ForecastFilterSelection::Day(earliest))
+        }
+    }
+
+    /// Selects `task_id` and, when the current single-bucket filter hides it (for example after
+    /// completing a repeating task whose next occurrence lands on next week), switches
+    /// [`Self::filter`] to the bucket containing `task_id` so the blue selection card stays
+    /// synchronized with the inspector. Returns `true` when `task_id` is present and visible.
+    pub fn select_and_reveal_task(&mut self, task_id: Uuid) -> bool {
+        self.selected_task_id = Some(task_id);
+        if self.contains_visible_task(task_id) {
+            return true;
+        }
+        let Some(target_bucket) = self.first_date_for_task(task_id) else {
+            return false;
+        };
+        if self.filter != ForecastFilterSelection::All {
+            self.filter = target_bucket;
+        }
+        if !self.contains_visible_task(task_id) {
+            self.show_deferred = true;
+        }
+        self.contains_visible_task(task_id)
+    }
+
     /// Formats the dynamic header summary subtitle beneath the red `预测` title.
     pub fn header_subtitle(&self) -> String {
         let overdue = self.past_summary.overdue_count;
@@ -395,6 +488,8 @@ pub struct ForecastUiState {
     viewport_rect: Rect,
     content_rect: Rect,
     last_scroll_y: f32,
+    last_filter: Option<ForecastFilterSelection>,
+    scroll_epoch: u64,
     header_slot_h: f32,
     unselected_row_h: f32,
     selected_row_h: f32,
@@ -408,6 +503,8 @@ impl Default for ForecastUiState {
             viewport_rect: Rect::default(),
             content_rect: Rect::default(),
             last_scroll_y: 0.0,
+            last_filter: None,
+            scroll_epoch: 0,
             header_slot_h: DEFAULT_HEADER_SLOT_H,
             unselected_row_h: DEFAULT_UNSELECTED_ROW_H,
             selected_row_h: DEFAULT_SELECTED_ROW_H,
@@ -422,6 +519,7 @@ impl ForecastUiState {
     pub fn reset_scroll(&mut self) {
         self.content_rect = Rect::default();
         self.last_scroll_y = 0.0;
+        self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
     }
 
     /// Number of flattened timeline entries actually materialized on the most recent render pass.
@@ -442,6 +540,20 @@ enum ForecastSectionKey {
     Future,
 }
 
+/// Unique identity for a single rendered Forecast task row and its interactive child controls.
+///
+/// Encoding `section`, `schedule_date`, `entry_kind`, `task_id`, and `row_index` guarantees that
+/// a task appearing in two buckets on the same calendar date (e.g. both Overdue and DeferredOnDate
+/// today) receives completely independent CPUI & AccessKit node IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ForecastRowKey {
+    section: ForecastSectionKey,
+    schedule_date: NaiveDate,
+    entry_kind: ForecastEntryKind,
+    task_id: Uuid,
+    row_index: usize,
+}
+
 enum ForecastFlatItem<'a> {
     SectionHeader {
         key: ForecastSectionKey,
@@ -452,6 +564,8 @@ enum ForecastFlatItem<'a> {
         action_date: Option<NaiveDate>,
     },
     Task {
+        section: ForecastSectionKey,
+        row_index: usize,
         row: &'a ForecastTaskRow,
         next_is_task: bool,
         next_is_selected: bool,
@@ -1166,6 +1280,8 @@ fn push_section_refs<'a>(
     for (idx, row) in rows.iter().enumerate() {
         let next = rows.get(idx + 1).copied();
         out.push(ForecastFlatItem::Task {
+            section: key,
+            row_index: idx,
             row,
             next_is_task: next.is_some(),
             next_is_selected: next.is_some_and(|n| selected_task_id == Some(n.task_id)),
@@ -1235,6 +1351,12 @@ fn render_forecast_timeline(
 ) {
     let flat_items = build_flat_timeline(model, palette, accent);
     state.last_total_items = flat_items.len();
+    if state.last_filter != Some(model.filter) {
+        if state.last_filter.is_some() {
+            state.reset_scroll();
+        }
+        state.last_filter = Some(model.filter);
+    }
 
     let (_, window_h) = ui.window_size();
     let prev_viewport = state.viewport_rect;
@@ -1259,146 +1381,178 @@ fn render_forecast_timeline(
     let mut rendered_count = 0usize;
 
     let (content_rect, viewport_resp) = ui.column().fill().children_with_response(|ui| {
-        let (content_rect, _scroll_resp) = ui.scroll().fill().children_with_response(|ui| {
-            if flat_items.is_empty() {
-                render_forecast_empty_state(ui, model, actions);
-                return Rect::default();
-            }
+        ui.key(
+            ("forecast_timeline_scroll", model.filter, state.scroll_epoch),
+            |ui| {
+                let (content_rect, _scroll_resp) =
+                    ui.scroll().fill().children_with_response(|ui| {
+                        if flat_items.is_empty() {
+                            render_forecast_empty_state(ui, model, actions);
+                            return Rect::default();
+                        }
 
-            // Live scroll probe matching Fovea's zero-blank-frame virtualized list technique.
-            let (_, anchor_resp) = ui.column().w_fill().h(0).children_with_response(|_| {});
-            let anchor_rect = anchor_resp.rect();
-            let raw_scroll_y = if prev_viewport.h > 1.0 && anchor_rect.w > 0.0 {
-                (prev_viewport.y - anchor_rect.y).max(0.0)
-            } else if prev_viewport.h > 1.0 && prev_content.h > 1.0 {
-                (prev_viewport.y - prev_content.y).max(0.0)
-            } else {
-                0.0
-            };
-            state.last_scroll_y = raw_scroll_y;
+                        // Live scroll probe matching Fovea's zero-blank-frame virtualized list technique.
+                        let (_, anchor_resp) =
+                            ui.column().w_fill().h(0).children_with_response(|_| {});
+                        let anchor_rect = anchor_resp.rect();
+                        let raw_scroll_y = if prev_viewport.h > 1.0 && anchor_rect.w > 0.0 {
+                            (prev_viewport.y - anchor_rect.y).max(0.0)
+                        } else if prev_viewport.h > 1.0 && prev_content.h > 1.0 {
+                            (prev_viewport.y - prev_content.y).max(0.0)
+                        } else {
+                            0.0
+                        };
+                        state.last_scroll_y = raw_scroll_y;
 
-            let effective_scroll_y = (raw_scroll_y + wheel_dy).max(0.0);
-            let (start_idx, end_idx, top_spacer_h, bottom_spacer_h, _) = compute_virtual_slice(
-                &flat_items,
-                model.selected_task_id,
-                effective_scroll_y,
-                viewport_h,
-                state.header_slot_h.max(28.0),
-                state.unselected_row_h.max(28.0),
-                state.selected_row_h.max(56.0),
-            );
-            rendered_count = end_idx.saturating_sub(start_idx);
+                        let effective_scroll_y = (raw_scroll_y + wheel_dy).max(0.0);
+                        let (start_idx, end_idx, top_spacer_h, bottom_spacer_h, _) =
+                            compute_virtual_slice(
+                                &flat_items,
+                                model.selected_task_id,
+                                effective_scroll_y,
+                                viewport_h,
+                                state.header_slot_h.max(28.0),
+                                state.unselected_row_h.max(28.0),
+                                state.selected_row_h.max(56.0),
+                            );
+                        rendered_count = end_idx.saturating_sub(start_idx);
 
-            let (_, content_resp) = ui
-                .column()
-                .w_fill()
-                .px(16)
-                .pt(4)
-                .pb(24)
-                .children_with_response(|ui| {
-                    if top_spacer_h > 0.0 {
-                        ui.container(Style::default().w_fill().h(top_spacer_h));
-                    }
-
-                    for item in &flat_items[start_idx..end_idx] {
-                        match item {
-                            ForecastFlatItem::SectionHeader {
-                                key,
-                                title,
-                                count,
-                                accent: sec_accent,
-                                is_overdue,
-                                action_date,
-                            } => {
-                                let resp = ui.key(("forecast_sec", *key), |ui| {
-                                    render_section_header(
-                                        ui,
-                                        palette,
-                                        title,
-                                        *count,
-                                        *sec_accent,
-                                        *is_overdue,
-                                        *action_date,
-                                        actions,
-                                    )
-                                });
-                                let h = resp.rect().h;
-                                if h.is_finite() && (24.0..=80.0).contains(&h) {
-                                    measured_header_h = Some(h);
+                        let (_, content_resp) = ui
+                            .column()
+                            .w_fill()
+                            .px(16)
+                            .pt(4)
+                            .pb(24)
+                            .children_with_response(|ui| {
+                                if top_spacer_h > 0.0 {
+                                    ui.container(Style::default().w_fill().h(top_spacer_h));
                                 }
-                            }
-                            ForecastFlatItem::Task {
-                                row,
-                                next_is_task,
-                                next_is_selected,
-                            } => {
-                                let selected = model.selected_task_id == Some(row.task_id);
-                                let appear_progress =
-                                    appear.as_deref_mut().map_or(1.0, |tracker| {
-                                        tracker.progress(ui, AppearEntity::Task(row.task_id))
-                                    });
-                                let spec = if selected {
-                                    AppearSpec::TASK_SELECTED
-                                } else {
-                                    AppearSpec::TASK_UNSELECTED
-                                };
-                                let resp = ui.key(
-                                    ("forecast_task", row.task_id, row.schedule_date),
-                                    |ui| {
-                                        appear_reveal(ui, appear_progress, spec, |ui, _anim| {
-                                            let (_, slot_resp) =
-                                                ui.column().w_fill().children_with_response(|ui| {
-                                                    render_forecast_task_row(
+
+                                for item in &flat_items[start_idx..end_idx] {
+                                    match item {
+                                        ForecastFlatItem::SectionHeader {
+                                            key,
+                                            title,
+                                            count,
+                                            accent: sec_accent,
+                                            is_overdue,
+                                            action_date,
+                                        } => {
+                                            let resp = ui.key(("forecast_sec", *key), |ui| {
+                                                render_section_header(
+                                                    ui,
+                                                    palette,
+                                                    title,
+                                                    *count,
+                                                    *sec_accent,
+                                                    *is_overdue,
+                                                    *action_date,
+                                                    actions,
+                                                )
+                                            });
+                                            let h = resp.rect().h;
+                                            if h.is_finite() && (24.0..=80.0).contains(&h) {
+                                                measured_header_h = Some(h);
+                                            }
+                                        }
+                                        ForecastFlatItem::Task {
+                                            section,
+                                            row_index,
+                                            row,
+                                            next_is_task,
+                                            next_is_selected,
+                                        } => {
+                                            let selected =
+                                                model.selected_task_id == Some(row.task_id);
+                                            let appear_progress =
+                                                appear.as_deref_mut().map_or(1.0, |tracker| {
+                                                    tracker.progress(
                                                         ui,
-                                                        palette,
-                                                        accent,
-                                                        row,
-                                                        selected,
-                                                        model.now_local,
-                                                        actions,
-                                                    );
-                                                    if !selected
-                                                        && *next_is_task
-                                                        && !*next_is_selected
-                                                    {
-                                                        ui.row().w_fill().px(14).children(|ui| {
-                                                            ui.container(
-                                                                Style::default()
-                                                                    .w_fill()
-                                                                    .h(1)
-                                                                    .bg(palette.row_divider),
-                                                            );
-                                                        });
-                                                    } else if *next_is_task {
-                                                        ui.container(
-                                                            Style::default().w_fill().h(3),
-                                                        );
-                                                    }
+                                                        AppearEntity::Task(row.task_id),
+                                                    )
                                                 });
-                                            let h = slot_resp.rect().h;
-                                            (slot_resp, h)
-                                        })
-                                    },
-                                );
-                                let h = resp.rect().h;
-                                if h.is_finite() && h > 10.0 {
-                                    if selected && (54.0..=240.0).contains(&h) {
-                                        measured_selected_h = Some(h);
-                                    } else if !selected && (24.0..=120.0).contains(&h) {
-                                        measured_unselected_h = Some(h);
+                                            let spec = if selected {
+                                                AppearSpec::TASK_SELECTED
+                                            } else {
+                                                AppearSpec::TASK_UNSELECTED
+                                            };
+                                            let row_key = ForecastRowKey {
+                                                section: *section,
+                                                schedule_date: row.schedule_date,
+                                                entry_kind: row.entry_kind,
+                                                task_id: row.task_id,
+                                                row_index: *row_index,
+                                            };
+                                            let resp = ui.key(("forecast_task", row_key), |ui| {
+                                                appear_reveal(
+                                                    ui,
+                                                    appear_progress,
+                                                    spec,
+                                                    |ui, _anim| {
+                                                        let (_, slot_resp) = ui
+                                                            .column()
+                                                            .w_fill()
+                                                            .children_with_response(|ui| {
+                                                                render_forecast_task_row(
+                                                                    ui,
+                                                                    palette,
+                                                                    accent,
+                                                                    row_key,
+                                                                    row,
+                                                                    selected,
+                                                                    model.now_local,
+                                                                    actions,
+                                                                );
+                                                                if !selected
+                                                                    && *next_is_task
+                                                                    && !*next_is_selected
+                                                                {
+                                                                    ui.row()
+                                                                        .w_fill()
+                                                                        .px(14)
+                                                                        .children(|ui| {
+                                                                            ui.container(
+                                                                        Style::default()
+                                                                            .w_fill()
+                                                                            .h(1)
+                                                                            .bg(palette
+                                                                                .row_divider),
+                                                                    );
+                                                                        });
+                                                                } else if *next_is_task {
+                                                                    ui.container(
+                                                                        Style::default()
+                                                                            .w_fill()
+                                                                            .h(3),
+                                                                    );
+                                                                }
+                                                            });
+                                                        let h = slot_resp.rect().h;
+                                                        (slot_resp, h)
+                                                    },
+                                                )
+                                            });
+                                            let h = resp.rect().h;
+                                            if h.is_finite() && h > 10.0 {
+                                                if selected && (54.0..=240.0).contains(&h) {
+                                                    measured_selected_h = Some(h);
+                                                } else if !selected && (24.0..=120.0).contains(&h) {
+                                                    measured_unselected_h = Some(h);
+                                                }
+                                            }
+                                        }
                                     }
                                 }
-                            }
-                        }
-                    }
 
-                    if bottom_spacer_h > 0.0 {
-                        ui.container(Style::default().w_fill().h(bottom_spacer_h));
-                    }
-                });
-            content_resp.rect()
-        });
-        content_rect
+                                if bottom_spacer_h > 0.0 {
+                                    ui.container(Style::default().w_fill().h(bottom_spacer_h));
+                                }
+                            });
+                        content_resp.rect()
+                    });
+                content_rect
+            },
+        )
     });
 
     state.viewport_rect = viewport_resp.rect();
@@ -1487,10 +1641,12 @@ fn render_section_header(
     resp
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_forecast_task_row(
     ui: &mut Ui<'_>,
     palette: &Palette,
     accent: Color,
+    row_key: ForecastRowKey,
     row: &ForecastTaskRow,
     selected: bool,
     now_local: NaiveDateTime,
@@ -1501,209 +1657,234 @@ fn render_forecast_task_row(
     let mut row_action: Option<ForecastUiAction> = None;
 
     if selected {
-        let (bubble_clicked, card_resp) = ui
-            .column()
-            .w_fill()
-            .px(14)
-            .py(10)
-            .gap(6)
-            .bg(palette.selected_card_bg)
-            .rounded(10)
-            .children_with_response(|ui| {
-                let mut bubble = false;
+        let (bubble_clicked, card_resp) = ui.key(("forecast_selected_card", row_key), |ui| {
+            ui.column()
+                .w_fill()
+                .px(14)
+                .py(10)
+                .gap(6)
+                .bg(palette.selected_card_bg)
+                .rounded(10)
+                .children_with_response(|ui| {
+                    let mut bubble = false;
 
-                // Row 1: completion circle, bold title, note indicator, flag
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    if forecast_completion_circle(ui, palette, row) {
-                        row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
-                    }
+                    // Row 1: completion circle, bold title, note indicator, flag
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        if ui.key(("forecast_complete", row_key), |ui| {
+                            forecast_completion_circle(ui, palette, row)
+                        }) {
+                            row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
+                        }
 
-                    ui.text(&row.title)
-                        .text_size(14)
-                        .font_medium()
-                        .text_color(if is_closed {
-                            palette.selected_meta_fg
-                        } else {
-                            palette.selected_card_fg
-                        })
+                        ui.text(&row.title)
+                            .text_size(14)
+                            .font_medium()
+                            .text_color(if is_closed {
+                                palette.selected_meta_fg
+                            } else {
+                                palette.selected_card_fg
+                            })
+                            .w_fill()
+                            .truncate();
+
+                        if ui.key(("forecast_note_icon", row_key), |ui| {
+                            note_indicator_icon(ui, palette, has_note, true)
+                        }) {
+                            row_action = Some(ForecastUiAction::OpenInspectorField {
+                                task_id: row.task_id,
+                                field: ForecastInspectorField::Note,
+                            });
+                        }
+
+                        if ui.key(("forecast_flag", row_key), |ui| {
+                            forecast_flag_button(ui, palette, row)
+                        }) {
+                            row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
+                        }
+                    });
+
+                    // Row 2: project, tags, duration, and explicit Due vs. Deferred capsules
+                    ui.flow()
                         .w_fill()
-                        .truncate();
+                        .pl(32)
+                        .gap_x(10)
+                        .gap_y(4)
+                        .items_center()
+                        .children(|ui| {
+                            let proj_label = row.project_title.as_deref().unwrap_or("收件箱");
+                            let proj_color = if row.project_title.is_some() {
+                                palette.selected_meta_fg
+                            } else {
+                                palette.selected_placeholder_fg
+                            };
+                            if clickable_meta_inline_item(
+                                ui,
+                                palette,
+                                IconName::Folders,
+                                proj_label,
+                                proj_color,
+                                false,
+                                "在右侧检查器修改所属项目",
+                            ) {
+                                row_action = Some(ForecastUiAction::OpenInspectorField {
+                                    task_id: row.task_id,
+                                    field: ForecastInspectorField::Project,
+                                });
+                            }
 
-                    if note_indicator_icon(ui, palette, has_note, true) {
+                            let tags_label = if row.tag_titles.is_empty() {
+                                "标签".to_string()
+                            } else {
+                                row.tag_titles.join(" · ")
+                            };
+                            let tags_color = if row.tag_titles.is_empty() {
+                                palette.selected_placeholder_fg
+                            } else {
+                                palette.selected_meta_fg
+                            };
+                            if clickable_meta_inline_item(
+                                ui,
+                                palette,
+                                IconName::Tag,
+                                &tags_label,
+                                tags_color,
+                                false,
+                                "在右侧检查器管理标签",
+                            ) {
+                                row_action = Some(ForecastUiAction::OpenInspectorField {
+                                    task_id: row.task_id,
+                                    field: ForecastInspectorField::Tags,
+                                });
+                            }
+
+                            if let Some(mins) = row.estimated_minutes {
+                                let dur = format_duration_short(mins);
+                                bubble |= meta_inline_item(
+                                    ui,
+                                    IconName::Timer,
+                                    &dur,
+                                    palette.selected_meta_fg,
+                                    false,
+                                );
+                            }
+
+                            if ui.key(("forecast_pills", row_key), |ui| {
+                                render_entry_schedule_pills(
+                                    ui, palette, accent, row, true, now_local,
+                                )
+                            }) {
+                                row_action = Some(ForecastUiAction::OpenInspectorField {
+                                    task_id: row.task_id,
+                                    field: ForecastInspectorField::Schedule,
+                                });
+                            }
+                        });
+
+                    // Row 3: clickable note preview or "添加备注"
+                    let (_, note_resp) = ui
+                        .row()
+                        .w_fill()
+                        .pl(32)
+                        .pr(4)
+                        .py(1)
+                        .rounded(4)
+                        .hover(|s| s.bg(palette.toolbar_active_fg.alpha(0.08)))
+                        .children_with_response(|ui| {
+                            if let Some(preview) = first_note_line(row.note.as_deref()) {
+                                ui.text(preview)
+                                    .text_size(12)
+                                    .text_color(palette.selected_meta_fg)
+                                    .truncate();
+                            } else {
+                                ui.text("添加备注")
+                                    .text_size(12)
+                                    .text_color(palette.selected_placeholder_fg)
+                                    .truncate();
+                            }
+                        });
+                    if note_resp.hovered() {
+                        ui.set_cursor(CursorIcon::Pointer);
+                    }
+                    if note_resp.clicked() && row_action.is_none() {
                         row_action = Some(ForecastUiAction::OpenInspectorField {
                             task_id: row.task_id,
                             field: ForecastInspectorField::Note,
                         });
                     }
 
-                    if forecast_flag_button(ui, palette, row) {
-                        row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
-                    }
-                });
-
-                // Row 2: project, tags, duration, and explicit Due vs. Deferred capsules
-                ui.flow()
-                    .w_fill()
-                    .pl(32)
-                    .gap_x(10)
-                    .gap_y(4)
-                    .items_center()
-                    .children(|ui| {
-                        let proj_label = row.project_title.as_deref().unwrap_or("收件箱");
-                        let proj_color = if row.project_title.is_some() {
-                            palette.selected_meta_fg
-                        } else {
-                            palette.selected_placeholder_fg
-                        };
-                        if clickable_meta_inline_item(
-                            ui,
-                            palette,
-                            IconName::Folders,
-                            proj_label,
-                            proj_color,
-                            false,
-                            "在右侧检查器修改所属项目",
-                        ) {
-                            row_action = Some(ForecastUiAction::OpenInspectorField {
-                                task_id: row.task_id,
-                                field: ForecastInspectorField::Project,
-                            });
-                        }
-
-                        let tags_label = if row.tag_titles.is_empty() {
-                            "标签".to_string()
-                        } else {
-                            row.tag_titles.join(" · ")
-                        };
-                        let tags_color = if row.tag_titles.is_empty() {
-                            palette.selected_placeholder_fg
-                        } else {
-                            palette.selected_meta_fg
-                        };
-                        if clickable_meta_inline_item(
-                            ui,
-                            palette,
-                            IconName::Tag,
-                            &tags_label,
-                            tags_color,
-                            false,
-                            "在右侧检查器管理标签",
-                        ) {
-                            row_action = Some(ForecastUiAction::OpenInspectorField {
-                                task_id: row.task_id,
-                                field: ForecastInspectorField::Tags,
-                            });
-                        }
-
-                        if let Some(mins) = row.estimated_minutes {
-                            let dur = format_duration_short(mins);
-                            bubble |= meta_inline_item(
-                                ui,
-                                IconName::Timer,
-                                &dur,
-                                palette.selected_meta_fg,
-                                false,
-                            );
-                        }
-
-                        if render_entry_schedule_pills(ui, palette, accent, row, true, now_local) {
-                            row_action = Some(ForecastUiAction::OpenInspectorField {
-                                task_id: row.task_id,
-                                field: ForecastInspectorField::Schedule,
-                            });
-                        }
-                    });
-
-                // Row 3: clickable note preview or "添加备注"
-                let (_, note_resp) = ui
-                    .row()
-                    .w_fill()
-                    .pl(32)
-                    .pr(4)
-                    .py(1)
-                    .rounded(4)
-                    .hover(|s| s.bg(palette.toolbar_active_fg.alpha(0.08)))
-                    .children_with_response(|ui| {
-                        if let Some(preview) = first_note_line(row.note.as_deref()) {
-                            ui.text(preview)
-                                .text_size(12)
-                                .text_color(palette.selected_meta_fg)
-                                .truncate();
-                        } else {
-                            ui.text("添加备注")
-                                .text_size(12)
-                                .text_color(palette.selected_placeholder_fg)
-                                .truncate();
-                        }
-                    });
-                if note_resp.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                if note_resp.clicked() && row_action.is_none() {
-                    row_action = Some(ForecastUiAction::OpenInspectorField {
-                        task_id: row.task_id,
-                        field: ForecastInspectorField::Note,
-                    });
-                }
-
-                bubble
-            });
+                    bubble
+                })
+        });
 
         if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
             row_action = Some(ForecastUiAction::SelectTask(row.task_id));
         }
     } else {
-        let (bubble_clicked, row_resp) = ui
-            .column()
-            .w_fill()
-            .px(14)
-            .py(9)
-            .rounded(8)
-            .hover(|s| s.bg(palette.row_hover))
-            .children_with_response(|ui| {
-                let mut bubble = false;
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    if forecast_completion_circle(ui, palette, row) {
-                        row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
-                    }
+        let (bubble_clicked, row_resp) = ui.key(("forecast_row_body", row_key), |ui| {
+            ui.column()
+                .w_fill()
+                .px(14)
+                .py(9)
+                .rounded(8)
+                .hover(|s| s.bg(palette.row_hover))
+                .children_with_response(|ui| {
+                    let mut bubble = false;
+                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        if ui.key(("forecast_complete", row_key), |ui| {
+                            forecast_completion_circle(ui, palette, row)
+                        }) {
+                            row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
+                        }
 
-                    ui.column().w_fill().gap(1).children(|ui| {
-                        ui.text(&row.title)
-                            .text_size(14)
-                            .text_color(if is_closed {
-                                palette.text_muted
-                            } else {
-                                palette.text_primary
-                            })
-                            .w_fill()
-                            .truncate();
-
-                        if let Some(proj) = &row.project_title {
-                            ui.text(proj)
-                                .text_size(11)
-                                .text_color(palette.text_muted)
+                        ui.column().w_fill().gap(1).children(|ui| {
+                            ui.text(&row.title)
+                                .text_size(14)
+                                .text_color(if is_closed {
+                                    palette.text_muted
+                                } else {
+                                    palette.text_primary
+                                })
+                                .w_fill()
                                 .truncate();
+
+                            if let Some(proj) = &row.project_title {
+                                ui.text(proj)
+                                    .text_size(11)
+                                    .text_color(palette.text_muted)
+                                    .truncate();
+                            }
+                        });
+
+                        bubble |= ui.key(("forecast_pills", row_key), |ui| {
+                            render_entry_schedule_pills(ui, palette, accent, row, false, now_local)
+                        });
+
+                        if !row.flagged && row.inherited_flagged {
+                            bubble |= inherited_flag_chip(
+                                ui,
+                                palette,
+                                false,
+                                row.flag_inheritance_source,
+                            );
+                        }
+
+                        if has_note
+                            && ui.key(("forecast_note_icon", row_key), |ui| {
+                                note_indicator_icon(ui, palette, true, false)
+                            })
+                        {
+                            bubble = true;
+                        }
+
+                        if ui.key(("forecast_flag", row_key), |ui| {
+                            forecast_flag_button(ui, palette, row)
+                        }) {
+                            row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
                         }
                     });
-
-                    bubble |=
-                        render_entry_schedule_pills(ui, palette, accent, row, false, now_local);
-
-                    if !row.flagged && row.inherited_flagged {
-                        bubble |=
-                            inherited_flag_chip(ui, palette, false, row.flag_inheritance_source);
-                    }
-
-                    if has_note && note_indicator_icon(ui, palette, true, false) {
-                        bubble = true;
-                    }
-
-                    if forecast_flag_button(ui, palette, row) {
-                        row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
-                    }
-                });
-                bubble
-            });
+                    bubble
+                })
+        });
 
         if row_resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
@@ -2665,5 +2846,210 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut harness).drawn);
         assert!(has_text(&ctx, "远期年度汇报"));
         assert!(!has_text(&ctx, "核心库直连逾期任务"));
+    }
+
+    #[test]
+    fn headless_same_day_overdue_and_deferred_rows_have_distinct_a11y_buttons() {
+        let today = sample_today();
+        let now = today.and_hms_opt(14, 0, 0).unwrap();
+        let shared_task_id = Uuid::new_v4();
+        let title = "同日推迟且逾期任务";
+
+        let overdue_row = ForecastTaskRow {
+            task_id: shared_task_id,
+            title: title.to_string(),
+            note: Some("00:00 推迟生效、00:01 截止".to_string()),
+            project_title: Some("日常核查".to_string()),
+            tag_titles: vec!["紧急".to_string()],
+            effective_due_at: Some(normalize_due_at("2026-12-04T00:01").unwrap()),
+            effective_defer_at: Some(normalize_defer_at("2026-12-04T00:00").unwrap()),
+            estimated_minutes: Some(15),
+            entry_kind: ForecastEntryKind::Overdue,
+            schedule_date: today,
+            lifecycle_status: TaskLifecycleStatus::Active,
+            flagged: false,
+            inherited_flagged: false,
+            flag_inheritance_source: None,
+            urgency: TaskUrgency::Overdue,
+        };
+        let deferred_row = ForecastTaskRow {
+            entry_kind: ForecastEntryKind::DeferredOnDate,
+            urgency: TaskUrgency::None,
+            ..overdue_row.clone()
+        };
+
+        let mut harness = ForecastHarness {
+            model: ForecastUiModel::from_rows(
+                today,
+                now,
+                vec![overdue_row, deferred_row],
+                ForecastFilterSelection::All,
+                true,
+                None,
+            ),
+            state: ForecastUiState::default(),
+            actions: Vec::new(),
+        };
+
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(1800.0, 1600.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let check_label = format!("完成状态：{title}");
+        let mut check_nodes: Vec<(cpui::accesskit::NodeId, AccessRect)> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                (node.role() == Role::CheckBox && node.label() == Some(check_label.as_str()))
+                    .then(|| node.bounds().map(|b| (*id, b)))
+                    .flatten()
+            })
+            .collect();
+        check_nodes.sort_by(|a, b| a.1.y0.total_cmp(&b.1.y0));
+        assert_eq!(
+            check_nodes.len(),
+            2,
+            "expected 2 distinct completion checkboxes for overdue + deferred rows, got {}",
+            check_nodes.len()
+        );
+        assert_ne!(
+            check_nodes[0].0, check_nodes[1].0,
+            "completion checkboxes must have distinct AccessKit NodeIds"
+        );
+        assert!(
+            check_nodes[0].1.y1 < check_nodes[1].1.y0,
+            "completion checkboxes must occupy distinct vertical rows: {:?} vs {:?}",
+            check_nodes[0].1,
+            check_nodes[1].1
+        );
+
+        let flag_label = format!("切换旗标：{title}");
+        let mut flag_nodes: Vec<(cpui::accesskit::NodeId, AccessRect)> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                (node.role() == Role::Button && node.label() == Some(flag_label.as_str()))
+                    .then(|| node.bounds().map(|b| (*id, b)))
+                    .flatten()
+            })
+            .collect();
+        flag_nodes.sort_by(|a, b| a.1.y0.total_cmp(&b.1.y0));
+        assert_eq!(
+            flag_nodes.len(),
+            2,
+            "expected 2 distinct flag buttons for overdue + deferred rows, got {}",
+            flag_nodes.len()
+        );
+        assert_ne!(flag_nodes[0].0, flag_nodes[1].0);
+
+        // Clicking each completion checkbox independently dispatches ToggleComplete(shared_task_id).
+        for (_, bounds) in check_nodes {
+            harness.actions.clear();
+            click_bounds(&mut ctx, &mut target, &mut harness, bounds);
+            assert!(
+                harness
+                    .actions
+                    .contains(&ForecastUiAction::ToggleComplete(shared_task_id)),
+                "clicking completion checkbox at {bounds:?} should emit ToggleComplete"
+            );
+        }
+
+        // Clicking each flag button independently dispatches ToggleFlag(shared_task_id).
+        for (_, bounds) in flag_nodes {
+            harness.actions.clear();
+            click_bounds(&mut ctx, &mut target, &mut harness, bounds);
+            assert!(
+                harness
+                    .actions
+                    .contains(&ForecastUiAction::ToggleFlag(shared_task_id)),
+                "clicking flag button at {bounds:?} should emit ToggleFlag"
+            );
+        }
+
+        // Selecting the shared task keeps both rows' controls distinct in the selected-card branch too.
+        harness.model.selected_task_id = Some(shared_task_id);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let selected_check_count = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == Role::CheckBox && node.label() == Some(check_label.as_str())
+            })
+            .count();
+        assert_eq!(selected_check_count, 2);
+    }
+
+    #[test]
+    fn selection_helpers_reveal_spawned_recurring_task_and_highlight_blue_card() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let next_week = today + Duration::days(7);
+        let far_future = today + Duration::days(21);
+
+        let mut next_occ = sample_row(
+            "每周例会复盘",
+            ForecastEntryKind::DueOnDate,
+            next_week,
+            Some("2026-12-11T10:00"),
+            None,
+            TaskUrgency::None,
+        );
+        next_occ.note = Some("下一期自动派生的重复任务备注".to_string());
+        let next_id = next_occ.task_id;
+
+        let future_row = sample_row(
+            "月度预算复核",
+            ForecastEntryKind::DueOnDate,
+            far_future,
+            Some("2026-12-25T18:00"),
+            None,
+            TaskUrgency::None,
+        );
+        let future_id = future_row.task_id;
+        let missing_id = Uuid::new_v4();
+
+        // Filter is narrowed to today when the previous occurrence is completed and next_id lands on next_week.
+        let mut model = ForecastUiModel::from_rows(
+            today,
+            now,
+            vec![next_occ, future_row],
+            ForecastFilterSelection::Day(today),
+            false,
+            None,
+        );
+
+        assert!(model.contains_task(next_id));
+        assert!(!model.contains_visible_task(next_id));
+        assert_eq!(
+            model.first_date_for_task(next_id),
+            Some(ForecastFilterSelection::Day(next_week))
+        );
+        assert_eq!(
+            model.first_date_for_task(future_id),
+            Some(ForecastFilterSelection::Future)
+        );
+        assert!(!model.contains_task(missing_id));
+        assert_eq!(model.first_date_for_task(missing_id), None);
+
+        assert!(model.select_and_reveal_task(next_id));
+        assert_eq!(model.selected_task_id, Some(next_id));
+        assert_eq!(model.filter, ForecastFilterSelection::Day(next_week));
+        assert!(model.contains_visible_task(next_id));
+
+        let mut harness = ForecastHarness {
+            model,
+            state: ForecastUiState::default(),
+            actions: Vec::new(),
+        };
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(960.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(has_text(&ctx, "每周例会复盘"));
+        // Expanded selected blue card renders the note preview line.
+        assert!(has_text(&ctx, "下一期自动派生的重复任务备注"));
     }
 }
