@@ -6,7 +6,9 @@
 //! cadence or project lifecycle status, add inline next actions, and click `✓ 标记已检查` to
 //! advance smoothly to the next project in queue.
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime};
+use std::ops::Range;
+
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone};
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui};
 use fovea_core::{
@@ -43,8 +45,28 @@ pub const REVIEW_INTERVAL_PRESETS: [(u32, &str); 4] = [
     (30, "每 1 个月"),
 ];
 
+/// Sentinel value for [`ReviewProjectItem::review_interval_days`] indicating that periodic review
+/// is disabled (`review_interval_days = None` in `fovea-core`).
+pub const REVIEW_CADENCE_DISABLED: u32 = 0;
+
 /// Maximum custom review cadence in days (10 years) to guard against malformed input.
 const MAX_REVIEW_INTERVAL_DAYS: u32 = 3650;
+
+const DEFAULT_REVIEW_UNSELECTED_ROW_H: f32 = 42.0;
+const DEFAULT_REVIEW_SELECTED_ROW_H: f32 = 96.0;
+const REVIEW_VIRTUAL_OVERSCAN_ROWS: usize = 6;
+const OUTLINE_VIRTUAL_THRESHOLD: usize = 64;
+const OUTLINE_ROW_SLOT_H: f32 = 47.0;
+const OUTLINE_VIRTUAL_OVERSCAN_ROWS: usize = 8;
+
+/// Formats a UTC timestamp as a `YYYY-MM-DD` calendar date in the supplied timezone.
+pub fn format_utc_timestamp_in_tz<Tz: TimeZone>(ts: &UtcTimestamp, tz: &Tz) -> String {
+    ts.to_datetime()
+        .with_timezone(tz)
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string()
+}
 
 /// Returns the Review view accent color adapted for Light or Dark mode.
 pub const fn review_accent(dark: bool) -> Color {
@@ -87,6 +109,8 @@ pub struct ReviewProjectItem {
     pub project_type: ProjectType,
     pub flagged: bool,
     pub last_reviewed_at: Option<UtcTimestamp>,
+    /// Periodic review cadence in days (`0` / [`REVIEW_CADENCE_DISABLED`] means periodic review is
+    /// disabled for this project).
     pub review_interval_days: u32,
     pub next_review_date: NaiveDate,
     pub is_due: bool,
@@ -95,14 +119,85 @@ pub struct ReviewProjectItem {
 }
 
 impl ReviewProjectItem {
+    /// Constructs a [`ReviewProjectItem`] from optional core review cadence fields, encoding a
+    /// disabled cadence (`None` or `Some(0)`) with [`REVIEW_CADENCE_DISABLED`] and `is_due = false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_optional_cadence(
+        project_id: Uuid,
+        title: String,
+        note: Option<String>,
+        folder_path: Vec<String>,
+        status: ProjectStatus,
+        project_type: ProjectType,
+        flagged: bool,
+        last_reviewed_at: Option<UtcTimestamp>,
+        review_interval_days: Option<u32>,
+        next_review_date: Option<NaiveDate>,
+        is_due: bool,
+        remaining_task_count: usize,
+        available_next_count: usize,
+        today: NaiveDate,
+    ) -> Self {
+        let interval = review_interval_days
+            .filter(|&days| days > 0)
+            .unwrap_or(REVIEW_CADENCE_DISABLED);
+        let has_cadence = interval > 0;
+        Self {
+            project_id,
+            title,
+            note,
+            folder_path,
+            status,
+            project_type,
+            flagged,
+            last_reviewed_at,
+            review_interval_days: interval,
+            next_review_date: if has_cadence {
+                next_review_date.unwrap_or(today)
+            } else {
+                today
+            },
+            is_due: has_cadence && is_due,
+            remaining_task_count,
+            available_next_count,
+        }
+    }
+
+    /// Returns `true` when this project has an active periodic review cadence (`>= 1` day).
+    pub const fn has_review_cadence(&self) -> bool {
+        self.review_interval_days > 0
+    }
+
+    /// Returns `true` when this project both has periodic review enabled and is currently due.
+    pub const fn is_effectively_due(&self) -> bool {
+        self.has_review_cadence() && self.is_due
+    }
+
+    /// Returns the next scheduled review date when periodic review is enabled, or `None` when
+    /// periodic review is disabled.
+    pub const fn effective_next_review_date(&self) -> Option<NaiveDate> {
+        if self.has_review_cadence() {
+            Some(self.next_review_date)
+        } else {
+            None
+        }
+    }
+
     /// Signed days past `next_review_date` relative to `today` (`> 0` overdue, `0` due today,
-    /// `< 0` scheduled in the future).
+    /// `< 0` scheduled in the future). Returns `0` when periodic review is disabled.
     pub fn overdue_days(&self, today: NaiveDate) -> i64 {
+        if !self.has_review_cadence() {
+            return 0;
+        }
         (today - self.next_review_date).num_days()
     }
 
-    /// Formats a concise Simplified Chinese review due hint (`已超期 3 天` / `今日待检查` / `5 天后`).
+    /// Formats a concise Simplified Chinese review due hint (`未开启检查` / `已超期 3 天` /
+    /// `今日待检查` / `5 天后`).
     pub fn due_status_label(&self, today: NaiveDate) -> String {
+        if !self.has_review_cadence() {
+            return "未开启检查".to_string();
+        }
         let delta = self.overdue_days(today);
         if delta > 0 {
             format!("已超期 {delta} 天")
@@ -121,19 +216,17 @@ impl ReviewProjectItem {
         matches!(self.status, ProjectStatus::Active) && self.available_next_count == 0
     }
 
-    /// Formats `last_reviewed_at` as a short `YYYY-MM-DD` label (or `从未检查`).
-    pub fn last_reviewed_label(&self) -> String {
+    /// Formats `last_reviewed_at` as a short `YYYY-MM-DD` label in `tz` (or `从未检查`).
+    pub fn last_reviewed_label_in_tz<Tz: TimeZone>(&self, tz: &Tz) -> String {
         match &self.last_reviewed_at {
-            Some(ts) => {
-                let raw = ts.as_str();
-                if raw.len() >= 10 {
-                    raw[..10].to_string()
-                } else {
-                    raw.to_string()
-                }
-            }
+            Some(ts) => format_utc_timestamp_in_tz(ts, tz),
             None => "从未检查".to_string(),
         }
+    }
+
+    /// Formats `last_reviewed_at` as a short `YYYY-MM-DD` label in the local timezone (or `从未检查`).
+    pub fn last_reviewed_label(&self) -> String {
+        self.last_reviewed_label_in_tz(&Local)
     }
 }
 
@@ -204,18 +297,27 @@ pub struct ReviewUiModel {
 
 impl ReviewUiModel {
     /// Returns all due projects sorted deterministically by `next_review_date` ascending, then
-    /// title, then `project_id`.
+    /// title, then `project_id`. Projects with disabled cadence (`review_interval_days == 0`) are
+    /// excluded.
     pub fn due_projects(&self) -> Vec<&ReviewProjectItem> {
-        let mut list: Vec<&ReviewProjectItem> = self.projects.iter().filter(|p| p.is_due).collect();
+        let mut list: Vec<&ReviewProjectItem> = self
+            .projects
+            .iter()
+            .filter(|p| p.is_effectively_due())
+            .collect();
         sort_review_projects(&mut list);
         list
     }
 
     /// Returns all projects visible in the outline sidebar under the active [`ReviewOutlineMode`],
-    /// sorted by `next_review_date` ascending (due items first).
+    /// sorted by `next_review_date` ascending (due items first, disabled-cadence items last).
     pub fn visible_outline_projects(&self) -> Vec<&ReviewProjectItem> {
         let mut list: Vec<&ReviewProjectItem> = match self.outline_mode {
-            ReviewOutlineMode::DueOnly => self.projects.iter().filter(|p| p.is_due).collect(),
+            ReviewOutlineMode::DueOnly => self
+                .projects
+                .iter()
+                .filter(|p| p.is_effectively_due())
+                .collect(),
             ReviewOutlineMode::AllReviewable => self.projects.iter().collect(),
         };
         sort_review_projects(&mut list);
@@ -247,8 +349,9 @@ impl ReviewUiModel {
 
 fn sort_review_projects(list: &mut [&ReviewProjectItem]) {
     list.sort_by(|a, b| {
-        b.is_due
-            .cmp(&a.is_due)
+        b.is_effectively_due()
+            .cmp(&a.is_effectively_due())
+            .then_with(|| b.has_review_cadence().cmp(&a.has_review_cadence()))
             .then_with(|| a.next_review_date.cmp(&b.next_review_date))
             .then_with(|| a.title.cmp(&b.title))
             .then_with(|| a.project_id.cmp(&b.project_id))
@@ -282,8 +385,8 @@ pub enum ReviewUiAction {
     ToggleTaskFlag(Uuid),
 }
 
-/// Transient UI-only draft state for [`render_review_stage`].
-#[derive(Debug, Clone, Default)]
+/// Transient UI-only draft and viewport virtualization state for [`render_review_stage`].
+#[derive(Debug, Clone)]
 pub struct ReviewUiState {
     /// Inline `+ 为此项目添加下一步动作…` input buffer.
     pub new_action_draft: String,
@@ -291,17 +394,93 @@ pub struct ReviewUiState {
     pub custom_interval_draft: String,
     /// Tracks which project `custom_interval_draft` was synced from so switching projects resets it.
     custom_interval_project_id: Option<Uuid>,
+    /// Last observed `review_interval_days` for the selected project so external cadence toggles
+    /// (e.g. disabling cadence in the Inspector) immediately refresh `custom_interval_draft`.
+    synced_interval_days: Option<u32>,
     /// Inline validation feedback when a custom interval entry is invalid.
     pub custom_interval_error: Option<String>,
+    viewport_rect: Rect,
+    tasks_anchor_rect: Rect,
+    last_scroll_y: f32,
+    scroll_epoch: u64,
+    unselected_row_h: f32,
+    selected_row_h: f32,
+    last_rendered_range: Range<usize>,
+    last_total_tasks: usize,
+}
+
+impl Default for ReviewUiState {
+    fn default() -> Self {
+        Self {
+            new_action_draft: String::new(),
+            custom_interval_draft: String::new(),
+            custom_interval_project_id: None,
+            synced_interval_days: None,
+            custom_interval_error: None,
+            viewport_rect: Rect::default(),
+            tasks_anchor_rect: Rect::default(),
+            last_scroll_y: 0.0,
+            scroll_epoch: 0,
+            unselected_row_h: DEFAULT_REVIEW_UNSELECTED_ROW_H,
+            selected_row_h: DEFAULT_REVIEW_SELECTED_ROW_H,
+            last_rendered_range: 0..0,
+            last_total_tasks: 0,
+        }
+    }
 }
 
 impl ReviewUiState {
+    /// Resets cached scroll geometry and advances the scroll container key so the review stage
+    /// starts cleanly from the top (e.g. when switching projects).
+    pub fn reset_scroll(&mut self) {
+        self.tasks_anchor_rect = Rect::default();
+        self.last_scroll_y = 0.0;
+        self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
+    }
+
+    /// Number of project task rows materialized during the most recent render pass.
+    pub const fn last_rendered_tasks(&self) -> usize {
+        self.last_rendered_range
+            .end
+            .saturating_sub(self.last_rendered_range.start)
+    }
+
+    /// Index range of project task rows materialized during the most recent render pass.
+    pub fn last_rendered_range(&self) -> Range<usize> {
+        self.last_rendered_range.clone()
+    }
+
+    /// Total number of task rows in the selected project during the most recent render pass.
+    pub const fn last_total_tasks(&self) -> usize {
+        self.last_total_tasks
+    }
+
+    /// Most recently measured scroll viewport rectangle of the review stage body.
+    pub const fn viewport_rect(&self) -> Rect {
+        self.viewport_rect
+    }
+
+    /// Most recently measured vertical scroll offset of the review stage body in logical pixels.
+    pub const fn last_scroll_y(&self) -> f32 {
+        self.last_scroll_y
+    }
+
     fn sync_project(&mut self, project: &ReviewProjectItem) {
-        if self.custom_interval_project_id != Some(project.project_id) {
+        let project_changed = self.custom_interval_project_id != Some(project.project_id);
+        let interval_changed = self.synced_interval_days != Some(project.review_interval_days);
+        if project_changed {
             self.custom_interval_project_id = Some(project.project_id);
-            self.custom_interval_draft = project.review_interval_days.to_string();
-            self.custom_interval_error = None;
             self.new_action_draft.clear();
+            self.reset_scroll();
+        }
+        if project_changed || interval_changed {
+            self.synced_interval_days = Some(project.review_interval_days);
+            self.custom_interval_draft = if project.has_review_cadence() {
+                project.review_interval_days.to_string()
+            } else {
+                String::new()
+            };
+            self.custom_interval_error = None;
         }
     }
 }
@@ -328,13 +507,14 @@ pub fn render_review_outline(
         .overflow_hidden()
         .children(|ui| {
             // Outline header: purple-blue coffee cup + title + mode toggle capsule
-            ui.column()
+            let (_, header_resp) = ui
+                .column()
                 .w_fill()
                 .px(10)
                 .py(10)
                 .gap(8)
                 .bg(palette.outline_header_bg)
-                .children(|ui| {
+                .children_with_response(|ui| {
                     ui.row().w_fill().gap(6).items_center().children(|ui| {
                         ui.icon(IconName::Coffee).size(15).text_color(accent);
                         ui.text("定期检查")
@@ -372,30 +552,96 @@ pub fn render_review_outline(
 
             ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
 
-            // Scrollable review project queue
+            // Scrollable review project queue (windowed automatically for large project lists)
+            let (_, window_h) = ui.window_size();
+            let header_rect = header_resp.rect();
+            let viewport_top = if header_rect.h > 0.0 {
+                header_rect.y + header_rect.h + 1.0
+            } else {
+                0.0
+            };
+            let viewport_h = (window_h - viewport_top).max(200.0);
+
             ui.scroll().fill().children(|ui| {
                 if visible.is_empty() {
                     render_outline_empty_state(ui, &palette, accent, model, &mut actions);
                     return;
                 }
 
-                ui.column().w_fill().px(6).py(6).gap(3).children(|ui| {
-                    for project in &visible {
-                        let selected = model.selected_project_id == Some(project.project_id);
-                        ui.key(("review_outline_proj", project.project_id), |ui| {
-                            if render_outline_project_row(
-                                ui,
-                                &palette,
-                                accent,
-                                project,
-                                model.today,
-                                selected,
-                            ) {
-                                actions.push(ReviewUiAction::SelectProject(project.project_id));
-                            }
-                        });
-                    }
-                });
+                if visible.len() > OUTLINE_VIRTUAL_THRESHOLD {
+                    let (_, anchor_resp) = ui.column().w_fill().h(0).children_with_response(|_| {});
+                    let anchor_rect = anchor_resp.rect();
+                    let pointer_in_outline = ui.pointer().is_some_and(|(px, py)| {
+                        header_rect.h > 0.0
+                            && px >= header_rect.x
+                            && px <= header_rect.x + width
+                            && py >= viewport_top
+                    });
+                    let wheel_dy = if pointer_in_outline {
+                        ui.input().scroll
+                    } else {
+                        0.0
+                    };
+                    let raw_scroll_y = if header_rect.h > 0.0 && anchor_rect.w > 0.0 {
+                        (viewport_top - anchor_rect.y + wheel_dy).max(0.0)
+                    } else {
+                        wheel_dy.max(0.0)
+                    };
+                    let slice = compute_review_virtual_slice(
+                        visible.len(),
+                        None,
+                        raw_scroll_y,
+                        viewport_h,
+                        OUTLINE_ROW_SLOT_H,
+                        OUTLINE_ROW_SLOT_H,
+                        OUTLINE_VIRTUAL_OVERSCAN_ROWS,
+                    );
+                    ui.column().w_fill().px(6).py(6).children(|ui| {
+                        if slice.top_spacer_h > 0.0 {
+                            ui.container(Style::default().w_fill().h(slice.top_spacer_h));
+                        }
+                        for project in &visible[slice.start_idx..slice.end_idx] {
+                            let selected = model.selected_project_id == Some(project.project_id);
+                            ui.key(("review_outline_proj", project.project_id), |ui| {
+                                ui.column().w_fill().pb(3).children(|ui| {
+                                    if render_outline_project_row(
+                                        ui,
+                                        &palette,
+                                        accent,
+                                        project,
+                                        model.today,
+                                        selected,
+                                    ) {
+                                        actions.push(ReviewUiAction::SelectProject(
+                                            project.project_id,
+                                        ));
+                                    }
+                                });
+                            });
+                        }
+                        if slice.bottom_spacer_h > 0.0 {
+                            ui.container(Style::default().w_fill().h(slice.bottom_spacer_h));
+                        }
+                    });
+                } else {
+                    ui.column().w_fill().px(6).py(6).gap(3).children(|ui| {
+                        for project in &visible {
+                            let selected = model.selected_project_id == Some(project.project_id);
+                            ui.key(("review_outline_proj", project.project_id), |ui| {
+                                if render_outline_project_row(
+                                    ui,
+                                    &palette,
+                                    accent,
+                                    project,
+                                    model.today,
+                                    selected,
+                                ) {
+                                    actions.push(ReviewUiAction::SelectProject(project.project_id));
+                                }
+                            });
+                        }
+                    });
+                }
             });
         });
 
@@ -521,11 +767,19 @@ fn render_outline_project_row(
     selected: bool,
 ) -> bool {
     let status_color = palette.project_status_color(project.status);
-    let overdue_days = project.overdue_days(today);
+    let has_cadence = project.has_review_cadence();
+    let is_due = project.is_effectively_due();
+    let overdue_days = if has_cadence {
+        project.overdue_days(today)
+    } else {
+        0
+    };
     let due_hint = project.due_status_label(today);
-    let due_hint_color = if overdue_days > 0 {
+    let due_hint_color = if !has_cadence {
+        palette.text_muted
+    } else if overdue_days > 0 {
         palette.overdue
-    } else if project.is_due {
+    } else if is_due {
         accent
     } else {
         palette.text_muted
@@ -565,7 +819,7 @@ fn render_outline_project_row(
 
                 ui.text(&due_hint)
                     .text_size(11)
-                    .when(project.is_due, |t| t.font_medium())
+                    .when(is_due, |t| t.font_medium())
                     .text_color(due_hint_color)
                     .truncate();
             });
@@ -659,6 +913,8 @@ pub(crate) fn render_review_stage_with_appear(
 
     ui.column().fill().bg(palette.stage_bg).children(|ui| {
         let Some(project) = model.selected_project() else {
+            state.last_rendered_range = 0..0;
+            state.last_total_tasks = 0;
             render_stage_celebration_or_empty(ui, &palette, accent, model, &mut actions);
             return;
         };
@@ -670,53 +926,128 @@ pub(crate) fn render_review_stage_with_appear(
 
         ui.container(Style::default().w_fill().h(1).bg(palette.row_divider));
 
-        // Scrollable workbench body (summary card + health diagnostic + quick add + task list)
-        ui.scroll().fill().children(|ui| {
-            ui.column()
-                .w_fill()
-                .px(24)
-                .pt(14)
-                .pb(24)
-                .gap(12)
-                .children(|ui| {
-                    // 2. Project review summary card (last reviewed, interval presets + custom, status)
-                    render_review_summary_card(
-                        ui,
-                        &palette,
-                        accent,
-                        model.today,
-                        project,
-                        state,
-                        &mut actions,
-                    );
+        // Scrollable workbench body (summary card + health diagnostic + quick add + virtualized task list)
+        let (_, window_h) = ui.window_size();
+        let prev_viewport = state.viewport_rect;
+        let prev_tasks_anchor = state.tasks_anchor_rect;
+        let viewport_h = if prev_viewport.h > 1.0 {
+            prev_viewport.h
+        } else {
+            (window_h - 140.0).max(240.0)
+        };
+        let pointer_in_viewport = ui
+            .pointer()
+            .is_some_and(|(px, py)| prev_viewport.h > 1.0 && prev_viewport.contains(px, py));
+        let wheel_dy = if pointer_in_viewport {
+            ui.input().scroll
+        } else {
+            0.0
+        };
 
-                    // 3. GTD next-action health diagnostic banner (when active & available_next == 0)
-                    if project.needs_next_action_warning() {
-                        render_next_action_warning_banner(ui, &palette, project, &mut actions);
-                    }
+        let mut live_scroll_y = state.last_scroll_y;
+        let mut new_tasks_anchor_rect = Rect::default();
+        let mut rendered_range = 0..0;
+        let mut measured_unselected_h: Option<f32> = None;
+        let mut measured_selected_h: Option<f32> = None;
 
-                    // 4. Inline "+ 为此项目添加下一步动作…" quick input
-                    render_inline_next_action_bar(
-                        ui,
-                        &palette,
-                        accent,
-                        project,
-                        state,
-                        &mut actions,
-                    );
+        let ((), viewport_resp) = ui.column().fill().children_with_response(|ui| {
+            ui.key(
+                (
+                    "review_stage_scroll",
+                    project.project_id,
+                    state.scroll_epoch,
+                ),
+                |ui| {
+                    ui.scroll().fill().children(|ui| {
+                        // Top probe for live scroll offset (tracks both wheel & scrollbar drags).
+                        let (_, top_anchor_resp) =
+                            ui.column().w_fill().h(0).children_with_response(|_| {});
+                        let top_anchor_rect = top_anchor_resp.rect();
+                        if prev_viewport.h > 1.0 && top_anchor_rect.w > 0.0 {
+                            live_scroll_y = (prev_viewport.y - top_anchor_rect.y).max(0.0);
+                        }
 
-                    // 5. Project task checklist
-                    render_review_project_tasks(
-                        ui,
-                        &palette,
-                        accent,
-                        model,
-                        project,
-                        appear,
-                        &mut actions,
-                    );
-                });
+                        ui.column()
+                            .w_fill()
+                            .px(24)
+                            .pt(14)
+                            .pb(24)
+                            .gap(12)
+                            .children(|ui| {
+                                // 2. Project review summary card (last reviewed, interval presets + custom, status)
+                                render_review_summary_card(
+                                    ui,
+                                    &palette,
+                                    accent,
+                                    model.today,
+                                    project,
+                                    state,
+                                    &mut actions,
+                                );
+
+                                // 3. GTD next-action health diagnostic banner (when active & available_next == 0)
+                                if project.needs_next_action_warning() {
+                                    render_next_action_warning_banner(
+                                        ui,
+                                        &palette,
+                                        project,
+                                        &mut actions,
+                                    );
+                                }
+
+                                // 4. Inline "+ 为此项目添加下一步动作…" quick input
+                                render_inline_next_action_bar(
+                                    ui,
+                                    &palette,
+                                    accent,
+                                    project,
+                                    state,
+                                    &mut actions,
+                                );
+
+                                // 5. Virtualized project task checklist
+                                let metrics = render_review_project_tasks(
+                                    ui,
+                                    &palette,
+                                    accent,
+                                    model,
+                                    project,
+                                    ReviewTaskListVirtualCtx {
+                                        prev_viewport,
+                                        prev_tasks_anchor,
+                                        viewport_h,
+                                        wheel_dy,
+                                        unselected_row_h: state.unselected_row_h.max(28.0),
+                                        selected_row_h: state.selected_row_h.max(56.0),
+                                    },
+                                    appear,
+                                    &mut actions,
+                                );
+                                new_tasks_anchor_rect = metrics.tasks_anchor_rect;
+                                rendered_range = metrics.rendered_range;
+                                measured_unselected_h = metrics.measured_unselected_h;
+                                measured_selected_h = metrics.measured_selected_h;
+                            });
+                    });
+                },
+            );
         });
+
+        state.viewport_rect = viewport_resp.rect();
+        state.tasks_anchor_rect = new_tasks_anchor_rect;
+        state.last_scroll_y = live_scroll_y;
+        state.last_rendered_range = rendered_range;
+        state.last_total_tasks = model.selected_project_tasks.len();
+        if let Some(h) = measured_unselected_h
+            && (h - state.unselected_row_h).abs() > 1.0
+        {
+            state.unselected_row_h = h;
+        }
+        if let Some(h) = measured_selected_h
+            && (h - state.selected_row_h).abs() > 1.0
+        {
+            state.selected_row_h = h;
+        }
     });
 
     actions
@@ -945,8 +1276,29 @@ fn render_review_summary_card(
     actions: &mut Vec<ReviewUiAction>,
 ) {
     let last_reviewed = project.last_reviewed_label();
-    let due_hint = project.due_status_label(today);
-    let next_date_str = project.next_review_date.format("%Y-%m-%d").to_string();
+    let has_cadence = project.has_review_cadence();
+    let is_due = project.is_effectively_due();
+    let next_review_meta = if has_cadence {
+        let due_hint = project.due_status_label(today);
+        let next_date_str = project.next_review_date.format("%Y-%m-%d").to_string();
+        format!("下次检查：{next_date_str}（{due_hint}）")
+    } else {
+        "无下次检查计划".to_string()
+    };
+    let next_review_color = if !has_cadence {
+        palette.text_muted
+    } else if project.overdue_days(today) > 0 {
+        palette.overdue
+    } else if is_due {
+        accent
+    } else {
+        palette.text_secondary
+    };
+    let cadence_heading = if has_cadence {
+        format!("检查周期（当前每 {} 天）", project.review_interval_days)
+    } else {
+        "检查周期（未设置检查周期）".to_string()
+    };
 
     ui.column()
         .w_fill()
@@ -973,15 +1325,9 @@ fn render_review_summary_card(
                     let _ = meta_inline_item(
                         ui,
                         IconName::Calendar,
-                        &format!("下次检查：{next_date_str}（{due_hint}）"),
-                        if project.overdue_days(today) > 0 {
-                            palette.overdue
-                        } else if project.is_due {
-                            accent
-                        } else {
-                            palette.text_secondary
-                        },
-                        project.is_due,
+                        &next_review_meta,
+                        next_review_color,
+                        is_due,
                     );
                     let _ = meta_inline_item(
                         ui,
@@ -1003,13 +1349,10 @@ fn render_review_summary_card(
 
             // Row 2: Review cadence segmented control + custom days input
             ui.column().w_fill().gap(6).children(|ui| {
-                ui.text(format!(
-                    "检查周期（当前每 {} 天）",
-                    project.review_interval_days
-                ))
-                .text_size(12)
-                .font_semibold()
-                .text_color(palette.text_secondary);
+                ui.text(cadence_heading)
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(palette.text_secondary);
 
                 ui.flow()
                     .w_fill()
@@ -1308,15 +1651,147 @@ fn render_inline_next_action_bar(
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ReviewVirtualSlice {
+    start_idx: usize,
+    end_idx: usize,
+    top_spacer_h: f32,
+    bottom_spacer_h: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ReviewTaskListVirtualCtx {
+    prev_viewport: Rect,
+    prev_tasks_anchor: Rect,
+    viewport_h: f32,
+    wheel_dy: f32,
+    unselected_row_h: f32,
+    selected_row_h: f32,
+}
+
+#[derive(Debug, Clone)]
+struct ReviewTaskListMetrics {
+    tasks_anchor_rect: Rect,
+    rendered_range: Range<usize>,
+    measured_unselected_h: Option<f32>,
+    measured_selected_h: Option<f32>,
+}
+
+fn review_row_top_y(
+    idx: usize,
+    selected_idx: Option<usize>,
+    unselected_h: f32,
+    selected_h: f32,
+) -> f32 {
+    match selected_idx {
+        Some(sel) if idx > sel => (idx - 1) as f32 * unselected_h + selected_h,
+        _ => idx as f32 * unselected_h,
+    }
+}
+
+fn review_row_index_at_y(
+    y: f32,
+    total: usize,
+    selected_idx: Option<usize>,
+    unselected_h: f32,
+    selected_h: f32,
+) -> usize {
+    if total == 0 || y <= 0.0 {
+        return 0;
+    }
+    let idx = match selected_idx {
+        Some(sel) if sel < total => {
+            let sel_top = sel as f32 * unselected_h;
+            let sel_bottom = sel_top + selected_h;
+            if y < sel_top {
+                (y / unselected_h).floor() as usize
+            } else if y < sel_bottom {
+                sel
+            } else {
+                sel + 1 + ((y - sel_bottom) / unselected_h).floor() as usize
+            }
+        }
+        _ => (y / unselected_h).floor() as usize,
+    };
+    idx.min(total - 1)
+}
+
+/// Computes the visible index slice `[start_idx..end_idx]` and exact top/bottom spacer heights in
+/// strictly O(1) time and O(1) space. `list_scroll_y_signed` may be negative while header cards
+/// above the list still occupy part of the viewport.
+fn compute_review_virtual_slice(
+    total: usize,
+    selected_idx: Option<usize>,
+    list_scroll_y_signed: f32,
+    viewport_h: f32,
+    unselected_h: f32,
+    selected_h: f32,
+    overscan: usize,
+) -> ReviewVirtualSlice {
+    if total == 0 {
+        return ReviewVirtualSlice {
+            start_idx: 0,
+            end_idx: 0,
+            top_spacer_h: 0.0,
+            bottom_spacer_h: 0.0,
+        };
+    }
+
+    let selected_idx = selected_idx.filter(|&i| i < total);
+    let unselected_h = unselected_h.max(1.0);
+    let selected_h = selected_h.max(unselected_h);
+    let viewport_h = viewport_h.max(unselected_h);
+    let total_h = review_row_top_y(total, selected_idx, unselected_h, selected_h);
+
+    let max_scroll = (total_h - viewport_h).max(0.0);
+    let vis_start = list_scroll_y_signed.clamp(0.0, max_scroll);
+    let vis_end = (list_scroll_y_signed + viewport_h).clamp(vis_start, total_h);
+
+    let first_vis = review_row_index_at_y(vis_start, total, selected_idx, unselected_h, selected_h);
+    let last_vis = if vis_end <= vis_start {
+        first_vis
+    } else {
+        review_row_index_at_y(
+            (vis_end - 0.5).max(0.0),
+            total,
+            selected_idx,
+            unselected_h,
+            selected_h,
+        )
+    };
+
+    let start_idx = first_vis.saturating_sub(overscan);
+    let end_idx = (last_vis + 1 + overscan).min(total);
+    let top_spacer_h = review_row_top_y(start_idx, selected_idx, unselected_h, selected_h);
+    let end_y = review_row_top_y(end_idx, selected_idx, unselected_h, selected_h);
+    let bottom_spacer_h = (total_h - end_y).max(0.0);
+
+    ReviewVirtualSlice {
+        start_idx,
+        end_idx,
+        top_spacer_h,
+        bottom_spacer_h,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_review_project_tasks(
     ui: &mut Ui<'_>,
     palette: &Palette,
     accent: Color,
     model: &ReviewUiModel,
     project: &ReviewProjectItem,
+    vctx: ReviewTaskListVirtualCtx,
     mut appear: Option<&mut AppearTracker>,
     actions: &mut Vec<ReviewUiAction>,
-) {
+) -> ReviewTaskListMetrics {
+    let mut metrics = ReviewTaskListMetrics {
+        tasks_anchor_rect: Rect::default(),
+        rendered_range: 0..0,
+        measured_unselected_h: None,
+        measured_selected_h: None,
+    };
+
     ui.column().w_fill().gap(4).children(|ui| {
         ui.row()
             .w_fill()
@@ -1363,47 +1838,103 @@ fn render_review_project_tasks(
             return;
         }
 
-        let total = model.selected_project_tasks.len();
-        for (idx, row) in model.selected_project_tasks.iter().enumerate() {
-            let selected = model.selected_task_id == Some(row.task_id);
-            let next_selected = model
-                .selected_project_tasks
-                .get(idx + 1)
-                .is_some_and(|next| model.selected_task_id == Some(next.task_id));
-            let appear_progress = appear.as_deref_mut().map_or(1.0, |tracker| {
-                tracker.progress(ui, AppearEntity::Task(row.task_id))
-            });
-            let spec = if selected {
-                AppearSpec::TASK_SELECTED
-            } else {
-                AppearSpec::TASK_UNSELECTED
-            };
+        // Probe the task list's live top Y inside the scroll container BEFORE computing the
+        // virtual slice. On scrollbar drag frames, CPUI updates layout before settle pass 2 so
+        // `tasks_anchor_rect.y` already reflects the live scroll offset with zero blank frames.
+        let (_, tasks_anchor_resp) = ui.column().w_fill().h(0).children_with_response(|_| {});
+        let tasks_anchor_rect = tasks_anchor_resp.rect();
+        metrics.tasks_anchor_rect = tasks_anchor_rect;
 
-            ui.key(("review_task", row.task_id), |ui| {
-                appear_reveal(ui, appear_progress, spec, |ui, _anim| {
-                    let (_, row_resp) = ui.column().w_fill().children_with_response(|ui| {
-                        render_review_task_row(
-                            ui,
-                            palette,
-                            accent,
-                            row,
-                            selected,
-                            model.now_local,
-                            actions,
-                        );
-                        if !selected && idx + 1 < total && !next_selected {
-                            ui.row().w_fill().px(12).children(|ui| {
-                                ui.container(
-                                    Style::default().w_fill().h(1).bg(palette.row_divider),
-                                );
-                            });
-                        }
-                    });
-                    ((), row_resp.rect().h)
+        let list_scroll_y_signed = if vctx.prev_viewport.h > 1.0 && tasks_anchor_rect.w > 0.0 {
+            vctx.prev_viewport.y - tasks_anchor_rect.y + vctx.wheel_dy
+        } else if vctx.prev_viewport.h > 1.0 && vctx.prev_tasks_anchor.w > 0.0 {
+            vctx.prev_viewport.y - vctx.prev_tasks_anchor.y + vctx.wheel_dy
+        } else {
+            vctx.wheel_dy
+        };
+
+        let total = model.selected_project_tasks.len();
+        let selected_idx = model.selected_task_id.and_then(|sel_id| {
+            model
+                .selected_project_tasks
+                .iter()
+                .position(|r| r.task_id == sel_id)
+        });
+        let slice = compute_review_virtual_slice(
+            total,
+            selected_idx,
+            list_scroll_y_signed,
+            vctx.viewport_h,
+            vctx.unselected_row_h,
+            vctx.selected_row_h,
+            REVIEW_VIRTUAL_OVERSCAN_ROWS,
+        );
+        metrics.rendered_range = slice.start_idx..slice.end_idx;
+
+        // Render inside a gap-free column so exact spacer + row heights preserve scroll geometry.
+        ui.column().w_fill().children(|ui| {
+            if slice.top_spacer_h > 0.0 {
+                ui.container(Style::default().w_fill().h(slice.top_spacer_h));
+            }
+
+            for idx in slice.start_idx..slice.end_idx {
+                let row = &model.selected_project_tasks[idx];
+                let selected = model.selected_task_id == Some(row.task_id);
+                let next_selected = model
+                    .selected_project_tasks
+                    .get(idx + 1)
+                    .is_some_and(|next| model.selected_task_id == Some(next.task_id));
+                let appear_progress = appear.as_deref_mut().map_or(1.0, |tracker| {
+                    tracker.progress(ui, AppearEntity::Task(row.task_id))
                 });
-            });
-        }
+                let spec = if selected {
+                    AppearSpec::TASK_SELECTED
+                } else {
+                    AppearSpec::TASK_UNSELECTED
+                };
+
+                let slot_h = ui.key(("review_task", row.task_id), |ui| {
+                    appear_reveal(ui, appear_progress, spec, |ui, _anim| {
+                        let (_, row_resp) = ui.column().w_fill().children_with_response(|ui| {
+                            render_review_task_row(
+                                ui,
+                                palette,
+                                accent,
+                                row,
+                                selected,
+                                model.now_local,
+                                actions,
+                            );
+                            if !selected && idx + 1 < total && !next_selected {
+                                ui.row().w_fill().px(12).children(|ui| {
+                                    ui.container(
+                                        Style::default().w_fill().h(1).bg(palette.row_divider),
+                                    );
+                                });
+                            } else if idx + 1 < total {
+                                ui.container(Style::default().w_fill().h(3));
+                            }
+                        });
+                        let h = row_resp.rect().h;
+                        (h, h)
+                    })
+                });
+                if slot_h.is_finite() && slot_h > 10.0 {
+                    if selected && (54.0..=240.0).contains(&slot_h) {
+                        metrics.measured_selected_h = Some(slot_h);
+                    } else if !selected && (24.0..=120.0).contains(&slot_h) {
+                        metrics.measured_unselected_h = Some(slot_h);
+                    }
+                }
+            }
+
+            if slice.bottom_spacer_h > 0.0 {
+                ui.container(Style::default().w_fill().h(slice.bottom_spacer_h));
+            }
+        });
     });
+
+    metrics
 }
 
 fn render_review_task_row(
@@ -2411,5 +2942,262 @@ mod tests {
             project_id,
             status: ProjectStatus::Completed,
         }));
+    }
+
+    #[test]
+    fn formats_last_reviewed_at_in_target_timezone_instead_of_utc() {
+        use chrono::{FixedOffset, Local};
+
+        let today = sample_today();
+        let mut project = sample_project(
+            "跨时区检查项目",
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            7,
+            today + Duration::days(4),
+            false,
+            1,
+            1,
+        );
+        // 2026-11-30T18:00:00Z is 2026-12-01 02:00:00 in Asia/Shanghai (UTC+8).
+        project.last_reviewed_at = Some(UtcTimestamp::parse("2026-11-30T18:00:00Z").unwrap());
+        let shanghai = FixedOffset::east_opt(8 * 3600).unwrap();
+        let new_york = FixedOffset::west_opt(5 * 3600).unwrap();
+
+        assert_eq!(project.last_reviewed_label_in_tz(&shanghai), "2026-12-01");
+        assert_eq!(project.last_reviewed_label_in_tz(&new_york), "2026-11-30");
+        assert_eq!(
+            project.last_reviewed_label(),
+            project.last_reviewed_label_in_tz(&Local)
+        );
+
+        // 2026-12-01T02:00:00Z is 2026-11-30 21:00:00 in UTC-5.
+        project.last_reviewed_at = Some(UtcTimestamp::parse("2026-12-01T02:00:00Z").unwrap());
+        assert_eq!(project.last_reviewed_label_in_tz(&new_york), "2026-11-30");
+        assert_eq!(project.last_reviewed_label_in_tz(&shanghai), "2026-12-01");
+
+        project.last_reviewed_at = None;
+        assert_eq!(project.last_reviewed_label_in_tz(&shanghai), "从未检查");
+        assert_eq!(project.last_reviewed_label(), "从未检查");
+    }
+
+    #[test]
+    fn headless_disabled_review_cadence_hides_default_interval_and_due_badges() {
+        let today = sample_today();
+        let disabled_id = Uuid::new_v4();
+        let disabled_project = ReviewProjectItem::with_optional_cadence(
+            disabled_id,
+            "关闭周期的长期参考项目".to_string(),
+            None,
+            vec!["参考".to_string()],
+            ProjectStatus::Active,
+            ProjectType::SingleActions,
+            false,
+            Some(UtcTimestamp::parse("2026-11-20T09:00:00Z").unwrap()),
+            None,
+            None,
+            true, // intentionally passed true to verify disabled cadence forces is_due = false
+            2,
+            1,
+            today,
+        );
+        assert!(!disabled_project.has_review_cadence());
+        assert!(!disabled_project.is_effectively_due());
+        assert_eq!(disabled_project.effective_next_review_date(), None);
+        assert_eq!(disabled_project.due_status_label(today), "未开启检查");
+        assert_eq!(disabled_project.overdue_days(today), 0);
+
+        let mut harness = ReviewHarness {
+            model: ReviewUiModel {
+                today,
+                now_local: today.and_hms_opt(11, 0, 0).unwrap(),
+                outline_mode: ReviewOutlineMode::AllReviewable,
+                projects: vec![disabled_project],
+                selected_project_id: Some(disabled_id),
+                selected_project_tasks: vec![sample_task("整理归档资料", true, true)],
+                selected_task_id: None,
+            },
+            state: ReviewUiState::default(),
+            actions: Vec::new(),
+        };
+        assert!(harness.model.due_projects().is_empty());
+        assert_eq!(harness.model.visible_outline_projects().len(), 1);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 760.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        assert!(has_text(&ctx, "未开启检查"));
+        assert!(has_text(&ctx, "未设置检查周期"));
+        assert!(has_text(&ctx, "无下次检查计划"));
+        assert!(!has_text(&ctx, "每 7 天"));
+        assert!(!has_text(&ctx, "每 0 天"));
+        assert!(!has_text(&ctx, "今日待检查"));
+        assert!(!has_text(&ctx, "已超期"));
+        assert!(harness.state.custom_interval_draft.is_empty());
+
+        // User can still enable a weekly review cadence via the preset pill
+        let week_btn =
+            find_node_bounds(&ctx, Role::Button, "检查周期：每 1 周").expect("weekly preset");
+        click_bounds(&mut ctx, &mut target, &mut harness, week_btn);
+        assert!(
+            harness
+                .actions
+                .contains(&ReviewUiAction::SetReviewInterval {
+                    project_id: disabled_id,
+                    days: 7,
+                })
+        );
+
+        // And can still manually mark the project reviewed
+        harness.actions.clear();
+        let mark_btn =
+            find_node_bounds(&ctx, Role::Button, "标记已检查").expect("mark reviewed button");
+        click_bounds(&mut ctx, &mut target, &mut harness, mark_btn);
+        assert!(
+            harness
+                .actions
+                .contains(&ReviewUiAction::MarkReviewed(disabled_id))
+        );
+    }
+
+    #[test]
+    fn headless_virtualizes_5000_review_tasks_with_strict_a11y_bound_and_scroll_click() {
+        let today = sample_today();
+        let huge_proj = sample_project(
+            "超大规模 5000 任务待检项目",
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            7,
+            today,
+            true,
+            5_000,
+            5_000,
+        );
+        let huge_proj_id = huge_proj.project_id;
+        let other_proj = sample_project(
+            "切换测试项目 B",
+            ProjectStatus::Active,
+            ProjectType::Sequential,
+            7,
+            today,
+            true,
+            20,
+            1,
+        );
+        let other_proj_id = other_proj.project_id;
+
+        let tasks: Vec<ReviewTaskRow> = (0..5_000usize)
+            .map(|i| ReviewTaskRow {
+                task_id: Uuid::new_v4(),
+                title: format!("检查清单大规模任务 #{i:04}"),
+                note: None,
+                tag_titles: Vec::new(),
+                effective_due_at: None,
+                effective_defer_at: None,
+                estimated_minutes: None,
+                lifecycle_status: TaskLifecycleStatus::Active,
+                flagged: false,
+                inherited_flagged: false,
+                flag_inheritance_source: None,
+                urgency: TaskUrgency::None,
+                is_available: true,
+                is_next_action: i == 0,
+            })
+            .collect();
+
+        let mut harness = ReviewHarness {
+            model: ReviewUiModel {
+                today,
+                now_local: today.and_hms_opt(10, 0, 0).unwrap(),
+                outline_mode: ReviewOutlineMode::DueOnly,
+                projects: vec![huge_proj, other_proj],
+                selected_project_id: Some(huge_proj_id),
+                selected_project_tasks: tasks,
+                selected_task_id: None,
+            },
+            state: ReviewUiState::default(),
+            actions: Vec::new(),
+        };
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 760.0, 1.0).unwrap();
+
+        // Settle initial viewport & row height measurement over 2 frames.
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        assert_eq!(harness.state.last_total_tasks(), 5_000);
+        assert!(
+            harness.state.last_rendered_tasks() <= 35,
+            "virtualized task window must stay tightly bounded, rendered {}",
+            harness.state.last_rendered_tasks()
+        );
+        let initial_nodes = ctx.accessibility().nodes.len();
+        assert!(
+            initial_nodes < 350,
+            "AccessKit node count for 5,000 review tasks must stay < 350, got {initial_nodes}"
+        );
+        assert!(has_text(&ctx, "检查清单大规模任务 #0000"));
+        assert!(!has_text(&ctx, "检查清单大规模任务 #0500"));
+
+        // Wheel-scroll downward inside the review stage viewport to reveal a far-down slice.
+        let vp = harness.state.viewport_rect();
+        assert!(vp.h > 200.0, "expected measured stage viewport, got {vp:?}");
+        ctx.input.pointer = Some((vp.x + vp.w * 0.5, vp.y + vp.h * 0.5));
+        ctx.input.scroll = 4_500.0;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        ctx.input.scroll = 0.0;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let scrolled_range = harness.state.last_rendered_range();
+        assert!(
+            scrolled_range.start > 50,
+            "wheel scroll should advance virtualized task window past row 50, got {scrolled_range:?}"
+        );
+        let scrolled_nodes = ctx.accessibility().nodes.len();
+        assert!(
+            scrolled_nodes < 350,
+            "AccessKit node count after wheel scroll must stay < 350, got {scrolled_nodes}"
+        );
+
+        // Pick a task safely inside the visible scrolled viewport and click its completion box.
+        let mid_idx = (scrolled_range.start + scrolled_range.end) / 2;
+        let revealed_task_id = harness.model.selected_project_tasks[mid_idx].task_id;
+        let revealed_title = harness.model.selected_project_tasks[mid_idx].title.clone();
+        assert!(
+            has_text(&ctx, &revealed_title),
+            "expected revealed task '{revealed_title}' in accessibility tree"
+        );
+        let checkbox_label = format!("完成状态：{revealed_title}");
+        let check_bounds = find_node_bounds(&ctx, Role::CheckBox, &checkbox_label)
+            .expect("revealed scrolled task completion checkbox");
+        assert!(
+            check_bounds.y0 >= vp.y as f64 && check_bounds.y1 <= (vp.y + vp.h) as f64,
+            "target checkbox {check_bounds:?} should lie inside viewport {vp:?}"
+        );
+        harness.actions.clear();
+        click_bounds(&mut ctx, &mut target, &mut harness, check_bounds);
+        assert!(
+            harness
+                .actions
+                .contains(&ReviewUiAction::ToggleTaskComplete(revealed_task_id))
+        );
+
+        // Switching to another project must automatically reset scroll back to the top.
+        harness.model.selected_project_id = Some(other_proj_id);
+        harness.model.selected_project_tasks = (0..20usize)
+            .map(|i| sample_task(&format!("项目 B 动作 #{i:02}"), true, i == 0))
+            .collect();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(harness.state.last_rendered_range().start, 0);
+        assert!(
+            harness.state.last_scroll_y() <= 1.0,
+            "project switch should reset scroll offset to 0, got {}",
+            harness.state.last_scroll_y()
+        );
+        assert!(has_text(&ctx, "项目 B 动作 #00"));
     }
 }
