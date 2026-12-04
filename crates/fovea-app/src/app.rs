@@ -7480,7 +7480,7 @@ impl FoveaApp {
         }
         let mut active_field = self.text_edit.focused_field();
         let mut batch: Vec<TextEditEvent> = Vec::new();
-        for item in &items {
+        for (item, _) in &items {
             match item {
                 CloseInputItem::Edit(ev) => batch.push(ev.clone()),
                 &CloseInputItem::LeftClick {
@@ -7538,14 +7538,23 @@ impl FoveaApp {
             true
         };
         self.pending_close_window = false;
-        let flushed = self.flush_pending_edits();
         if !drained_completely {
-            // Never approve exiting while unconsumed user input remains in the main window's
-            // Win32 queue; keep `predrained_close` armed so subsequent retry/restore stays synced.
+            // Never flush partial drafts or approve exiting while unconsumed user input remains in
+            // the main window's Win32 queue (e.g. a partially typed date `"2028-01-0"` whose
+            // trailing `'8'` has not been drained yet would fail schedule validation and roll back
+            // to empty/`NULL`). Replay any non-input main-window messages set aside during draining
+            // and keep `predrained_close` armed so subsequent retry/restore stays synced.
+            self.text_edit.restore_preserved_close_messages();
             return false;
         }
+        let flushed = self.flush_pending_edits();
         if flushed {
             self.text_edit.clear_predrained_close();
+        } else {
+            // Closing was rejected (e.g. SQLite write lock): replay any preserved main-window
+            // messages such as `WM_SYSCOMMAND(SC_RESTORE)` or `WM_TIMER` that were moved aside
+            // while draining input.
+            self.text_edit.restore_preserved_close_messages();
         }
         flushed
     }
@@ -15976,11 +15985,17 @@ mod tests {
                     .set_incomplete_unconsumed_close_items_for_test(first_chunk);
                 assert!(
                     !app.handle_close_requested(true),
-                    "incomplete drain must refuse exit even when drained prefix flushed"
+                    "incomplete drain must refuse exit without prematurely flushing partial drafts"
+                );
+                assert_eq!(
+                    app.inspector.task_drafts.title,
+                    format!("BASE{}", "a".repeat(100)),
+                    "drained prefix must remain intact in the live draft"
                 );
                 assert_eq!(
                     app.storage().get_task(task_id).unwrap().unwrap().title,
-                    format!("BASE{}", "a".repeat(100))
+                    "BASE",
+                    "incomplete drain must not flush partial drafts to SQLite prematurely"
                 );
 
                 let second_chunk: Vec<CloseInputItem> = (0..50)
@@ -15998,6 +16013,185 @@ mod tests {
             let reopened = Storage::open(&db_path).expect("reopen storage backlog");
             let saved = reopened.get_task(task_id).unwrap().unwrap();
             assert_eq!(saved.title, format!("BASE{}", "a".repeat(150)));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Round-10 Items 1 & 2 (P2):
+    /// 1. After a SQLite write lock rejects a minimized close that replayed `'a' -> click Note -> 'b'`,
+    ///    unlocking and immediately typing `'a'`, `'b'`, or `'z'` on the **very first restore frame**
+    ///    (both when CPUI buffered `"ab"+click` and when Win32 `PeekMessageW` already emptied
+    ///    CPUI's buffer) must persist Title `"BASEa"` and Note `"ba"` / `"bb"` / `"bz"` (never
+    ///    swallowing the same-letter `'a'`).
+    /// 2. When a minimized close drain returns `drained_completely == false` while a due-date draft
+    ///    is partially typed (`"2028-01-0"`), `handle_close_requested(true)` must NOT prematurely
+    ///    call `flush_pending_edits()` (which would fail schedule validation and roll `due_text`
+    ///    back to `""`/`NULL`); delivering the trailing `'8'` on the subsequent complete drain
+    ///    must persist `due_at == Some("2028-01-08T23:59")`.
+    #[test]
+    fn offscreen_round10_restore_same_char_and_incomplete_due_date_regression() {
+        let dir = std::env::temp_dir().join(format!("fovea-r10-regression-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        // --- Item 1: Restore first frame typing 'a', 'b', 'z' across both CPUI buffer shapes ---
+        for buffered_in_cpui in [false, true] {
+            for typed_ch in ['a', 'b', 'z'] {
+                let task_id = {
+                    let mut init = Storage::open(&db_path).expect("init storage");
+                    init.create_task(CreateTaskInput {
+                        title: "BASE".to_string(),
+                        ..CreateTaskInput::default()
+                    })
+                    .unwrap()
+                    .id
+                };
+                {
+                    let mut app = FoveaApp::open(&db_path).expect("open app");
+                    app.storage()
+                        .connection()
+                        .busy_timeout(Duration::from_millis(0))
+                        .unwrap();
+                    let second_conn = Storage::open(&db_path).expect("second conn");
+                    let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+                    let mut ctx = headless_context(Theme::light());
+
+                    app.selected_task_id = Some(task_id);
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+                    let title_box =
+                        find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+                    let note_box =
+                        find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+                    let note_center = (
+                        ((note_box.x0 + note_box.x1) / 2.0) as f32,
+                        ((note_box.y0 + note_box.y1) / 2.0) as f32,
+                    );
+
+                    click_bounds(&mut ctx, &mut target, &mut app, title_box);
+                    ctx.input.pointer = None;
+                    ctx.input.push_key(Key::End);
+                    assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                    // Hold SQLite write lock and replay `'a' -> click Note -> 'b'` on minimized close.
+                    second_conn
+                        .connection()
+                        .execute_batch("BEGIN IMMEDIATE;")
+                        .unwrap();
+                    app.text_edit.set_unconsumed_close_items_for_test(vec![
+                        CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                        CloseInputItem::LeftClick {
+                            x: note_center.0,
+                            y: note_center.1,
+                            is_logical: true,
+                            shift: false,
+                        },
+                        CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+                    ]);
+                    assert!(!app.handle_close_requested(true));
+                    assert_eq!(app.inspector.task_drafts.title, "BASEa");
+                    assert_eq!(app.inspector.task_drafts.note, "b");
+
+                    // Unlock and immediately type `typed_ch` on the very first restore frame!
+                    second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+                    if buffered_in_cpui {
+                        ctx.input.text.push_str("ab");
+                        ctx.input.text.push(typed_ch);
+                        ctx.input.pointer = Some(note_center);
+                        ctx.input.pressed = true;
+                        ctx.input.released = true;
+                        ctx.input.down = false;
+                        assert!(ctx.frame(&mut target, &mut app).drawn);
+                        ctx.input.pointer = None;
+                    } else {
+                        ctx.input.text.push(typed_ch);
+                        assert!(ctx.frame(&mut target, &mut app).drawn);
+                    }
+
+                    let expected_note = format!("b{typed_ch}");
+                    assert_eq!(
+                        app.inspector.task_drafts.title, "BASEa",
+                        "buffered={buffered_in_cpui}, ch={typed_ch}: title must stay BASEa"
+                    );
+                    assert_eq!(
+                        app.inspector.task_drafts.note, expected_note,
+                        "buffered={buffered_in_cpui}, ch={typed_ch}: restore first-frame char must never be swallowed"
+                    );
+
+                    assert!(!app.handle_close_requested(false));
+                    let close_out = ctx.frame(&mut target, &mut app);
+                    assert!(close_out.close_window);
+                    drop(app);
+                    drop(second_conn);
+                }
+
+                let reopened = Storage::open(&db_path).expect("reopen storage");
+                let saved = reopened.get_task(task_id).unwrap().unwrap();
+                assert_eq!(saved.title, "BASEa");
+                assert_eq!(
+                    saved.note.as_deref(),
+                    Some(format!("b{typed_ch}").as_str()),
+                    "buffered={buffered_in_cpui}, ch={typed_ch}: SQLite must persist exact note"
+                );
+            }
+        }
+
+        // --- Item 2: Incomplete drain on half-typed due date `"2028-01-0"` must NOT roll back ---
+        {
+            let task_id = {
+                let mut init = Storage::open(&db_path).expect("init storage due");
+                init.create_task(CreateTaskInput {
+                    title: "Schedule Task".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+            {
+                let mut app = FoveaApp::open(&db_path).expect("open app due");
+                let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+                let mut ctx = headless_context(Theme::light());
+
+                app.selected_task_id = Some(task_id);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                let due_box = find_node_bounds(&ctx, Role::TextInput, "检查器截止日期").unwrap();
+                click_bounds(&mut ctx, &mut target, &mut app, due_box);
+                ctx.input.pointer = None;
+                ctx.input.text.push_str("2028-01-0");
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                assert_eq!(app.inspector.task_drafts.due_text, "2028-01-0");
+
+                // 1st minimized close stops incomplete (`drained_completely == false`) before `'8'`.
+                app.text_edit
+                    .set_incomplete_unconsumed_close_items_for_test(Vec::new());
+                assert!(
+                    !app.handle_close_requested(true),
+                    "incomplete drain must refuse minimized close"
+                );
+                assert_eq!(
+                    app.inspector.task_drafts.due_text, "2028-01-0",
+                    "incomplete drain must NOT flush and roll back partial due_text to empty/NULL"
+                );
+
+                // 2nd minimized close drains the trailing `'8'` completely -> persists 2028-01-08T23:59!
+                app.text_edit
+                    .set_unconsumed_close_items_for_test(vec![CloseInputItem::Edit(
+                        TextEditEvent::Text("8".to_string()),
+                    )]);
+                assert!(
+                    app.handle_close_requested(true),
+                    "complete drain after trailing '8' must flush and approve close"
+                );
+                drop(app);
+            }
+
+            let reopened = Storage::open(&db_path).expect("reopen storage due");
+            let saved = reopened.get_task(task_id).unwrap().unwrap();
+            assert_eq!(
+                saved.due_at.as_ref().map(|d| d.as_str()),
+                Some("2028-01-08T23:59"),
+                "due_at must persist 2028-01-08T23:59 without NULL rollback"
+            );
         }
 
         let _ = std::fs::remove_dir_all(&dir);
