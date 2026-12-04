@@ -9,9 +9,11 @@
 pub mod app;
 mod appear;
 pub mod error;
+pub mod forecast_ui;
 mod inspector;
 mod outline;
 pub mod paths;
+pub mod review_ui;
 mod text_edit;
 mod theme;
 pub mod views;
