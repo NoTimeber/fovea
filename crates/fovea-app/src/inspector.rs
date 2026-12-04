@@ -1928,6 +1928,26 @@ fn render_project_inspector(
 // Project Review Cadence & Last Reviewed Section (`F-52`)
 // ---------------------------------------------------------------------------
 
+pub(crate) fn format_project_review_dates_in_tz<Tz: chrono::TimeZone>(
+    project: &Project,
+    tz: &Tz,
+) -> (String, Option<String>) {
+    let last_reviewed_label = match &project.last_reviewed_at {
+        Some(ts) => format!(
+            "上次检查：{}",
+            crate::review_ui::format_utc_timestamp_in_tz(ts, tz)
+        ),
+        None => "上次检查：从未检查".to_string(),
+    };
+    let next_review_hint = project.next_review_at().map(|ts| {
+        format!(
+            "下次检查：{}",
+            crate::review_ui::format_utc_timestamp_in_tz(&ts, tz)
+        )
+    });
+    (last_reviewed_label, next_review_hint)
+}
+
 fn render_project_review_section(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -1942,26 +1962,12 @@ fn render_project_review_section(
     ];
 
     let project_id = project.id;
-    let last_reviewed_label = match &project.last_reviewed_at {
-        Some(ts) => {
-            let raw = ts.as_str();
-            if raw.len() >= 10 {
-                format!("上次检查：{}", &raw[..10])
-            } else {
-                format!("上次检查：{raw}")
-            }
-        }
-        None => "上次检查：从未检查".to_string(),
-    };
+    let (last_reviewed_label, next_review_hint) =
+        format_project_review_dates_in_tz(project, &chrono::Local);
     let cadence_label = match project.review_interval_days {
         Some(days) => format!("检查周期（每 {days} 天）"),
         None => "检查周期（已关闭）".to_string(),
     };
-    let next_review_hint = project.next_review_at().map(|ts| {
-        let raw = ts.as_str();
-        let date_str = if raw.len() >= 10 { &raw[..10] } else { raw };
-        format!("下次检查：{date_str}")
-    });
 
     ui.column().w_fill().gap(5).children(|ui| {
         ui.row()
@@ -3619,5 +3625,76 @@ mod tests {
         assert!(parse_estimated_minutes_input("-10").is_err());
         assert!(parse_estimated_minutes_input("abc").is_err());
         assert!(parse_estimated_minutes_input("100000").is_err());
+    }
+
+    #[test]
+    fn project_review_dates_use_local_timezone_consistently_with_review_workbench() {
+        use chrono::FixedOffset;
+        use fovea_core::{Project, ProjectStatus, ProjectType, UtcTimestamp};
+        use uuid::Uuid;
+
+        use super::format_project_review_dates_in_tz;
+
+        let tz_plus8 = FixedOffset::east_opt(8 * 3600).expect("+08:00 offset");
+        let last_reviewed = UtcTimestamp::parse("2026-11-30T18:00:00Z").expect("valid UTC");
+        let project = Project {
+            id: Uuid::new_v4(),
+            title: "跨午夜检查项目".to_string(),
+            note: None,
+            folder_id: None,
+            sort_key: "a0".to_string(),
+            project_type: ProjectType::Parallel,
+            status: ProjectStatus::Active,
+            auto_complete: false,
+            flagged: false,
+            defer_at: None,
+            due_at: None,
+            review_interval_days: Some(7),
+            last_reviewed_at: Some(last_reviewed.clone()),
+            created_at: last_reviewed.clone(),
+            modified_at: last_reviewed.clone(),
+            completed_at: None,
+            dropped_at: None,
+            deleted_at: None,
+        };
+
+        let (inspector_last, inspector_next) =
+            format_project_review_dates_in_tz(&project, &tz_plus8);
+        assert_eq!(inspector_last, "上次检查：2026-12-01");
+        assert_eq!(inspector_next.as_deref(), Some("下次检查：2026-12-08"));
+
+        // Verify exact consistency with the Review workbench timezone formatter.
+        let next_date = project
+            .next_review_at()
+            .map(|ts| ts.to_datetime().with_timezone(&tz_plus8).date_naive());
+        let review_item = crate::review_ui::ReviewProjectItem::with_optional_cadence(
+            project.id,
+            project.title.clone(),
+            None,
+            Vec::new(),
+            project.status,
+            project.project_type,
+            project.flagged,
+            project.last_reviewed_at.clone(),
+            project.review_interval_days,
+            next_date,
+            false,
+            0,
+            0,
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(),
+        );
+        assert_eq!(
+            format!(
+                "上次检查：{}",
+                review_item.last_reviewed_label_in_tz(&tz_plus8)
+            ),
+            inspector_last
+        );
+        assert_eq!(
+            review_item
+                .effective_next_review_date()
+                .map(|d| format!("下次检查：{}", d.format("%Y-%m-%d"))),
+            inspector_next
+        );
     }
 }

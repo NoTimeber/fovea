@@ -6,18 +6,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, Timelike, Utc};
-use cpui::{Align, App, Color, CursorIcon, IconName, Key, Rect, Response, Style, Ui, Window};
+use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
+use cpui::{
+    Align, App, Color, CursorIcon, IconName, Key, Rect, Response, Style, Ui, Waker, Window,
+};
 use fovea_core::{
     BlockReason, CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput,
-    CreateTaskInput, DEFAULT_REVIEW_INTERVAL_DAYS, DueNotification, DueNotificationKind,
-    FloatingLocalDateTime, Folder, ForecastEntryKind as CoreForecastEntryKind, MAX_HIERARCHY_DEPTH,
-    OrderMode, ProjectStatus, ProjectSummary, ProjectType, RepeatRule, Storage, TagStatus,
-    TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter,
-    UpdateFolderInput, UpdateProjectInput, UpdateTagInput, UpdateTaskInput, UtcTimestamp,
-    WorkspaceCounts, normalize_due_at,
+    CreateTaskInput, DueNotification, DueNotificationKind, FloatingLocalDateTime, Folder,
+    ForecastEntryKind as CoreForecastEntryKind, MAX_HIERARCHY_DEPTH, OrderMode, ProjectStatus,
+    ProjectSummary, ProjectType, RepeatRule, Storage, TagStatus, TagSummary, TaskAvailability,
+    TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter, UpdateFolderInput,
+    UpdateProjectInput, UpdateTagInput, UpdateTaskInput, UtcTimestamp, WorkspaceCounts,
+    normalize_due_at,
 };
 use uuid::Uuid;
 
@@ -268,6 +271,34 @@ enum TagOutlineAction {
     ToggleTagCollapsed(Uuid),
 }
 
+/// Shared wakeup state coordinated between [`FoveaApp::ui`] and the desktop background wake
+/// timer thread in `lib.rs` (unused by headless `cpui::Offscreen` tests).
+#[derive(Default)]
+pub(crate) struct WakeScheduleState {
+    pub next_wakeup_at: Option<DateTime<Utc>>,
+    pub waker: Option<Waker>,
+    pub stopped: bool,
+}
+
+fn local_naive_to_utc(
+    local: NaiveDateTime,
+    fallback_ref: Option<(NaiveDateTime, DateTime<Utc>)>,
+) -> DateTime<Utc> {
+    if let Some(dt) = Local
+        .from_local_datetime(&local)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&local).latest())
+    {
+        return dt.with_timezone(&Utc);
+    }
+    if let Some((ref_local, ref_utc)) = fallback_ref {
+        return ref_utc + local.signed_duration_since(ref_local);
+    }
+    let now_utc = Utc::now();
+    let now_local = now_utc.with_timezone(&Local).naive_local();
+    now_utc + local.signed_duration_since(now_local)
+}
+
 /// Main CPUI application holding Fovea's in-process SQLite storage and cached view state.
 pub struct FoveaApp {
     storage: Storage,
@@ -293,7 +324,15 @@ pub struct FoveaApp {
     selected_review_project_id: Option<Uuid>,
     due_scheduler: DueNotificationScheduler,
     desktop_notifier: SafeDesktopNotifier,
-    last_due_poll_minute: Option<(NaiveDate, u32, u32)>,
+    /// Local calendar date at the most recent view/data load (for zero-SQL midnight rollover checks).
+    last_loaded_local_date: Option<NaiveDate>,
+    /// Earliest strictly-future UTC instant when a task's availability/urgency or a project's
+    /// review status changes (e.g. intra-day `defer_at`, `due_at`, `due_soon`, or local midnight).
+    next_temporal_boundary_at: Option<DateTime<Utc>>,
+    /// Optional shared wake schedule slot connected to the desktop wake timer thread in `lib.rs`.
+    wake_slot: Option<Arc<(Mutex<WakeScheduleState>, Condvar)>>,
+    /// Deterministic UTC wall-clock override for headless tests (`None` in production).
+    test_clock_utc: Option<DateTime<Utc>>,
 
     show_sidebar: bool,
     show_inspector: bool,
@@ -401,11 +440,16 @@ impl FoveaApp {
                 .busy_timeout(Duration::from_millis(100));
         }
 
-        let counts = storage.get_workspace_counts()?;
+        let now_utc = Utc::now();
+        let now_local = now_utc.with_timezone(&Local).naive_local();
+        let today = now_local.date();
+        let counts = storage.get_workspace_counts_filtered_at(
+            now_local,
+            now_utc,
+            TaskViewFilter::Remaining,
+        )?;
         let journal_mode = storage.journal_mode()?.to_ascii_uppercase();
         let due_soon_days = storage.get_due_soon_days()?;
-        let now_local = Local::now().naive_local();
-        let today = now_local.date();
         let mut app = Self {
             storage,
             active_view: BuiltInView::Inbox,
@@ -446,7 +490,10 @@ impl FoveaApp {
             selected_review_project_id: None,
             due_scheduler: DueNotificationScheduler::new(),
             desktop_notifier: SafeDesktopNotifier::new(true),
-            last_due_poll_minute: None,
+            last_loaded_local_date: None,
+            next_temporal_boundary_at: None,
+            wake_slot: None,
+            test_clock_utc: None,
             show_sidebar: true,
             show_inspector: true,
             inspector_width: INSPECTOR_DEFAULT_WIDTH,
@@ -502,9 +549,99 @@ impl FoveaApp {
             appear: AppearTracker::default(),
             sqlite_io_count: 1,
         };
-        app.load_current_view()?;
+        app.load_current_view_at(now_local, now_utc)?;
         let _ = app.poll_due_notifications_internal(Instant::now(), now_local);
         Ok(app)
+    }
+
+    /// Attaches a shared wakeup schedule slot used by the desktop runner in `lib.rs` to wake a
+    /// resting native window at the next temporal or notification boundary.
+    pub(crate) fn attach_desktop_wake_slot(&mut self) -> Arc<(Mutex<WakeScheduleState>, Condvar)> {
+        let now_utc = self.now_utc();
+        let initial_wakeup = self.next_wakeup_at(now_utc);
+        let slot = Arc::new((
+            Mutex::new(WakeScheduleState {
+                next_wakeup_at: Some(initial_wakeup),
+                waker: None,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        self.wake_slot = Some(Arc::clone(&slot));
+        slot
+    }
+
+    /// Sets or clears a deterministic UTC clock override for headless tests.
+    ///
+    /// Pass `None` to restore the real system clock (`Utc::now()`).
+    pub fn set_test_clock(&mut self, now_utc: Option<DateTime<Utc>>) {
+        self.test_clock_utc = now_utc;
+    }
+
+    fn now_utc(&self) -> DateTime<Utc> {
+        self.test_clock_utc.unwrap_or_else(Utc::now)
+    }
+
+    fn now_local(&self) -> NaiveDateTime {
+        self.now_utc().with_timezone(&Local).naive_local()
+    }
+
+    /// Computes the earliest strictly-future UTC instant when a resting desktop window should wake
+    /// to evaluate due notifications, intra-day `defer_at`/`due_at` unlocks, or local midnight.
+    pub fn next_wakeup_at(&self, now_utc: DateTime<Utc>) -> DateTime<Utc> {
+        let min_wakeup = now_utc + TimeDelta::milliseconds(50);
+        let now_local = now_utc.with_timezone(&Local).naive_local();
+
+        // `DueNotificationScheduler` tracks `last_polled_local` and `snoozed_until` in local wall
+        // clock; pass `now_local.and_utc()` so both share the exact same clock epoch, then map the
+        // resulting relative delay back onto `now_utc`.
+        let now_local_epoch = now_local.and_utc();
+        let sched_wake_epoch = self.due_scheduler.next_wakeup_at(now_local_epoch);
+        let sched_delta = sched_wake_epoch
+            .signed_duration_since(now_local_epoch)
+            .max(TimeDelta::milliseconds(50));
+        let mut earliest = now_utc + sched_delta;
+
+        if let Some(boundary_utc) = self.next_temporal_boundary_at {
+            if boundary_utc > now_utc {
+                earliest = earliest.min(boundary_utc);
+            } else {
+                earliest = earliest.min(min_wakeup);
+            }
+        }
+
+        if let Some(next_date) = now_local.date().succ_opt()
+            && let Some(next_midnight_local) = next_date.and_hms_opt(0, 0, 0)
+        {
+            let next_midnight_utc =
+                local_naive_to_utc(next_midnight_local, Some((now_local, now_utc)));
+            if next_midnight_utc > now_utc {
+                earliest = earliest.min(next_midnight_utc);
+            }
+        }
+
+        earliest.max(min_wakeup)
+    }
+
+    fn publish_desktop_wakeup(&self, ui: &Ui<'_>, now_utc: DateTime<Utc>) {
+        let Some(slot) = &self.wake_slot else {
+            return;
+        };
+        let target = self.next_wakeup_at(now_utc);
+        let (lock, cvar) = &**slot;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.waker.is_none() {
+            state.waker = Some(ui.waker());
+        }
+        if state.next_wakeup_at != Some(target) {
+            state.next_wakeup_at = Some(target);
+            cvar.notify_one();
+        }
+    }
+
+    /// Returns the cached next temporal boundary (for diagnostics and deterministic tests).
+    pub const fn next_temporal_boundary_at(&self) -> Option<DateTime<Utc>> {
+        self.next_temporal_boundary_at
     }
 
     /// Returns the currently selected built-in navigation view.
@@ -637,15 +774,26 @@ impl FoveaApp {
 
     /// Polls due/due-soon notifications at explicit deterministic clocks (`now_monotonic`,
     /// `now_local`), respecting the 30s throttle and triggering a full workspace cache reload when
-    /// local midnight (`00:00`) is crossed.
+    /// local midnight (`00:00`) or a scheduled temporal boundary is crossed.
     pub fn poll_due_notifications_at(
         &mut self,
         now_monotonic: Instant,
         now_local: NaiveDateTime,
     ) -> DuePollOutcome {
+        let now_utc = local_naive_to_utc(now_local, None);
         let outcome = self.poll_due_notifications_internal(now_monotonic, now_local);
-        if outcome.date_changed || self.due_scheduler.take_daily_refresh_flag() {
-            self.reload_all_recording_error();
+        let boundary_crossed = self
+            .next_temporal_boundary_at
+            .is_some_and(|ts| now_utc >= ts);
+        let date_rolled = self
+            .last_loaded_local_date
+            .is_some_and(|prev| prev != now_local.date());
+        if outcome.date_changed
+            || self.due_scheduler.take_daily_refresh_flag()
+            || date_rolled
+            || boundary_crossed
+        {
+            self.reload_all_at_recording_error(now_local, now_utc);
         }
         outcome
     }
@@ -777,7 +925,7 @@ impl FoveaApp {
         match self.storage.set_due_soon_days(days) {
             Ok(saved) => {
                 self.due_soon_days = saved;
-                self.reload_current_view_recording_error();
+                self.reload_all_recording_error();
                 true
             }
             Err(err) => {
@@ -848,11 +996,13 @@ impl FoveaApp {
         self.reload_current_view_recording_error();
     }
 
-    /// Cycles the active view filter (`Remaining -> AvailableOnly -> All -> Remaining`) via shortcut.
+    /// Cycles the active view filter (`Remaining -> AvailableOnly -> NextOnly -> All -> Remaining`)
+    /// via shortcut (`Ctrl+Shift+H`).
     pub fn cycle_view_filter(&mut self) {
         let next = match self.view_filter {
             TaskViewFilter::Remaining => TaskViewFilter::AvailableOnly,
-            TaskViewFilter::AvailableOnly | TaskViewFilter::NextOnly => TaskViewFilter::All,
+            TaskViewFilter::AvailableOnly => TaskViewFilter::NextOnly,
+            TaskViewFilter::NextOnly => TaskViewFilter::All,
             TaskViewFilter::All => TaskViewFilter::Remaining,
         };
         self.set_view_filter(next);
@@ -1312,34 +1462,175 @@ impl FoveaApp {
         self.last_error = Some(err_msg);
     }
 
+    fn collect_folder_subtree_ids(&self, root_folder_id: Uuid) -> HashSet<Uuid> {
+        let mut ids = HashSet::new();
+        let mut stack = vec![root_folder_id];
+        while let Some(fid) = stack.pop() {
+            if ids.insert(fid) {
+                for folder in &self.folders {
+                    if folder.parent_folder_id == Some(fid) {
+                        stack.push(folder.id);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    fn compute_next_temporal_boundary_at(
+        &self,
+        now_local: NaiveDateTime,
+        now_utc: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        let mut earliest: Option<DateTime<Utc>> = None;
+        let mut consider_utc = |ts: DateTime<Utc>| {
+            if ts > now_utc {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(ts),
+                    None => ts,
+                });
+            }
+        };
+
+        // 1. Next local midnight (`00:00:00`) boundary.
+        if let Some(next_date) = now_local.date().succ_opt()
+            && let Some(next_midnight_local) = next_date.and_hms_opt(0, 0, 0)
+        {
+            consider_utc(local_naive_to_utc(
+                next_midnight_local,
+                Some((now_local, now_utc)),
+            ));
+        }
+
+        // 2. Active/on-hold project periodic review boundaries (`next_review_at > now_utc`).
+        for summary in &self.all_projects {
+            if matches!(
+                summary.project.status,
+                ProjectStatus::Active | ProjectStatus::OnHold
+            ) && let Some(next_rev) = summary.project.next_review_at()
+            {
+                consider_utc(next_rev.to_datetime());
+            }
+        }
+
+        // 3. Single lightweight SQL query for earliest strictly-future `defer_at`, `due_at`, and
+        //    `due_at - due_soon_days` across active non-deleted tasks and active/on-hold projects.
+        let now_str = now_local.format("%Y-%m-%dT%H:%M").to_string();
+        let due_soon_delta = TimeDelta::try_days(i64::from(self.due_soon_days));
+        let due_soon_cutoff_str = due_soon_delta
+            .and_then(|d| now_local.checked_add_signed(d))
+            .filter(|dt| dt.year() <= 9999)
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M").to_string())
+            .unwrap_or_else(|| "9999-12-31T23:59".to_string());
+
+        let query_res: Result<[Option<String>; 6], _> = self.storage.connection().query_row(
+            "SELECT
+                (SELECT MIN(defer_at) FROM tasks
+                 WHERE deleted_at IS NULL AND completed_at IS NULL AND dropped_at IS NULL
+                   AND defer_at IS NOT NULL AND defer_at > ?1),
+                (SELECT MIN(due_at) FROM tasks
+                 WHERE deleted_at IS NULL AND completed_at IS NULL AND dropped_at IS NULL
+                   AND due_at IS NOT NULL AND due_at > ?1),
+                (SELECT MIN(due_at) FROM tasks
+                 WHERE deleted_at IS NULL AND completed_at IS NULL AND dropped_at IS NULL
+                   AND due_at IS NOT NULL AND due_at > ?2),
+                (SELECT MIN(defer_at) FROM projects
+                 WHERE deleted_at IS NULL AND status IN ('active', 'on_hold')
+                   AND defer_at IS NOT NULL AND defer_at > ?1),
+                (SELECT MIN(due_at) FROM projects
+                 WHERE deleted_at IS NULL AND status IN ('active', 'on_hold')
+                   AND due_at IS NOT NULL AND due_at > ?1),
+                (SELECT MIN(due_at) FROM projects
+                 WHERE deleted_at IS NULL AND status IN ('active', 'on_hold')
+                   AND due_at IS NOT NULL AND due_at > ?2)",
+            (&now_str, &due_soon_cutoff_str),
+            |row| {
+                Ok([
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ])
+            },
+        );
+
+        if let Ok([t_defer, t_due, t_due_soon, p_defer, p_due, p_due_soon]) = query_res {
+            for raw in [t_defer, t_due, p_defer, p_due].into_iter().flatten() {
+                if let Ok(dt) = NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M") {
+                    consider_utc(local_naive_to_utc(dt, Some((now_local, now_utc))));
+                }
+            }
+            if let Some(delta) = due_soon_delta {
+                for raw in [t_due_soon, p_due_soon].into_iter().flatten() {
+                    if let Ok(dt) = NaiveDateTime::parse_from_str(&raw, "%Y-%m-%dT%H:%M")
+                        && let Some(trigger_local) = dt.checked_sub_signed(delta)
+                    {
+                        consider_utc(local_naive_to_utc(
+                            trigger_local,
+                            Some((now_local, now_utc)),
+                        ));
+                    }
+                }
+            }
+        }
+
+        earliest
+    }
+
     fn reload_all(&mut self) -> CoreResult<()> {
+        let now_utc = self.now_utc();
+        let now_local = now_utc.with_timezone(&Local).naive_local();
+        self.reload_all_at(now_local, now_utc)
+    }
+
+    fn reload_all_at(
+        &mut self,
+        now_local: NaiveDateTime,
+        now_utc: DateTime<Utc>,
+    ) -> CoreResult<()> {
         self.sqlite_io_count += 1;
-        self.counts = self.storage.get_workspace_counts()?;
         self.journal_mode = self.storage.journal_mode()?.to_ascii_uppercase();
-        self.due_soon_days = self.storage.get_due_soon_days()?;
-        self.load_current_view()?;
+        self.load_current_view_at(now_local, now_utc)?;
+        self.reconcile_due_banners_at(now_local);
         self.due_scheduler.mark_dirty();
-        let _ = self.poll_due_notifications_internal(Instant::now(), Local::now().naive_local());
+        let _ = self.poll_due_notifications_internal(Instant::now(), now_local);
         Ok(())
     }
 
     fn reload_all_recording_error(&mut self) {
-        match self.reload_all() {
+        let now_utc = self.now_utc();
+        let now_local = now_utc.with_timezone(&Local).naive_local();
+        self.reload_all_at_recording_error(now_local, now_utc);
+    }
+
+    fn reload_all_at_recording_error(&mut self, now_local: NaiveDateTime, now_utc: DateTime<Utc>) {
+        match self.reload_all_at(now_local, now_utc) {
             Ok(()) => self.last_error = None,
             Err(err) => self.last_error = Some(format_core_error(&err)),
         }
     }
 
     fn reload_current_view_recording_error(&mut self) {
-        match self.load_current_view() {
+        let now_utc = self.now_utc();
+        let now_local = now_utc.with_timezone(&Local).naive_local();
+        match self.load_current_view_at(now_local, now_utc) {
             Ok(()) => self.last_error = None,
             Err(err) => self.last_error = Some(format_core_error(&err)),
         }
     }
 
-    fn load_current_view(&mut self) -> CoreResult<()> {
+    fn load_current_view_at(
+        &mut self,
+        now_local: NaiveDateTime,
+        now_utc: DateTime<Utc>,
+    ) -> CoreResult<()> {
         self.sqlite_io_count += 1;
         self.due_soon_days = self.storage.get_due_soon_days()?;
+        self.counts =
+            self.storage
+                .get_workspace_counts_filtered_at(now_local, now_utc, self.view_filter)?;
         self.display_options.sync_from(
             ViewAvailabilityFilter::from_core(self.view_filter),
             self.due_soon_days,
@@ -1401,90 +1692,78 @@ impl FoveaApp {
             }
         }
 
-        let now_local = Local::now().naive_local();
         let today = now_local.date();
-        let search = self.search_query.trim();
-        if !search.is_empty() {
-            if self.search_scope == SearchScope::Everywhere {
-                let res = self
-                    .storage
-                    .search_workspace(search, self.view_filter, now_local)?;
-                let project_paths: HashMap<Uuid, String> = self
-                    .all_projects
-                    .iter()
-                    .map(|summary| {
-                        let mut crumbs =
-                            folder_breadcrumb_path(&self.folders, summary.project.folder_id);
-                        crumbs.push(summary.project.title.clone());
-                        (summary.project.id, crumbs.join(" / "))
-                    })
-                    .collect();
+        self.last_loaded_local_date = Some(today);
+        self.next_temporal_boundary_at = self.compute_next_temporal_boundary_at(now_local, now_utc);
 
-                let matched_projects: Vec<SearchProjectHit> = res
-                    .projects
-                    .iter()
-                    .map(|hit| {
-                        let folder_path =
-                            folder_breadcrumb_path(&self.folders, hit.summary.project.folder_id);
-                        SearchProjectHit::from_summary(&hit.summary, folder_path, search, 72)
-                    })
-                    .collect();
-                let matched_tags: Vec<SearchTagHit> = res
-                    .tags
-                    .iter()
-                    .map(|summary| {
-                        let ancestors = tag_ancestor_breadcrumb_path(&self.tags, summary.tag.id);
-                        SearchTagHit::from_summary(summary, ancestors)
-                    })
-                    .collect();
-                let matched_tasks: Vec<SearchTaskHit> = res
-                    .tasks
-                    .iter()
-                    .cloned()
-                    .map(|view| {
-                        let project_path = view
-                            .task
-                            .project_id
-                            .and_then(|pid| project_paths.get(&pid).cloned())
-                            .or_else(|| view.project_title.clone());
-                        let availability = view.availability;
-                        let is_next = view.is_next_action;
-                        let urgency = task_urgency(&view, now_local, self.due_soon_days);
-                        SearchTaskHit::from_task_view(
-                            view,
-                            project_path,
-                            availability,
-                            is_next,
-                            urgency,
-                            search,
-                            72,
-                        )
-                    })
-                    .collect();
-
-                self.tasks = res.tasks;
-                self.global_search_model = GlobalSearchViewModel {
-                    query: res.query,
-                    scope: SearchScope::Everywhere,
-                    current_view_label: Some(self.active_view.label().to_string()),
-                    include_closed,
-                    matched_projects,
-                    matched_tags,
-                    matched_tasks,
-                };
-                self.reconcile_selected_task();
-                return Ok(());
-            }
-
-            let filter = self.view_filter;
-            self.tasks = self
+        let search = self.search_query.trim().to_string();
+        if !search.is_empty() && self.search_scope == SearchScope::Everywhere {
+            let res = self
                 .storage
-                .search_tasks(search, include_closed)?
-                .into_iter()
-                .filter(|v| {
-                    filter.matches(v.availability, v.is_next_action, v.is_effectively_closed())
+                .search_workspace(&search, self.view_filter, now_local)?;
+            let project_paths: HashMap<Uuid, String> = self
+                .all_projects
+                .iter()
+                .map(|summary| {
+                    let mut crumbs =
+                        folder_breadcrumb_path(&self.folders, summary.project.folder_id);
+                    crumbs.push(summary.project.title.clone());
+                    (summary.project.id, crumbs.join(" / "))
                 })
                 .collect();
+
+            let matched_projects: Vec<SearchProjectHit> = res
+                .projects
+                .iter()
+                .map(|hit| {
+                    let folder_path =
+                        folder_breadcrumb_path(&self.folders, hit.summary.project.folder_id);
+                    SearchProjectHit::from_summary(&hit.summary, folder_path, &search, 72)
+                })
+                .collect();
+            let matched_tags: Vec<SearchTagHit> = res
+                .tags
+                .iter()
+                .map(|summary| {
+                    let ancestors = tag_ancestor_breadcrumb_path(&self.tags, summary.tag.id);
+                    SearchTagHit::from_summary(summary, ancestors)
+                })
+                .collect();
+            let matched_tasks: Vec<SearchTaskHit> = res
+                .tasks
+                .iter()
+                .cloned()
+                .map(|view| {
+                    let project_path = view
+                        .task
+                        .project_id
+                        .and_then(|pid| project_paths.get(&pid).cloned())
+                        .or_else(|| view.project_title.clone());
+                    let availability = view.availability;
+                    let is_next = view.is_next_action;
+                    let urgency = task_urgency(&view, now_local, self.due_soon_days);
+                    SearchTaskHit::from_task_view(
+                        view,
+                        project_path,
+                        availability,
+                        is_next,
+                        urgency,
+                        &search,
+                        72,
+                    )
+                })
+                .collect();
+
+            self.tasks = res.tasks;
+            self.global_search_model = GlobalSearchViewModel {
+                query: res.query,
+                scope: SearchScope::Everywhere,
+                current_view_label: Some(self.active_view.label().to_string()),
+                include_closed,
+                matched_projects,
+                matched_tags,
+                matched_tasks,
+            };
             self.reconcile_selected_task();
             return Ok(());
         }
@@ -1529,6 +1808,28 @@ impl FoveaApp {
                         self.view_filter,
                         now_local,
                     )?,
+                    None if !search.is_empty() => {
+                        if let Some(fid) = self.selected_folder_id {
+                            let subtree = self.collect_folder_subtree_ids(fid);
+                            let mut combined = Vec::new();
+                            for summary in &self.projects {
+                                if summary
+                                    .project
+                                    .folder_id
+                                    .is_some_and(|f| subtree.contains(&f))
+                                {
+                                    combined.extend(self.storage.list_project_tasks_filtered(
+                                        summary.project.id,
+                                        self.view_filter,
+                                        now_local,
+                                    )?);
+                                }
+                            }
+                            combined
+                        } else {
+                            Vec::new()
+                        }
+                    }
                     None => Vec::new(),
                 };
             }
@@ -1614,6 +1915,11 @@ impl FoveaApp {
                 }
 
                 self.tasks = unique_tasks;
+                if !search.is_empty() {
+                    self.tasks = self
+                        .storage
+                        .filter_tasks_by_query(std::mem::take(&mut self.tasks), &search)?;
+                }
                 self.reconcile_selected_task();
                 self.forecast_model = ForecastUiModel::from_rows(
                     today,
@@ -1626,7 +1932,6 @@ impl FoveaApp {
                 return Ok(());
             }
             BuiltInView::Review => {
-                let now_utc = Utc::now();
                 let core_projects = self
                     .storage
                     .list_review_projects_at(false, now_local, now_utc)?;
@@ -1638,27 +1943,23 @@ impl FoveaApp {
                         let next_review_date = item
                             .next_review_at
                             .as_ref()
-                            .and_then(|ts| DateTime::parse_from_rfc3339(ts.as_str()).ok())
-                            .map(|dt| dt.with_timezone(&Local).date_naive())
-                            .unwrap_or(today);
-                        ReviewUiProjectItem {
-                            project_id: item.project.id,
-                            title: item.project.title,
-                            note: item.project.note,
+                            .map(|ts| ts.to_datetime().with_timezone(&Local).date_naive());
+                        ReviewUiProjectItem::with_optional_cadence(
+                            item.project.id,
+                            item.project.title,
+                            item.project.note,
                             folder_path,
-                            status: item.project.status,
-                            project_type: item.project.project_type,
-                            flagged: item.project.flagged,
-                            last_reviewed_at: item.project.last_reviewed_at,
-                            review_interval_days: item
-                                .project
-                                .review_interval_days
-                                .unwrap_or(DEFAULT_REVIEW_INTERVAL_DAYS),
+                            item.project.status,
+                            item.project.project_type,
+                            item.project.flagged,
+                            item.project.last_reviewed_at,
+                            item.project.review_interval_days,
                             next_review_date,
-                            is_due: item.is_due_for_review,
-                            remaining_task_count: item.remaining_task_count as usize,
-                            available_next_count: item.next_action_count as usize,
-                        }
+                            item.is_due_for_review,
+                            item.remaining_task_count as usize,
+                            item.next_action_count as usize,
+                            today,
+                        )
                     })
                     .collect();
 
@@ -1690,6 +1991,11 @@ impl FoveaApp {
                     )?,
                     None => Vec::new(),
                 };
+                if !search.is_empty() {
+                    self.tasks = self
+                        .storage
+                        .filter_tasks_by_query(std::mem::take(&mut self.tasks), &search)?;
+                }
                 self.reconcile_selected_task();
                 let selected_project_tasks: Vec<ReviewTaskRow> = self
                     .tasks
@@ -1716,6 +2022,12 @@ impl FoveaApp {
                 };
                 return Ok(());
             }
+        }
+
+        if !search.is_empty() {
+            self.tasks = self
+                .storage
+                .filter_tasks_by_query(std::mem::take(&mut self.tasks), &search)?;
         }
         self.reconcile_selected_task();
         Ok(())
@@ -2792,7 +3104,7 @@ impl FoveaApp {
                 self.inspector
                     .task_drafts
                     .mark_title_saved(task_id, &updated.title);
-                self.reload_current_view_recording_error();
+                self.reload_all_recording_error();
                 DraftSaveOutcome::Saved
             }
             Err(err) => {
@@ -2818,6 +3130,31 @@ impl FoveaApp {
         self.save_task_title_draft(task_id, new_title) == DraftSaveOutcome::Saved
     }
 
+    fn sync_specialized_view_selection(&mut self, reveal_task_id: Option<Uuid>) {
+        if self.active_view == BuiltInView::Forecast {
+            if let Some(tid) = reveal_task_id {
+                if self.forecast_model.select_and_reveal_task(tid) {
+                    self.forecast_filter = self.forecast_model.filter;
+                    self.forecast_show_deferred = self.forecast_model.show_deferred;
+                    self.selected_task_id = Some(tid);
+                    self.forecast_model.selected_task_id = Some(tid);
+                } else {
+                    self.selected_task_id = None;
+                    self.forecast_model.selected_task_id = None;
+                }
+            } else {
+                if let Some(tid) = self.selected_task_id
+                    && !self.forecast_model.contains_task(tid)
+                {
+                    self.selected_task_id = None;
+                }
+                self.forecast_model.selected_task_id = self.selected_task_id;
+            }
+        } else if self.active_view == BuiltInView::Review {
+            self.review_model.selected_task_id = self.selected_task_id;
+        }
+    }
+
     /// Sets `task_id`'s lifecycle status (`Active | Completed | Dropped`) in SQLite,
     /// spawns the next occurrence for repeating tasks (`F-42`/`F-43`), handles project
     /// auto-completion (`F-24`), and immediately synchronizes workspace counts and visible task rows.
@@ -2827,7 +3164,7 @@ impl FoveaApp {
         }
         let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
         let was_selected = self.selected_task_id == Some(task_id);
-        let now_local = Local::now().naive_local();
+        let now_local = self.now_local();
         match self.storage.set_task_status_at(task_id, status, now_local) {
             Ok(outcome) => {
                 let spawned_id = outcome.spawned_next_task.as_ref().map(|d| d.task.id);
@@ -2840,9 +3177,15 @@ impl FoveaApp {
                     if was_selected {
                         self.selected_task_id = Some(next_id);
                         self.inspector.inspect_project_override = false;
+                        self.sync_specialized_view_selection(Some(next_id));
+                    } else {
+                        self.sync_specialized_view_selection(None);
                     }
-                } else if was_selected && self.selected_task_id.is_none() {
-                    self.select_neighbor_at(current_idx);
+                } else {
+                    if was_selected && self.selected_task_id.is_none() {
+                        self.select_neighbor_at(current_idx);
+                    }
+                    self.sync_specialized_view_selection(None);
                 }
                 true
             }
@@ -2917,12 +3260,17 @@ impl FoveaApp {
         }
     }
 
-    /// Indents `task_id` beneath its immediately preceding sibling (`F-12`).
+    /// Indents `task_id` beneath its immediately preceding visible sibling under the active view
+    /// filter (`F-12`).
     pub fn indent_task(&mut self, task_id: Uuid) -> bool {
         if !self.flush_pending_edits() {
             return false;
         }
-        match self.storage.indent_task(task_id) {
+        let now_local = self.now_local();
+        match self
+            .storage
+            .indent_task_with_filter(task_id, self.view_filter, now_local)
+        {
             Ok(_) => {
                 self.reload_all_recording_error();
                 if self.tasks.iter().any(|item| item.task.id == task_id) {
@@ -3008,7 +3356,7 @@ impl FoveaApp {
         }
         let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
         let was_selected = self.selected_task_id == Some(task_id);
-        let now_local = Local::now().naive_local();
+        let now_local = self.now_local();
         match self
             .storage
             .skip_repeating_occurrence_at(task_id, now_local)
@@ -3023,8 +3371,12 @@ impl FoveaApp {
                     self.inspector.inspect_project_override = false;
                     self.appear.mark_new(AppearEntity::Task(next_id));
                     self.pending_scroll_to_task = Some(next_id);
-                } else if was_selected && self.selected_task_id.is_none() {
-                    self.select_neighbor_at(current_idx);
+                    self.sync_specialized_view_selection(Some(next_id));
+                } else {
+                    if was_selected && self.selected_task_id.is_none() {
+                        self.select_neighbor_at(current_idx);
+                    }
+                    self.sync_specialized_view_selection(None);
                 }
                 spawned_id
             }
@@ -3064,6 +3416,49 @@ impl FoveaApp {
         }
     }
 
+    /// Minimally relaxes `self.view_filter` when `task_id` would otherwise be hidden under the
+    /// active filter (e.g. a future-deferred overdue task jumped to from a due banner while
+    /// viewing `AvailableOnly` or `NextOnly`, or a closed task/project while viewing `Remaining`).
+    fn relax_view_filter_for_task(&mut self, task_id: Uuid, now_local: NaiveDateTime) {
+        let Some(detail) = self
+            .storage
+            .get_task_detail_at(task_id, now_local)
+            .ok()
+            .flatten()
+        else {
+            return;
+        };
+        let project_is_closed = detail.task.project_id.is_some_and(|pid| {
+            self.all_projects
+                .iter()
+                .find(|s| s.project.id == pid)
+                .is_some_and(|s| s.project.status.is_closed())
+        });
+        let is_effectively_closed = detail.task.lifecycle_status().is_closed()
+            || matches!(
+                detail.availability,
+                TaskAvailability::Completed | TaskAvailability::Dropped
+            );
+        let visible_now = !project_is_closed
+            && self.view_filter.matches(
+                detail.availability,
+                detail.is_next_action,
+                is_effectively_closed,
+            );
+        if visible_now {
+            return;
+        }
+        self.view_filter = if project_is_closed || is_effectively_closed {
+            TaskViewFilter::All
+        } else {
+            TaskViewFilter::Remaining
+        };
+        self.display_options.sync_from(
+            ViewAvailabilityFilter::from_core(self.view_filter),
+            self.due_soon_days,
+        );
+    }
+
     /// Navigates to the `Projects` view, expands ancestor folders, selects `project_id`, and
     /// focuses `task_id`.
     pub fn jump_to_task_project(&mut self, project_id: Uuid, task_id: Uuid) {
@@ -3074,36 +3469,8 @@ impl FoveaApp {
         self.inbox_quick_entry_mode = false;
         self.cancel_all_inline_editors();
 
-        let project_is_closed = self
-            .all_projects
-            .iter()
-            .find(|s| s.project.id == project_id)
-            .is_some_and(|s| {
-                matches!(
-                    s.project.status,
-                    ProjectStatus::Completed | ProjectStatus::Dropped
-                )
-            });
-        let task_is_closed = self
-            .tasks
-            .iter()
-            .find(|item| item.task.id == task_id)
-            .is_some_and(|item| item.task.lifecycle_status() != TaskLifecycleStatus::Active);
-        let task_is_blocked = self
-            .tasks
-            .iter()
-            .find(|item| item.task.id == task_id)
-            .is_some_and(|item| item.availability == TaskAvailability::Blocked);
-        if (project_is_closed || task_is_closed) && self.view_filter != TaskViewFilter::All {
-            self.view_filter = TaskViewFilter::All;
-        } else if task_is_blocked
-            && matches!(
-                self.view_filter,
-                TaskViewFilter::AvailableOnly | TaskViewFilter::NextOnly
-            )
-        {
-            self.view_filter = TaskViewFilter::Remaining;
-        }
+        let now_local = self.now_local();
+        self.relax_view_filter_for_task(task_id, now_local);
 
         if let Some(folder_id) = self
             .all_projects
@@ -3170,8 +3537,9 @@ impl FoveaApp {
     }
 
     /// Creates a new next action directly inside `project_id` from the Review workbench (`F-52`),
-    /// triggering the 220ms `AppearTracker` entrance animation and clearing the zero-next-action
-    /// health warning immediately.
+    /// placing it ahead of any deferred/blocked siblings in sequential projects so it immediately
+    /// becomes an executable next action, triggering the 220ms `AppearTracker` entrance animation,
+    /// and clearing the zero-next-action health warning.
     pub fn create_next_action_in_project(
         &mut self,
         project_id: Uuid,
@@ -3180,13 +3548,13 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return None;
         }
-        match self.storage.create_task(CreateTaskInput {
-            title,
-            project_id: Some(project_id),
-            ..CreateTaskInput::default()
-        }) {
-            Ok(task) => {
-                let id = task.id;
+        let now_local = self.now_local();
+        match self
+            .storage
+            .create_project_next_action_at(project_id, &title, now_local)
+        {
+            Ok(view) => {
+                let id = view.task.id;
                 self.selected_task_id = Some(id);
                 self.inspector.inspect_project_override = false;
                 self.appear.mark_new(AppearEntity::Task(id));
@@ -3319,24 +3687,25 @@ impl FoveaApp {
         true
     }
 
-    /// Navigates directly to a task's owning project (or Inbox when unassigned), selects it,
-    /// expands the inspector, and scrolls it into view.
+    /// Navigates directly to a task's owning project (or Inbox when unassigned), minimally
+    /// relaxing the active view filter if hidden, selects it, expands the inspector, and scrolls
+    /// it into view.
     pub fn jump_to_task_context(&mut self, task_id: Uuid) -> bool {
         if !self.flush_pending_edits() {
             return false;
         }
-        let task_opt = self
-            .tasks
-            .iter()
-            .find(|item| item.task.id == task_id)
-            .map(|item| item.task.clone())
-            .or_else(|| self.storage.get_task(task_id).ok().flatten());
-        let Some(task) = task_opt else {
+        let now_local = self.now_local();
+        let Some(detail) = self
+            .storage
+            .get_task_detail_at(task_id, now_local)
+            .ok()
+            .flatten()
+        else {
             return false;
         };
 
         self.show_inspector = true;
-        if let Some(project_id) = task.project_id {
+        if let Some(project_id) = detail.task.project_id {
             self.jump_to_task_project(project_id, task_id);
             return true;
         }
@@ -3345,14 +3714,7 @@ impl FoveaApp {
         self.clear_search_buffers();
         self.inbox_quick_entry_mode = false;
         self.cancel_all_inline_editors();
-        if task.lifecycle_status().is_closed() && self.view_filter != TaskViewFilter::All {
-            self.view_filter = TaskViewFilter::All;
-        } else if matches!(
-            self.view_filter,
-            TaskViewFilter::AvailableOnly | TaskViewFilter::NextOnly
-        ) {
-            self.view_filter = TaskViewFilter::Remaining;
-        }
+        self.relax_view_filter_for_task(task_id, now_local);
         self.push_view_history(BuiltInView::Inbox);
         self.appear.clear();
         self.reset_task_list_scroll_cache();
@@ -3380,6 +3742,79 @@ impl FoveaApp {
         }
     }
 
+    fn due_notifications_to_reconcile_tuples(
+        candidates: &[DueNotification],
+    ) -> Vec<(Uuid, DueAlertKind, String, DateTime<Utc>)> {
+        candidates
+            .iter()
+            .map(|n| {
+                let kind = match n.kind {
+                    DueNotificationKind::DueOrOverdue => DueAlertKind::Overdue,
+                    DueNotificationKind::DueSoon => DueAlertKind::DueSoon,
+                };
+                (
+                    n.task_id,
+                    kind,
+                    n.task_title.clone(),
+                    n.effective_due_at.to_naive().and_utc(),
+                )
+            })
+            .collect()
+    }
+
+    fn reconcile_due_banners_at(&mut self, now_local: NaiveDateTime) {
+        if !self.due_scheduler.has_active_toasts() {
+            return;
+        }
+        let valid = self
+            .storage
+            .list_active_due_candidates_at(now_local, self.due_soon_days)
+            .unwrap_or_default();
+        let tuples = Self::due_notifications_to_reconcile_tuples(&valid);
+        self.due_scheduler.reconcile_with_valid_candidates(&tuples);
+    }
+
+    /// Handles a user action emitted by the non-blocking due notification banner (`F-60`),
+    /// persisting snooze deadlines into SQLite so snoozed alerts re-surface cleanly on expiry.
+    pub fn handle_notification_action(
+        &mut self,
+        action: NotificationUiAction,
+        now_local: NaiveDateTime,
+    ) {
+        match action {
+            NotificationUiAction::InspectTask(task_id) => {
+                let _ = self.jump_to_task_context(task_id);
+            }
+            NotificationUiAction::Snooze(task_id) => {
+                self.due_scheduler.snooze(task_id, now_local);
+                if let Some(until) = self.due_scheduler.snoozed_until_for(task_id) {
+                    let _ = self
+                        .storage
+                        .snooze_due_notification(task_id, until.naive_utc());
+                }
+            }
+            NotificationUiAction::SnoozeAll => {
+                let ids: Vec<Uuid> = self
+                    .due_scheduler
+                    .active_toasts()
+                    .iter()
+                    .map(|t| t.task_id)
+                    .collect();
+                self.due_scheduler.snooze_all(now_local);
+                for task_id in ids {
+                    if let Some(until) = self.due_scheduler.snoozed_until_for(task_id) {
+                        let _ = self
+                            .storage
+                            .snooze_due_notification(task_id, until.naive_utc());
+                    }
+                }
+            }
+            other => {
+                self.due_scheduler.apply_action(other, now_local);
+            }
+        }
+    }
+
     fn poll_due_notifications_internal(
         &mut self,
         now_monotonic: Instant,
@@ -3388,18 +3823,30 @@ impl FoveaApp {
         if !self.due_scheduler.should_poll_at(now_monotonic, now_local) {
             return DuePollOutcome::default();
         }
-        let minute_key = (now_local.date(), now_local.hour(), now_local.minute());
-        self.last_due_poll_minute = Some(minute_key);
 
         let existing_active: Vec<ActiveDueToast> = self.due_scheduler.active_toasts().to_vec();
         let storage = &mut self.storage;
         let sqlite_io_count = &mut self.sqlite_io_count;
         let desktop_notifier = &self.desktop_notifier;
+        let due_soon_days = self.due_soon_days;
         let reference_year = now_local.year();
+        let mut valid_snapshot: Option<Vec<DueNotification>> = None;
 
-        self.due_scheduler
-            .poll_if_due(now_monotonic, now_local, Some(desktop_notifier), || {
+        let outcome = self.due_scheduler.poll_if_due(
+            now_monotonic,
+            now_local,
+            Some(desktop_notifier),
+            || {
                 *sqlite_io_count += 1;
+                // Single-SQL authoritative snapshot of all currently valid active due/due-soon
+                // tasks (eliminating N+1 `get_task` loops even with 5,000+ active banners).
+                let valid_all = if existing_active.is_empty() {
+                    Vec::new()
+                } else {
+                    storage
+                        .list_active_due_candidates_at(now_local, due_soon_days)
+                        .unwrap_or_default()
+                };
                 let newly = storage
                     .poll_due_notifications(now_local)
                     .unwrap_or_default();
@@ -3409,38 +3856,76 @@ impl FoveaApp {
                     .collect();
                 let newly_ids: HashSet<Uuid> = candidates.iter().map(|c| c.task_id).collect();
 
-                // Retain previously active undismissed toasts only while their task remains open.
-                for toast in existing_active {
-                    if newly_ids.contains(&toast.task_id) {
-                        continue;
+                if !existing_active.is_empty() {
+                    let valid_by_id: HashMap<Uuid, &DueNotification> =
+                        valid_all.iter().map(|n| (n.task_id, n)).collect();
+                    for toast in existing_active {
+                        if newly_ids.contains(&toast.task_id) {
+                            continue;
+                        }
+                        if let Some(valid) = valid_by_id.get(&toast.task_id) {
+                            candidates.push(Self::due_notification_to_toast(
+                                (*valid).clone(),
+                                reference_year,
+                            ));
+                        }
                     }
-                    let still_open = storage
-                        .get_task(toast.task_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|task| task.lifecycle_status() == TaskLifecycleStatus::Active);
-                    if still_open {
-                        candidates.push(toast);
-                    }
+                    valid_snapshot = Some(valid_all);
                 }
                 candidates
-            })
+            },
+        );
+
+        if let Some(valid_all) = valid_snapshot {
+            let tuples = Self::due_notifications_to_reconcile_tuples(&valid_all);
+            self.due_scheduler.reconcile_with_valid_candidates(&tuples);
+        }
+
+        outcome
     }
 
-    fn maybe_poll_due_notifications_on_frame(&mut self, now_local: NaiveDateTime) {
+    /// Runs `O(1)` wall-clock checks at the start of every frame (zero SQL on steady-state
+    /// frames) and automatically refreshes views, counts, and due notifications whenever:
+    /// - The local calendar date crossed midnight;
+    /// - An intra-day temporal boundary (`defer_at`, `due_at`, `due_soon`, or review cadence) was
+    ///   reached; or
+    /// - The due notification scheduler became eligible (dirty, 30s interval, new calendar minute,
+    ///   or snooze expiry).
+    ///
+    /// Returns `true` when cached UI data or banners changed on this frame.
+    fn maybe_refresh_temporal_and_due_on_frame(
+        &mut self,
+        now_local: NaiveDateTime,
+        now_utc: DateTime<Utc>,
+    ) -> bool {
+        let prev_task_len = self.tasks.len();
+        let prev_banner_len = self.due_scheduler.active_count();
+
+        let date_rolled = self
+            .last_loaded_local_date
+            .is_some_and(|prev| prev != now_local.date());
+        let boundary_crossed = self
+            .next_temporal_boundary_at
+            .is_some_and(|ts| now_utc >= ts);
+
+        if date_rolled || boundary_crossed {
+            self.reload_all_at_recording_error(now_local, now_utc);
+            let _ = self.due_scheduler.take_daily_refresh_flag();
+            return prev_task_len != self.tasks.len()
+                || prev_banner_len != self.due_scheduler.active_count()
+                || date_rolled;
+        }
+
         let now_monotonic = Instant::now();
         if !self.due_scheduler.should_poll_at(now_monotonic, now_local) {
-            return;
-        }
-        let date_changed = self.due_scheduler.has_date_changed(now_local);
-        let minute_key = (now_local.date(), now_local.hour(), now_local.minute());
-        if !date_changed && self.last_due_poll_minute == Some(minute_key) {
-            return;
+            return false;
         }
         let outcome = self.poll_due_notifications_internal(now_monotonic, now_local);
         if outcome.date_changed || self.due_scheduler.take_daily_refresh_flag() {
-            self.reload_all_recording_error();
+            self.reload_all_at_recording_error(now_local, now_utc);
+            return true;
         }
+        prev_banner_len != self.due_scheduler.active_count() || outcome.newly_triggered > 0
     }
 
     fn save_task_pending_tag_attach(&mut self, task_id: Uuid, tag_id: Uuid) -> DraftSaveOutcome {
@@ -3583,7 +4068,7 @@ impl FoveaApp {
                 self.inspector
                     .task_drafts
                     .mark_defer_saved(task_id, updated.defer_at.as_ref());
-                self.reload_current_view_recording_error();
+                self.reload_all_recording_error();
                 DraftSaveOutcome::Saved
             }
             Err(err) => {
@@ -3629,7 +4114,7 @@ impl FoveaApp {
                 self.inspector
                     .task_drafts
                     .mark_due_saved(task_id, updated.due_at.as_ref());
-                self.reload_current_view_recording_error();
+                self.reload_all_recording_error();
                 DraftSaveOutcome::Saved
             }
             Err(err) => {
@@ -4627,6 +5112,7 @@ impl FoveaApp {
                 self.selected_task_id = None;
                 self.reload_all_recording_error();
                 self.select_neighbor_at(deleted_idx);
+                self.sync_specialized_view_selection(None);
                 true
             }
             Err(err) => {
@@ -4867,7 +5353,7 @@ impl FoveaApp {
                     );
                     let display_popover_open = ui
                         .popover(&display_resp)
-                        .w(316)
+                        .w(324)
                         .align(Align::Start)
                         .children(|ui| {
                             let actions = render_display_options_panel_with_palette(
@@ -8084,7 +8570,8 @@ impl FoveaApp {
                         }
                     }
                     ReviewUiAction::SetReviewInterval { project_id, days } => {
-                        let _ = self.set_project_review_interval(project_id, Some(days));
+                        let _ = self
+                            .set_project_review_interval(project_id, (days > 0).then_some(days));
                     }
                     ReviewUiAction::MarkReviewed(project_id) => {
                         let _ = self.mark_project_reviewed(project_id);
@@ -8147,15 +8634,8 @@ impl FoveaApp {
                     }
                 },
                 DeferredShellAction::Notification(notif_action) => {
-                    let now_local = Local::now().naive_local();
-                    match notif_action {
-                        NotificationUiAction::InspectTask(task_id) => {
-                            let _ = self.jump_to_task_context(task_id);
-                        }
-                        other => {
-                            self.due_scheduler.apply_action(other, now_local);
-                        }
-                    }
+                    let now_local = self.now_local();
+                    self.handle_notification_action(notif_action, now_local);
                 }
                 DeferredShellAction::InspectProject => {
                     if self.flush_pending_edits() {
@@ -9203,8 +9683,9 @@ impl App for FoveaApp {
         self.last_window_w = window_w;
         let theme = ui.theme();
         let palette = Palette::from_theme(&theme);
-        let now_local = Local::now().naive_local();
-        self.maybe_poll_due_notifications_on_frame(now_local);
+        let now_utc = self.now_utc();
+        let now_local = now_utc.with_timezone(&Local).naive_local();
+        let temporal_changed = self.maybe_refresh_temporal_and_due_on_frame(now_local, now_utc);
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
             // 1. Unified OmniFocus 4 top toolbar
@@ -9246,6 +9727,11 @@ impl App for FoveaApp {
         self.execute_deferred_shell_actions(ui);
         self.handle_commands(ui);
 
+        if temporal_changed {
+            ui.request_repaint();
+        }
+        self.publish_desktop_wakeup(ui, self.now_utc());
+
         // Complete a deferred window close once all queued text/key input on this frame has been
         // drained into the focused editor and flushed to SQLite. Only wait for a follow-up pass or
         // frame when a non-Space key is on this pass, since CPUI's `Input::hold_later()` can hold
@@ -9275,28 +9761,29 @@ impl App for FoveaApp {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
     use crate::forecast_ui::ForecastFilterSelection;
+    use crate::notifier::NotificationUiAction;
     use crate::review_ui::ReviewOutlineMode;
     use crate::search_ui::SearchScope;
-    use chrono::{Local, Utc};
+    use chrono::{Local, NaiveDate, TimeDelta, Utc};
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{Context, FrameOutput, Key, Locale, Offscreen, Shortcut, Theme};
-    use fovea_core::UtcTimestamp;
     use fovea_core::{
         BlockReason, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
-        OrderMode, ProjectStatus, ProjectType, RepeatRule, SCHEMA_VERSION, ScheduleKind,
-        ScheduleQuickOffset, Storage, TagStatus, TaskAvailability, TaskLifecycleStatus,
-        TaskUrgency, TaskViewFilter, UpdateProjectInput, apply_quick_offset, normalize_defer_at,
-        normalize_due_at,
+        FloatingLocalDateTime, OrderMode, ProjectStatus, ProjectType, RepeatRule, SCHEMA_VERSION,
+        ScheduleKind, ScheduleQuickOffset, Storage, TagStatus, TaskAvailability,
+        TaskLifecycleStatus, TaskUrgency, TaskViewFilter, UpdateProjectInput, UtcTimestamp,
+        apply_quick_offset, normalize_defer_at, normalize_due_at,
     };
     use uuid::Uuid;
 
     use super::{
         DIVIDER_WIDTH, FoveaApp, INSPECTOR_DEFAULT_WIDTH, INSPECTOR_MIN_WIDTH,
         OUTLINE_COMPACT_WIDTH, OUTLINE_DEFAULT_WIDTH, STAGE_MIN_WIDTH, compute_inspector_max_width,
-        compute_outline_width, compute_stage_max_width, compute_stage_width,
+        compute_outline_width, compute_stage_max_width, compute_stage_width, local_naive_to_utc,
     };
     use crate::appear::AppearEntity;
     use crate::text_edit::{CloseInputItem, TextEditEvent};
@@ -18126,9 +18613,11 @@ mod tests {
             "blocked sequential sibling must display '等待前序动作' badge"
         );
 
-        // 6. `Ctrl+Shift+H` cycles filter Remaining -> AvailableOnly -> All -> Remaining.
+        // 6. `Ctrl+Shift+H` cycles filter Remaining -> AvailableOnly -> NextOnly -> All -> Remaining.
         app.cycle_view_filter();
         assert_eq!(app.view_filter(), TaskViewFilter::AvailableOnly);
+        app.cycle_view_filter();
+        assert_eq!(app.view_filter(), TaskViewFilter::NextOnly);
         app.cycle_view_filter();
         assert_eq!(app.view_filter(), TaskViewFilter::All);
         assert_eq!(app.tasks().len(), 3);
@@ -19575,6 +20064,762 @@ mod tests {
                 app.sqlite_io_count(),
                 io_search,
                 "Global Search steady frame {frame_idx} must perform 0 SQLite queries"
+            );
+        }
+    }
+
+    // =========================================================================
+    // v0.2 Review Fixes End-to-End `cpui::Offscreen` Regression Test Suite
+    // =========================================================================
+
+    #[test]
+    fn offscreen_e2e_intraday_defer_unlock_and_midnight_rollover_auto_refresh_without_f5() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let base_date = Local::now().date_naive();
+        let t0_local = base_date.and_hms_opt(12, 44, 50).unwrap();
+        let t0_utc = local_naive_to_utc(t0_local, None);
+        let t1_utc = t0_utc + TimeDelta::seconds(15); // 12:45:05 (> 12:45:00)
+        let tomorrow_local = base_date.succ_opt().unwrap().and_hms_opt(0, 0, 5).unwrap();
+        let tomorrow_utc = local_naive_to_utc(tomorrow_local, Some((t0_local, t0_utc)));
+
+        let intraday_defer = FloatingLocalDateTime::from_date_and_time(base_date, 12, 45).unwrap();
+        let tomorrow_defer =
+            FloatingLocalDateTime::from_date_and_time(base_date.succ_opt().unwrap(), 0, 0).unwrap();
+
+        let t_intraday = storage
+            .create_task(CreateTaskInput {
+                title: "日内到点解锁动作".to_string(),
+                defer_at: Some(intraday_defer),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let t_tomorrow = storage
+            .create_task(CreateTaskInput {
+                title: "跨午夜解锁动作".to_string(),
+                defer_at: Some(tomorrow_defer),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_test_clock(Some(t0_utc));
+        app.set_view_filter(TaskViewFilter::AvailableOnly);
+        app.reload_all_at_recording_error(t0_local, t0_utc);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).unwrap();
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.tasks().len(),
+            0,
+            "before 12:45:00, intra-day deferred task must be hidden in AvailableOnly"
+        );
+        assert!(
+            app.next_temporal_boundary_at().is_some(),
+            "next temporal boundary must be armed for 12:45:00"
+        );
+
+        // Advance clock past 12:45:00 without pressing F5 -> next normal frame auto-refreshes!
+        app.set_test_clock(Some(t1_utc));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.tasks().len(),
+            1,
+            "crossing 12:45:00 must auto-refresh AvailableOnly list without F5"
+        );
+        assert_eq!(app.tasks()[0].task.id, t_intraday.id);
+
+        // Advance clock across local midnight without pressing F5 -> tomorrow's task enters!
+        app.set_test_clock(Some(tomorrow_utc));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.tasks().len(),
+            2,
+            "crossing local midnight must auto-refresh tomorrow's deferred task without F5"
+        );
+        let ids: HashSet<Uuid> = app.tasks().iter().map(|t| t.task.id).collect();
+        assert!(ids.contains(&t_intraday.id));
+        assert!(ids.contains(&t_tomorrow.id));
+    }
+
+    #[test]
+    fn offscreen_e2e_current_view_search_is_strictly_scoped_and_supports_multi_token() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "交付项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let inbox_task = storage
+            .create_task(CreateTaskInput {
+                title: "收件箱验收确认".to_string(),
+                note: Some("核对尾款付款进度".to_string()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let proj_task = storage
+            .create_task(CreateTaskInput {
+                title: "项目验收签收".to_string(),
+                note: Some("确认客户付款单号".to_string()),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert_eq!(app.search_scope(), SearchScope::CurrentView);
+
+        // Single token in Inbox CurrentView -> strictly Inbox only!
+        app.set_search_query("验收");
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, inbox_task.id);
+
+        // Multi-token spanning title + note in Inbox CurrentView -> strictly Inbox only!
+        app.set_search_query("验收 付款");
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, inbox_task.id);
+
+        // Switch to Everywhere -> returns both Inbox and Project tasks!
+        app.set_search_scope(SearchScope::Everywhere);
+        assert_eq!(app.tasks().len(), 2);
+        let ids: HashSet<Uuid> = app.tasks().iter().map(|t| t.task.id).collect();
+        assert!(ids.contains(&inbox_task.id));
+        assert!(ids.contains(&proj_task.id));
+    }
+
+    #[test]
+    fn offscreen_e2e_indent_under_remaining_skips_completed_middle_sibling() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let jia = storage
+            .create_task(CreateTaskInput {
+                title: "甲".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let yi = storage
+            .create_task(CreateTaskInput {
+                title: "乙".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let bing = storage
+            .create_task(CreateTaskInput {
+                title: "丙".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        storage
+            .set_task_status(yi.id, TaskLifecycleStatus::Completed)
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        assert_eq!(app.view_filter(), TaskViewFilter::Remaining);
+        assert_eq!(app.tasks().len(), 2);
+
+        assert!(app.indent_task(bing.id));
+        let refreshed_bing = app.storage().get_task(bing.id).unwrap().unwrap();
+        assert_eq!(
+            refreshed_bing.parent_task_id,
+            Some(jia.id),
+            "indent under Remaining must nest 丙 beneath visible 甲 instead of hidden completed 乙"
+        );
+        assert_eq!(app.tasks().len(), 2);
+        let ids: Vec<Uuid> = app.tasks().iter().map(|t| t.task.id).collect();
+        assert_eq!(ids, vec![jia.id, bing.id]);
+    }
+
+    #[test]
+    fn offscreen_e2e_topbar_display_popover_supports_four_level_filter_including_next_only() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "并行四档项目".to_string(),
+                project_type: ProjectType::Parallel,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "可执行甲".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let t2 = storage
+            .create_task(CreateTaskInput {
+                title: "可执行乙".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let future_defer = FloatingLocalDateTime::from_date_and_time(
+            Local::now().date_naive() + TimeDelta::days(5),
+            0,
+            0,
+        )
+        .unwrap();
+        let _t3 = storage
+            .create_task(CreateTaskInput {
+                title: "推迟丙".to_string(),
+                project_id: Some(proj.id),
+                defer_at: Some(future_defer),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let t4 = storage
+            .create_task(CreateTaskInput {
+                title: "已完成丁".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        storage
+            .set_task_status(t4.id, TaskLifecycleStatus::Completed)
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).unwrap();
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.tasks().len(), 3); // Remaining: t1, t2, t3
+
+        // Open topbar `显示` popover and click `仅下一步`
+        let display_btn = find_node_bounds(&ctx, Role::Button, "显示").expect("显示 button");
+        click_bounds(&mut ctx, &mut target, &mut app, display_btn);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        let next_only_btn = find_node_bounds(&ctx, Role::Button, "显示过滤：仅下一步")
+            .expect("显示过滤：仅下一步 button");
+        click_bounds(&mut ctx, &mut target, &mut app, next_only_btn);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view_filter(), TaskViewFilter::NextOnly);
+        assert_eq!(
+            app.tasks().len(),
+            1,
+            "Parallel project under NextOnly must show only the first executable action"
+        );
+        assert_eq!(app.tasks()[0].task.id, t1.id);
+
+        // Click `仅可执行` -> shows t1 & t2
+        let avail_btn = find_node_bounds(&ctx, Role::Button, "显示过滤：仅可执行")
+            .expect("显示过滤：仅可执行 button");
+        click_bounds(&mut ctx, &mut target, &mut app, avail_btn);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view_filter(), TaskViewFilter::AvailableOnly);
+        assert_eq!(app.tasks().len(), 2);
+        assert_eq!(app.tasks()[0].task.id, t1.id);
+        assert_eq!(app.tasks()[1].task.id, t2.id);
+
+        // Click `全部` -> shows all 4 tasks
+        let all_btn =
+            find_node_bounds(&ctx, Role::Button, "显示过滤：全部").expect("显示过滤：全部 button");
+        click_bounds(&mut ctx, &mut target, &mut app, all_btn);
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.view_filter(), TaskViewFilter::All);
+        assert_eq!(app.tasks().len(), 4);
+    }
+
+    #[test]
+    fn offscreen_e2e_inspector_repeat_interval_edit_preserves_anchor_day_across_february() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let jan30 = FloatingLocalDateTime::parse_datetime("2026-01-30T23:59").unwrap();
+        let rule = RepeatRule {
+            anchor: fovea_core::RepeatAnchor::FixedSchedule,
+            unit: fovea_core::RepeatUnit::Months,
+            interval: 1,
+            weekdays: Vec::new(),
+            anchor_day: None,
+        };
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "月末账单".to_string(),
+                due_at: Some(jan30),
+                repeat_rule: Some(rule),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        // Complete Jan 30 -> spawns Feb 28 with anchor_day = Some(30).
+        let jan_now = NaiveDate::from_ymd_opt(2026, 1, 30)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let res1 = storage
+            .set_task_status_at(t1.id, TaskLifecycleStatus::Completed, jan_now)
+            .unwrap();
+        let feb_task = res1.spawned_next_task.expect("Feb occurrence spawned").task;
+        assert_eq!(
+            feb_task.due_at.as_ref().unwrap().as_str(),
+            "2026-02-28T23:59"
+        );
+        assert_eq!(feb_task.repeat_rule.as_ref().unwrap().anchor_day, Some(30));
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_test_clock(Some(local_naive_to_utc(
+            NaiveDate::from_ymd_opt(2026, 2, 28)
+                .unwrap()
+                .and_hms_opt(10, 0, 0)
+                .unwrap(),
+            None,
+        )));
+        app.selected_task_id = Some(feb_task.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1280.0, 960.0, 1.0).unwrap();
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        // Increment repeat interval from 1 to 2 via Inspector repeat card stepper (`增加重复间隔`).
+        let plus_btn = find_node_bounds(&ctx, Role::Button, "增加重复间隔")
+            .expect("repeat interval + stepper button in inspector");
+        click_bounds(&mut ctx, &mut target, &mut app, plus_btn);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        let updated_feb = app.storage().get_task(feb_task.id).unwrap().unwrap();
+        let updated_rule = updated_feb.repeat_rule.as_ref().unwrap();
+        assert_eq!(updated_rule.interval, 2);
+        assert_eq!(
+            updated_rule.anchor_day,
+            Some(30),
+            "editing interval in Inspector must preserve anchor_day = Some(30)"
+        );
+
+        // Complete Feb 28 -> next occurrence must land on April 30 (NOT April 28)!
+        assert!(app.set_task_status(feb_task.id, TaskLifecycleStatus::Completed));
+        let apr_task = app
+            .tasks()
+            .iter()
+            .find(|v| v.task.title == "月末账单" && v.task.id != feb_task.id)
+            .expect("April occurrence spawned");
+        assert_eq!(
+            apr_task.task.due_at.as_ref().unwrap().as_str(),
+            "2026-04-30T23:59",
+            "Feb 28 + 2 months with preserved anchor_day=30 must produce 2026-04-30"
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_due_banner_snooze_rewakes_clear_due_dismisses_and_inspect_relaxes_filter() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let base_date = Local::now().date_naive();
+        let t0_local = base_date.and_hms_opt(10, 0, 0).unwrap();
+        let t0_utc = local_naive_to_utc(t0_local, None);
+        let past_due = FloatingLocalDateTime::from_date_and_time(base_date, 9, 0).unwrap();
+
+        let t_snooze = storage
+            .create_task(CreateTaskInput {
+                title: "稍后提醒测试任务".to_string(),
+                due_at: Some(past_due.clone()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_test_clock(Some(t0_utc));
+        let t0_mono = Instant::now();
+        app.due_scheduler.mark_dirty();
+        let _ = app.poll_due_notifications_at(t0_mono, t0_local);
+        assert_eq!(app.active_due_toasts().len(), 1);
+        assert_eq!(app.active_due_toasts()[0].task_id, t_snooze.id);
+
+        // 1. Snooze -> banner hides immediately, then re-surfaces after 16 minutes!
+        app.handle_notification_action(NotificationUiAction::Snooze(t_snooze.id), t0_local);
+        assert!(app.active_due_toasts().is_empty());
+
+        let t_16m_local = t0_local + TimeDelta::minutes(16);
+        let t_16m_mono = t0_mono + Duration::from_secs(16 * 60);
+        let outcome = app.poll_due_notifications_at(t_16m_mono, t_16m_local);
+        assert!(outcome.polled);
+        assert_eq!(
+            app.active_due_toasts().len(),
+            1,
+            "snoozed due banner must re-surface after 15-minute snooze expires"
+        );
+        assert_eq!(app.active_due_toasts()[0].task_id, t_snooze.id);
+
+        // 2. Clearing due_at in Inspector immediately removes the stale overdue banner!
+        assert!(app.set_task_due_at(t_snooze.id, None));
+        assert!(
+            app.active_due_toasts().is_empty(),
+            "clearing due_at must immediately dismiss the stale overdue banner"
+        );
+
+        // 3. Clicking `查看动作` on an overdue task blocked by a future defer_at auto-relaxes
+        //    filter from AvailableOnly -> Remaining, jumps to its project, and selects it!
+        let proj = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "受阻逾期项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let future_defer =
+            FloatingLocalDateTime::from_date_and_time(base_date + TimeDelta::days(3), 0, 0)
+                .unwrap();
+        let blocked_overdue = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "推迟中已逾期任务".to_string(),
+                project_id: Some(proj.id),
+                defer_at: Some(future_defer),
+                due_at: Some(past_due),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        app.set_active_view(BuiltInView::Inbox);
+        app.set_view_filter(TaskViewFilter::AvailableOnly);
+        app.due_scheduler.mark_dirty();
+        let _ = app.poll_due_notifications_at(t_16m_mono + Duration::from_secs(40), t_16m_local);
+        assert_eq!(app.active_due_toasts().len(), 1);
+        assert_eq!(app.active_due_toasts()[0].task_id, blocked_overdue.id);
+
+        app.handle_notification_action(
+            NotificationUiAction::InspectTask(blocked_overdue.id),
+            t_16m_local,
+        );
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert_eq!(app.selected_project_id(), Some(proj.id));
+        assert_eq!(
+            app.view_filter(),
+            TaskViewFilter::Remaining,
+            "inspecting a blocked overdue task from AvailableOnly must auto-relax filter to Remaining"
+        );
+        assert_eq!(app.selected_task_id(), Some(blocked_overdue.id));
+        assert!(app.tasks().iter().any(|v| v.task.id == blocked_overdue.id));
+    }
+
+    #[test]
+    fn offscreen_e2e_5000_active_due_banners_reconcile_in_constant_sql_statements() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const SQLITE_TRACE_STMT: u32 = 0x01;
+        unsafe extern "C" {
+            fn sqlite3_trace_v2(
+                db: *mut c_void,
+                u_mask: u32,
+                x_callback: Option<
+                    unsafe extern "C" fn(u32, *mut c_void, *mut c_void, *mut c_void) -> i32,
+                >,
+                p_ctx: *mut c_void,
+            ) -> i32;
+        }
+        unsafe extern "C" fn count_stmt(
+            _mask: u32,
+            ctx: *mut c_void,
+            _p: *mut c_void,
+            _x: *mut c_void,
+        ) -> i32 {
+            // SAFETY: `ctx` points to our live `AtomicUsize` on the test stack.
+            let counter = unsafe { &*(ctx as *const AtomicUsize) };
+            counter.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let base_date = Local::now().date_naive();
+        let created = UtcTimestamp::now();
+        let due_str = FloatingLocalDateTime::from_date_and_time(base_date, 8, 0)
+            .unwrap()
+            .as_str()
+            .to_string();
+        {
+            let tx = storage.connection_mut().transaction().unwrap();
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO tasks (id, title, sort_key, due_at, created_at, modified_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                )
+                .unwrap();
+            for i in 0..5_000usize {
+                stmt.execute((
+                    Uuid::new_v4().to_string(),
+                    format!("批量到期-{i}"),
+                    format!("a{i:05}"),
+                    &due_str,
+                    created.as_str(),
+                ))
+                .unwrap();
+            }
+            drop(stmt);
+            tx.commit().unwrap();
+        }
+
+        let t0_local = base_date.and_hms_opt(10, 0, 0).unwrap();
+        let t0_utc = local_naive_to_utc(t0_local, None);
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_test_clock(Some(t0_utc));
+        let t0_mono = Instant::now();
+        app.due_scheduler.mark_dirty();
+        let _ = app.poll_due_notifications_at(t0_mono, t0_local);
+        assert_eq!(app.active_due_toasts().len(), 5_000);
+
+        // Instrument sqlite3_trace_v2 and run 3 eligible polls across 3 consecutive minutes.
+        let stmt_counter = AtomicUsize::new(0);
+        // SAFETY: `handle()` is valid for the lifetime of `app`, and we detach before returning.
+        unsafe {
+            sqlite3_trace_v2(
+                app.storage().connection().handle().cast::<c_void>(),
+                SQLITE_TRACE_STMT,
+                Some(count_stmt),
+                (&stmt_counter as *const AtomicUsize)
+                    .cast_mut()
+                    .cast::<c_void>(),
+            );
+        }
+
+        for step in 1..=3u64 {
+            stmt_counter.store(0, Ordering::SeqCst);
+            let poll_mono = t0_mono + Duration::from_secs(step * 60);
+            let poll_local = t0_local + TimeDelta::minutes(step as i64);
+            let outcome = app.poll_due_notifications_at(poll_mono, poll_local);
+            assert!(outcome.polled, "poll #{step} must execute");
+            let executed = stmt_counter.load(Ordering::SeqCst);
+            assert!(
+                executed <= 10,
+                "poll #{step} with 5,000 active banners executed {executed} SQL statements (expected <= 10, zero N+1)"
+            );
+            assert_eq!(app.active_due_toasts().len(), 5_000);
+        }
+
+        // SAFETY: Detach trace callback before `stmt_counter` leaves scope.
+        unsafe {
+            sqlite3_trace_v2(
+                app.storage().connection().handle().cast::<c_void>(),
+                0,
+                None,
+                std::ptr::null_mut(),
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_e2e_review_inline_add_next_action_and_disabled_cadence_display() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let future_defer = FloatingLocalDateTime::from_date_and_time(
+            Local::now().date_naive() + TimeDelta::days(5),
+            0,
+            0,
+        )
+        .unwrap();
+
+        let seq_proj = storage
+            .create_project(CreateProjectInput {
+                title: "顺序无下一步项目".to_string(),
+                project_type: ProjectType::Sequential,
+                review_interval_days: Some(7),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        // Force seq_proj due for review.
+        storage
+            .connection()
+            .execute(
+                "UPDATE projects SET last_reviewed_at = ?1 WHERE id = ?2",
+                (
+                    (Utc::now() - TimeDelta::days(10))
+                        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                    seq_proj.id.to_string(),
+                ),
+            )
+            .unwrap();
+        let _deferred_only = storage
+            .create_task(CreateTaskInput {
+                title: "未来推迟步骤".to_string(),
+                project_id: Some(seq_proj.id),
+                defer_at: Some(future_defer),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        // Project with disabled review cadence (`review_interval_days = None`).
+        let no_cadence_proj = storage
+            .create_project(CreateProjectInput {
+                title: "关闭检查周期项目".to_string(),
+                review_interval_days: None,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        storage
+            .update_project(
+                no_cadence_proj.id,
+                UpdateProjectInput {
+                    review_interval_days: Some(None),
+                    ..UpdateProjectInput::default()
+                },
+            )
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_active_view(BuiltInView::Review);
+
+        // 1. Sequential project with only 1 future-deferred task triggers zero-next-action warning.
+        let seq_item_before = app
+            .review_model()
+            .projects
+            .iter()
+            .find(|p| p.project_id == seq_proj.id)
+            .expect("seq_proj in review model");
+        assert!(seq_item_before.needs_next_action_warning());
+        assert_eq!(seq_item_before.available_next_count, 0);
+
+        // 2. Inline `create_next_action_in_project` places `"可以先做"` first so it immediately
+        //    becomes Available + Next Action and clears the warning!
+        let added_id = app
+            .create_next_action_in_project(seq_proj.id, "可以先做".to_string())
+            .expect("inline next action created");
+        let seq_item_after = app
+            .review_model()
+            .projects
+            .iter()
+            .find(|p| p.project_id == seq_proj.id)
+            .expect("seq_proj after inline add");
+        assert!(!seq_item_after.needs_next_action_warning());
+        assert_eq!(seq_item_after.available_next_count, 1);
+        let added_detail = app.storage().get_task_detail(added_id).unwrap().unwrap();
+        assert_eq!(added_detail.availability, TaskAvailability::Available);
+        assert!(added_detail.is_next_action);
+
+        // 3. Disabled review cadence shows `未开启检查` (never fabricated `每 7 天` / `今日待检查`).
+        let disabled_item = app
+            .review_model()
+            .projects
+            .iter()
+            .find(|p| p.project_id == no_cadence_proj.id)
+            .expect("disabled cadence project in review model");
+        assert!(!disabled_item.has_review_cadence());
+        assert!(!disabled_item.is_effectively_due());
+        assert_eq!(
+            disabled_item.due_status_label(app.review_model().today),
+            "未开启检查"
+        );
+
+        app.review_outline_mode = ReviewOutlineMode::AllReviewable;
+        app.selected_review_project_id = Some(no_cadence_proj.id);
+        app.reload_current_view_recording_error();
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).unwrap();
+        let _ = ctx.frame(&mut target, &mut app);
+        assert!(
+            find_text_bounds(&ctx, "未开启检查").is_some(),
+            "disabled review cadence must render '未开启检查'"
+        );
+        assert!(
+            find_text_bounds(&ctx, "无下次检查计划").is_some(),
+            "disabled review cadence must render '无下次检查计划'"
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_forecast_completing_selected_weekly_repeat_keeps_selection_synchronized() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let today = Local::now().date_naive();
+        let today_due = FloatingLocalDateTime::from_date_and_time(today, 18, 0).unwrap();
+        let rule = RepeatRule {
+            anchor: fovea_core::RepeatAnchor::FixedSchedule,
+            unit: fovea_core::RepeatUnit::Weeks,
+            interval: 1,
+            weekdays: Vec::new(),
+            anchor_day: None,
+        };
+        let t = storage
+            .create_task(CreateTaskInput {
+                title: "每周例会".to_string(),
+                due_at: Some(today_due),
+                repeat_rule: Some(rule),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_active_view(BuiltInView::Forecast);
+        app.forecast_filter = ForecastFilterSelection::Day(today);
+        app.forecast_model.filter = ForecastFilterSelection::Day(today);
+        app.selected_task_id = Some(t.id);
+        app.forecast_model.selected_task_id = Some(t.id);
+
+        assert!(app.toggle_task_completion(t.id));
+        let next_id = app
+            .selected_task_id()
+            .expect("next weekly occurrence must be selected");
+        assert_ne!(next_id, t.id);
+        assert_eq!(
+            app.forecast_model().selected_task_id,
+            Some(next_id),
+            "app.selected_task_id and forecast_model.selected_task_id must remain strictly equal"
+        );
+        assert!(
+            app.forecast_model().contains_visible_task(next_id),
+            "forecast view must reveal the newly spawned next occurrence in the timeline"
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_forecast_badge_matches_on_hold_filter_and_30_idle_frames_zero_sql_zero_repaint()
+     {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let yesterday = Local::now().date_naive() - TimeDelta::days(1);
+        let overdue = FloatingLocalDateTime::from_date_and_time(yesterday, 18, 0).unwrap();
+        let on_hold = storage
+            .create_project(CreateProjectInput {
+                title: "搁置中的项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        storage
+            .update_project(
+                on_hold.id,
+                UpdateProjectInput {
+                    status: Some(ProjectStatus::OnHold),
+                    ..UpdateProjectInput::default()
+                },
+            )
+            .unwrap();
+        let _task = storage
+            .create_task(CreateTaskInput {
+                title: "搁置项目逾期项".to_string(),
+                project_id: Some(on_hold.id),
+                due_at: Some(overdue),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_active_view(BuiltInView::Forecast);
+
+        // Under Remaining: both Forecast overdue list and left-rail badge equal 1.
+        assert_eq!(app.view_filter(), TaskViewFilter::Remaining);
+        assert_eq!(app.counts().forecast_due_tasks, 1);
+        assert_eq!(app.forecast_model().overdue_tasks.len(), 1);
+
+        // Under AvailableOnly: both Forecast overdue list and left-rail badge equal 0.
+        app.set_view_filter(TaskViewFilter::AvailableOnly);
+        assert_eq!(app.counts().forecast_due_tasks, 0);
+        assert_eq!(app.forecast_model().overdue_tasks.len(), 0);
+
+        // 30 consecutive steady-state frames: strictly 0 SQL & repaint == false.
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).unwrap();
+        let _ = ctx.frame(&mut target, &mut app);
+        let _ = ctx.frame(&mut target, &mut app);
+        let io_steady = app.sqlite_io_count();
+        for idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(
+                !out.repaint,
+                "steady frame {idx} must keep repaint == false"
+            );
+            assert_eq!(
+                app.sqlite_io_count(),
+                io_steady,
+                "steady frame {idx} must perform 0 SQLite queries"
             );
         }
     }

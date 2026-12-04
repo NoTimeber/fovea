@@ -31,9 +31,11 @@ const COLOR_WHITE: Color = Color::hex(0xFFFFFF);
 // 1. Topbar Display Options Popover (`F-56` & `F-80`)
 // ---------------------------------------------------------------------------
 
-/// Three-level availability filter rendered in the topbar "显示" popover (`F-56`).
+/// Four-level availability filter rendered in the topbar "显示" popover (`F-56`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ViewAvailabilityFilter {
+    /// Only the immediate next executable action(s) in each container.
+    NextOnly,
     /// Only immediately actionable tasks (hides future-deferred, on-hold, and sequentially blocked).
     Available,
     /// All unfinished, non-dropped tasks (including deferred and blocked).
@@ -45,11 +47,12 @@ pub enum ViewAvailabilityFilter {
 
 impl ViewAvailabilityFilter {
     /// All filter modes in segmented-bar display order.
-    pub const ALL: [Self; 3] = [Self::Available, Self::Remaining, Self::All];
+    pub const ALL: [Self; 4] = [Self::NextOnly, Self::Available, Self::Remaining, Self::All];
 
     /// Short Simplified Chinese segmented-control label.
     pub const fn label(self) -> &'static str {
         match self {
+            Self::NextOnly => "仅下一步",
             Self::Available => "仅可执行",
             Self::Remaining => "剩余",
             Self::All => "全部",
@@ -59,6 +62,9 @@ impl ViewAvailabilityFilter {
     /// Descriptive Simplified Chinese subtitle shown beneath the filter segmented bar.
     pub const fn description(self) -> &'static str {
         match self {
+            Self::NextOnly => {
+                "仅展示各项目或动作组当前的第一个可执行下一步，适合聚焦当下立即动手的唯一重点。"
+            }
             Self::Available => {
                 "仅展示当前可立即动手的任务，自动隐藏推迟未到期、项目已搁置与前序阻塞项。"
             }
@@ -72,6 +78,7 @@ impl ViewAvailabilityFilter {
     /// Canonical wire string for persistence in `settings`.
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::NextOnly => "next_only",
             Self::Available => "available",
             Self::Remaining => "remaining",
             Self::All => "all",
@@ -81,6 +88,7 @@ impl ViewAvailabilityFilter {
     /// Parses a persisted filter string (case-insensitive).
     pub fn from_str_loose(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "next" | "next_only" | "nextonly" | "first_available" => Some(Self::NextOnly),
             "available" | "actionable" => Some(Self::Available),
             "remaining" | "incomplete" | "active" => Some(Self::Remaining),
             "all" | "everything" => Some(Self::All),
@@ -88,18 +96,20 @@ impl ViewAvailabilityFilter {
         }
     }
 
-    /// Converts a domain [`TaskViewFilter`] into the 3-level popover filter.
+    /// Converts a domain [`TaskViewFilter`] into the 4-level popover filter.
     pub const fn from_core(filter: TaskViewFilter) -> Self {
         match filter {
-            TaskViewFilter::NextOnly | TaskViewFilter::AvailableOnly => Self::Available,
+            TaskViewFilter::NextOnly => Self::NextOnly,
+            TaskViewFilter::AvailableOnly => Self::Available,
             TaskViewFilter::Remaining => Self::Remaining,
             TaskViewFilter::All => Self::All,
         }
     }
 
-    /// Converts this 3-level popover filter into a domain [`TaskViewFilter`].
+    /// Converts this 4-level popover filter into a domain [`TaskViewFilter`].
     pub const fn to_core(self) -> TaskViewFilter {
         match self {
+            Self::NextOnly => TaskViewFilter::NextOnly,
             Self::Available => TaskViewFilter::AvailableOnly,
             Self::Remaining => TaskViewFilter::Remaining,
             Self::All => TaskViewFilter::All,
@@ -110,7 +120,7 @@ impl ViewAvailabilityFilter {
 /// In-memory UI state for the topbar "显示" popover panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayOptionsState {
-    /// Active 3-level availability filter (`仅可执行 | 剩余 | 全部`).
+    /// Active 4-level availability filter (`仅下一步 | 仅可执行 | 剩余 | 全部`).
     pub filter: ViewAvailabilityFilter,
     /// Configured `due_soon_days` highlight window (`1..=365`, default `2`).
     pub due_soon_days: u32,
@@ -957,7 +967,7 @@ fn availability_filter_segmented_control(
                     filter.description(),
                     filter == current,
                     false,
-                    82.0,
+                    64.0,
                     24.0,
                 ) {
                     chosen = Some(filter);
@@ -1631,6 +1641,22 @@ mod tests {
 
         assert_eq!(app.display.filter, ViewAvailabilityFilter::Remaining);
         assert_eq!(app.display.due_soon_days, 2);
+
+        // 0. Switch filter to `仅下一步`
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "显示过滤：仅下一步",
+        );
+        assert_eq!(app.display.filter, ViewAvailabilityFilter::NextOnly);
+        assert_eq!(
+            app.display_actions.last(),
+            Some(&DisplayPanelAction::SetViewFilter(
+                ViewAvailabilityFilter::NextOnly
+            ))
+        );
 
         // 1. Switch filter to `仅可执行`
         click_node(

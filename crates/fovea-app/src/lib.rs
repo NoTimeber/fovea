@@ -320,9 +320,138 @@ pub fn open_app_for_data_root(data_root: &Path, target_os: &str) -> AppResult<Fo
 /// closed.
 pub fn run() -> AppResult<()> {
     let (db_path, legacy_path) = paths::default_database_paths()?;
-    let app = open_app_with_migration(&db_path, &legacy_path)?;
+    let mut app = open_app_with_migration(&db_path, &legacy_path)?;
+    let wake_slot = app.attach_desktop_wake_slot();
+    let _wake_guard = DesktopWakeGuard::start(wake_slot);
     cpui::run(window_options(), app)?;
     Ok(())
+}
+
+/// RAII background timer thread for real desktop windows (`cpui::run`).
+///
+/// Sleeps at 0% CPU on a [`std::sync::Condvar`] until the earliest scheduled temporal boundary
+/// (due notification minute/snooze expiry, intra-day `defer_at`/`due_at` unlock, or local
+/// midnight), then wakes the resting CPUI/winit window cleanly without setting continuous
+/// `repaint = true`. Never spawned during headless `cpui::Offscreen` tests.
+struct DesktopWakeGuard {
+    slot: std::sync::Arc<(std::sync::Mutex<app::WakeScheduleState>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DesktopWakeGuard {
+    fn start(
+        slot: std::sync::Arc<(std::sync::Mutex<app::WakeScheduleState>, std::sync::Condvar)>,
+    ) -> Self {
+        let worker_slot = std::sync::Arc::clone(&slot);
+        let worker = std::thread::Builder::new()
+            .name("fovea-wake-timer".to_string())
+            .spawn(move || {
+                let (lock, cvar) = &*worker_slot;
+                loop {
+                    let waker_to_fire = {
+                        let mut state =
+                            lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        loop {
+                            if state.stopped {
+                                return;
+                            }
+                            let Some(deadline) = state.next_wakeup_at else {
+                                state = cvar
+                                    .wait(state)
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                continue;
+                            };
+                            let now = chrono::Utc::now();
+                            if now >= deadline {
+                                state.next_wakeup_at = None;
+                                break state.waker.clone();
+                            }
+                            let wait_dur = deadline
+                                .signed_duration_since(now)
+                                .to_std()
+                                .unwrap_or_else(|_| std::time::Duration::from_millis(50))
+                                .min(std::time::Duration::from_secs(60));
+                            let (next_state, _) = cvar
+                                .wait_timeout(state, wait_dur)
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            state = next_state;
+                        }
+                    };
+                    if let Some(waker) = waker_to_fire {
+                        waker.wake();
+                    } else {
+                        #[cfg(target_os = "windows")]
+                        win32_wake_process_windows();
+                    }
+                }
+            })
+            .ok();
+        Self { slot, worker }
+    }
+}
+
+impl Drop for DesktopWakeGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.slot;
+            let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            state.stopped = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_wake_process_windows() {
+    use std::ffi::c_void;
+    use std::ptr::null;
+
+    type Hwnd = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+    type Lparam = isize;
+    type Wparam = usize;
+    type EnumWindowsProc = unsafe extern "system" fn(Hwnd, Lparam) -> Bool;
+
+    const WM_NULL: u32 = 0x0000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcessId() -> Dword;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: Lparam) -> Bool;
+        fn GetWindowThreadProcessId(h_wnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
+        fn IsWindowVisible(h_wnd: Hwnd) -> Bool;
+        fn InvalidateRect(h_wnd: Hwnd, lp_rect: *const c_void, b_erase: Bool) -> Bool;
+        fn PostMessageW(h_wnd: Hwnd, msg: u32, w_param: Wparam, l_param: Lparam) -> Bool;
+    }
+
+    unsafe extern "system" fn enum_callback(hwnd: Hwnd, l_param: Lparam) -> Bool {
+        let target_pid = l_param as Dword;
+        let mut window_pid: Dword = 0;
+        // SAFETY: `hwnd` is supplied by `EnumWindows` and `window_pid` is a valid stack pointer.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+            if window_pid == target_pid && IsWindowVisible(hwnd) != 0 {
+                let _ = InvalidateRect(hwnd, null(), 0);
+                let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+        }
+        1
+    }
+
+    // SAFETY: `GetCurrentProcessId` is always safe; `EnumWindows` synchronously invokes
+    // `enum_callback` for each top-level window (never enumerating `HWND_MESSAGE`).
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let _ = EnumWindows(enum_callback, pid as Lparam);
+    }
 }
 
 #[cfg(test)]
@@ -1312,5 +1441,39 @@ mod tests {
 
         drop(app_recovered);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn desktop_wake_guard_fires_waker_at_deadline_and_shuts_down_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        let woken = Arc::new(AtomicUsize::new(0));
+        let woken_clone = Arc::clone(&woken);
+        let waker = cpui::Waker::new(move || {
+            woken_clone.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let slot = Arc::new((
+            Mutex::new(crate::app::WakeScheduleState {
+                next_wakeup_at: Some(chrono::Utc::now() + chrono::TimeDelta::milliseconds(60)),
+                waker: Some(waker),
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+
+        let guard = super::DesktopWakeGuard::start(Arc::clone(&slot));
+        let start = std::time::Instant::now();
+        while woken.load(Ordering::SeqCst) == 0 && start.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            woken.load(Ordering::SeqCst),
+            1,
+            "desktop wake guard must fire Waker once when deadline elapses"
+        );
+        drop(guard);
     }
 }
