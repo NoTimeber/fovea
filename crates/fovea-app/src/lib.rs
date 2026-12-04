@@ -8,10 +8,12 @@
 
 pub mod app;
 mod appear;
+pub mod display_popover;
 pub mod error;
 mod inspector;
 mod outline;
 pub mod paths;
+pub mod repeat_ui;
 mod text_edit;
 mod theme;
 pub mod views;
