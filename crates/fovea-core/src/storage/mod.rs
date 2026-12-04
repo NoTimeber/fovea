@@ -1,7 +1,8 @@
 //! Local SQLite persistence module inside `fovea-core` (zero UI dependencies).
 //!
 //! Manages SQLite WAL connections, transactional schema migrations for the 7 core tables,
-//! WAL-safe online backups via SQLite's Backup API, and workspace summary queries.
+//! WAL-safe online backups via SQLite's Backup API, whole-workspace JSON export and
+//! import-merge, and workspace summary queries.
 
 pub mod folders;
 pub mod forecast;
@@ -12,6 +13,7 @@ pub mod projects;
 pub mod search;
 pub mod tags;
 pub mod tasks;
+pub mod transfer;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,10 @@ pub use notifications::{SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_N
 pub use projects::{CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, UpdateProjectInput};
 pub use tags::{CreateTagInput, UpdateTagInput};
 pub use tasks::{CreateTaskInput, UpdateTaskInput};
+pub use transfer::{
+    ExportDocument, ExportSummary, FolderRecord, ImportRepairStats, ImportReport, ImportTableStats,
+    PerspectiveRecord, ProjectRecord, SettingRecord, TagRecord, TaskRecord, TaskTagRecord,
+};
 
 /// Current logical schema version used by SQLite `PRAGMA user_version` and JSON exports.
 pub const SCHEMA_VERSION: u32 = migrations::CURRENT_SCHEMA_VERSION;

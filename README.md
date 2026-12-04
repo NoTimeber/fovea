@@ -35,6 +35,7 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
     │       ├── search_ui.rs             # 跨视图全局搜索分组舞台（项目/标签/动作）与虚拟滚动（F-54）
     │       ├── notifier.rs              # 零空闲开销到期提醒调度器、防风暴横幅与跨午夜刷新（F-60）
     │       ├── display_popover.rs       # 顶栏「显示」弹出面板、项目顺序/自动完成与子任务控制条
+    │       ├── data_transfer.rs         # 顶栏「数据」弹出面板：JSON 导出与导入合并入口（F-70 / F-71）
     │       ├── repeat_ui.rs             # 重复规则检查器卡片与列表胶囊（F-42 / F-43）
     │       ├── inspector.rs             # 右侧分组卡片检查器（任务/项目双向编辑、检查周期与快捷加期）
     │       ├── outline.rs               # 项目/文件夹与标签树扁平化、面包屑与同级排序工具
@@ -48,8 +49,8 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
         ├── Cargo.toml
         ├── src/
         │   ├── domain/                  # models.rs / state.rs / repeat.rs / time.rs / sort_key.rs
-        │   └── storage/                 # folders.rs / projects.rs / tasks.rs / tags.rs / forecast.rs / search.rs / notifications.rs / migrations.rs
-        └── tests/                       # storage_tests.rs / repository_tests.rs / v02_core_tests.rs
+        │   └── storage/                 # folders.rs / projects.rs / tasks.rs / tags.rs / forecast.rs / search.rs / notifications.rs / migrations.rs / transfer.rs（JSON 导出与导入合并）
+        └── tests/                       # storage_tests.rs / repository_tests.rs / v02_core_tests.rs / transfer_tests.rs
 ```
 
 ## 本地数据库位置
@@ -88,6 +89,14 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
 ### 6. 跨视图全局搜索（`F-54`）与零空闲开销到期提醒（`F-60`）
 - **跨视图全局搜索**：顶栏搜索框保留默认 `当前视图` 实时过滤，并支持一键或按 `Ctrl+Shift+F` 切换至 `全部内容` 跨视图全局搜索（基于多词 AND 匹配同时检索项目、标签与任务标题/备注/路径），点击命中项可直接跳转至对应项目、标签或任务所属上下文。
 - **到期提醒通知与跨午夜刷新**：内置防风暴非模态到期提醒横幅（超过 3 条自动折叠摘要），支持 `查看动作` 直接定位并展开检查器、`稍后提醒` 与 `× 知道了` 确认消隐；已提醒指纹持久化于 SQLite `settings`，同一截止时刻不重复弹窗；空闲帧与常规交互帧严守 **0 条 SQLite 查询**与 **0 无效重绘**，跨越本地午夜 `00:00` 自动刷新缓存使推迟到期任务即时变为可执行、新逾期任务即时标红。
+
+## v0.3 进行中
+
+### JSON 导出与导入合并（`F-70`, `F-71`）
+- **入口**：顶栏「数据」按钮弹出面板，提供「导出为 JSON 文件…」与「从 JSON 文件导入并合并…」，通过系统文件对话框选择位置；结果以右下角提示与错误横幅反馈。
+- **导出**：把 7 张表的全部记录（含软删除记录）写入一个 JSON 文件，顶层带 `schema_version` 与 `exported_at`；先写同目录临时文件再原子替换，不会留下半截文件。
+- **导入合并**：按 `id` 比较 `modified_at`，较新的一方生效，时间相同时保留本地；整个导入在一个事务内完成，文件无效或由更新版本导出时整体拒绝，本地数据不变。合并后无法撤销，建议先导出一份。
+- **引用修复**：任务所属项目缺失或已删除时回到收件箱；父任务缺失、已删除或跨项目时升为顶层任务；项目/文件夹/标签的上级缺失时移到根层级；任务或标签已删除的标签关联做软删除。此外，同名的活跃标签会并入创建最早的一个，由互相移动造成的父子环会在最近修改的节点处断开。
 
 ## 桌面快捷键
 

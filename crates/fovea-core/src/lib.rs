@@ -28,10 +28,12 @@ pub use domain::{
 pub use error::{CoreError, CoreResult};
 pub use storage::{
     CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
-    DEFAULT_REVIEW_INTERVAL_DAYS, Database, EntityId, InsertPosition, MAX_HIERARCHY_DEPTH,
-    SCHEMA_VERSION, SETTING_DUE_SOON_DAYS, SETTING_NOTIFIED_DUE_FINGERPRINTS,
-    SETTING_SNOOZED_DUE_NOTIFICATIONS, Storage, UpdateFolderInput, UpdateProjectInput,
-    UpdateTagInput, UpdateTaskInput,
+    DEFAULT_REVIEW_INTERVAL_DAYS, Database, EntityId, ExportDocument, ExportSummary, FolderRecord,
+    ImportRepairStats, ImportReport, ImportTableStats, InsertPosition, MAX_HIERARCHY_DEPTH,
+    PerspectiveRecord, ProjectRecord, SCHEMA_VERSION, SETTING_DUE_SOON_DAYS,
+    SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_NOTIFICATIONS, SettingRecord, Storage,
+    TagRecord, TaskRecord, TaskTagRecord, UpdateFolderInput, UpdateProjectInput, UpdateTagInput,
+    UpdateTaskInput,
 };
 
 /// Crate name exposed for health checks and diagnostics.

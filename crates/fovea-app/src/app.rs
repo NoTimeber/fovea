@@ -5,7 +5,7 @@
 //! in-memory view models so every frame performs zero SQLite I/O.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,16 +15,21 @@ use cpui::{
 };
 use fovea_core::{
     BlockReason, CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput,
-    CreateTaskInput, DueNotification, DueNotificationKind, FloatingLocalDateTime, Folder,
-    ForecastEntryKind as CoreForecastEntryKind, MAX_HIERARCHY_DEPTH, OrderMode, ProjectStatus,
-    ProjectSummary, ProjectType, RepeatRule, Storage, TagStatus, TagSummary, TaskAvailability,
-    TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter, UpdateFolderInput,
-    UpdateProjectInput, UpdateTagInput, UpdateTaskInput, UtcTimestamp, WorkspaceCounts,
-    normalize_due_at,
+    CreateTaskInput, DueNotification, DueNotificationKind, ExportSummary, FloatingLocalDateTime,
+    Folder, ForecastEntryKind as CoreForecastEntryKind, ImportReport, MAX_HIERARCHY_DEPTH,
+    OrderMode, ProjectStatus, ProjectSummary, ProjectType, RepeatRule, Storage, TagStatus,
+    TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter,
+    UpdateFolderInput, UpdateProjectInput, UpdateTagInput, UpdateTaskInput, UtcTimestamp,
+    WorkspaceCounts, normalize_due_at,
 };
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
+use crate::data_transfer::{
+    DataPanelAction, DataTransferNotice, EXPORT_DIALOG_KEY, IMPORT_DIALOG_KEY, export_file_dialog,
+    export_notice, format_export_error, format_import_error, import_file_dialog, import_notice,
+    render_data_transfer_panel, resolve_export_destination,
+};
 use crate::display_popover::{
     AvailabilityBadgeKind, DisplayOptionsState, DisplayPanelAction, ViewAvailabilityFilter,
     render_availability_badge_with_palette, render_display_options_panel_with_palette,
@@ -203,6 +208,10 @@ enum DeferredShellAction {
     SetViewFilter(TaskViewFilter),
     SetDueSoonDays(u32),
     ReportError(String),
+    /// Ask where to save a JSON export (`F-70`).
+    RequestDataExport,
+    /// Ask which JSON export to import and merge (`F-71`).
+    RequestDataImport,
     CreateNewAction,
     RequestFocusQuickEntry,
     ToggleInspector,
@@ -392,6 +401,8 @@ pub struct FoveaApp {
     /// via [`Ui::close_window`].
     pending_close_window: bool,
     last_error: Option<String>,
+    /// Outcome of the most recent successful JSON export or import in this session.
+    last_data_transfer_notice: Option<DataTransferNotice>,
     /// Tracks the most recently observed logical window width for outline visibility checks.
     last_window_w: f32,
     /// Virtualized main-stage task list viewport & inner content rects from the last layout pass.
@@ -537,6 +548,7 @@ impl FoveaApp {
             deferred_shell_actions: Vec::new(),
             pending_close_window: false,
             last_error: None,
+            last_data_transfer_notice: None,
             last_window_w: 1120.0,
             task_list_viewport_rect: Rect::default(),
             task_list_content_rect: Rect::default(),
@@ -962,6 +974,105 @@ impl FoveaApp {
                 Err(err)
             }
         }
+    }
+
+    /// Outcome of the most recent successful JSON export or import in this session.
+    pub fn last_data_transfer_notice(&self) -> Option<&DataTransferNotice> {
+        self.last_data_transfer_notice.as_ref()
+    }
+
+    /// Exports the whole workspace as JSON to `destination` (`F-70`).
+    ///
+    /// Pending drafts are saved first so the file matches what is on screen. Returns `None` and
+    /// records a user-facing error when a draft cannot be saved or the file cannot be written.
+    pub fn export_data_to(&mut self, destination: impl AsRef<Path>) -> Option<ExportSummary> {
+        if !self.flush_pending_edits() {
+            return None;
+        }
+        self.sqlite_io_count += 1;
+        match self.storage.export_json_to_file(destination) {
+            Ok(summary) => {
+                self.last_error = None;
+                self.last_data_transfer_notice = Some(export_notice(&summary));
+                Some(summary)
+            }
+            Err(err) => {
+                self.last_error = Some(format_export_error(&err));
+                None
+            }
+        }
+    }
+
+    /// Imports the JSON export at `source` and merges it into the workspace (`F-71`), then
+    /// reloads every cached view.
+    ///
+    /// Pending drafts are saved first so they take part in the merge with their real
+    /// modification time. Returns `None` and records a user-facing error when a draft cannot be
+    /// saved or the file is rejected; a rejected file leaves the database untouched.
+    pub fn import_data_from(&mut self, source: impl AsRef<Path>) -> Option<ImportReport> {
+        if !self.flush_pending_edits() {
+            return None;
+        }
+        self.sqlite_io_count += 1;
+        match self.storage.import_json_from_file(source) {
+            Ok(report) => {
+                // Imported rows may rename, move, or delete anything on screen.
+                self.cancel_all_inline_editors();
+                self.appear.clear();
+                self.reload_all_recording_error();
+                self.last_data_transfer_notice = Some(import_notice(&report));
+                Some(report)
+            }
+            Err(err) => {
+                self.last_error = Some(format_import_error(&err));
+                None
+            }
+        }
+    }
+
+    /// Opens the system "save as" dialog for a JSON export once pending drafts are saved.
+    fn request_data_export(&mut self, ui: &mut Ui<'_>) {
+        if !self.flush_pending_edits() {
+            return;
+        }
+        ui.show_file_dialog(EXPORT_DIALOG_KEY, export_file_dialog(self.now_local()));
+    }
+
+    /// Opens the system "open file" dialog for a JSON import once pending drafts are saved.
+    fn request_data_import(&mut self, ui: &mut Ui<'_>) {
+        if !self.flush_pending_edits() {
+            return;
+        }
+        ui.show_file_dialog(IMPORT_DIALOG_KEY, import_file_dialog());
+    }
+
+    /// Runs the export or import whose file dialog was answered on this frame.
+    fn handle_data_transfer_dialog_results(&mut self, ui: &mut Ui<'_>) {
+        let picked = |ui: &Ui<'_>, key: &str| -> Option<PathBuf> {
+            ui.file_dialog_result(key)
+                .and_then(|paths| paths.first().cloned())
+        };
+
+        let notice = if let Some(path) = picked(ui, EXPORT_DIALOG_KEY) {
+            match resolve_export_destination(&path) {
+                Ok(destination) => self.export_data_to(destination).is_some(),
+                Err(message) => {
+                    self.last_error = Some(message);
+                    false
+                }
+            }
+        } else if let Some(path) = picked(ui, IMPORT_DIALOG_KEY) {
+            self.import_data_from(path).is_some()
+        } else {
+            return;
+        };
+
+        if notice && let Some(notice) = &self.last_data_transfer_notice {
+            ui.toast(&notice.title)
+                .description(&notice.detail)
+                .success();
+        }
+        ui.request_repaint();
     }
 
     /// Toggles visibility of the left narrow colored icon rail.
@@ -5380,6 +5491,38 @@ impl FoveaApp {
                     if !display_popover_open {
                         self.display_options.due_soon_was_focused = false;
                     }
+
+                    let data_resp = toolbar_button_response(
+                        ui,
+                        palette,
+                        IconName::Database,
+                        "数据",
+                        44.0,
+                        false,
+                        false,
+                        "导出全部数据为 JSON，或从 JSON 导入并合并",
+                    );
+                    ui.popover(&data_resp)
+                        .w(300)
+                        .align(Align::Start)
+                        .children(|ui| {
+                            let action = render_data_transfer_panel(
+                                ui,
+                                palette,
+                                self.last_data_transfer_notice.as_ref(),
+                            );
+                            if let Some(action) = action {
+                                self.deferred_shell_actions.push(match action {
+                                    DataPanelAction::Export => {
+                                        DeferredShellAction::RequestDataExport
+                                    }
+                                    DataPanelAction::Import => {
+                                        DeferredShellAction::RequestDataImport
+                                    }
+                                });
+                                ui.close_popover();
+                            }
+                        });
                 });
 
                 ui.spacer();
@@ -8338,6 +8481,12 @@ impl FoveaApp {
                 DeferredShellAction::ReportError(msg) => {
                     self.last_error = Some(msg);
                 }
+                DeferredShellAction::RequestDataExport => {
+                    self.request_data_export(ui);
+                }
+                DeferredShellAction::RequestDataImport => {
+                    self.request_data_import(ui);
+                }
                 DeferredShellAction::CreateNewAction => {
                     let _ = self.create_new_action();
                 }
@@ -9723,6 +9872,7 @@ impl App for FoveaApp {
         // into their draft buffers, so `flush_pending_edits()` never drops trailing text.
         self.execute_deferred_shell_actions(ui);
         self.handle_commands(ui);
+        self.handle_data_transfer_dialog_results(ui);
 
         if temporal_changed {
             ui.request_repaint();
@@ -20903,5 +21053,282 @@ mod tests {
             2,
             "steady frames after escalation must never send a 3rd duplicate notification"
         );
+    }
+
+    /// Clicks `bounds` and returns the file dialog the app asked CPUI to open, if any.
+    fn click_for_file_dialog(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut FoveaApp,
+        bounds: AccessRect,
+    ) -> Option<(cpui::Id, cpui::FileDialog)> {
+        let center = (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        let pressed = ctx.frame(target, app);
+        assert!(pressed.drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let released = ctx.frame(target, app);
+        assert!(released.drawn);
+        pressed.file_dialog.or(released.file_dialog)
+    }
+
+    /// Opens the toolbar "数据" popover and clicks the button labelled `button_label` in it.
+    fn open_data_popover_and_click(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut FoveaApp,
+        button_label: &str,
+    ) -> Option<(cpui::Id, cpui::FileDialog)> {
+        let data_btn = find_node_bounds(ctx, Role::Button, "数据")
+            .expect("toolbar must expose the 数据 button");
+        click_bounds(ctx, target, app, data_btn);
+        assert!(ctx.frame(target, app).drawn);
+        let button = find_node_bounds(ctx, Role::Button, button_label)
+            .unwrap_or_else(|| panic!("data popover must show the {button_label} button"));
+        let dialog = click_for_file_dialog(ctx, target, app, button);
+        assert!(ctx.frame(target, app).drawn);
+        assert!(
+            find_node_bounds(ctx, Role::Button, button_label).is_none(),
+            "the data popover must close once a transfer is requested"
+        );
+        dialog
+    }
+
+    #[test]
+    fn offscreen_toolbar_data_popover_exports_and_imports_json_through_file_dialogs() {
+        let dir = std::env::temp_dir().join(format!("fovea-app-transfer-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated test temp dir");
+        let export_path = dir.join("workspace.json");
+
+        // ---- Device A: export through the toolbar popover and the system save dialog ----
+        let mut storage_a = Storage::open_in_memory().expect("in-memory storage should initialize");
+        storage_a
+            .create_task(CreateTaskInput {
+                title: "来自设备甲的任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create exported task");
+        let mut app_a = FoveaApp::with_storage(storage_a).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app_a).drawn);
+
+        let (save_id, save_dialog) =
+            open_data_popover_and_click(&mut ctx, &mut target, &mut app_a, "导出为 JSON 文件…")
+                .expect("clicking export must ask CPUI for a save dialog");
+        assert_eq!(save_dialog.kind, cpui::FileDialogKind::SaveFile);
+        let suggested = save_dialog.file_name.clone().expect("suggested file name");
+        assert!(
+            suggested.starts_with("fovea-export-") && suggested.ends_with(".json"),
+            "unexpected suggested name: {suggested}"
+        );
+
+        // Cancelling the dialog (no paths) writes nothing and reports nothing.
+        ctx.input.file_dialog = Some((save_id, Vec::new()));
+        assert!(ctx.frame(&mut target, &mut app_a).drawn);
+        assert!(!export_path.exists());
+        assert!(app_a.last_data_transfer_notice().is_none());
+        assert!(app_a.last_error().is_none());
+
+        // Choosing a file writes the export and announces it.
+        let (save_id, _) =
+            open_data_popover_and_click(&mut ctx, &mut target, &mut app_a, "导出为 JSON 文件…")
+                .expect("export can be requested again after a cancel");
+        ctx.input.file_dialog = Some((save_id, vec![export_path.clone()]));
+        assert!(ctx.frame(&mut target, &mut app_a).drawn);
+        assert!(export_path.is_file(), "export file must be written");
+        assert!(app_a.last_error().is_none(), "{:?}", app_a.last_error());
+        let notice = app_a
+            .last_data_transfer_notice()
+            .expect("successful export must leave a notice");
+        assert_eq!(notice.kind, crate::data_transfer::DataTransferKind::Export);
+        assert!(ctx.frame(&mut target, &mut app_a).drawn);
+        let texts = all_access_texts(&ctx);
+        assert!(
+            texts.iter().any(|t| t.contains("导出完成")),
+            "a success toast must announce the export; texts={texts:?}"
+        );
+        let exported = std::fs::read_to_string(&export_path).expect("read export file");
+        assert!(exported.contains("\"schema_version\""));
+        assert!(exported.contains("来自设备甲的任务"));
+
+        // ---- Device B: import through the popover and the system open dialog ----
+        let mut storage_b = Storage::open_in_memory().expect("in-memory storage should initialize");
+        storage_b
+            .create_task(CreateTaskInput {
+                title: "设备乙本地的任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create local task");
+        let mut app_b = FoveaApp::with_storage(storage_b).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app_b).drawn);
+        assert_eq!(app_b.counts().inbox_tasks, 1);
+
+        let (open_id, open_dialog) = open_data_popover_and_click(
+            &mut ctx,
+            &mut target,
+            &mut app_b,
+            "从 JSON 文件导入并合并…",
+        )
+        .expect("clicking import must ask CPUI for an open dialog");
+        assert_eq!(open_dialog.kind, cpui::FileDialogKind::OpenFile);
+
+        ctx.input.file_dialog = Some((open_id, vec![export_path.clone()]));
+        assert!(ctx.frame(&mut target, &mut app_b).drawn);
+        assert!(app_b.last_error().is_none(), "{:?}", app_b.last_error());
+        assert_eq!(
+            app_b.counts().inbox_tasks,
+            2,
+            "imported task must merge next to the local one"
+        );
+        let mut titles: Vec<&str> = app_b
+            .tasks()
+            .iter()
+            .map(|t| t.task.title.as_str())
+            .collect();
+        titles.sort_unstable();
+        assert_eq!(titles, vec!["来自设备甲的任务", "设备乙本地的任务"]);
+        let notice = app_b
+            .last_data_transfer_notice()
+            .expect("successful import must leave a notice");
+        assert_eq!(notice.kind, crate::data_transfer::DataTransferKind::Import);
+        assert!(
+            notice.detail.contains("新增 1 条"),
+            "detail: {}",
+            notice.detail
+        );
+        assert!(ctx.frame(&mut target, &mut app_b).drawn);
+        let texts = all_access_texts(&ctx);
+        assert!(
+            texts.iter().any(|t| t.contains("来自设备甲的任务")),
+            "imported task must render in the Inbox; texts={texts:?}"
+        );
+
+        // Importing the same file again changes nothing.
+        let report = app_b
+            .import_data_from(&export_path)
+            .expect("re-import must succeed");
+        assert!(report.is_noop());
+        assert_eq!(app_b.counts().inbox_tasks, 2);
+
+        // ---- A file that is not a Fovea export is rejected without touching local data ----
+        let garbage_path = dir.join("garbage.json");
+        std::fs::write(&garbage_path, "this is not json").expect("write garbage file");
+        let (open_id, _) = open_data_popover_and_click(
+            &mut ctx,
+            &mut target,
+            &mut app_b,
+            "从 JSON 文件导入并合并…",
+        )
+        .expect("import can be requested again");
+        ctx.input.file_dialog = Some((open_id, vec![garbage_path]));
+        assert!(ctx.frame(&mut target, &mut app_b).drawn);
+        let err = app_b
+            .last_error()
+            .expect("rejected import must surface an error");
+        assert!(err.contains("导入失败"), "unexpected error: {err}");
+        assert_eq!(app_b.counts().inbox_tasks, 2);
+        assert!(ctx.frame(&mut target, &mut app_b).drawn);
+        let texts = all_access_texts(&ctx);
+        assert!(
+            texts.iter().any(|t| t.contains("导入失败")),
+            "the error banner must explain the rejected import; texts={texts:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_export_without_extension_appends_json_and_never_replaces_unconfirmed_files() {
+        let dir = std::env::temp_dir().join(format!("fovea-app-transfer-ext-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated test temp dir");
+
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // A bare name typed into the save dialog gains the `.json` extension.
+        let (save_id, _) =
+            open_data_popover_and_click(&mut ctx, &mut target, &mut app, "导出为 JSON 文件…")
+                .expect("save dialog requested");
+        ctx.input.file_dialog = Some((save_id, vec![dir.join("备份")]));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.last_error().is_none(), "{:?}", app.last_error());
+        assert!(dir.join("备份.json").is_file());
+        assert!(!dir.join("备份").exists());
+
+        // The same bare name again would land on a file the dialog never asked about.
+        let before = std::fs::read(dir.join("备份.json")).unwrap();
+        std::fs::write(dir.join("备份.json"), b"precious").unwrap();
+        let (save_id, _) =
+            open_data_popover_and_click(&mut ctx, &mut target, &mut app, "导出为 JSON 文件…")
+                .expect("save dialog requested");
+        ctx.input.file_dialog = Some((save_id, vec![dir.join("备份")]));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let err = app
+            .last_error()
+            .expect("unconfirmed overwrite must be refused");
+        assert!(err.contains("已存在"), "unexpected error: {err}");
+        assert_eq!(std::fs::read(dir.join("备份.json")).unwrap(), b"precious");
+        assert!(!before.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_export_flushes_pending_inspector_draft_first() {
+        let dir = std::env::temp_dir().join(format!("fovea-app-transfer-draft-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated test temp dir");
+        let export_path = dir.join("with-draft.json");
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "原标题".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Retitle the task in the inspector without pressing Enter or blurring, then export
+        // straight away.
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("未失焦的新标题");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert!(app.export_data_to(&export_path).is_some());
+        let exported = std::fs::read_to_string(&export_path).expect("read export file");
+        assert!(
+            exported.contains("未失焦的新标题"),
+            "export must include the unsaved draft; file={exported}"
+        );
+        assert!(!exported.contains("原标题"));
+        let persisted = app
+            .storage()
+            .list_inbox_tasks(false)
+            .expect("query inbox tasks");
+        assert_eq!(persisted[0].task.title, "未失焦的新标题");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
