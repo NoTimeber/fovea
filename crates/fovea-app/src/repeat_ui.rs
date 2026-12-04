@@ -315,6 +315,9 @@ pub struct RepeatRuleSpec {
     pub weekdays: WeekdaySet,
     /// Pin monthly occurrences to the last calendar day of the month (prevents 31st drift).
     pub month_end: bool,
+    /// Optional day-of-month anchor (`1..=31`) preserved across `Months` / `Years` edits
+    /// so short months (e.g. Jan 30 -> Feb 28) never lose their original day anchor.
+    pub anchor_day: Option<u8>,
 }
 
 impl Default for RepeatRuleSpec {
@@ -325,6 +328,7 @@ impl Default for RepeatRuleSpec {
             unit: RepeatUnitUi::Days,
             weekdays: WeekdaySet::EMPTY,
             month_end: false,
+            anchor_day: None,
         }
     }
 }
@@ -339,17 +343,75 @@ impl RepeatRuleSpec {
         weekdays: WeekdaySet,
         month_end: bool,
     ) -> Self {
+        let anchor_day = if mode != RepeatModeUi::None && unit == RepeatUnitUi::Months && month_end
+        {
+            Some(31)
+        } else {
+            None
+        };
+        Self::normalized_with_anchor_day(mode, interval, unit, weekdays, month_end, anchor_day)
+    }
+
+    /// Constructs a normalized [`RepeatRuleSpec`] while preserving a valid `anchor_day` (`1..=31`)
+    /// for `Months` and `Years` rules and clearing it for `Days`, `Weeks`, or `RepeatModeUi::None`.
+    pub fn normalized_with_anchor_day(
+        mode: RepeatModeUi,
+        interval: u32,
+        unit: RepeatUnitUi,
+        weekdays: WeekdaySet,
+        month_end: bool,
+        anchor_day: Option<u8>,
+    ) -> Self {
+        let valid_anchor_day = anchor_day.filter(|day| (1..=31).contains(day));
+        let resolved_month_end = mode != RepeatModeUi::None
+            && unit == RepeatUnitUi::Months
+            && (month_end || valid_anchor_day == Some(31));
+        let resolved_anchor_day = if mode == RepeatModeUi::None {
+            None
+        } else {
+            match unit {
+                RepeatUnitUi::Months => {
+                    if resolved_month_end {
+                        Some(31)
+                    } else {
+                        valid_anchor_day
+                    }
+                }
+                RepeatUnitUi::Years => valid_anchor_day,
+                RepeatUnitUi::Days | RepeatUnitUi::Weeks => None,
+            }
+        };
         Self {
             mode,
             interval: interval.clamp(REPEAT_INTERVAL_MIN, REPEAT_INTERVAL_MAX),
             unit,
-            weekdays: if unit == RepeatUnitUi::Weeks {
+            weekdays: if mode != RepeatModeUi::None && unit == RepeatUnitUi::Weeks {
                 weekdays
             } else {
                 WeekdaySet::EMPTY
             },
-            month_end: unit == RepeatUnitUi::Months && month_end,
+            month_end: resolved_month_end,
+            anchor_day: resolved_anchor_day,
         }
+    }
+
+    /// Returns a copy of this spec with `anchor_day` updated and re-normalized.
+    pub fn with_anchor_day(self, anchor_day: Option<u8>) -> Self {
+        let valid_anchor_day = anchor_day.filter(|day| (1..=31).contains(day));
+        let month_end = self.unit == RepeatUnitUi::Months && valid_anchor_day == Some(31);
+        Self::normalized_with_anchor_day(
+            self.mode,
+            self.interval,
+            self.unit,
+            self.weekdays,
+            month_end,
+            valid_anchor_day,
+        )
+    }
+
+    /// Returns the preserved day-of-month anchor (`1..=31`) for `Months` / `Years` rules.
+    pub const fn anchor_day(&self) -> Option<u8> {
+        self.anchor_day
     }
 
     /// Converts a domain [`fovea_core::RepeatRule`] losslessly into a [`RepeatRuleSpec`].
@@ -370,7 +432,14 @@ impl RepeatRuleSpec {
             WeekdaySet::EMPTY
         };
         let month_end = unit == RepeatUnitUi::Months && rule.anchor_day == Some(31);
-        Self::normalized(mode, rule.interval, unit, weekdays, month_end)
+        Self::normalized_with_anchor_day(
+            mode,
+            rule.interval,
+            unit,
+            weekdays,
+            month_end,
+            rule.anchor_day,
+        )
     }
 
     /// Converts this UI [`RepeatRuleSpec`] losslessly into a validated [`fovea_core::RepeatRule`],
@@ -399,10 +468,12 @@ impl RepeatRuleSpec {
         } else {
             Vec::new()
         };
-        let anchor_day = if unit == RepeatUnit::Months && self.month_end {
-            Some(31)
-        } else {
-            None
+        let anchor_day = match unit {
+            RepeatUnit::Months if self.month_end => Some(31),
+            RepeatUnit::Months | RepeatUnit::Years => {
+                self.anchor_day.filter(|day| (1..=31).contains(day))
+            }
+            RepeatUnit::Days | RepeatUnit::Weeks => None,
         };
         RepeatRule {
             anchor,
@@ -447,6 +518,13 @@ impl RepeatRuleSpec {
             out.push_str(",\"month_end\":");
             out.push_str(if self.month_end { "true" } else { "false" });
         }
+        if matches!(self.unit, RepeatUnitUi::Months | RepeatUnitUi::Years)
+            && let Some(day) = self.anchor_day.filter(|day| (1..=31).contains(day))
+            && !(self.unit == RepeatUnitUi::Months && self.month_end && day == 31)
+        {
+            out.push_str(",\"anchor_day\":");
+            out.push_str(&day.to_string());
+        }
         out.push('}');
         Some(out)
     }
@@ -466,6 +544,7 @@ impl RepeatRuleSpec {
         let mut unit: Option<RepeatUnitUi> = None;
         let mut weekdays = WeekdaySet::EMPTY;
         let mut month_end = false;
+        let mut anchor_day: Option<u8> = None;
 
         let inner = &trimmed[1..trimmed.len() - 1];
         for entry in split_top_level_json(inner) {
@@ -536,6 +615,19 @@ impl RepeatRuleSpec {
                     "false" | "null" => month_end = false,
                     _ => return Err(format!("month_end 必须是布尔值：{val}")),
                 },
+                "anchor_day" | "anchorDay" => {
+                    if val == "null" {
+                        anchor_day = None;
+                    } else {
+                        let parsed = val
+                            .parse::<u8>()
+                            .map_err(|_| format!("anchor_day 必须是 1..=31 的整数：{val}"))?;
+                        if !(1..=31).contains(&parsed) {
+                            return Err(format!("anchor_day 需在 1..=31 之间：{parsed}"));
+                        }
+                        anchor_day = Some(parsed);
+                    }
+                }
                 _ => {
                     // Forward-compatible: ignore unknown extension fields from future schema versions.
                 }
@@ -547,12 +639,13 @@ impl RepeatRuleSpec {
             return Ok(None);
         }
         let resolved_unit = unit.ok_or_else(|| "重复规则缺少 unit 字段".to_string())?;
-        Ok(Some(Self::normalized(
+        Ok(Some(Self::normalized_with_anchor_day(
             resolved_mode,
             interval,
             resolved_unit,
             weekdays,
             month_end,
+            anchor_day,
         )))
     }
 }
@@ -589,6 +682,9 @@ pub struct RepeatDraftState {
     pub weekdays: WeekdaySet,
     /// Monthly "last day of month" alignment toggle (`unit == RepeatUnitUi::Months`).
     pub month_end: bool,
+    /// Preserved day-of-month anchor (`1..=31`) for `Months` / `Years` rules so editing
+    /// interval or mode after a short month (e.g. Jan 30 -> Feb 28) never loses the anchor day.
+    pub anchor_day: Option<u8>,
     /// Whether the inspected task already has a persisted repeat rule (enables `跳过本次` & `清除重复`).
     pub has_persisted_rule: bool,
     /// Optional fallback weekday derived from the task's current due/defer date.
@@ -606,6 +702,7 @@ impl Default for RepeatDraftState {
             unit: RepeatUnitUi::Days,
             weekdays: WeekdaySet::EMPTY,
             month_end: false,
+            anchor_day: None,
             has_persisted_rule: false,
             anchor_weekday: None,
         }
@@ -628,6 +725,20 @@ impl RepeatDraftState {
         draft
     }
 
+    /// Builds a draft state directly from an optional domain [`fovea_core::RepeatRule`],
+    /// preserving `anchor_day` losslessly.
+    pub fn from_core_rule(
+        task_id: Option<Uuid>,
+        rule: Option<&RepeatRule>,
+        anchor_weekday: Option<Weekday>,
+    ) -> Self {
+        Self::from_rule(
+            task_id,
+            rule.map(RepeatRuleSpec::from_core_rule),
+            anchor_weekday,
+        )
+    }
+
     /// Builds a draft state by parsing an optional `tasks.repeat_rule` JSON string.
     pub fn from_json(
         task_id: Option<Uuid>,
@@ -639,6 +750,50 @@ impl RepeatDraftState {
             None => None,
         };
         Ok(Self::from_rule(task_id, parsed, anchor_weekday))
+    }
+
+    /// Returns a copy of this draft with `anchor_day` set (respecting active mode/unit bounds).
+    pub fn with_anchor_day(mut self, anchor_day: Option<u8>) -> Self {
+        self.set_anchor_day(anchor_day);
+        self
+    }
+
+    /// Sets `anchor_day` on this draft, normalizing it against the current `mode` and `unit`:
+    /// - `Months` / `Years`: keeps valid `1..=31` (`Months` with `Some(31)` also syncs `month_end`).
+    /// - `Days` / `Weeks` or `RepeatModeUi::None`: clears `anchor_day` to `None`.
+    pub fn set_anchor_day(&mut self, anchor_day: Option<u8>) {
+        if self.mode == RepeatModeUi::None {
+            self.month_end = false;
+            self.anchor_day = None;
+            return;
+        }
+        let valid = anchor_day.filter(|day| (1..=31).contains(day));
+        match self.unit {
+            RepeatUnitUi::Months => {
+                self.month_end = valid == Some(31);
+                self.anchor_day = valid;
+            }
+            RepeatUnitUi::Years => {
+                self.month_end = false;
+                self.anchor_day = valid;
+            }
+            RepeatUnitUi::Days | RepeatUnitUi::Weeks => {
+                self.month_end = false;
+                self.anchor_day = None;
+            }
+        }
+    }
+
+    /// Returns the preserved day-of-month anchor (`1..=31`) when applicable (`Months` / `Years`).
+    pub const fn anchor_day(&self) -> Option<u8> {
+        if matches!(self.mode, RepeatModeUi::None) {
+            return None;
+        }
+        match self.unit {
+            RepeatUnitUi::Months if self.month_end => Some(31),
+            RepeatUnitUi::Months | RepeatUnitUi::Years => self.anchor_day,
+            RepeatUnitUi::Days | RepeatUnitUi::Weeks => None,
+        }
     }
 
     /// Synchronizes draft state with a newly selected or updated task without clobbering an
@@ -666,13 +821,24 @@ impl RepeatDraftState {
         if self.mode == RepeatModeUi::None {
             return None;
         }
-        Some(RepeatRuleSpec::normalized(
+        Some(RepeatRuleSpec::normalized_with_anchor_day(
             self.mode,
             self.interval,
             self.unit,
             self.weekdays,
             self.month_end,
+            self.anchor_day,
         ))
+    }
+
+    /// Converts this draft losslessly into a validated domain [`fovea_core::RepeatRule`],
+    /// preserving any existing `anchor_day` and only applying `fallback_anchor_day` when a
+    /// `Months` / `Years` draft has no explicit anchor yet.
+    pub fn to_core_rule(
+        &self,
+        fallback_anchor_day: Option<u8>,
+    ) -> Result<Option<RepeatRule>, String> {
+        draft_to_core_rule(self, fallback_anchor_day)
     }
 
     /// Serializes the active rule to a JSON string (`None` when non-repeating).
@@ -683,14 +849,21 @@ impl RepeatDraftState {
     fn apply_persisted_rule(&mut self, rule: Option<RepeatRuleSpec>) {
         match rule.filter(|r| r.mode != RepeatModeUi::None) {
             Some(spec) => {
-                self.mode = spec.mode;
-                self.interval = spec
-                    .interval
-                    .clamp(REPEAT_INTERVAL_MIN, REPEAT_INTERVAL_MAX);
+                let normalized = RepeatRuleSpec::normalized_with_anchor_day(
+                    spec.mode,
+                    spec.interval,
+                    spec.unit,
+                    spec.weekdays,
+                    spec.month_end,
+                    spec.anchor_day,
+                );
+                self.mode = normalized.mode;
+                self.interval = normalized.interval;
                 self.interval_text = self.interval.to_string();
-                self.unit = spec.unit;
-                self.weekdays = spec.weekdays;
-                self.month_end = spec.month_end;
+                self.unit = normalized.unit;
+                self.weekdays = normalized.weekdays;
+                self.month_end = normalized.month_end;
+                self.anchor_day = normalized.anchor_day;
                 self.has_persisted_rule = true;
             }
             None => {
@@ -700,10 +873,40 @@ impl RepeatDraftState {
                 self.unit = RepeatUnitUi::Days;
                 self.weekdays = WeekdaySet::EMPTY;
                 self.month_end = false;
+                self.anchor_day = None;
                 self.has_persisted_rule = false;
             }
         }
     }
+}
+
+/// Constructs a [`RepeatDraftState`] losslessly from an optional domain [`fovea_core::RepeatRule`],
+/// preserving `anchor_day` across `Months` / `Years` edits.
+pub fn draft_from_core_rule(rule: Option<&RepeatRule>) -> RepeatDraftState {
+    RepeatDraftState::from_core_rule(None, rule, None)
+}
+
+/// Converts a [`RepeatDraftState`] losslessly into a validated domain [`fovea_core::RepeatRule`].
+///
+/// Any `anchor_day` already stored on `draft` (or implied by `month_end`) is always preserved;
+/// `fallback_anchor_day` is only applied when `unit` is `Months` or `Years` and `draft` does not
+/// yet carry an `anchor_day`. For `Days` / `Weeks`, `anchor_day` is always cleared to `None`.
+pub fn draft_to_core_rule(
+    draft: &RepeatDraftState,
+    fallback_anchor_day: Option<u8>,
+) -> Result<Option<RepeatRule>, String> {
+    let Some(spec) = draft.current_rule() else {
+        return Ok(None);
+    };
+    let Some(mut rule) = spec.to_core_rule()? else {
+        return Ok(None);
+    };
+    if matches!(rule.unit, RepeatUnit::Months | RepeatUnit::Years) && rule.anchor_day.is_none() {
+        rule.anchor_day = fallback_anchor_day.filter(|day| (1..=31).contains(day));
+    }
+    rule.normalized()
+        .map(Some)
+        .map_err(|err| format!("重复规则无效：{err}"))
 }
 
 /// Parses a user-typed interval string into a valid integer within `1..=999`.
@@ -976,6 +1179,8 @@ pub(crate) fn render_repeat_inspector_card_with_palette(
                 let prev_mode = state.mode;
                 state.mode = next_mode;
                 if next_mode == RepeatModeUi::None {
+                    state.month_end = false;
+                    state.anchor_day = None;
                     state.has_persisted_rule = false;
                     if prev_mode != RepeatModeUi::None {
                         actions.push(RepeatUiAction::ClearRule);
@@ -1074,6 +1279,18 @@ pub(crate) fn render_repeat_inspector_card_with_palette(
                         && next_unit != state.unit
                     {
                         state.unit = next_unit;
+                        match next_unit {
+                            RepeatUnitUi::Days | RepeatUnitUi::Weeks => {
+                                state.month_end = false;
+                                state.anchor_day = None;
+                            }
+                            RepeatUnitUi::Years => {
+                                state.month_end = false;
+                            }
+                            RepeatUnitUi::Months => {
+                                state.month_end = state.anchor_day == Some(31);
+                            }
+                        }
                         if next_unit == RepeatUnitUi::Weeks
                             && state.weekdays.is_empty()
                             && let Some(anchor) = state.anchor_weekday
@@ -1133,6 +1350,11 @@ pub(crate) fn render_repeat_inspector_card_with_palette(
                     && month_end_toggle_row(ui, palette, accent, state.month_end)
                 {
                     state.month_end = !state.month_end;
+                    if state.month_end {
+                        state.anchor_day = Some(31);
+                    } else if state.anchor_day == Some(31) {
+                        state.anchor_day = None;
+                    }
                     if let Some(spec) = state.current_rule() {
                         actions.push(RepeatUiAction::ChangeRule(spec));
                     }
@@ -1184,6 +1406,8 @@ pub(crate) fn render_repeat_inspector_card_with_palette(
                         true,
                     ) {
                         state.mode = RepeatModeUi::None;
+                        state.month_end = false;
+                        state.anchor_day = None;
                         state.has_persisted_rule = false;
                         actions.push(RepeatUiAction::ClearRule);
                     }
@@ -2282,5 +2506,248 @@ mod tests {
             false,
         );
         assert_eq!(none_spec.to_core_rule().unwrap(), None);
+
+        // Anchor days other than 31 (e.g. 30th for monthly, 29th for yearly) also roundtrip losslessly.
+        let anchored_month = fovea_core::RepeatRule {
+            anchor: fovea_core::RepeatAnchor::FixedSchedule,
+            unit: fovea_core::RepeatUnit::Months,
+            interval: 1,
+            weekdays: Vec::new(),
+            anchor_day: Some(30),
+        };
+        let anchored_spec = RepeatRuleSpec::from_core_rule(&anchored_month);
+        assert_eq!(anchored_spec.anchor_day(), Some(30));
+        assert!(!anchored_spec.month_end);
+        assert_eq!(
+            anchored_spec.to_core_rule().unwrap(),
+            Some(anchored_month.clone())
+        );
+
+        let anchored_year = fovea_core::RepeatRule {
+            anchor: fovea_core::RepeatAnchor::FixedSchedule,
+            unit: fovea_core::RepeatUnit::Years,
+            interval: 1,
+            weekdays: Vec::new(),
+            anchor_day: Some(29),
+        };
+        let year_spec = RepeatRuleSpec::from_core_rule(&anchored_year);
+        assert_eq!(year_spec.anchor_day(), Some(29));
+        assert!(!year_spec.month_end);
+        assert_eq!(year_spec.to_core_rule().unwrap(), Some(anchored_year));
+
+        // JSON roundtrip preserves non-31 anchor_day for Months and Years.
+        let json_month = anchored_spec
+            .to_json_string()
+            .expect("anchored monthly spec should serialize");
+        let decoded_month = RepeatRuleSpec::from_json_str(&json_month)
+            .expect("JSON should parse")
+            .expect("active rule expected");
+        assert_eq!(decoded_month, anchored_spec);
+        assert_eq!(decoded_month.anchor_day(), Some(30));
+    }
+
+    #[test]
+    fn offscreen_editing_interval_and_mode_preserves_short_month_anchor_day_and_computes_apr_30() {
+        use chrono::NaiveDate;
+        use fovea_core::{RepeatAnchor, RepeatRule, RepeatUnit, normalize_due_at};
+
+        use super::{draft_from_core_rule, draft_to_core_rule};
+
+        // Regression test for P2 #10:
+        // Task originally due Jan 30 with fixed monthly repeat -> completed to 2026-02-28
+        // with persisted `anchor_day = Some(30)`.
+        let persisted_rule = RepeatRule {
+            anchor: RepeatAnchor::FixedSchedule,
+            unit: RepeatUnit::Months,
+            interval: 1,
+            weekdays: Vec::new(),
+            anchor_day: Some(30),
+        };
+
+        let mut ctx = new_headless_context(Theme::light());
+        let mut target = Offscreen::new(360.0, 480.0, 1.0).expect("offscreen init");
+        let mut draft = draft_from_core_rule(Some(&persisted_rule));
+        draft.task_id = Some(Uuid::new_v4());
+        draft.anchor_weekday = Some(Weekday::Sat);
+        assert_eq!(draft.anchor_day(), Some(30));
+        assert!(!draft.month_end);
+
+        let mut app = RepeatCardHarness {
+            state: draft,
+            actions: Vec::new(),
+            chip_spec: None,
+            chip_clicked: false,
+        };
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // 1. Edit interval from 1 -> 2 via `+` stepper in the inspector card.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "增加重复间隔",
+        );
+        assert_eq!(app.state.interval, 2);
+        assert_eq!(app.state.anchor_day(), Some(30));
+
+        let emitted_spec = match app.actions.last() {
+            Some(RepeatUiAction::ChangeRule(spec)) => *spec,
+            other => panic!("expected ChangeRule after interval increment, got {other:?}"),
+        };
+        assert_eq!(emitted_spec.interval, 2);
+        assert_eq!(emitted_spec.unit, RepeatUnitUi::Months);
+        assert_eq!(emitted_spec.anchor_day(), Some(30));
+
+        // 2. Both `spec.to_core_rule()` and `draft_to_core_rule(&draft, Some(28))` must preserve
+        //    `anchor_day == Some(30)` instead of dropping it or overwriting it with Feb 28.
+        let from_spec = emitted_spec
+            .to_core_rule()
+            .expect("valid rule")
+            .expect("active rule");
+        let from_draft = draft_to_core_rule(&app.state, Some(28))
+            .expect("valid rule")
+            .expect("active rule");
+        assert_eq!(from_spec, from_draft);
+        assert_eq!(from_draft.interval, 2);
+        assert_eq!(from_draft.anchor_day, Some(30));
+
+        // 3. Advancing from 2026-02-28 by 2 months with preserved anchor_day=30 yields 2026-04-30
+        //    (NOT 2026-04-28!).
+        let feb_28_due = normalize_due_at("2026-02-28").expect("valid due date");
+        let now_local = NaiveDate::from_ymd_opt(2026, 2, 28)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let next = from_draft
+            .compute_next_schedule(None, Some(&feb_28_due), now_local)
+            .expect("next schedule should compute cleanly");
+        assert_eq!(
+            next.due_at.expect("next due_at expected").date(),
+            NaiveDate::from_ymd_opt(2026, 4, 30).unwrap()
+        );
+        assert_eq!(next.next_rule.anchor_day, Some(30));
+
+        // 4. Switching mode FixedSchedule <-> AfterCompletion while unit stays Months preserves anchor_day.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "重复模式：完成后",
+        );
+        assert_eq!(app.state.mode, RepeatModeUi::AfterCompletion);
+        assert_eq!(app.state.anchor_day(), Some(30));
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "重复模式：固定周期",
+        );
+        assert_eq!(app.state.mode, RepeatModeUi::FixedSchedule);
+        assert_eq!(app.state.anchor_day(), Some(30));
+
+        // 5. Switching Months -> Years preserves anchor_day; switching to Days/Weeks clears it.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "重复单位：年",
+        );
+        assert_eq!(app.state.unit, RepeatUnitUi::Years);
+        assert_eq!(app.state.anchor_day(), Some(30));
+
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "重复单位：周",
+        );
+        assert_eq!(app.state.unit, RepeatUnitUi::Weeks);
+        assert_eq!(app.state.anchor_day(), None);
+        let weekly_core = draft_to_core_rule(&app.state, Some(30))
+            .expect("valid weekly rule")
+            .expect("active weekly rule");
+        assert_eq!(weekly_core.anchor_day, None);
+    }
+
+    #[test]
+    fn anchor_day_cleared_on_unit_days_or_clear_rule_and_fallback_used_when_unset() {
+        use fovea_core::{RepeatAnchor, RepeatUnit};
+
+        use super::draft_to_core_rule;
+
+        let mut draft = RepeatDraftState::from_rule(
+            Some(Uuid::new_v4()),
+            Some(RepeatRuleSpec::normalized(
+                RepeatModeUi::FixedSchedule,
+                1,
+                RepeatUnitUi::Months,
+                WeekdaySet::EMPTY,
+                false,
+            )),
+            None,
+        )
+        .with_anchor_day(Some(30));
+        assert_eq!(draft.anchor_day(), Some(30));
+
+        // Clearing anchor_day explicitly lets fallback_anchor_day populate a new monthly rule.
+        draft.set_anchor_day(None);
+        assert_eq!(draft.anchor_day(), None);
+        let with_fallback = draft_to_core_rule(&draft, Some(29))
+            .expect("valid rule")
+            .expect("active rule");
+        assert_eq!(with_fallback.anchor, RepeatAnchor::FixedSchedule);
+        assert_eq!(with_fallback.unit, RepeatUnit::Months);
+        assert_eq!(with_fallback.anchor_day, Some(29));
+
+        // Switching to Days clears anchor_day via `set_anchor_day` and `current_rule`.
+        draft.set_anchor_day(Some(30));
+        assert_eq!(draft.anchor_day(), Some(30));
+        draft.unit = RepeatUnitUi::Days;
+        assert_eq!(draft.anchor_day(), None);
+        assert_eq!(draft.current_rule().unwrap().anchor_day(), None);
+        assert_eq!(
+            draft_to_core_rule(&draft, Some(30))
+                .unwrap()
+                .unwrap()
+                .anchor_day,
+            None
+        );
+
+        // Clearing repeat rule via UI clears anchor_day.
+        let mut ctx = new_headless_context(Theme::dark());
+        let mut target = Offscreen::new(360.0, 480.0, 1.0).expect("offscreen init");
+        let monthly = RepeatRuleSpec::normalized(
+            RepeatModeUi::FixedSchedule,
+            1,
+            RepeatUnitUi::Months,
+            WeekdaySet::EMPTY,
+            false,
+        )
+        .with_anchor_day(Some(30));
+        let mut app = RepeatCardHarness {
+            state: RepeatDraftState::from_rule(Some(Uuid::new_v4()), Some(monthly), None),
+            actions: Vec::new(),
+            chip_spec: None,
+            chip_clicked: false,
+        };
+        settle_frames(&mut ctx, &mut target, &mut app);
+        assert_eq!(app.state.anchor_day(), Some(30));
+
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "清除重复规则",
+        );
+        assert_eq!(app.state.mode, RepeatModeUi::None);
+        assert_eq!(app.state.anchor_day, None);
+        assert_eq!(app.state.anchor_day(), None);
+        assert_eq!(draft_to_core_rule(&app.state, Some(30)).unwrap(), None);
     }
 }
