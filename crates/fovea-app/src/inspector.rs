@@ -11,19 +11,26 @@ use cpui::{
     Align, Color, CursorIcon, Date, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
 };
 use fovea_core::{
-    CoreError, CoreResult, FloatingLocalDateTime, Folder, InheritanceSource, Project,
-    ProjectStatus, ProjectSummary, ProjectType, ScheduleKind, ScheduleQuickOffset, TagSummary,
-    Task, TaskItemView, TaskLifecycleStatus, TaskUrgency, WorkspaceCounts, apply_quick_offset,
-    normalize_schedule_time,
+    CoreError, CoreResult, FloatingLocalDateTime, Folder, InheritanceSource, OrderMode, Project,
+    ProjectStatus, ProjectSummary, ProjectType, RepeatRule, ScheduleKind, ScheduleQuickOffset,
+    TagSummary, Task, TaskItemView, TaskLifecycleStatus, TaskUrgency, WorkspaceCounts,
+    apply_quick_offset, normalize_schedule_time,
 };
 use uuid::Uuid;
 
+use crate::display_popover::{
+    ProjectExecutionAction, ProjectExecutionState, SubtaskControlAction, SubtaskControlState,
+    render_project_execution_card_with_palette, render_subtask_control_bar_with_palette,
+};
 use crate::outline::{flatten_project_outline, folder_breadcrumb_path};
+use crate::repeat_ui::{
+    RepeatDraftState, RepeatModeUi, RepeatRuleSpec, RepeatUiAction, parse_repeat_interval_input,
+    render_repeat_inspector_card_with_palette,
+};
 use crate::text_edit::{TextEditTracker, TextFieldKey};
 use crate::theme::{
     Palette, format_duration_long, format_inspector_schedule, project_status_label,
-    project_type_label, project_type_short_label, project_urgency, tag_status_label,
-    task_status_label, task_urgency,
+    project_urgency, tag_status_label, task_status_label, task_urgency,
 };
 use crate::widgets::{canvas_activated, focusable_button_canvas, paint_solid_flag};
 
@@ -62,6 +69,7 @@ pub enum InspectorDirtySkip {
     TaskTitle(Uuid),
     TaskDefer(Uuid),
     TaskDue(Uuid),
+    TaskRepeat(Uuid),
     TaskEstimate(Uuid),
     TaskNote(Uuid),
     TaskPendingTag(Uuid),
@@ -123,6 +131,26 @@ pub enum InspectorAction {
         task_id: Uuid,
         minutes: Option<u32>,
     },
+    SetTaskRepeatRule {
+        task_id: Uuid,
+        repeat_rule: Option<RepeatRule>,
+    },
+    SkipTaskRepeatOccurrence {
+        task_id: Uuid,
+    },
+    SetTaskOrderMode {
+        task_id: Uuid,
+        order_mode: OrderMode,
+    },
+    AddSubtask {
+        parent_task_id: Uuid,
+    },
+    IndentTask {
+        task_id: Uuid,
+    },
+    OutdentTask {
+        task_id: Uuid,
+    },
     UpdateTaskNote {
         task_id: Uuid,
         note: String,
@@ -137,6 +165,10 @@ pub enum InspectorAction {
     SetProjectType {
         project_id: Uuid,
         project_type: ProjectType,
+    },
+    SetProjectAutoComplete {
+        project_id: Uuid,
+        auto_complete: bool,
     },
     SetProjectStatus {
         project_id: Uuid,
@@ -202,6 +234,9 @@ pub struct TaskInspectorDrafts {
     pub pending_attach_tag_ids: Vec<Uuid>,
     /// Deferred close flag set strictly after `CreateAndAttachTag` persists cleanly to SQLite.
     pub close_tag_popover_requested: bool,
+
+    /// In-memory draft state for the repeat rule inspector card (`F-42` / `F-43`).
+    pub repeat: RepeatDraftState,
 }
 
 impl TaskInspectorDrafts {
@@ -213,6 +248,7 @@ impl TaskInspectorDrafts {
             || self.estimate_was_focused
             || self.note_was_focused
             || self.tag_input_was_focused
+            || self.repeat.interval_was_focused
     }
 
     /// Clears all per-field focus tracking flags (e.g. when the task inspector is not rendered).
@@ -223,6 +259,7 @@ impl TaskInspectorDrafts {
         self.estimate_was_focused = false;
         self.note_was_focused = false;
         self.tag_input_was_focused = false;
+        self.repeat.interval_was_focused = false;
     }
 
     /// Returns whether any field (including an uncommitted `pending_tag_attach`) differs from its
@@ -245,6 +282,8 @@ impl TaskInspectorDrafts {
             .last_synced_estimate
             .map(|m| m.to_string())
             .unwrap_or_default();
+        let repeat_interval_dirty = self.repeat.mode != RepeatModeUi::None
+            && self.repeat.interval_text != self.repeat.interval.to_string();
         self.title != self.last_synced_title
             || self.defer_text != synced_defer_str
             || self.due_text != synced_due_str
@@ -252,6 +291,7 @@ impl TaskInspectorDrafts {
             || self.note != self.last_synced_note
             || self.pending_tag_attach.is_some()
             || !self.pending_attach_tag_ids.is_empty()
+            || repeat_interval_dirty
     }
 
     /// Records an existing tag ID whose attachment to `task_id` failed due to a transient storage
@@ -281,6 +321,15 @@ impl TaskInspectorDrafts {
 
     /// Synchronizes draft buffers with `task` without clobbering actively focused fields.
     pub fn sync_from(&mut self, task: &Task) {
+        let anchor_weekday = task
+            .due_at
+            .as_ref()
+            .or(task.defer_at.as_ref())
+            .map(|dt| dt.date().weekday());
+        let repeat_spec = task
+            .repeat_rule
+            .as_ref()
+            .map(RepeatRuleSpec::from_core_rule);
         if self.task_id != Some(task.id) {
             self.task_id = Some(task.id);
             self.title = task.title.clone();
@@ -320,8 +369,12 @@ impl TaskInspectorDrafts {
             self.pending_tag_attach = None;
             self.pending_attach_tag_ids.clear();
             self.close_tag_popover_requested = false;
+            self.repeat = RepeatDraftState::from_rule(Some(task.id), repeat_spec, anchor_weekday);
             return;
         }
+
+        self.repeat
+            .sync_from_rule(task.id, repeat_spec, anchor_weekday);
 
         if !self.title_was_focused
             && self.title == self.last_synced_title
@@ -425,6 +478,22 @@ impl TaskInspectorDrafts {
             };
             self.note = normalized.clone();
             self.last_synced_note = normalized;
+        }
+    }
+
+    /// Records a successfully persisted repeat rule in SQLite, updating the draft baseline.
+    pub fn mark_repeat_saved(&mut self, task: &Task) {
+        if self.task_id == Some(task.id) {
+            let anchor_weekday = task
+                .due_at
+                .as_ref()
+                .or(task.defer_at.as_ref())
+                .map(|dt| dt.date().weekday());
+            let spec = task
+                .repeat_rule
+                .as_ref()
+                .map(RepeatRuleSpec::from_core_rule);
+            self.repeat = RepeatDraftState::from_rule(Some(task.id), spec, anchor_weekday);
         }
     }
 
@@ -575,6 +644,35 @@ impl TaskInspectorDrafts {
         for tag_id in self.pending_attach_tag_ids.clone() {
             if skip != InspectorDirtySkip::TaskPendingTagAttach(task_id, tag_id) {
                 actions.push(InspectorAction::AddTaskTag { task_id, tag_id });
+            }
+        }
+
+        if skip != InspectorDirtySkip::TaskRepeat(task_id)
+            && self.repeat.mode != RepeatModeUi::None
+            && self.repeat.interval_text != self.repeat.interval.to_string()
+        {
+            match parse_repeat_interval_input(&self.repeat.interval_text) {
+                Ok(parsed) => {
+                    self.repeat.interval_text = parsed.to_string();
+                    if parsed != self.repeat.interval {
+                        self.repeat.interval = parsed;
+                        if let Some(spec) = self.repeat.current_rule() {
+                            match spec.to_core_rule() {
+                                Ok(rule) => actions.push(InspectorAction::SetTaskRepeatRule {
+                                    task_id,
+                                    repeat_rule: rule,
+                                }),
+                                Err(msg) => {
+                                    actions.push(InspectorAction::ReportValidationError(msg));
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(msg) => {
+                    self.repeat.interval_text = self.repeat.interval.to_string();
+                    actions.push(InspectorAction::ReportValidationError(msg));
+                }
             }
         }
 
@@ -928,6 +1026,8 @@ pub struct InspectorRenderContext<'a> {
     pub journal_mode: &'a str,
     pub now_local: NaiveDateTime,
     pub due_soon_days: u32,
+    pub can_indent_selected_task: bool,
+    pub can_outdent_selected_task: bool,
 }
 
 /// Resolves which entity should currently be inspected given the selected task, associated/selected
@@ -965,7 +1065,7 @@ pub fn render_inspector_panel(
 
     ui.column().fill().bg(palette.inspector_bg).children(|ui| {
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().p(12).gap(8).children(|ui| {
+            ui.column().w_fill().px(12).py(8).gap(4).children(|ui| {
                 if can_switch_mode {
                     let is_project_mode = matches!(target, InspectorTarget::Project(_));
                     render_inspector_mode_switcher(
@@ -996,6 +1096,8 @@ pub fn render_inspector_panel(
                                     ctx.tags,
                                     ctx.now_local,
                                     ctx.due_soon_days,
+                                    ctx.can_indent_selected_task,
+                                    ctx.can_outdent_selected_task,
                                     &mut actions,
                                 );
                             });
@@ -1048,6 +1150,8 @@ fn render_task_inspector(
     all_tags: &[TagSummary],
     now_local: NaiveDateTime,
     due_soon_days: u32,
+    can_indent: bool,
+    can_outdent: bool,
     actions: &mut Vec<InspectorAction>,
 ) {
     let task = &item.task;
@@ -1061,7 +1165,7 @@ fn render_task_inspector(
     // -----------------------------------------------------------------------
     ui.column()
         .w_fill()
-        .p(8)
+        .p(6)
         .bg(palette.inspector_card_bg)
         .border(1, palette.inspector_border)
         .rounded(8)
@@ -1095,7 +1199,7 @@ fn render_task_inspector(
     // -----------------------------------------------------------------------
     // 2. `状态` section: 3-segment capsule (Active | Completed | Dropped) + Flag
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(5).children(|ui| {
+    ui.column().w_fill().gap(3).children(|ui| {
         ui.row()
             .w_fill()
             .justify_between()
@@ -1152,7 +1256,7 @@ fn render_task_inspector(
     // -----------------------------------------------------------------------
     // 3. `项目` section: Select dropdown (`无` + all projects) + Jump button `↪`
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(5).children(|ui| {
+    ui.column().w_fill().gap(3).children(|ui| {
         section_heading(ui, palette, "项目");
         let project_options = build_project_select_options(all_projects);
         let mut selected_project = task.project_id;
@@ -1192,13 +1296,13 @@ fn render_task_inspector(
     // -----------------------------------------------------------------------
     // 4. `标签` section: white rounded card with inline tag pills (`×`) + `+` Popover
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(5).children(|ui| {
+    ui.column().w_fill().gap(3).children(|ui| {
         section_heading(ui, palette, "标签");
 
         ui.column()
             .w_fill()
-            .p(8)
-            .min_h(44)
+            .p(6)
+            .min_h(34)
             .bg(palette.inspector_card_bg)
             .border(1, palette.inspector_border)
             .rounded(8)
@@ -1371,9 +1475,37 @@ fn render_task_inspector(
     inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
+    // 6B. `重复` (Repeat) section (`F-42` fixed schedule & `F-43` after completion)
+    // -----------------------------------------------------------------------
+    for repeat_action in render_repeat_inspector_card_with_palette(ui, palette, &mut drafts.repeat)
+    {
+        match repeat_action {
+            RepeatUiAction::ChangeRule(spec) => match spec.to_core_rule() {
+                Ok(repeat_rule) => actions.push(InspectorAction::SetTaskRepeatRule {
+                    task_id,
+                    repeat_rule,
+                }),
+                Err(msg) => actions.push(InspectorAction::ReportValidationError(msg)),
+            },
+            RepeatUiAction::ClearRule => actions.push(InspectorAction::SetTaskRepeatRule {
+                task_id,
+                repeat_rule: None,
+            }),
+            RepeatUiAction::SkipCurrentOccurrence => {
+                actions.push(InspectorAction::SkipTaskRepeatOccurrence { task_id });
+            }
+            RepeatUiAction::ReportValidationError(msg) => {
+                actions.push(InspectorAction::ReportValidationError(msg));
+            }
+        }
+    }
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
     // 7A. `预计时长` section: minutes input + quick presets (5m|15m|30m|60m|✕)
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(5).children(|ui| {
+    ui.column().w_fill().gap(3).children(|ui| {
         ui.row()
             .w_fill()
             .justify_between()
@@ -1430,7 +1562,7 @@ fn render_task_inspector(
     // -----------------------------------------------------------------------
     // 7B. `备注` section: white rounded multiline Textarea
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(5).children(|ui| {
+    ui.column().w_fill().gap(3).children(|ui| {
         section_heading(ui, palette, "备注");
         ui.column()
             .w_fill()
@@ -1467,6 +1599,39 @@ fn render_task_inspector(
                 }
             });
     });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 8. `行动组与子动作` section (`F-12` parallel/sequential subtasks & indent/outdent)
+    // -----------------------------------------------------------------------
+    let mut subtask_state = SubtaskControlState {
+        order_mode: task.order_mode,
+        child_count: item.subtask_count as usize,
+        can_indent,
+        can_outdent,
+    };
+    for subtask_action in render_subtask_control_bar_with_palette(ui, palette, &mut subtask_state) {
+        match subtask_action {
+            SubtaskControlAction::SetOrderMode(order_mode) => {
+                actions.push(InspectorAction::SetTaskOrderMode {
+                    task_id,
+                    order_mode,
+                });
+            }
+            SubtaskControlAction::AddSubtask => {
+                actions.push(InspectorAction::AddSubtask {
+                    parent_task_id: task_id,
+                });
+            }
+            SubtaskControlAction::IndentTask => {
+                actions.push(InspectorAction::IndentTask { task_id });
+            }
+            SubtaskControlAction::OutdentTask => {
+                actions.push(InspectorAction::OutdentTask { task_id });
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1548,29 +1713,28 @@ fn render_project_inspector(
     inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
-    // 2. `类型` section: 3-segment capsule (`顺序 | 并行 | 单项行动`)
+    // 2. Project execution ordering (`F-22`) & auto-complete (`F-24`) card
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(5).children(|ui| {
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .children(|ui| {
-                section_heading(ui, palette, "类型");
-                ui.text(project_type_label(project.project_type))
-                    .text_size(12)
-                    .text_color(palette.text_secondary);
-            });
-
-        if let Some(next_type) = project_type_segmented_control(ui, palette, project.project_type)
-            && next_type != project.project_type
-        {
-            actions.push(InspectorAction::SetProjectType {
-                project_id,
-                project_type: next_type,
-            });
+    let mut exec_state = ProjectExecutionState {
+        project_type: project.project_type,
+        completed_by_children: project.auto_complete,
+    };
+    for exec_action in render_project_execution_card_with_palette(ui, palette, &mut exec_state) {
+        match exec_action {
+            ProjectExecutionAction::SetProjectType(project_type) => {
+                actions.push(InspectorAction::SetProjectType {
+                    project_id,
+                    project_type,
+                });
+            }
+            ProjectExecutionAction::SetCompletedByChildren(auto_complete) => {
+                actions.push(InspectorAction::SetProjectAutoComplete {
+                    project_id,
+                    auto_complete,
+                });
+            }
         }
-    });
+    }
 
     inspector_divider(ui, palette);
 
@@ -2427,68 +2591,6 @@ fn project_status_segmented_control(
     chosen
 }
 
-/// 3-segment capsule for Project execution type (`顺序 | 并行 | 单项行动`).
-fn project_type_segmented_control(
-    ui: &mut Ui<'_>,
-    palette: &Palette,
-    current: ProjectType,
-) -> Option<ProjectType> {
-    const TYPES: [(ProjectType, &str, &str); 3] = [
-        (
-            ProjectType::Sequential,
-            "检查器项目类型：顺序",
-            "顺序项目：仅首个未完成子任务可用",
-        ),
-        (
-            ProjectType::Parallel,
-            "检查器项目类型：并行",
-            "并行项目：子任务可同时推进",
-        ),
-        (
-            ProjectType::SingleActions,
-            "检查器项目类型：单项行动列表",
-            "单项行动列表：汇集独立零散行动",
-        ),
-    ];
-
-    let mut chosen = None;
-    ui.row()
-        .w_fill()
-        .h(28)
-        .p(2)
-        .bg(palette.inspector_field_bg)
-        .rounded(7)
-        .items_center()
-        .children(|ui| {
-            for (idx, &(ty, aria, tip)) in TYPES.iter().enumerate() {
-                if idx > 0 {
-                    let prev_active = TYPES[idx - 1].0 == current;
-                    let this_active = ty == current;
-                    let div_color = if prev_active || this_active {
-                        COLOR_TRANSPARENT
-                    } else {
-                        palette.inspector_seg_divider
-                    };
-                    ui.container(Style::default().w(1).h(14).bg(div_color));
-                }
-                if segment_text_button(
-                    ui,
-                    palette,
-                    project_type_short_label(ty),
-                    aria,
-                    tip,
-                    ty == current,
-                    false,
-                    72.0,
-                    24.0,
-                ) {
-                    chosen = Some(ty);
-                }
-            }
-        });
-    chosen
-}
-
 /// Standalone rounded inspector flag button for tasks (distinguishing own vs inherited flag).
 fn inspector_task_flag_button(
     ui: &mut Ui<'_>,
@@ -2724,7 +2826,7 @@ fn render_schedule_section(
 ) -> Option<Option<FloatingLocalDateTime>> {
     let mut result: Option<Option<FloatingLocalDateTime>> = None;
 
-    ui.column().w_fill().gap(4).children(|ui| {
+    ui.column().w_fill().gap(3).children(|ui| {
         // Section header (with red overdue or warm amber due-soon highlight aligned to effective due)
         ui.row()
             .w_fill()

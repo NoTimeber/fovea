@@ -3,8 +3,8 @@
 use chrono::{Datelike, NaiveDateTime};
 use cpui::{Color, IconName, Theme};
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, compute_project_urgency,
+    FloatingLocalDateTime, ProjectStatus, TagStatus, TaskItemView, TaskLifecycleStatus,
+    TaskUrgency, compute_project_urgency,
 };
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
@@ -262,24 +262,6 @@ pub const fn task_status_label(status: TaskLifecycleStatus) -> &'static str {
         TaskLifecycleStatus::Active => "活跃",
         TaskLifecycleStatus::Completed => "已完成",
         TaskLifecycleStatus::Dropped => "已放弃",
-    }
-}
-
-/// Simplified Chinese display label for [`ProjectType`].
-pub const fn project_type_label(project_type: ProjectType) -> &'static str {
-    match project_type {
-        ProjectType::Sequential => "顺序",
-        ProjectType::Parallel => "并行",
-        ProjectType::SingleActions => "单项行动列表",
-    }
-}
-
-/// Compact Simplified Chinese label for [`ProjectType`] inside segmented pills.
-pub const fn project_type_short_label(project_type: ProjectType) -> &'static str {
-    match project_type {
-        ProjectType::Sequential => "顺序",
-        ProjectType::Parallel => "并行",
-        ProjectType::SingleActions => "单项行动",
     }
 }
 

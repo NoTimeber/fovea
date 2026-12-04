@@ -54,9 +54,10 @@ pub(crate) fn focusable_button_canvas<'u, 'a>(
     }
 }
 
-/// Top toolbar button featuring a crisp top icon and centered 11px micro-label underneath.
+/// Top toolbar button featuring a crisp top icon and centered 11px micro-label underneath,
+/// returning the underlying [`Response`] so callers can anchor a [`cpui::Popover`] directly to it.
 #[allow(clippy::too_many_arguments)]
-pub fn toolbar_button(
+pub fn toolbar_button_response(
     ui: &mut Ui<'_>,
     palette: &Palette,
     icon: IconName,
@@ -65,7 +66,7 @@ pub fn toolbar_button(
     active: bool,
     disabled: bool,
     tooltip: &str,
-) -> bool {
+) -> Response {
     const HEIGHT: f32 = 44.0;
     let resp = focusable_button_canvas(ui, width, HEIGHT, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
@@ -134,6 +135,22 @@ pub fn toolbar_button(
         ui.set_cursor(CursorIcon::Pointer);
     }
     ui.tooltip(&resp, tooltip);
+    resp
+}
+
+/// Top toolbar button featuring a crisp top icon and centered 11px micro-label underneath.
+#[allow(clippy::too_many_arguments)]
+pub fn toolbar_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    icon: IconName,
+    label: &str,
+    width: f32,
+    active: bool,
+    disabled: bool,
+    tooltip: &str,
+) -> bool {
+    let resp = toolbar_button_response(ui, palette, icon, label, width, active, disabled, tooltip);
     canvas_activated(ui, &resp, disabled)
 }
 

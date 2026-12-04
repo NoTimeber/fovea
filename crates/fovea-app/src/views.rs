@@ -1,7 +1,7 @@
 //! Built-in GTD navigation views (`F-50`) and desktop keyboard commands.
 
 use cpui::{Color, IconName, Keymap};
-use fovea_core::WorkspaceCounts;
+use fovea_core::{TaskViewFilter, WorkspaceCounts};
 
 use crate::theme::{COLOR_FLAGGED, COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS};
 
@@ -64,16 +64,22 @@ impl BuiltInView {
 
     /// Dynamic gray subtitle shown directly beneath the themed stage heading.
     pub fn count_subtitle(self, count: usize, include_closed: bool) -> String {
+        self.count_subtitle_for_filter(count, TaskViewFilter::from_include_closed(include_closed))
+    }
+
+    /// Dynamic gray subtitle shown directly beneath the themed stage heading for a [`TaskViewFilter`].
+    pub fn count_subtitle_for_filter(self, count: usize, filter: TaskViewFilter) -> String {
         let base = match self {
             Self::Inbox => format!("{count} 个收件箱项"),
             Self::Projects => format!("{count} 个项目"),
             Self::Tags => format!("{count} 个标签"),
             Self::Flagged => format!("{count} 个已标注项"),
         };
-        if include_closed {
-            format!("{base} · 含已完成/已放弃")
-        } else {
-            base
+        match filter {
+            TaskViewFilter::NextOnly => format!("{base} · 仅下一步"),
+            TaskViewFilter::AvailableOnly => format!("{base} · 仅可执行"),
+            TaskViewFilter::Remaining => base,
+            TaskViewFilter::All => format!("{base} · 含已完成/已放弃"),
         }
     }
 
@@ -187,6 +193,10 @@ cpui::actions! {
         MoveTaskUp = "move-task-up",
         /// Move the currently selected task down among its siblings (`Ctrl+Shift+Down`).
         MoveTaskDown = "move-task-down",
+        /// Indent the currently selected task beneath its preceding sibling (`Ctrl+]` / `⌘]`).
+        IndentTask = "indent-task",
+        /// Outdent (promote) the currently selected task one level up (`Ctrl+[` / `⌘[`).
+        OutdentTask = "outdent-task",
         /// Re-query workspace counts and current view from SQLite (`F5` / `Ctrl+R` / `⌘R`).
         Refresh = "refresh",
     }
@@ -222,7 +232,9 @@ fn default_keymap_for(is_macos: bool) -> Keymap {
         .bind("mod-i", AppCommand::ToggleInspector)
         .bind("mod-shift-h", AppCommand::ToggleIncludeClosed)
         .bind("mod-shift-up", AppCommand::MoveTaskUp)
-        .bind("mod-shift-down", AppCommand::MoveTaskDown);
+        .bind("mod-shift-down", AppCommand::MoveTaskDown)
+        .bind("mod-]", AppCommand::IndentTask)
+        .bind("mod-[", AppCommand::OutdentTask);
 
     if is_macos {
         keymap

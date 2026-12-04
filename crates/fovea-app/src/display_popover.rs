@@ -8,7 +8,9 @@
 use chrono::Datelike;
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui};
-use fovea_core::{DEFAULT_DUE_SOON_DAYS, FloatingLocalDateTime, OrderMode, ProjectType};
+use fovea_core::{
+    DEFAULT_DUE_SOON_DAYS, FloatingLocalDateTime, OrderMode, ProjectType, TaskViewFilter,
+};
 
 use crate::theme::{COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette};
 use crate::widgets::{canvas_activated, focusable_button_canvas};
@@ -83,6 +85,24 @@ impl ViewAvailabilityFilter {
             "remaining" | "incomplete" | "active" => Some(Self::Remaining),
             "all" | "everything" => Some(Self::All),
             _ => None,
+        }
+    }
+
+    /// Converts a domain [`TaskViewFilter`] into the 3-level popover filter.
+    pub const fn from_core(filter: TaskViewFilter) -> Self {
+        match filter {
+            TaskViewFilter::NextOnly | TaskViewFilter::AvailableOnly => Self::Available,
+            TaskViewFilter::Remaining => Self::Remaining,
+            TaskViewFilter::All => Self::All,
+        }
+    }
+
+    /// Converts this 3-level popover filter into a domain [`TaskViewFilter`].
+    pub const fn to_core(self) -> TaskViewFilter {
+        match self {
+            Self::Available => TaskViewFilter::AvailableOnly,
+            Self::Remaining => TaskViewFilter::Remaining,
+            Self::All => TaskViewFilter::All,
         }
     }
 }
@@ -427,8 +447,8 @@ pub(crate) fn render_project_execution_card_with_palette(
 
     ui.column()
         .w_fill()
-        .p(10)
-        .gap(8)
+        .p(8)
+        .gap(6)
         .bg(palette.inspector_card_bg)
         .border(1, palette.inspector_border)
         .rounded(8)
@@ -668,6 +688,8 @@ pub enum AvailabilityBadgeKind {
     WaitingOnPreceding,
     /// Blocked because its owning project is on hold (`项目已搁置`).
     ProjectOnHold,
+    /// Blocked because an attached tag (or ancestor tag) is on hold (`标签已搁置`).
+    TagOnHold,
     /// Container parent task blocked while unfinished subtasks remain (`行动组 · N 项`).
     ActionGroupContainer { remaining_children: usize },
 }
@@ -688,6 +710,7 @@ pub fn format_availability_badge_label(kind: &AvailabilityBadgeKind) -> String {
         AvailabilityBadgeKind::DeferredUntil(date) => format!("推迟至 {date}"),
         AvailabilityBadgeKind::WaitingOnPreceding => "等待前序动作".to_string(),
         AvailabilityBadgeKind::ProjectOnHold => "项目已搁置".to_string(),
+        AvailabilityBadgeKind::TagOnHold => "标签已搁置".to_string(),
         AvailabilityBadgeKind::ActionGroupContainer { remaining_children } => {
             format!("行动组 · {remaining_children} 项")
         }
@@ -792,6 +815,24 @@ pub(crate) fn render_availability_badge_with_palette(
                 bg,
                 border,
                 "所属项目当前已搁置，恢复项目后变为可执行",
+            )
+        }
+        AvailabilityBadgeKind::TagOnHold => {
+            let fg = palette.status_on_hold;
+            let bg = fg.alpha(if selected {
+                if palette.is_dark { 0.24 } else { 0.18 }
+            } else if palette.is_dark {
+                0.16
+            } else {
+                0.12
+            });
+            let border = fg.alpha(0.42);
+            (
+                IconName::Pause,
+                fg,
+                bg,
+                border,
+                "关联标签当前已搁置，恢复标签后变为可执行",
             )
         }
         AvailabilityBadgeKind::ActionGroupContainer { .. } => {

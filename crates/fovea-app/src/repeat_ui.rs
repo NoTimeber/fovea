@@ -8,6 +8,7 @@
 use chrono::Weekday;
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui};
+use fovea_core::{RepeatAnchor, RepeatRule, RepeatUnit, RepeatWeekday};
 use uuid::Uuid;
 
 use crate::theme::{COLOR_INBOX, Palette};
@@ -235,6 +236,18 @@ impl WeekdaySet {
     }
 }
 
+const fn repeat_weekday_to_chrono(day: RepeatWeekday) -> Weekday {
+    match day {
+        RepeatWeekday::Mon => Weekday::Mon,
+        RepeatWeekday::Tue => Weekday::Tue,
+        RepeatWeekday::Wed => Weekday::Wed,
+        RepeatWeekday::Thu => Weekday::Thu,
+        RepeatWeekday::Fri => Weekday::Fri,
+        RepeatWeekday::Sat => Weekday::Sat,
+        RepeatWeekday::Sun => Weekday::Sun,
+    }
+}
+
 /// Compact single-character Simplified Chinese weekday label (`一`..`日`).
 pub const fn weekday_char_label(day: Weekday) -> &'static str {
     match day {
@@ -337,6 +350,70 @@ impl RepeatRuleSpec {
             },
             month_end: unit == RepeatUnitUi::Months && month_end,
         }
+    }
+
+    /// Converts a domain [`fovea_core::RepeatRule`] losslessly into a [`RepeatRuleSpec`].
+    pub fn from_core_rule(rule: &RepeatRule) -> Self {
+        let mode = match rule.anchor {
+            RepeatAnchor::FixedSchedule => RepeatModeUi::FixedSchedule,
+            RepeatAnchor::AfterCompletion => RepeatModeUi::AfterCompletion,
+        };
+        let unit = match rule.unit {
+            RepeatUnit::Days => RepeatUnitUi::Days,
+            RepeatUnit::Weeks => RepeatUnitUi::Weeks,
+            RepeatUnit::Months => RepeatUnitUi::Months,
+            RepeatUnit::Years => RepeatUnitUi::Years,
+        };
+        let weekdays = if unit == RepeatUnitUi::Weeks {
+            WeekdaySet::from_weekdays(rule.weekdays.iter().copied().map(repeat_weekday_to_chrono))
+        } else {
+            WeekdaySet::EMPTY
+        };
+        let month_end = unit == RepeatUnitUi::Months && rule.anchor_day == Some(31);
+        Self::normalized(mode, rule.interval, unit, weekdays, month_end)
+    }
+
+    /// Converts this UI [`RepeatRuleSpec`] losslessly into a validated [`fovea_core::RepeatRule`],
+    /// returning `Ok(None)` when `mode == RepeatModeUi::None`.
+    pub fn to_core_rule(&self) -> Result<Option<RepeatRule>, String> {
+        let anchor = match self.mode {
+            RepeatModeUi::None => return Ok(None),
+            RepeatModeUi::FixedSchedule => RepeatAnchor::FixedSchedule,
+            RepeatModeUi::AfterCompletion => RepeatAnchor::AfterCompletion,
+        };
+        let unit = match self.unit {
+            RepeatUnitUi::Days => RepeatUnit::Days,
+            RepeatUnitUi::Weeks => RepeatUnit::Weeks,
+            RepeatUnitUi::Months => RepeatUnit::Months,
+            RepeatUnitUi::Years => RepeatUnit::Years,
+        };
+        let interval = self
+            .interval
+            .clamp(REPEAT_INTERVAL_MIN, REPEAT_INTERVAL_MAX);
+        let weekdays = if unit == RepeatUnit::Weeks {
+            self.weekdays
+                .to_vec()
+                .into_iter()
+                .map(RepeatWeekday::from_chrono)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let anchor_day = if unit == RepeatUnit::Months && self.month_end {
+            Some(31)
+        } else {
+            None
+        };
+        RepeatRule {
+            anchor,
+            unit,
+            interval,
+            weekdays,
+            anchor_day,
+        }
+        .normalized()
+        .map(Some)
+        .map_err(|err| format!("重复规则无效：{err}"))
     }
 
     /// Serializes this rule to a compact, deterministic JSON string compatible with
@@ -847,8 +924,8 @@ pub(crate) fn render_repeat_inspector_card_with_palette(
 
     ui.column()
         .w_fill()
-        .p(10)
-        .gap(8)
+        .p(8)
+        .gap(6)
         .bg(palette.inspector_card_bg)
         .border(1, palette.inspector_border)
         .rounded(8)
@@ -2146,5 +2223,64 @@ mod tests {
         assert_eq!(draft.interval, 5);
         assert_eq!(draft.interval_text, "5");
         assert_eq!(draft.unit, RepeatUnitUi::Years);
+    }
+
+    #[test]
+    fn repeat_spec_and_core_repeat_rule_roundtrip_losslessly() {
+        let cases = [
+            RepeatRuleSpec::normalized(
+                RepeatModeUi::FixedSchedule,
+                1,
+                RepeatUnitUi::Days,
+                WeekdaySet::EMPTY,
+                false,
+            ),
+            RepeatRuleSpec::normalized(
+                RepeatModeUi::FixedSchedule,
+                2,
+                RepeatUnitUi::Weeks,
+                WeekdaySet::from_weekdays([Weekday::Mon, Weekday::Wed, Weekday::Fri]),
+                false,
+            ),
+            RepeatRuleSpec::normalized(
+                RepeatModeUi::FixedSchedule,
+                1,
+                RepeatUnitUi::Months,
+                WeekdaySet::EMPTY,
+                true,
+            ),
+            RepeatRuleSpec::normalized(
+                RepeatModeUi::AfterCompletion,
+                3,
+                RepeatUnitUi::Months,
+                WeekdaySet::EMPTY,
+                false,
+            ),
+            RepeatRuleSpec::normalized(
+                RepeatModeUi::AfterCompletion,
+                2,
+                RepeatUnitUi::Years,
+                WeekdaySet::EMPTY,
+                false,
+            ),
+        ];
+
+        for spec in cases {
+            let core = spec
+                .to_core_rule()
+                .expect("conversion to core RepeatRule must succeed")
+                .expect("active mode must yield Some(RepeatRule)");
+            let roundtrip = RepeatRuleSpec::from_core_rule(&core);
+            assert_eq!(roundtrip, spec);
+        }
+
+        let none_spec = RepeatRuleSpec::normalized(
+            RepeatModeUi::None,
+            1,
+            RepeatUnitUi::Days,
+            WeekdaySet::EMPTY,
+            false,
+        );
+        assert_eq!(none_spec.to_core_rule().unwrap(), None);
     }
 }

@@ -9,16 +9,21 @@ use std::path::Path;
 use std::time::Duration;
 
 use chrono::{Datelike, Local, NaiveDateTime};
-use cpui::{App, Color, CursorIcon, IconName, Key, Rect, Response, Style, Ui, Window};
+use cpui::{Align, App, Color, CursorIcon, IconName, Key, Rect, Response, Style, Ui, Window};
 use fovea_core::{
-    CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
-    FloatingLocalDateTime, Folder, ProjectStatus, ProjectSummary, ProjectType, Storage, TagStatus,
-    TagSummary, TaskItemView, TaskLifecycleStatus, TaskUrgency, UpdateFolderInput,
+    BlockReason, CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput,
+    CreateTaskInput, FloatingLocalDateTime, Folder, MAX_HIERARCHY_DEPTH, OrderMode, ProjectStatus,
+    ProjectSummary, ProjectType, RepeatRule, Storage, TagStatus, TagSummary, TaskAvailability,
+    TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter, UpdateFolderInput,
     UpdateProjectInput, UpdateTagInput, UpdateTaskInput, WorkspaceCounts,
 };
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
+use crate::display_popover::{
+    AvailabilityBadgeKind, DisplayOptionsState, DisplayPanelAction, ViewAvailabilityFilter,
+    render_availability_badge_with_palette, render_display_options_panel_with_palette,
+};
 use crate::error::AppResult;
 use crate::inspector::{
     InspectorAction, InspectorDirtySkip, InspectorFocusRequest, InspectorRenderContext,
@@ -29,6 +34,7 @@ use crate::outline::{
     folder_sibling_neighbors, format_core_error, project_sibling_neighbors,
     tag_ancestor_breadcrumb_path, tag_sibling_neighbors,
 };
+use crate::repeat_ui::{RepeatRuleSpec, render_repeat_chip_with_palette};
 use crate::text_edit::{CloseInputItem, TextEditEvent, TextEditTracker, TextFieldKey};
 use crate::theme::{
     COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
@@ -40,7 +46,7 @@ use crate::widgets::{
     clickable_meta_inline_item, completion_circle_button, due_soon_schedule_chip, flag_button,
     inherited_flag_chip, meta_inline_item, mini_solid_flag_indicator, note_indicator_icon,
     outline_icon_button, project_flag_button, rail_nav_item, stage_action_icon_button,
-    toolbar_button, toolbar_history_control, toolbar_quick_entry_button,
+    toolbar_button, toolbar_button_response, toolbar_history_control, toolbar_quick_entry_button,
 };
 
 /// Logical pixel width of CPUI's resizable divider handle (`HANDLE` in `cpui::ui::resizable`).
@@ -116,6 +122,7 @@ enum FlushSkip {
     TaskTitle(Uuid),
     TaskDefer(Uuid),
     TaskDue(Uuid),
+    TaskRepeat(Uuid),
     TaskEstimate(Uuid),
     TaskNote(Uuid),
     TaskPendingTag(Uuid),
@@ -134,6 +141,7 @@ impl FlushSkip {
             Self::TaskTitle(id) => InspectorDirtySkip::TaskTitle(id),
             Self::TaskDefer(id) => InspectorDirtySkip::TaskDefer(id),
             Self::TaskDue(id) => InspectorDirtySkip::TaskDue(id),
+            Self::TaskRepeat(id) => InspectorDirtySkip::TaskRepeat(id),
             Self::TaskEstimate(id) => InspectorDirtySkip::TaskEstimate(id),
             Self::TaskNote(id) => InspectorDirtySkip::TaskNote(id),
             Self::TaskPendingTag(id) => InspectorDirtySkip::TaskPendingTag(id),
@@ -170,7 +178,9 @@ enum DeferredShellAction {
     ToggleSidebar,
     GoBack,
     GoForward,
-    ToggleIncludeClosed,
+    SetViewFilter(TaskViewFilter),
+    SetDueSoonDays(u32),
+    ReportError(String),
     CreateNewAction,
     RequestFocusQuickEntry,
     ToggleInspector,
@@ -240,7 +250,8 @@ pub struct FoveaApp {
     active_view: BuiltInView,
     view_history: Vec<BuiltInView>,
     history_index: usize,
-    include_closed: bool,
+    view_filter: TaskViewFilter,
+    display_options: DisplayOptionsState,
     search_query: String,
     last_synced_search_query: String,
 
@@ -358,7 +369,11 @@ impl FoveaApp {
             active_view: BuiltInView::Inbox,
             view_history: vec![BuiltInView::Inbox],
             history_index: 0,
-            include_closed: false,
+            view_filter: TaskViewFilter::Remaining,
+            display_options: DisplayOptionsState::new(
+                ViewAvailabilityFilter::Remaining,
+                due_soon_days,
+            ),
             search_query: String::new(),
             last_synced_search_query: String::new(),
             show_sidebar: true,
@@ -441,9 +456,14 @@ impl FoveaApp {
         self.show_inspector
     }
 
+    /// Returns the active [`TaskViewFilter`] (`AvailableOnly` | `Remaining` | `All`).
+    pub const fn view_filter(&self) -> TaskViewFilter {
+        self.view_filter
+    }
+
     /// Returns whether completed and dropped tasks are currently included in views and search.
     pub const fn include_closed(&self) -> bool {
-        self.include_closed
+        matches!(self.view_filter, TaskViewFilter::All)
     }
 
     /// Returns whether backward view-history navigation is available.
@@ -669,15 +689,46 @@ impl FoveaApp {
         }
     }
 
-    /// Toggles `include_closed` (whether completed/dropped items are shown) and reloads the view.
-    pub fn toggle_include_closed(&mut self) {
+    /// Sets the active view-level [`TaskViewFilter`] (`F-56`) and reloads cached views from SQLite.
+    pub fn set_view_filter(&mut self, filter: TaskViewFilter) {
+        if self.view_filter == filter {
+            self.display_options.sync_from(
+                ViewAvailabilityFilter::from_core(filter),
+                self.due_soon_days,
+            );
+            return;
+        }
         if !self.flush_pending_edits() {
             return;
         }
-        self.include_closed = !self.include_closed;
+        self.view_filter = filter;
+        self.display_options.sync_from(
+            ViewAvailabilityFilter::from_core(filter),
+            self.due_soon_days,
+        );
         self.reset_task_list_scroll_cache();
         self.appear.clear();
         self.reload_current_view_recording_error();
+    }
+
+    /// Cycles the active view filter (`Remaining -> AvailableOnly -> All -> Remaining`) via shortcut.
+    pub fn cycle_view_filter(&mut self) {
+        let next = match self.view_filter {
+            TaskViewFilter::Remaining => TaskViewFilter::AvailableOnly,
+            TaskViewFilter::AvailableOnly | TaskViewFilter::NextOnly => TaskViewFilter::All,
+            TaskViewFilter::All => TaskViewFilter::Remaining,
+        };
+        self.set_view_filter(next);
+    }
+
+    /// Toggles `include_closed` (`All` vs `Remaining`) and reloads the view.
+    pub fn toggle_include_closed(&mut self) {
+        let next = if self.include_closed() {
+            TaskViewFilter::Remaining
+        } else {
+            TaskViewFilter::All
+        };
+        self.set_view_filter(next);
     }
 
     /// Navigates backward in view history if possible.
@@ -1150,9 +1201,14 @@ impl FoveaApp {
     fn load_current_view(&mut self) -> CoreResult<()> {
         self.sqlite_io_count += 1;
         self.due_soon_days = self.storage.get_due_soon_days()?;
+        self.display_options.sync_from(
+            ViewAvailabilityFilter::from_core(self.view_filter),
+            self.due_soon_days,
+        );
         self.folders = self.storage.list_active_folders()?;
         self.all_projects = self.storage.list_projects(true)?;
-        self.projects = if self.include_closed {
+        let include_closed = self.include_closed();
+        self.projects = if include_closed {
             self.all_projects.clone()
         } else {
             self.all_projects
@@ -1170,7 +1226,7 @@ impl FoveaApp {
 
         // Clean up any dangling drafts bound to entities that have been soft-deleted in SQLite
         // (preserving drafts for projects/tasks that still exist in `all_projects` / DB even when
-        // hidden by `include_closed == false`).
+        // hidden by the current `view_filter`).
         if let Some(pid) = self.inspector.project_drafts.project_id
             && !self.all_projects.iter().any(|s| s.project.id == pid)
         {
@@ -1206,19 +1262,32 @@ impl FoveaApp {
             }
         }
 
+        let now_local = Local::now().naive_local();
         let search = self.search_query.trim();
         if !search.is_empty() {
-            self.tasks = self.storage.search_tasks(search, self.include_closed)?;
+            let filter = self.view_filter;
+            self.tasks = self
+                .storage
+                .search_tasks(search, include_closed)?
+                .into_iter()
+                .filter(|v| {
+                    filter.matches(v.availability, v.is_next_action, v.is_effectively_closed())
+                })
+                .collect();
             self.reconcile_selected_task();
             return Ok(());
         }
 
         match self.active_view {
             BuiltInView::Inbox => {
-                self.tasks = self.storage.list_inbox_tasks(self.include_closed)?;
+                self.tasks = self
+                    .storage
+                    .list_inbox_tasks_filtered(self.view_filter, now_local)?;
             }
             BuiltInView::Flagged => {
-                self.tasks = self.storage.list_flagged_tasks(self.include_closed)?;
+                self.tasks = self
+                    .storage
+                    .list_flagged_tasks_filtered(self.view_filter, now_local)?;
             }
             BuiltInView::Projects => {
                 if let Some(fid) = self.selected_folder_id
@@ -1244,7 +1313,11 @@ impl FoveaApp {
                     self.clear_project_note_inline_editor();
                 }
                 self.tasks = match self.selected_project_id {
-                    Some(pid) => self.storage.list_project_tasks(pid, self.include_closed)?,
+                    Some(pid) => self.storage.list_project_tasks_filtered(
+                        pid,
+                        self.view_filter,
+                        now_local,
+                    )?,
                     None => Vec::new(),
                 };
             }
@@ -1254,7 +1327,10 @@ impl FoveaApp {
                     .filter(|tid| self.tags.iter().any(|summary| summary.tag.id == *tid));
                 self.selected_tag_id = valid_tag.or_else(|| self.tags.first().map(|s| s.tag.id));
                 self.tasks = match self.selected_tag_id {
-                    Some(tid) => self.storage.list_tag_tasks(tid, self.include_closed)?,
+                    Some(tid) => {
+                        self.storage
+                            .list_tag_tasks_filtered(tid, self.view_filter, now_local)?
+                    }
                     None => Vec::new(),
                 };
             }
@@ -1746,6 +1822,29 @@ impl FoveaApp {
             project_id,
             UpdateProjectInput {
                 project_type: Some(project_type),
+                ..UpdateProjectInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Updates `project_id`'s `auto_complete` flag (`F-24`) in SQLite and refreshes caches.
+    pub fn set_project_auto_complete(&mut self, project_id: Uuid, auto_complete: bool) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        match self.storage.update_project(
+            project_id,
+            UpdateProjectInput {
+                auto_complete: Some(auto_complete),
                 ..UpdateProjectInput::default()
             },
         ) {
@@ -2324,18 +2423,30 @@ impl FoveaApp {
         self.save_task_title_draft(task_id, new_title) == DraftSaveOutcome::Saved
     }
 
-    /// Sets `task_id`'s lifecycle status (`Active | Completed | Dropped`) in SQLite and
-    /// immediately synchronizes workspace counts and visible task rows.
+    /// Sets `task_id`'s lifecycle status (`Active | Completed | Dropped`) in SQLite,
+    /// spawns the next occurrence for repeating tasks (`F-42`/`F-43`), handles project
+    /// auto-completion (`F-24`), and immediately synchronizes workspace counts and visible task rows.
     pub fn set_task_status(&mut self, task_id: Uuid, status: TaskLifecycleStatus) -> bool {
         if !self.flush_pending_edits() {
             return false;
         }
         let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
         let was_selected = self.selected_task_id == Some(task_id);
-        match self.storage.set_task_status(task_id, status) {
-            Ok(_) => {
+        let now_local = Local::now().naive_local();
+        match self.storage.set_task_status_at(task_id, status, now_local) {
+            Ok(outcome) => {
+                let spawned_id = outcome.spawned_next_task.as_ref().map(|d| d.task.id);
                 self.reload_all_recording_error();
-                if was_selected && self.selected_task_id.is_none() {
+                if let Some(next_id) = spawned_id
+                    && self.tasks.iter().any(|item| item.task.id == next_id)
+                {
+                    self.appear.mark_new(AppearEntity::Task(next_id));
+                    self.pending_scroll_to_task = Some(next_id);
+                    if was_selected {
+                        self.selected_task_id = Some(next_id);
+                        self.inspector.inspect_project_override = false;
+                    }
+                } else if was_selected && self.selected_task_id.is_none() {
                     self.select_neighbor_at(current_idx);
                 }
                 true
@@ -2343,6 +2454,188 @@ impl FoveaApp {
             Err(err) => {
                 self.handle_mutation_error(err);
                 false
+            }
+        }
+    }
+
+    /// Switches `task_id`'s action-group child ordering mode (`Parallel | Sequential`, `F-12`).
+    pub fn set_task_order_mode(&mut self, task_id: Uuid, order_mode: OrderMode) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                order_mode: Some(order_mode),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(_) => {
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Creates a new subtask beneath `parent_task_id`, triggers smooth `AppearTracker` entrance
+    /// animation when visible, and selects the newly created subtask (`F-12`).
+    pub fn add_subtask(&mut self, parent_task_id: Uuid, title: Option<String>) -> Option<Uuid> {
+        if !self.flush_pending_edits() {
+            return None;
+        }
+        let resolved_title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "新建子动作".to_string());
+        let mut input = CreateTaskInput {
+            title: resolved_title,
+            parent_task_id: Some(parent_task_id),
+            ..CreateTaskInput::default()
+        };
+        if !self.is_searching()
+            && self.active_view == BuiltInView::Tags
+            && let Some(tid) = self.selected_tag_id
+        {
+            input.tag_ids.push(tid);
+        }
+        match self.storage.create_task(input) {
+            Ok(subtask) => {
+                let id = subtask.id;
+                self.selected_task_id = Some(id);
+                self.inspector.inspect_project_override = false;
+                self.reload_all_recording_error();
+                if self.tasks.iter().any(|item| item.task.id == id) {
+                    self.selected_task_id = Some(id);
+                    self.appear.mark_new(AppearEntity::Task(id));
+                    self.pending_scroll_to_task = Some(id);
+                }
+                Some(id)
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                None
+            }
+        }
+    }
+
+    /// Indents `task_id` beneath its immediately preceding sibling (`F-12`).
+    pub fn indent_task(&mut self, task_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        match self.storage.indent_task(task_id) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                if self.tasks.iter().any(|item| item.task.id == task_id) {
+                    self.selected_task_id = Some(task_id);
+                    self.pending_scroll_to_task = Some(task_id);
+                }
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Outdents (promotes) `task_id` one level up among its former parent's siblings (`F-12`).
+    pub fn outdent_task(&mut self, task_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        match self.storage.outdent_task(task_id) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                if self.tasks.iter().any(|item| item.task.id == task_id) {
+                    self.selected_task_id = Some(task_id);
+                    self.pending_scroll_to_task = Some(task_id);
+                }
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    fn save_task_repeat_draft(
+        &mut self,
+        task_id: Uuid,
+        repeat_rule: Option<RepeatRule>,
+    ) -> DraftSaveOutcome {
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                repeat_rule: Some(repeat_rule),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(updated) => {
+                self.inspector.task_drafts.mark_repeat_saved(&updated);
+                self.reload_current_view_recording_error();
+                DraftSaveOutcome::Saved
+            }
+            Err(err) => {
+                let is_not_found = matches!(err, CoreError::NotFound(_));
+                if is_not_found {
+                    self.discard_deleted_task_drafts(task_id);
+                }
+                self.handle_mutation_error(err);
+                if is_not_found {
+                    DraftSaveOutcome::EntityDeleted
+                } else {
+                    DraftSaveOutcome::Failed
+                }
+            }
+        }
+    }
+
+    /// Updates `task_id`'s repeat rule (`None` clears repeating) and refreshes caches.
+    pub fn set_task_repeat_rule(&mut self, task_id: Uuid, repeat_rule: Option<RepeatRule>) -> bool {
+        if !self.flush_pending_edits_except(FlushSkip::TaskRepeat(task_id)) {
+            return false;
+        }
+        self.save_task_repeat_draft(task_id, repeat_rule) == DraftSaveOutcome::Saved
+    }
+
+    /// Skips the current occurrence of repeating `task_id` (marking it `Dropped` and spawning
+    /// the next occurrence atomically), registering the new occurrence for smooth `AppearTracker`
+    /// entrance animation and selecting it when visible.
+    pub fn skip_task_repeat_occurrence(&mut self, task_id: Uuid) -> Option<Uuid> {
+        if !self.flush_pending_edits() {
+            return None;
+        }
+        let current_idx = self.tasks.iter().position(|item| item.task.id == task_id);
+        let was_selected = self.selected_task_id == Some(task_id);
+        let now_local = Local::now().naive_local();
+        match self
+            .storage
+            .skip_repeating_occurrence_at(task_id, now_local)
+        {
+            Ok(outcome) => {
+                let spawned_id = outcome.spawned_next_task.as_ref().map(|d| d.task.id);
+                self.reload_all_recording_error();
+                if let Some(next_id) = spawned_id
+                    && self.tasks.iter().any(|item| item.task.id == next_id)
+                {
+                    self.selected_task_id = Some(next_id);
+                    self.inspector.inspect_project_override = false;
+                    self.appear.mark_new(AppearEntity::Task(next_id));
+                    self.pending_scroll_to_task = Some(next_id);
+                } else if was_selected && self.selected_task_id.is_none() {
+                    self.select_neighbor_at(current_idx);
+                }
+                spawned_id
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                None
             }
         }
     }
@@ -2401,8 +2694,20 @@ impl FoveaApp {
             .iter()
             .find(|item| item.task.id == task_id)
             .is_some_and(|item| item.task.lifecycle_status() != TaskLifecycleStatus::Active);
-        if (project_is_closed || task_is_closed) && !self.include_closed {
-            self.include_closed = true;
+        let task_is_blocked = self
+            .tasks
+            .iter()
+            .find(|item| item.task.id == task_id)
+            .is_some_and(|item| item.availability == TaskAvailability::Blocked);
+        if (project_is_closed || task_is_closed) && self.view_filter != TaskViewFilter::All {
+            self.view_filter = TaskViewFilter::All;
+        } else if task_is_blocked
+            && matches!(
+                self.view_filter,
+                TaskViewFilter::AvailableOnly | TaskViewFilter::NextOnly
+            )
+        {
+            self.view_filter = TaskViewFilter::Remaining;
         }
 
         if let Some(folder_id) = self
@@ -3265,6 +3570,57 @@ impl FoveaApp {
                     }
                     needs_repaint = true;
                 }
+                InspectorAction::SetTaskRepeatRule {
+                    task_id,
+                    repeat_rule,
+                } => {
+                    if !from_flush
+                        && !self.flush_pending_edits_except(FlushSkip::TaskRepeat(task_id))
+                    {
+                        all_persisted = false;
+                    } else {
+                        match self.save_task_repeat_draft(task_id, repeat_rule) {
+                            DraftSaveOutcome::Saved | DraftSaveOutcome::EntityDeleted => {}
+                            DraftSaveOutcome::Failed => {
+                                all_persisted = false;
+                            }
+                        }
+                    }
+                    needs_repaint = true;
+                }
+                InspectorAction::SkipTaskRepeatOccurrence { task_id } => {
+                    if self.skip_task_repeat_occurrence(task_id).is_none() {
+                        all_persisted = false;
+                    }
+                    needs_repaint = true;
+                }
+                InspectorAction::SetTaskOrderMode {
+                    task_id,
+                    order_mode,
+                } => {
+                    if !self.set_task_order_mode(task_id, order_mode) {
+                        all_persisted = false;
+                    }
+                    needs_repaint = true;
+                }
+                InspectorAction::AddSubtask { parent_task_id } => {
+                    if self.add_subtask(parent_task_id, None).is_none() {
+                        all_persisted = false;
+                    }
+                    needs_repaint = true;
+                }
+                InspectorAction::IndentTask { task_id } => {
+                    if !self.indent_task(task_id) {
+                        all_persisted = false;
+                    }
+                    needs_repaint = true;
+                }
+                InspectorAction::OutdentTask { task_id } => {
+                    if !self.outdent_task(task_id) {
+                        all_persisted = false;
+                    }
+                    needs_repaint = true;
+                }
                 InspectorAction::UpdateTaskNote { task_id, note } => {
                     if !from_flush && !self.flush_pending_edits_except(FlushSkip::TaskNote(task_id))
                     {
@@ -3303,6 +3659,15 @@ impl FoveaApp {
                     project_type,
                 } => {
                     if !self.set_project_type(project_id, project_type) {
+                        all_persisted = false;
+                    }
+                    needs_repaint = true;
+                }
+                InspectorAction::SetProjectAutoComplete {
+                    project_id,
+                    auto_complete,
+                } => {
+                    if !self.set_project_auto_complete(project_id, auto_complete) {
                         all_persisted = false;
                     }
                     needs_repaint = true;
@@ -3632,7 +3997,7 @@ impl FoveaApp {
             ui.request_repaint();
         }
         if ui.action(AppCommand::ToggleIncludeClosed) {
-            self.toggle_include_closed();
+            self.cycle_view_filter();
             ui.request_repaint();
         }
         if ui.action(AppCommand::MoveTaskUp) {
@@ -3641,6 +4006,18 @@ impl FoveaApp {
         }
         if ui.action(AppCommand::MoveTaskDown) {
             let _ = self.move_selected_task_down();
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::IndentTask)
+            && let Some(task_id) = self.selected_task_id
+        {
+            let _ = self.indent_task(task_id);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::OutdentTask)
+            && let Some(task_id) = self.selected_task_id
+        {
+            let _ = self.outdent_task(task_id);
             ui.request_repaint();
         }
         if ui.action(AppCommand::Refresh) {
@@ -3734,23 +4111,53 @@ impl FoveaApp {
                             .push(DeferredShellAction::GoForward);
                     }
 
-                    let display_tip = if self.include_closed {
-                        "显示：已包含已完成/已放弃任务，点击仅看活跃项"
-                    } else {
-                        "显示：当前仅显示活跃任务，点击包含已完成/已放弃项"
-                    };
-                    if toolbar_button(
+                    let filter_label =
+                        ViewAvailabilityFilter::from_core(self.view_filter).label();
+                    let display_tip = format!(
+                        "显示选项：当前「{filter_label}」· 即将到期 {} 天内 (Ctrl+Shift+H 切换过滤)",
+                        self.due_soon_days
+                    );
+                    let display_resp = toolbar_button_response(
                         ui,
                         palette,
                         IconName::Eye,
                         "显示",
                         44.0,
-                        self.include_closed,
+                        self.view_filter != TaskViewFilter::Remaining,
                         false,
-                        display_tip,
-                    ) {
-                        self.deferred_shell_actions
-                            .push(DeferredShellAction::ToggleIncludeClosed);
+                        &display_tip,
+                    );
+                    let display_popover_open = ui
+                        .popover(&display_resp)
+                        .w(316)
+                        .align(Align::Start)
+                        .children(|ui| {
+                            let actions = render_display_options_panel_with_palette(
+                                ui,
+                                palette,
+                                &mut self.display_options,
+                            );
+                            for action in actions {
+                                match action {
+                                    DisplayPanelAction::SetViewFilter(filter) => {
+                                        self.deferred_shell_actions.push(
+                                            DeferredShellAction::SetViewFilter(filter.to_core()),
+                                        );
+                                    }
+                                    DisplayPanelAction::SetDueSoonDays(days) => {
+                                        self.deferred_shell_actions
+                                            .push(DeferredShellAction::SetDueSoonDays(days));
+                                    }
+                                    DisplayPanelAction::ReportValidationError(msg) => {
+                                        self.deferred_shell_actions
+                                            .push(DeferredShellAction::ReportError(msg));
+                                    }
+                                }
+                            }
+                        })
+                        .is_some();
+                    if !display_popover_open {
+                        self.display_options.due_soon_was_focused = false;
                     }
                 });
 
@@ -5407,10 +5814,19 @@ impl FoveaApp {
                                     }
                                 }
 
-                                let count_label = if self.include_closed {
-                                    format!("{} 个动作 · 含已完成/已放弃", self.tasks.len())
-                                } else {
-                                    format!("{} 个剩余动作", summary.remaining_task_count)
+                                let count_label = match self.view_filter {
+                                    TaskViewFilter::All => {
+                                        format!("{} 个动作 · 含已完成/已放弃", self.tasks.len())
+                                    }
+                                    TaskViewFilter::AvailableOnly => {
+                                        format!("{} 个可执行动作", self.tasks.len())
+                                    }
+                                    TaskViewFilter::NextOnly => {
+                                        format!("{} 个下一步动作", self.tasks.len())
+                                    }
+                                    TaskViewFilter::Remaining => {
+                                        format!("{} 个剩余动作", summary.remaining_task_count)
+                                    }
                                 };
                                 ui.text(&count_label)
                                     .text_size(12)
@@ -5522,10 +5938,19 @@ impl FoveaApp {
                 let tag_accent = BuiltInView::Tags.accent_color(palette.is_dark);
                 let ancestors = tag_ancestor_breadcrumb_path(&self.tags, tag.id);
                 let is_on_hold = tag.status == TagStatus::OnHold;
-                let count_subtitle = if self.include_closed {
-                    format!("{} 个关联任务 · 含已完成/已放弃", self.tasks.len())
-                } else {
-                    format!("{} 个关联活跃任务", summary.active_task_count)
+                let count_subtitle = match self.view_filter {
+                    TaskViewFilter::All => {
+                        format!("{} 个关联任务 · 含已完成/已放弃", self.tasks.len())
+                    }
+                    TaskViewFilter::AvailableOnly => {
+                        format!("{} 个关联可执行任务", self.tasks.len())
+                    }
+                    TaskViewFilter::NextOnly => {
+                        format!("{} 个关联下一步任务", self.tasks.len())
+                    }
+                    TaskViewFilter::Remaining => {
+                        format!("{} 个关联活跃任务", summary.active_task_count)
+                    }
                 };
 
                 ui.column()
@@ -5638,16 +6063,23 @@ impl FoveaApp {
                 };
                 let subtitle = if searching {
                     let trimmed = self.search_query.trim();
-                    if self.include_closed {
-                        format!(
+                    match self.view_filter {
+                        TaskViewFilter::All => format!(
                             "找到 {} 个匹配任务（关键词：「{trimmed}」· 含已完成/已放弃）",
                             self.tasks.len()
-                        )
-                    } else {
-                        format!(
+                        ),
+                        TaskViewFilter::AvailableOnly => format!(
+                            "找到 {} 个匹配任务（关键词：「{trimmed}」· 仅可执行）",
+                            self.tasks.len()
+                        ),
+                        TaskViewFilter::NextOnly => format!(
+                            "找到 {} 个匹配任务（关键词：「{trimmed}」· 仅下一步）",
+                            self.tasks.len()
+                        ),
+                        TaskViewFilter::Remaining => format!(
                             "找到 {} 个匹配任务（关键词：「{trimmed}」）",
                             self.tasks.len()
-                        )
+                        ),
                     }
                 } else if let Some(folder) = &selected_folder {
                     let path = folder_breadcrumb_path(&self.folders, Some(folder.id));
@@ -5663,7 +6095,7 @@ impl FoveaApp {
                         BuiltInView::Tags => self.tags.len(),
                         BuiltInView::Inbox | BuiltInView::Flagged => self.tasks.len(),
                     };
-                    view.count_subtitle(display_count, self.include_closed)
+                    view.count_subtitle_for_filter(display_count, self.view_filter)
                 };
 
                 ui.row()
@@ -6384,6 +6816,23 @@ impl FoveaApp {
         let context_project = context_project_id
             .and_then(|pid| self.all_projects.iter().find(|s| s.project.id == pid));
 
+        let (can_indent_selected_task, can_outdent_selected_task) = match selected_task {
+            Some(item) => {
+                let can_outdent = item.task.parent_task_id.is_some();
+                let idx = self.tasks.iter().position(|t| t.task.id == item.task.id);
+                let has_prev_sibling = idx.is_some_and(|i| {
+                    self.tasks[..i].iter().any(|prev| {
+                        prev.task.project_id == item.task.project_id
+                            && prev.task.parent_task_id == item.task.parent_task_id
+                    })
+                });
+                let can_indent = has_prev_sibling
+                    && usize::try_from(item.depth).unwrap_or(usize::MAX) + 1 < MAX_HIERARCHY_DEPTH;
+                (can_indent, can_outdent)
+            }
+            None => (false, false),
+        };
+
         let ctx = InspectorRenderContext {
             selected_task,
             context_project,
@@ -6394,6 +6843,8 @@ impl FoveaApp {
             journal_mode: &self.journal_mode,
             now_local,
             due_soon_days: self.due_soon_days,
+            can_indent_selected_task,
+            can_outdent_selected_task,
         };
         let actions =
             render_inspector_panel(ui, palette, &mut self.inspector, &mut self.text_edit, &ctx);
@@ -6444,8 +6895,14 @@ impl FoveaApp {
                 DeferredShellAction::GoForward => {
                     self.go_forward();
                 }
-                DeferredShellAction::ToggleIncludeClosed => {
-                    self.toggle_include_closed();
+                DeferredShellAction::SetViewFilter(filter) => {
+                    self.set_view_filter(filter);
+                }
+                DeferredShellAction::SetDueSoonDays(days) => {
+                    let _ = self.set_due_soon_days(days);
+                }
+                DeferredShellAction::ReportError(msg) => {
+                    self.last_error = Some(msg);
                 }
                 DeferredShellAction::CreateNewAction => {
                     let _ = self.create_new_action();
@@ -6651,6 +7108,41 @@ impl FoveaApp {
     }
 }
 
+fn task_availability_badge(item: &TaskItemView) -> Option<AvailabilityBadgeKind> {
+    match item.availability {
+        TaskAvailability::Completed | TaskAvailability::Dropped => None,
+        TaskAvailability::Blocked => match item.block_reason {
+            Some(BlockReason::Deferred) => item
+                .effective
+                .effective_defer_at
+                .as_ref()
+                .map(AvailabilityBadgeKind::deferred_from_schedule),
+            Some(BlockReason::SequentialOrder) => Some(AvailabilityBadgeKind::WaitingOnPreceding),
+            Some(BlockReason::ProjectOnHold) => Some(AvailabilityBadgeKind::ProjectOnHold),
+            Some(BlockReason::TagOnHold) => Some(AvailabilityBadgeKind::TagOnHold),
+            Some(BlockReason::HasIncompleteSubtasks) => {
+                let remaining = item
+                    .subtask_count
+                    .saturating_sub(item.completed_subtask_count)
+                    .max(1) as usize;
+                Some(AvailabilityBadgeKind::ActionGroupContainer {
+                    remaining_children: remaining,
+                })
+            }
+            Some(BlockReason::ProjectClosed | BlockReason::AncestorClosed) | None => None,
+        },
+        TaskAvailability::Available => {
+            if item.is_next_action
+                && (item.task.project_id.is_some() || item.task.parent_task_id.is_some())
+            {
+                Some(AvailabilityBadgeKind::NextAction)
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn render_task_row(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -6663,8 +7155,15 @@ fn render_task_row(
     let task = &item.task;
     let status = task.lifecycle_status();
     let is_closed = status != TaskLifecycleStatus::Active;
+    let is_blocked = item.availability == TaskAvailability::Blocked;
     let urgency = task_urgency(item, now_local, due_soon_days);
     let has_note = first_note_line(task.note.as_deref()).is_some();
+    let indent_px = (item.depth.min(8) as f32) * 18.0;
+    let availability_badge = task_availability_badge(item);
+    let repeat_spec = task
+        .repeat_rule
+        .as_ref()
+        .map(RepeatRuleSpec::from_core_rule);
 
     let spec = if selected {
         AppearSpec::TASK_SELECTED
@@ -6679,7 +7178,8 @@ fn render_task_row(
             let (bubble_clicked, card_resp) = ui
                 .column()
                 .w_fill()
-                .px(14)
+                .pl(14.0 + indent_px)
+                .pr(14)
                 .py(anim.py)
                 .gap(anim.gap)
                 .bg(palette.selected_card_bg)
@@ -6688,7 +7188,7 @@ fn render_task_row(
                 .children_with_response(|ui| {
                     let mut bubble = false;
 
-                    // Row 1: completion circle + bold title + note indicator + flag button
+                    // Row 1: completion circle + bold title + availability badge + note indicator + flag button
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
                         if completion_circle_button(
                             ui,
@@ -6702,6 +7202,8 @@ fn render_task_row(
 
                         let title_color = if is_closed {
                             palette.selected_placeholder_fg
+                        } else if is_blocked {
+                            palette.selected_meta_fg
                         } else {
                             palette.selected_card_fg
                         };
@@ -6721,6 +7223,9 @@ fn render_task_row(
                             ui.text(status_chip)
                                 .text_size(11)
                                 .text_color(palette.selected_placeholder_fg);
+                        } else if let Some(badge) = &availability_badge {
+                            bubble |=
+                                render_availability_badge_with_palette(ui, palette, badge, true);
                         }
 
                         if !task.flagged && item.effective.inherited_flagged {
@@ -6741,7 +7246,7 @@ fn render_task_row(
                         }
                     });
 
-                    // Row 2: inline compact metadata (project, tags, estimate, due/defer dates)
+                    // Row 2: inline compact metadata (project, tags, estimate, repeat, due/defer dates)
                     ui.flow()
                         .w_fill()
                         .pl(32)
@@ -6803,6 +7308,10 @@ fn render_task_row(
                                     palette.selected_meta_fg,
                                     false,
                                 );
+                            }
+
+                            if let Some(spec) = &repeat_spec {
+                                bubble |= render_repeat_chip_with_palette(ui, palette, spec, true);
                             }
 
                             let ref_year = now_local.year();
@@ -6905,14 +7414,15 @@ fn render_task_row(
             let (bubble_clicked, row_resp) = ui
                 .column()
                 .w_fill()
-                .px(14)
+                .pl(14.0 + indent_px)
+                .pr(14)
                 .py(anim.py)
                 .rounded(8)
                 .when(anim.animating, |s| s.offset(0.0, anim.offset_y))
                 .hover(|s| s.bg(palette.row_hover))
                 .children_with_response(|ui| {
                     let mut bubble = false;
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
                         if completion_circle_button(
                             ui,
                             palette,
@@ -6923,7 +7433,7 @@ fn render_task_row(
                             action = Some(TaskRowAction::ToggleComplete(task.id));
                         }
 
-                        let title_color = if is_closed {
+                        let title_color = if is_closed || is_blocked {
                             palette.text_muted
                         } else {
                             palette.text_primary
@@ -6933,6 +7443,15 @@ fn render_task_row(
                             .text_color(title_color)
                             .w_fill()
                             .truncate();
+
+                        if !is_closed && let Some(badge) = &availability_badge {
+                            bubble |=
+                                render_availability_badge_with_palette(ui, palette, badge, false);
+                        }
+
+                        if !is_closed && let Some(spec) = &repeat_spec {
+                            bubble |= render_repeat_chip_with_palette(ui, palette, spec, false);
+                        }
 
                         if is_closed {
                             let status_chip = match status {
@@ -7646,9 +8165,11 @@ mod tests {
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{Context, FrameOutput, Key, Locale, Offscreen, Shortcut, Theme};
     use fovea_core::{
-        CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput, ProjectStatus,
-        ProjectType, SCHEMA_VERSION, ScheduleKind, ScheduleQuickOffset, Storage, TagStatus,
-        TaskLifecycleStatus, apply_quick_offset, normalize_defer_at, normalize_due_at,
+        BlockReason, CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
+        OrderMode, ProjectStatus, ProjectType, RepeatRule, SCHEMA_VERSION, ScheduleKind,
+        ScheduleQuickOffset, Storage, TagStatus, TaskAvailability, TaskLifecycleStatus,
+        TaskUrgency, TaskViewFilter, UpdateProjectInput, apply_quick_offset, normalize_defer_at,
+        normalize_due_at,
     };
     use uuid::Uuid;
 
@@ -8049,9 +8570,15 @@ mod tests {
             TaskLifecycleStatus::Completed
         );
 
-        // 3. Click toolbar `显示` button to reveal completed/dropped tasks, then un-complete it.
+        // 3. Click toolbar `显示` button to open the Display Options popover, switch to `全部`
+        //    to reveal completed/dropped tasks, then un-complete it.
         let display_bounds =
             find_node_bounds(&ctx, Role::Button, "显示").expect("toolbar 显示 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, display_bounds);
+        let filter_all_bounds = find_node_bounds(&ctx, Role::Button, "显示过滤：全部")
+            .expect("Display popover should expose '显示过滤：全部' button");
+        click_bounds(&mut ctx, &mut target, &mut app, filter_all_bounds);
+        // Close popover by clicking `显示` again so underlying rows are unobstructed.
         click_bounds(&mut ctx, &mut target, &mut app, display_bounds);
         assert!(app.include_closed());
         assert_eq!(app.tasks().len(), 1);
@@ -9818,7 +10345,7 @@ mod tests {
             "Q4 正式里程碑"
         );
 
-        let seq_btn = find_node_bounds(&ctx, Role::Button, "检查器项目类型：顺序").unwrap();
+        let seq_btn = find_node_bounds(&ctx, Role::Button, "项目类型：顺序项目").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, seq_btn);
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(
@@ -9830,8 +10357,7 @@ mod tests {
             ProjectType::Sequential
         );
 
-        let single_btn =
-            find_node_bounds(&ctx, Role::Button, "检查器项目类型：单项行动列表").unwrap();
+        let single_btn = find_node_bounds(&ctx, Role::Button, "项目类型：单项列表").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, single_btn);
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(
@@ -16359,5 +16885,775 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_v02_availability_filter_hides_deferred_and_sequential_blocked_then_unblocks() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "顺序发布项目".to_string(),
+                project_type: ProjectType::Sequential,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "第一步：准备环境".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let t2 = storage
+            .create_task(CreateTaskInput {
+                title: "第二步：执行构建".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let t3 = storage
+            .create_task(CreateTaskInput {
+                title: "第三步：上线验证".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let future_date = (Local::now().date_naive() + chrono::Duration::days(5))
+            .format("%Y-%m-%d")
+            .to_string();
+        let deferred = storage
+            .create_task(CreateTaskInput {
+                title: "未来推迟任务".to_string(),
+                defer_at: Some(fovea_core::normalize_defer_at(&future_date).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let ready_inbox = storage
+            .create_task(CreateTaskInput {
+                title: "立即可做收件箱任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Inbox in default Remaining mode shows both ready and future-deferred task with badge.
+        assert_eq!(app.view_filter(), TaskViewFilter::Remaining);
+        assert_eq!(app.tasks().len(), 2);
+        assert!(app.tasks().iter().any(|item| item.task.id == deferred.id));
+
+        // 2. Open topbar `显示` popover and switch to `仅可执行` (`AvailableOnly`).
+        let display_btn = find_node_bounds(&ctx, Role::Button, "显示").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, display_btn);
+        let avail_btn = find_node_bounds(&ctx, Role::Button, "显示过滤：仅可执行")
+            .expect("Display popover should show '显示过滤：仅可执行'");
+        click_bounds(&mut ctx, &mut target, &mut app, avail_btn);
+        // Close popover.
+        click_bounds(&mut ctx, &mut target, &mut app, display_btn);
+
+        assert_eq!(app.view_filter(), TaskViewFilter::AvailableOnly);
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, ready_inbox.id);
+
+        // 3. Navigate to Projects view -> Sequential project shows ONLY Task 1 under `AvailableOnly`.
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, t1.id);
+        assert!(app.tasks()[0].is_next_action);
+        assert!(
+            find_text_bounds(&ctx, "下一步").is_some(),
+            "first sequential task must render '下一步' availability badge"
+        );
+
+        // 4. Complete Task 1 -> Task 2 immediately unblocks and appears as the new Next Action!
+        let t1_circle =
+            find_node_bounds(&ctx, Role::CheckBox, "完成状态：第一步：准备环境").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, t1_circle);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, t2.id);
+        assert_eq!(app.tasks()[0].availability, TaskAvailability::Available);
+        assert!(app.tasks()[0].is_next_action);
+
+        // 5. Switch back to `剩余` -> Task 2 (`下一步`) and Task 3 (`等待前序动作`) both show.
+        let display_btn = find_node_bounds(&ctx, Role::Button, "显示").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, display_btn);
+        let rem_btn = find_node_bounds(&ctx, Role::Button, "显示过滤：剩余").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, rem_btn);
+        click_bounds(&mut ctx, &mut target, &mut app, display_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.view_filter(), TaskViewFilter::Remaining);
+        assert_eq!(app.tasks().len(), 2);
+        assert_eq!(app.tasks()[0].task.id, t2.id);
+        assert_eq!(app.tasks()[1].task.id, t3.id);
+        assert_eq!(
+            app.tasks()[1].block_reason,
+            Some(BlockReason::SequentialOrder)
+        );
+        assert!(
+            find_text_bounds(&ctx, "等待前序动作").is_some(),
+            "blocked sequential sibling must display '等待前序动作' badge"
+        );
+
+        // 6. `Ctrl+Shift+H` cycles filter Remaining -> AvailableOnly -> All -> Remaining.
+        app.cycle_view_filter();
+        assert_eq!(app.view_filter(), TaskViewFilter::AvailableOnly);
+        app.cycle_view_filter();
+        assert_eq!(app.view_filter(), TaskViewFilter::All);
+        assert_eq!(app.tasks().len(), 3);
+        app.cycle_view_filter();
+        assert_eq!(app.view_filter(), TaskViewFilter::Remaining);
+    }
+
+    #[test]
+    fn offscreen_v02_project_auto_complete_triggers_on_last_task_and_disables_for_single_actions() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "自动收尾项目".to_string(),
+                project_type: ProjectType::Parallel,
+                auto_complete: false,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "任务一".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let t2 = storage
+            .create_task(CreateTaskInput {
+                title: "任务二".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let single_proj = storage
+            .create_project(CreateProjectInput {
+                title: "零散杂项".to_string(),
+                project_type: ProjectType::SingleActions,
+                auto_complete: false,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Toggle auto_complete ON in Project Inspector via `render_project_execution_card`.
+        let auto_switch = find_node_bounds(&ctx, Role::Switch, "完成最后一个动作时自动完成项目")
+            .expect("project execution card should expose auto_complete switch");
+        click_bounds(&mut ctx, &mut target, &mut app, auto_switch);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.storage()
+                .get_project(proj.id)
+                .unwrap()
+                .unwrap()
+                .auto_complete,
+            "auto_complete must persist as true in SQLite"
+        );
+
+        // 2. Completing Task 1 leaves Task 2 active -> project remains Active.
+        let c1 = find_node_bounds(&ctx, Role::CheckBox, "完成状态：任务一").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, c1);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_project(proj.id).unwrap().unwrap().status,
+            ProjectStatus::Active
+        );
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, t2.id);
+
+        // 3. Completing the final task (Task 2) automatically completes the project (`F-24`).
+        let c2 = find_node_bounds(&ctx, Role::CheckBox, "完成状态：任务二").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, c2);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let finished_proj = app.storage().get_project(proj.id).unwrap().unwrap();
+        assert_eq!(finished_proj.status, ProjectStatus::Completed);
+        assert!(finished_proj.completed_at.is_some());
+        assert_eq!(app.counts().active_projects, 1);
+
+        // 4. On a `SingleActions` project, the auto_complete switch is disabled and ignores clicks.
+        app.select_project(single_proj.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            find_node_value(&ctx, Role::Switch, "完成最后一个动作时自动完成项目").as_deref(),
+            Some("已禁用")
+        );
+        let disabled_switch =
+            find_node_bounds(&ctx, Role::Switch, "完成最后一个动作时自动完成项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, disabled_switch);
+        assert!(
+            !app.storage()
+                .get_project(single_proj.id)
+                .unwrap()
+                .unwrap()
+                .auto_complete,
+            "disabled auto_complete switch on SingleActions project must not mutate SQLite"
+        );
+        let _ = t1;
+    }
+
+    #[test]
+    fn offscreen_v02_fixed_repeat_config_completion_spawns_next_with_appear_animation_and_chip() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let today = Local::now().date_naive();
+        let due_str = today.format("%Y-%m-%d").to_string();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "每周例会复盘".to_string(),
+                due_at: Some(fovea_core::normalize_due_at(&due_str).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.selected_task_id = Some(task.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 980.0, 1.0).unwrap();
+        let mut now = Instant::now();
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        // 1. Enable Fixed Schedule repeat -> every 2 days via Inspector Repeat card.
+        let fixed_btn = find_node_bounds(&ctx, Role::Button, "重复模式：固定周期")
+            .expect("repeat card should expose 固定周期 mode button");
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, fixed_btn, &mut now);
+        now += Duration::from_millis(16);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        let plus_btn = find_node_bounds(&ctx, Role::Button, "增加重复间隔").unwrap();
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, plus_btn, &mut now);
+        now += Duration::from_millis(16);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        let saved_rule = app
+            .storage()
+            .get_task(task.id)
+            .unwrap()
+            .unwrap()
+            .repeat_rule
+            .expect("repeat_rule must persist in SQLite");
+        assert_eq!(saved_rule.anchor, fovea_core::RepeatAnchor::FixedSchedule);
+        assert_eq!(saved_rule.unit, fovea_core::RepeatUnit::Days);
+        assert_eq!(saved_rule.interval, 2);
+
+        // Main-stage selected task card should render the compact repeat chip (`每 2 天`).
+        assert!(
+            find_text_bounds(&ctx, "每 2 天").is_some(),
+            "task card must display compact repeat chip '每 2 天'"
+        );
+
+        // 2. Click completion circle -> original task completes and next occurrence spawns + animates!
+        let circle = find_node_bounds(&ctx, Role::CheckBox, "完成状态：每周例会复盘").unwrap();
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, circle, &mut now);
+
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+        assert_eq!(app.tasks().len(), 1);
+        let spawned_id = app.tasks()[0].task.id;
+        assert_ne!(
+            spawned_id, task.id,
+            "next occurrence must have a fresh UUID"
+        );
+        assert_eq!(app.selected_task_id(), Some(spawned_id));
+        let expected_next_due = (today + chrono::Duration::days(2))
+            .format("%Y-%m-%dT23:59")
+            .to_string();
+        assert_eq!(
+            app.tasks()[0].task.due_at.as_ref().unwrap().as_str(),
+            expected_next_due
+        );
+
+        // Verify AppearTracker registered and plays the 220ms entrance transition for the spawned task.
+        assert!(
+            app.appear
+                .current_progress(AppearEntity::Task(spawned_id))
+                .is_some(),
+            "spawned next occurrence should be registered in AppearTracker"
+        );
+        now += Duration::from_millis(16);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        let tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 320);
+        let settled = tail.last().expect("at least one stepped frame");
+        assert!(
+            !settled.repaint,
+            "spawned task entrance animation should settle cleanly after 320ms"
+        );
+        assert!(
+            app.appear
+                .current_progress(AppearEntity::Task(spawned_id))
+                .is_none(),
+            "spawned task should leave AppearTracker once settled"
+        );
+    }
+
+    #[test]
+    fn offscreen_v02_after_completion_monthly_end_repeat_skip_occurrence_and_clear() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "月末账单核对".to_string(),
+                due_at: Some(fovea_core::normalize_due_at("2026-12-31").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.selected_task_id = Some(task.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 1080.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Configure `完成后` + `月` + `月末对齐`.
+        let after_btn = find_node_bounds(&ctx, Role::Button, "重复模式：完成后").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, after_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let month_btn = find_node_bounds(&ctx, Role::Button, "重复单位：月").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, month_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let month_end_sw =
+            find_node_bounds(&ctx, Role::Switch, "月末对齐（每月最后一天）").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, month_end_sw);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let persisted = app
+            .storage()
+            .get_task(task.id)
+            .unwrap()
+            .unwrap()
+            .repeat_rule
+            .expect("monthly after-completion rule must persist");
+        assert_eq!(persisted.anchor, fovea_core::RepeatAnchor::AfterCompletion);
+        assert_eq!(persisted.unit, fovea_core::RepeatUnit::Months);
+        assert_eq!(persisted.anchor_day, Some(31));
+
+        // 2. Click `跳过本次` -> drops current occurrence and spawns & selects next occurrence!
+        let skip_btn = find_node_bounds(&ctx, Role::Button, "跳过本次重复")
+            .expect("persisted repeat rule must show '跳过本次' button");
+        click_bounds(&mut ctx, &mut target, &mut app, skip_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Dropped
+        );
+        assert_eq!(app.tasks().len(), 1);
+        let next_id = app.tasks()[0].task.id;
+        assert_ne!(next_id, task.id);
+        assert_eq!(app.selected_task_id(), Some(next_id));
+        assert!(
+            app.appear
+                .current_progress(AppearEntity::Task(next_id))
+                .is_some(),
+            "skipped repeating task's next occurrence must trigger AppearTracker animation"
+        );
+
+        // 3. Click `清除重复` on the newly spawned occurrence -> removes repeat_rule in SQLite.
+        let clear_btn = find_node_bounds(&ctx, Role::Button, "清除重复规则").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, clear_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(next_id)
+                .unwrap()
+                .unwrap()
+                .repeat_rule,
+            None
+        );
+    }
+
+    #[test]
+    fn offscreen_v02_subtask_creation_indent_outdent_order_mode_and_visual_depth() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "行动组测试项目".to_string(),
+                project_type: ProjectType::Parallel,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let task_a = storage
+            .create_task(CreateTaskInput {
+                title: "父行动组 A".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let task_b = storage
+            .create_task(CreateTaskInput {
+                title: "兄弟任务 B".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj.id);
+        app.selected_task_id = Some(task_a.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 1180.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let parent_circle_x = find_node_bounds(&ctx, Role::CheckBox, "完成状态：父行动组 A")
+            .unwrap()
+            .x0;
+
+        // 1. Click `+ 添加子动作` in Task Inspector -> creates child subtask with depth=1 & animation.
+        let add_sub_btn = find_node_bounds(&ctx, Role::Button, "添加子动作")
+            .expect("Subtask control bar should expose '添加子动作'");
+        click_bounds(&mut ctx, &mut target, &mut app, add_sub_btn);
+
+        let child_id = app
+            .selected_task_id()
+            .expect("new subtask should be selected");
+        assert_ne!(child_id, task_a.id);
+        assert_eq!(
+            app.storage()
+                .get_task(child_id)
+                .unwrap()
+                .unwrap()
+                .parent_task_id,
+            Some(task_a.id)
+        );
+        assert!(
+            app.appear
+                .current_progress(AppearEntity::Task(child_id))
+                .is_some(),
+            "newly added subtask should trigger AppearTracker animation"
+        );
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Verify child row is visually indented to the right of parent task (`depth == 1`).
+        let child_circle_x = find_node_bounds(&ctx, Role::CheckBox, "完成状态：新建子动作")
+            .unwrap()
+            .x0;
+        assert!(
+            child_circle_x >= parent_circle_x + 17.0,
+            "subtask (x={child_circle_x}) must be visually indented by ~18px relative to parent (x={parent_circle_x})"
+        );
+
+        // Parent task A now shows action-group badge (`行动组 · 1 项`).
+        assert!(
+            find_text_bounds(&ctx, "行动组 · 1 项").is_some(),
+            "parent task with incomplete subtask must display '行动组 · 1 项' badge"
+        );
+
+        // 2. Select Task B and click `缩进为子动作` -> nests Task B under Task A!
+        app.selected_task_id = Some(task_b.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let indent_btn = find_node_bounds(&ctx, Role::Button, "缩进为子动作").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, indent_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task_b.id)
+                .unwrap()
+                .unwrap()
+                .parent_task_id,
+            Some(task_a.id)
+        );
+
+        // 3. Select Task A and switch child order mode to `顺序子任务` -> Task B becomes blocked!
+        app.selected_task_id = Some(task_a.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let seq_sub_btn = find_node_bounds(&ctx, Role::Button, "子任务顺序：顺序子任务").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, seq_sub_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task_a.id)
+                .unwrap()
+                .unwrap()
+                .order_mode,
+            OrderMode::Sequential
+        );
+        let b_view = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.id == task_b.id)
+            .unwrap();
+        assert_eq!(b_view.availability, TaskAvailability::Blocked);
+        assert_eq!(b_view.block_reason, Some(BlockReason::SequentialOrder));
+
+        // 4. Select Task B and click `提升层级` -> promotes Task B back to depth 0!
+        app.selected_task_id = Some(task_b.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let outdent_btn = find_node_bounds(&ctx, Role::Button, "提升层级").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, outdent_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task_b.id)
+                .unwrap()
+                .unwrap()
+                .parent_task_id,
+            None
+        );
+        let b_promoted = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.id == task_b.id)
+            .unwrap();
+        assert_eq!(b_promoted.depth, 0);
+        assert_eq!(b_promoted.availability, TaskAvailability::Available);
+    }
+
+    #[test]
+    fn offscreen_v02_display_popover_due_soon_days_persists_and_refreshes_highlight_live() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let in_five_days = (Local::now().date_naive() + chrono::Duration::days(5))
+            .format("%Y-%m-%d")
+            .to_string();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "五天后截止的评审任务".to_string(),
+                due_at: Some(fovea_core::normalize_due_at(&in_five_days).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.selected_task_id = Some(task.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Under default 2-day window, a task due in 5 days is NOT due soon.
+        assert_eq!(app.due_soon_days(), 2);
+        let now_local = Local::now().naive_local();
+        assert_eq!(app.tasks()[0].urgency(now_local), TaskUrgency::None);
+        assert!(find_text_bounds(&ctx, "即将到期").is_none());
+
+        // Open topbar `显示` popover and click `7 天` preset.
+        let display_btn = find_node_bounds(&ctx, Role::Button, "显示").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, display_btn);
+        let seven_days_btn = find_node_bounds(&ctx, Role::Button, "即将到期预设：7 天")
+            .expect("Display popover should expose '即将到期预设：7 天'");
+        click_bounds(&mut ctx, &mut target, &mut app, seven_days_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.due_soon_days(), 7);
+        assert_eq!(app.storage().get_due_soon_days().unwrap(), 7);
+        assert_eq!(app.tasks()[0].urgency(now_local), TaskUrgency::DueSoon);
+        assert!(
+            find_text_bounds(&ctx, "即将到期").is_some(),
+            "inspector and stage must immediately highlight task as 即将到期 after changing threshold to 7 days"
+        );
+
+        // Increment custom stepper `+` -> persists 8 days in SQLite.
+        let inc_btn = find_node_bounds(&ctx, Role::Button, "增加即将到期天数").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, inc_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.due_soon_days(), 8);
+        assert_eq!(app.storage().get_due_soon_days().unwrap(), 8);
+    }
+
+    #[test]
+    fn offscreen_v02_on_hold_badges_filter_and_zero_sqlite_io_on_idle_frames() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let hold_proj = storage
+            .create_project(CreateProjectInput {
+                title: "暂缓研发项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        storage
+            .update_project(
+                hold_proj.id,
+                UpdateProjectInput {
+                    status: Some(ProjectStatus::OnHold),
+                    ..UpdateProjectInput::default()
+                },
+            )
+            .unwrap();
+        let proj_task = storage
+            .create_task(CreateTaskInput {
+                title: "项目搁置中的任务".to_string(),
+                project_id: Some(hold_proj.id),
+                repeat_rule: Some(
+                    RepeatRule::new(
+                        fovea_core::RepeatAnchor::FixedSchedule,
+                        fovea_core::RepeatUnit::Weeks,
+                        1,
+                    )
+                    .unwrap(),
+                ),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let hold_tag = storage
+            .create_tag(CreateTagInput {
+                title: "等待外部审批".to_string(),
+                status: TagStatus::OnHold,
+                ..CreateTagInput::default()
+            })
+            .unwrap();
+        let tag_task = storage
+            .create_task(CreateTaskInput {
+                title: "标签搁置中的收件箱任务".to_string(),
+                tag_ids: vec![hold_tag.id],
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.selected_task_id = Some(tag_task.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 920.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Inbox task blocked by OnHold tag shows `标签已搁置` badge in Remaining mode.
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].block_reason, Some(BlockReason::TagOnHold));
+        assert!(
+            find_text_bounds(&ctx, "标签已搁置").is_some(),
+            "task with OnHold tag must display '标签已搁置' badge"
+        );
+
+        // Switch to Projects -> OnHold project task shows `项目已搁置` badge and `每周` repeat chip.
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(hold_proj.id);
+        app.selected_task_id = Some(proj_task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.tasks()[0].block_reason,
+            Some(BlockReason::ProjectOnHold)
+        );
+        assert!(find_text_bounds(&ctx, "项目已搁置").is_some());
+        assert!(find_text_bounds(&ctx, "每周").is_some());
+
+        // Verify strictly zero SQLite I/O across 5 consecutive idle frames with repeat + badges + subtask cards visible.
+        let io_before = app.sqlite_io_count();
+        for _ in 0..5 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+        assert_eq!(
+            app.sqlite_io_count(),
+            io_before,
+            "idle frames must perform strictly zero SQLite I/O"
+        );
+
+        // Switching to `AvailableOnly` hides the OnHold project's blocked task completely.
+        app.set_view_filter(TaskViewFilter::AvailableOnly);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.tasks().is_empty());
+    }
+
+    #[test]
+    fn offscreen_v02_repeat_and_auto_complete_mutations_flush_pending_drafts_and_persist_weekdays()
+    {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "草稿保护项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "原始周例会".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj.id);
+        app.selected_task_id = Some(task.id);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 1080.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Edit task title draft without pressing Enter, then directly click Fixed Schedule -> Weekly -> Mon & Thu.
+        app.inspector.task_drafts.title = "已刷新周例会".to_string();
+        let fixed_btn = find_node_bounds(&ctx, Role::Button, "重复模式：固定周期").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, fixed_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Title draft must have been flushed cleanly before persisting repeat rule!
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "已刷新周例会"
+        );
+
+        let week_btn = find_node_bounds(&ctx, Role::Button, "重复单位：周").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, week_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let mon_btn = find_node_bounds(&ctx, Role::Button, "重复星期：周一").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, mon_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let thu_btn = find_node_bounds(&ctx, Role::Button, "重复星期：周四").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, thu_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let rule = app
+            .storage()
+            .get_task(task.id)
+            .unwrap()
+            .unwrap()
+            .repeat_rule
+            .expect("weekly repeat rule should persist");
+        assert_eq!(rule.unit, fovea_core::RepeatUnit::Weeks);
+        assert_eq!(
+            rule.weekdays,
+            vec![
+                fovea_core::RepeatWeekday::Mon,
+                fovea_core::RepeatWeekday::Thu
+            ]
+        );
+        assert!(
+            find_text_bounds(&ctx, "每周一、四").is_some(),
+            "task card should show compact weekly weekday chip '每周一、四'"
+        );
+
+        // 2. Switch to Project Inspector, dirty the project title draft, and toggle auto_complete -> title flushes first!
+        app.inspector.inspect_project_override = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.inspector.project_drafts.title = "已保存草稿项目".to_string();
+        let auto_sw =
+            find_node_bounds(&ctx, Role::Switch, "完成最后一个动作时自动完成项目").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, auto_sw);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let saved_proj = app.storage().get_project(proj.id).unwrap().unwrap();
+        assert_eq!(saved_proj.title, "已保存草稿项目");
+        assert!(saved_proj.auto_complete);
     }
 }
