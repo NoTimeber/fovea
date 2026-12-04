@@ -1668,7 +1668,8 @@ fn forecast_workspace_count_tracks_overdue_and_due_today_excluding_closed_and_on
             ..Default::default()
         })
         .unwrap();
-    // 4. Overdue task inside OnHold project (excluded!)
+    // 4. Overdue task inside OnHold project: included under Remaining (matching Forecast view),
+    //    excluded under AvailableOnly / NextOnly!
     storage
         .create_task(CreateTaskInput {
             title: "搁置中逾期".into(),
@@ -1677,8 +1678,41 @@ fn forecast_workspace_count_tracks_overdue_and_due_today_excluding_closed_and_on
         })
         .unwrap();
 
-    let counts = storage.get_workspace_counts_at(now, now_utc).unwrap();
-    assert_eq!(counts.forecast_due_tasks, 2);
+    let counts_remaining = storage.get_workspace_counts_at(now, now_utc).unwrap();
+    let forecast_remaining = storage
+        .get_forecast_view(
+            now.date(),
+            DEFAULT_FORECAST_HORIZON_DAYS,
+            TaskViewFilter::Remaining,
+            now,
+        )
+        .unwrap();
+    let forecast_remaining_urgent =
+        (forecast_remaining.past_overdue.len() + forecast_remaining.days[0].due_count) as u64;
+    assert_eq!(counts_remaining.forecast_due_tasks, 3);
+    assert_eq!(
+        counts_remaining.forecast_due_tasks,
+        forecast_remaining_urgent
+    );
+
+    let counts_available = storage
+        .get_workspace_counts_filtered_at(now, now_utc, TaskViewFilter::AvailableOnly)
+        .unwrap();
+    let forecast_available = storage
+        .get_forecast_view(
+            now.date(),
+            DEFAULT_FORECAST_HORIZON_DAYS,
+            TaskViewFilter::AvailableOnly,
+            now,
+        )
+        .unwrap();
+    let forecast_available_urgent =
+        (forecast_available.past_overdue.len() + forecast_available.days[0].due_count) as u64;
+    assert_eq!(counts_available.forecast_due_tasks, 2);
+    assert_eq!(
+        counts_available.forecast_due_tasks,
+        forecast_available_urgent
+    );
 }
 
 // ===========================================================================

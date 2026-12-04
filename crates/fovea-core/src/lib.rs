@@ -11,25 +11,27 @@ pub mod storage;
 
 pub use domain::{
     BlockReason, ComputedTaskState, ContainerEvalOutput, CoreHealth, DEFAULT_DUE_SOON_DAYS,
-    DEFAULT_FORECAST_HORIZON_DAYS, DueNotification, DueNotificationKind, EffectiveTaskAttributes,
-    EvaluatedTaskNode, FloatingLocalDateTime, Folder, ForecastDayBucket, ForecastEntryKind,
-    ForecastItem, ForecastView, INITIAL_SORT_KEY, InheritableAttributes, InheritanceSource,
-    LocalDateTimeSpec, NextRepeatSchedule, OrderMode, Perspective, Project, ProjectEvalContext,
-    ProjectSearchHit, ProjectStatus, ProjectSummary, ProjectType, RepeatAnchor, RepeatRule,
-    RepeatUnit, RepeatWeekday, ReviewProjectItem, ScheduleKind, ScheduleQuickOffset, Setting,
-    SortOrder, Tag, TagStatus, TagSummary, Task, TaskAvailability, TaskDetail, TaskEvalInput,
-    TaskItemView, TaskLifecycleStatus, TaskStatusChangeResult, TaskTag, TaskUrgency,
+    DEFAULT_FORECAST_HORIZON_DAYS, DueNotification, DueNotificationCandidate, DueNotificationKind,
+    EffectiveTaskAttributes, EvaluatedTaskNode, FloatingLocalDateTime, Folder, ForecastDayBucket,
+    ForecastEntryKind, ForecastItem, ForecastView, INITIAL_SORT_KEY, InheritableAttributes,
+    InheritanceSource, LocalDateTimeSpec, NextRepeatSchedule, OrderMode, Perspective, Project,
+    ProjectEvalContext, ProjectSearchHit, ProjectStatus, ProjectSummary, ProjectType, RepeatAnchor,
+    RepeatRule, RepeatUnit, RepeatWeekday, ReviewProjectItem, ScheduleKind, ScheduleQuickOffset,
+    Setting, SortOrder, Tag, TagStatus, TagSummary, Task, TaskAvailability, TaskDetail,
+    TaskEvalInput, TaskItemView, TaskLifecycleStatus, TaskStatusChangeResult, TaskTag, TaskUrgency,
     TaskViewFilter, UtcTimestamp, WorkspaceCounts, WorkspaceSearchResults, apply_quick_offset,
     compute_project_urgency, compute_task_urgency, evaluate_container_tasks,
-    generate_n_sort_keys_between, is_valid_sort_key, normalize_defer_at, normalize_due_at,
-    normalize_schedule_time, sort_key_between,
+    generate_n_sort_keys_between, is_valid_sort_key, matches_pretokenized_search,
+    matches_search_tokens, normalize_defer_at, normalize_due_at, normalize_schedule_time,
+    sort_key_between, tokenize_search_query,
 };
 pub use error::{CoreError, CoreResult};
 pub use storage::{
     CreateFolderInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
     DEFAULT_REVIEW_INTERVAL_DAYS, Database, EntityId, InsertPosition, MAX_HIERARCHY_DEPTH,
-    SCHEMA_VERSION, SETTING_DUE_SOON_DAYS, SETTING_NOTIFIED_DUE_FINGERPRINTS, Storage,
-    UpdateFolderInput, UpdateProjectInput, UpdateTagInput, UpdateTaskInput,
+    SCHEMA_VERSION, SETTING_DUE_SOON_DAYS, SETTING_NOTIFIED_DUE_FINGERPRINTS,
+    SETTING_SNOOZED_DUE_NOTIFICATIONS, Storage, UpdateFolderInput, UpdateProjectInput,
+    UpdateTagInput, UpdateTaskInput,
 };
 
 /// Crate name exposed for health checks and diagnostics.

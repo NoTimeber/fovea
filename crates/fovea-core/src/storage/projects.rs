@@ -17,6 +17,7 @@ use crate::storage::helpers::{
     extract_raw_project_row, load_single_parent_siblings, normalize_optional_note, normalize_title,
     parse_u64_col, parse_utc_col, parse_uuid_col, plan_sibling_reorder, query_active_entity_exists,
 };
+use crate::storage::notifications::clear_task_notification_state;
 use crate::storage::tasks::evaluate_all_active_workspace_tasks;
 use crate::storage::{EntityId, InsertPosition, Storage};
 
@@ -296,6 +297,19 @@ impl Storage {
             ),
         )?;
 
+        if new_due_at != existing.due_at || new_status != existing.status {
+            let mut stmt =
+                tx.prepare("SELECT id FROM tasks WHERE project_id = ?1 AND deleted_at IS NULL")?;
+            let raw_ids: Vec<String> = stmt
+                .query_map([uuid.to_string()], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let task_ids: Vec<Uuid> = raw_ids
+                .into_iter()
+                .map(|id_str| parse_uuid_col(id_str, "tasks.id"))
+                .collect::<CoreResult<_>>()?;
+            clear_task_notification_state(&tx, &task_ids)?;
+        }
+
         tx.commit()?;
 
         Ok(Project {
@@ -406,12 +420,15 @@ impl Storage {
             )?;
         }
 
+        let deleted_task_ids: Vec<Uuid> = task_rows.iter().map(|(tid, _)| *tid).collect();
         for (task_id, _) in task_rows {
             tx.execute(
                 "UPDATE tasks SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",
                 (commit_ts.as_str(), task_id.to_string()),
             )?;
         }
+
+        clear_task_notification_state(&tx, &deleted_task_ids)?;
 
         tx.execute(
             "UPDATE projects SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",

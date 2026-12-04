@@ -23,12 +23,12 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::{DEFAULT_DUE_SOON_DAYS, ProjectStatus, UtcTimestamp, WorkspaceCounts};
+use crate::domain::{DEFAULT_DUE_SOON_DAYS, TaskViewFilter, UtcTimestamp, WorkspaceCounts};
 use crate::error::{CoreError, CoreResult};
 
 pub use folders::{CreateFolderInput, UpdateFolderInput};
 pub use helpers::MAX_HIERARCHY_DEPTH;
-pub use notifications::SETTING_NOTIFIED_DUE_FINGERPRINTS;
+pub use notifications::{SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_NOTIFICATIONS};
 pub use projects::{CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, UpdateProjectInput};
 pub use tags::{CreateTagInput, UpdateTagInput};
 pub use tasks::{CreateTaskInput, UpdateTaskInput};
@@ -243,7 +243,8 @@ impl Storage {
     }
 
     /// Queries high-level sidebar navigation counts and the current schema version at explicit
-    /// `now_local` (for Forecast overdue + due-today count) and `now_utc` (for due Review count).
+    /// `now_local` (for Forecast overdue + due-today count), `now_utc` (for due Review count),
+    /// and `filter` (governing which tasks count toward `forecast_due_tasks`).
     ///
     /// - `inbox_tasks`: active (non-deleted, uncompleted, undropped) tasks with `project_id IS NULL`.
     /// - `active_projects`: non-deleted projects with `status = 'active'`.
@@ -251,14 +252,18 @@ impl Storage {
     /// - `flagged_tasks`: active (non-deleted, uncompleted, undropped) tasks whose owning project
     ///   and ancestor tasks are not closed, and that are flagged directly or inherit a flag from a
     ///   non-deleted ancestor task or owning project.
-    /// - `forecast_due_tasks`: remaining tasks (in Inbox or active projects, excluding closed
-    ///   ancestors/projects and on-hold projects) whose `effective_due_at.date() <= now_local.date()`.
+    /// - `forecast_due_tasks`: non-closed tasks passing `filter` (matching [`Storage::get_forecast_view`]
+    ///   under the exact same `filter`) whose `effective_due_at.date() <= now_local.date()`.
+    ///   Under `Remaining` / `All`, this includes overdue/today tasks in `OnHold` projects; under
+    ///   `AvailableOnly` / `NextOnly`, tasks blocked by an on-hold project, sequential order, or
+    ///   future defer date are excluded.
     /// - `due_review_projects`: non-deleted `active` or `on_hold` projects currently due for
     ///   periodic review (`next_review_at <= now_utc`).
-    pub fn get_workspace_counts_at(
+    pub fn get_workspace_counts_filtered_at(
         &self,
         now_local: NaiveDateTime,
         now_utc: DateTime<Utc>,
+        filter: TaskViewFilter,
     ) -> CoreResult<WorkspaceCounts> {
         let inbox_tasks = query_count(
             &self.conn,
@@ -332,7 +337,7 @@ impl Storage {
             .iter()
             .filter(|v| {
                 !v.is_effectively_closed()
-                    && !matches!(v.project_status, Some(ProjectStatus::OnHold))
+                    && filter.matches(v.availability, v.is_next_action, false)
                     && v.effective
                         .effective_due_at
                         .as_ref()
@@ -359,8 +364,28 @@ impl Storage {
         })
     }
 
+    /// Queries high-level sidebar navigation counts at explicit `now_local` and `now_utc`,
+    /// defaulting `forecast_due_tasks` to [`TaskViewFilter::Remaining`] so it matches the default
+    /// Forecast view.
+    pub fn get_workspace_counts_at(
+        &self,
+        now_local: NaiveDateTime,
+        now_utc: DateTime<Utc>,
+    ) -> CoreResult<WorkspaceCounts> {
+        self.get_workspace_counts_filtered_at(now_local, now_utc, TaskViewFilter::Remaining)
+    }
+
+    /// Queries high-level sidebar navigation counts using the current system local and UTC clocks
+    /// with an explicit [`TaskViewFilter`] applied to `forecast_due_tasks`.
+    pub fn get_workspace_counts_filtered(
+        &self,
+        filter: TaskViewFilter,
+    ) -> CoreResult<WorkspaceCounts> {
+        self.get_workspace_counts_filtered_at(Local::now().naive_local(), Utc::now(), filter)
+    }
+
     /// Queries high-level sidebar navigation counts and the current schema version using the
-    /// current system local and UTC clocks.
+    /// current system local and UTC clocks (defaulting to [`TaskViewFilter::Remaining`]).
     pub fn get_workspace_counts(&self) -> CoreResult<WorkspaceCounts> {
         self.get_workspace_counts_at(Local::now().naive_local(), Utc::now())
     }

@@ -98,6 +98,21 @@ impl RepeatWeekday {
             Self::Sun => "周日",
         }
     }
+
+    /// Parses an RFC 5545 two-letter weekday token (`MO`, `TU`, `WE`, `TH`, `FR`, `SA`, `SU`),
+    /// case-insensitively.
+    pub fn from_ical_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "MO" => Some(Self::Mon),
+            "TU" => Some(Self::Tue),
+            "WE" => Some(Self::Wed),
+            "TH" => Some(Self::Thu),
+            "FR" => Some(Self::Fri),
+            "SA" => Some(Self::Sat),
+            "SU" => Some(Self::Sun),
+            _ => None,
+        }
+    }
 }
 
 /// Structured recurrence rule persisted as JSON in `tasks.repeat_rule`.
@@ -206,6 +221,147 @@ impl RepeatRule {
             CoreError::Validation(format!("invalid repeat_rule JSON '{raw}': {err}"))
         })?;
         parsed.normalized()
+    }
+
+    /// Parses a legacy/iCalendar `RRULE` string (optionally prefixed with `RRULE:`),
+    /// supporting case-insensitive `FREQ=DAILY|WEEKLY|MONTHLY|YEARLY`, `INTERVAL=<u32>`,
+    /// `BYDAY=MO,TU,WE,TH,FR,SA,SU`, `BYMONTHDAY=<1..=31>`, and optional
+    /// `FOVEA_MODE=FIXED_SCHEDULE|AFTER_COMPLETION` (default `FixedSchedule`).
+    pub fn from_rrule_str(raw: &str) -> CoreResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation(
+                "repeat_rule RRULE must not be empty".to_string(),
+            ));
+        }
+        let body = if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("RRULE:") {
+            trimmed[6..].trim()
+        } else {
+            trimmed
+        };
+        if body.is_empty() {
+            return Err(CoreError::Validation(format!(
+                "invalid repeat_rule RRULE '{raw}'"
+            )));
+        }
+
+        let mut unit: Option<RepeatUnit> = None;
+        let mut interval: u32 = 1;
+        let mut weekdays: Vec<RepeatWeekday> = Vec::new();
+        let mut anchor = RepeatAnchor::FixedSchedule;
+        let mut anchor_day: Option<u8> = None;
+
+        for part in body.split(';') {
+            let segment = part.trim();
+            if segment.is_empty() {
+                continue;
+            }
+            let Some((raw_key, raw_val)) = segment.split_once('=') else {
+                return Err(CoreError::Validation(format!(
+                    "invalid RRULE segment '{segment}' in '{raw}'"
+                )));
+            };
+            let key = raw_key.trim().to_ascii_uppercase();
+            let val = raw_val.trim();
+            match key.as_str() {
+                "FREQ" => {
+                    unit = Some(match val.to_ascii_uppercase().as_str() {
+                        "DAILY" => RepeatUnit::Days,
+                        "WEEKLY" => RepeatUnit::Weeks,
+                        "MONTHLY" => RepeatUnit::Months,
+                        "YEARLY" => RepeatUnit::Years,
+                        other => {
+                            return Err(CoreError::Validation(format!(
+                                "unsupported RRULE FREQ '{other}'"
+                            )));
+                        }
+                    });
+                }
+                "INTERVAL" => {
+                    interval = val.parse::<u32>().map_err(|_| {
+                        CoreError::Validation(format!("invalid RRULE INTERVAL '{val}'"))
+                    })?;
+                }
+                "BYDAY" => {
+                    if val.is_empty() {
+                        return Err(CoreError::Validation(
+                            "RRULE BYDAY must not be empty".to_string(),
+                        ));
+                    }
+                    for code in val.split(',') {
+                        let wd = RepeatWeekday::from_ical_code(code).ok_or_else(|| {
+                            CoreError::Validation(format!("invalid RRULE BYDAY token '{code}'"))
+                        })?;
+                        weekdays.push(wd);
+                    }
+                }
+                "BYMONTHDAY" => {
+                    let day = val.parse::<u8>().map_err(|_| {
+                        CoreError::Validation(format!("invalid RRULE BYMONTHDAY '{val}'"))
+                    })?;
+                    anchor_day = Some(day);
+                }
+                "FOVEA_MODE" => {
+                    anchor = match val.to_ascii_uppercase().as_str() {
+                        "AFTER_COMPLETION" => RepeatAnchor::AfterCompletion,
+                        "FIXED_SCHEDULE" => RepeatAnchor::FixedSchedule,
+                        other => {
+                            return Err(CoreError::Validation(format!(
+                                "invalid RRULE FOVEA_MODE '{other}'"
+                            )));
+                        }
+                    };
+                }
+                other => {
+                    return Err(CoreError::Validation(format!(
+                        "unsupported RRULE parameter '{other}'"
+                    )));
+                }
+            }
+        }
+
+        let unit = unit.ok_or_else(|| {
+            CoreError::Validation(format!("RRULE missing required FREQ in '{raw}'"))
+        })?;
+
+        Self {
+            anchor,
+            unit,
+            interval,
+            weekdays,
+            anchor_day,
+        }
+        .normalized()
+    }
+
+    /// Strict parser accepting either canonical JSON or supported iCalendar `RRULE` syntax.
+    pub fn parse_str(raw: &str) -> CoreResult<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation(
+                "repeat_rule string must not be empty".to_string(),
+            ));
+        }
+        Self::from_json_str(trimmed).or_else(|json_err| {
+            Self::from_rrule_str(trimmed).map_err(|rrule_err| {
+                CoreError::Validation(format!(
+                    "invalid repeat_rule '{raw}': neither valid JSON ({json_err}) nor valid RRULE ({rrule_err})"
+                ))
+            })
+        })
+    }
+
+    /// Lossy database-read decoder: accepts valid JSON or supported iCalendar `RRULE` strings,
+    /// returning `None` instead of failing on unrecognized legacy or corrupted text so opening
+    /// upgraded workspaces is never blocked by a single legacy `tasks.repeat_rule` value.
+    pub fn from_persisted_lossy(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        Self::from_json_str(trimmed)
+            .ok()
+            .or_else(|| Self::from_rrule_str(trimmed).ok())
     }
 
     /// Formats a human-readable Simplified Chinese summary for UI cards and the inspector, e.g.:
@@ -561,7 +717,16 @@ fn advance_once(date: NaiveDate, rule: &RepeatRule, anchor_day: u8) -> CoreResul
             if rule.weekdays.is_empty() {
                 add_days_checked(date, i64::from(rule.interval).saturating_mul(7))
             } else {
-                advance_weekly_with_weekdays(date, rule.interval, &rule.weekdays)
+                match rule.anchor {
+                    RepeatAnchor::FixedSchedule => {
+                        advance_weekly_with_weekdays(date, rule.interval, &rule.weekdays)
+                    }
+                    RepeatAnchor::AfterCompletion => advance_weekly_after_completion_with_weekdays(
+                        date,
+                        rule.interval,
+                        &rule.weekdays,
+                    ),
+                }
             }
         }
         RepeatUnit::Months => add_months_anchored(date, i64::from(rule.interval), anchor_day),
@@ -592,6 +757,28 @@ fn advance_weekly_with_weekdays(
     let target_monday = add_days_checked(week_monday, i64::from(interval_weeks).saturating_mul(7))?;
     let first_wd = sorted_weekdays[0];
     add_days_checked(target_monday, first_wd.num_days_from_monday())
+}
+
+/// For `RepeatAnchor::AfterCompletion` weekly rules with explicit `weekdays`, always advance
+/// the full `interval_weeks` weeks from the completion date first, then snap forward to the
+/// earliest matching weekday on or after `target_floor`.
+fn advance_weekly_after_completion_with_weekdays(
+    date: NaiveDate,
+    interval_weeks: u32,
+    sorted_weekdays: &[RepeatWeekday],
+) -> CoreResult<NaiveDate> {
+    let target_floor = add_days_checked(date, i64::from(interval_weeks).saturating_mul(7))?;
+    let floor_wd = RepeatWeekday::from_chrono(target_floor.weekday());
+    let floor_offset = floor_wd.num_days_from_monday();
+
+    if let Some(match_wd) = sorted_weekdays.iter().copied().find(|&wd| wd >= floor_wd) {
+        let delta = match_wd.num_days_from_monday() - floor_offset;
+        return add_days_checked(target_floor, delta);
+    }
+
+    let next_week_monday = add_days_checked(target_floor, 7 - floor_offset)?;
+    let first_wd = sorted_weekdays[0];
+    add_days_checked(next_week_monday, first_wd.num_days_from_monday())
 }
 
 fn add_days_checked(date: NaiveDate, days: i64) -> CoreResult<NaiveDate> {

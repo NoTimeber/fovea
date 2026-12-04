@@ -727,3 +727,7 @@ pub struct DueNotification {
     /// Persistent deduplication fingerprint (`<task_id>|<effective_due_at>|<kind>`).
     pub fingerprint: String,
 }
+
+/// Alias emphasizing bulk active due candidate semantics returned by
+/// [`Storage::list_active_due_candidates_at`](crate::storage::Storage::list_active_due_candidates_at).
+pub type DueNotificationCandidate = DueNotification;

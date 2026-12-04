@@ -342,19 +342,9 @@ pub(crate) fn parse_u64_col(raw: i64, col: &str) -> CoreResult<u64> {
 
 pub(crate) fn parse_opt_repeat_rule_col(
     raw: Option<String>,
-    col: &str,
+    _col: &str,
 ) -> CoreResult<Option<RepeatRule>> {
-    raw.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(RepeatRule::from_json_str(trimmed).map_err(|err| {
-                CoreError::Storage(format!("invalid repeat rule in column '{col}': {err}"))
-            }))
-        }
-    })
-    .transpose()
+    Ok(raw.and_then(|s| RepeatRule::from_persisted_lossy(&s)))
 }
 
 // Raw row tuple helpers so rusqlite errors and storage decode errors stay cleanly separated.

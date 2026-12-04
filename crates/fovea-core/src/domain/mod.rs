@@ -13,11 +13,12 @@ pub mod time;
 use serde::{Deserialize, Serialize};
 
 pub use models::{
-    DEFAULT_FORECAST_HORIZON_DAYS, DueNotification, DueNotificationKind, Folder, ForecastDayBucket,
-    ForecastEntryKind, ForecastItem, ForecastView, OrderMode, Perspective, Project,
-    ProjectSearchHit, ProjectStatus, ProjectSummary, ProjectType, ReviewProjectItem, Setting,
-    SortOrder, Tag, TagStatus, TagSummary, Task, TaskDetail, TaskItemView, TaskLifecycleStatus,
-    TaskStatusChangeResult, TaskTag, WorkspaceCounts, WorkspaceSearchResults,
+    DEFAULT_FORECAST_HORIZON_DAYS, DueNotification, DueNotificationCandidate, DueNotificationKind,
+    Folder, ForecastDayBucket, ForecastEntryKind, ForecastItem, ForecastView, OrderMode,
+    Perspective, Project, ProjectSearchHit, ProjectStatus, ProjectSummary, ProjectType,
+    ReviewProjectItem, Setting, SortOrder, Tag, TagStatus, TagSummary, Task, TaskDetail,
+    TaskItemView, TaskLifecycleStatus, TaskStatusChangeResult, TaskTag, WorkspaceCounts,
+    WorkspaceSearchResults,
 };
 pub use repeat::{NextRepeatSchedule, RepeatAnchor, RepeatRule, RepeatUnit, RepeatWeekday};
 pub use sort_key::{
@@ -33,6 +34,37 @@ pub use time::{
     FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, ScheduleQuickOffset, UtcTimestamp,
     apply_quick_offset, normalize_defer_at, normalize_due_at, normalize_schedule_time,
 };
+
+/// Splits a search query into lowercased, whitespace-delimited tokens (Unicode & CJK safe).
+pub fn tokenize_search_query(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+/// Returns `true` when every pre-lowercased token in `tokens` matches at least one string in
+/// `fields` (case-insensitive substring match). An empty `tokens` slice returns `true`.
+pub fn matches_pretokenized_search(tokens: &[String], fields: &[&str]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let lowered: Vec<String> = fields
+        .iter()
+        .filter(|f| !f.is_empty())
+        .map(|f| f.to_lowercase())
+        .collect();
+    tokens
+        .iter()
+        .all(|tok| lowered.iter().any(|field| field.contains(tok)))
+}
+
+/// Unicode/CJK-friendly case-insensitive multi-token AND search matcher.
+///
+/// Splits `query` on whitespace and returns `true` iff every token appears in at least one
+/// entry of `fields` (e.g. `"验收 付款"` matches `&["验收里程碑", "确认付款"]`).
+/// Returns `true` when `query` is empty or whitespace-only.
+pub fn matches_search_tokens(query: &str, fields: &[&str]) -> bool {
+    let tokens = tokenize_search_query(query);
+    matches_pretokenized_search(&tokens, fields)
+}
 
 /// Health snapshot reported by the pure Rust core crate.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

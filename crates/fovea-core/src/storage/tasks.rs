@@ -24,6 +24,7 @@ use crate::storage::helpers::{
     parse_opt_uuid_col, parse_utc_col, parse_uuid_col, plan_sibling_reorder,
     query_active_entity_exists, sql_placeholders,
 };
+use crate::storage::notifications::clear_task_notification_state;
 use crate::storage::projects::load_active_project;
 use crate::storage::tags::attach_or_restore_task_tag;
 use crate::storage::{EntityId, InsertPosition, Storage};
@@ -212,6 +213,112 @@ impl Storage {
         })
     }
 
+    /// Creates a new top-level active task inside `project_id` positioned immediately before the
+    /// project's first active (non-completed, non-dropped) top-level task, and returns its
+    /// hydrated [`TaskItemView`] evaluated at `now_local`.
+    ///
+    /// This guarantees that adding an inline next action to a `Sequential` project (even when its
+    /// existing first task is deferred to the future) or a `Parallel` / `SingleActions` project
+    /// places the new task first so it immediately becomes an executable `Available` Next Action
+    /// (`is_next_action == true`) unless the project itself is deferred, on hold, or closed.
+    pub fn create_project_next_action_at(
+        &mut self,
+        project_id: impl EntityId,
+        title: &str,
+        now_local: NaiveDateTime,
+    ) -> CoreResult<TaskItemView> {
+        let project_uuid = project_id.parse_uuid()?;
+        let normalized_title = normalize_title(title, "task")?;
+        let tx = self.conn.transaction()?;
+
+        if load_active_project(&tx, project_uuid)?.is_none() {
+            return Err(CoreError::NotFound(format!("project '{project_uuid}'")));
+        }
+
+        let top_siblings = load_top_level_project_siblings_with_status(&tx, project_uuid)?;
+        let (sort_key, rebalanced_siblings) = plan_insert_before_first_active(&top_siblings)?;
+
+        let id = Uuid::new_v4();
+        let now = UtcTimestamp::now();
+        let project_str = project_uuid.to_string();
+
+        if let Some(pairs) = rebalanced_siblings {
+            let rebalance_ts = advance_from_max(
+                top_siblings
+                    .iter()
+                    .map(|s| s.entry.modified_at.clone())
+                    .chain(std::iter::once(now.clone())),
+            );
+            for (sid, skey) in pairs {
+                tx.execute(
+                    "UPDATE tasks SET sort_key = ?1, modified_at = ?2 WHERE id = ?3",
+                    (skey, rebalance_ts.as_str(), sid.to_string()),
+                )?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO tasks (
+                id, title, note, project_id, parent_task_id,
+                order_mode, sort_key, defer_at, due_at, flagged,
+                estimated_minutes, repeat_rule, completed_at, dropped_at,
+                created_at, modified_at
+             ) VALUES (
+                ?1, ?2, NULL, ?3, NULL,
+                'parallel', ?4, NULL, NULL, 0,
+                NULL, NULL, NULL, NULL,
+                ?5, ?6
+             )",
+            (
+                id.to_string(),
+                &normalized_title,
+                &project_str,
+                &sort_key,
+                now.as_str(),
+                now.as_str(),
+            ),
+        )?;
+
+        let created = Task {
+            id,
+            title: normalized_title,
+            note: None,
+            project_id: Some(project_uuid),
+            parent_task_id: None,
+            order_mode: OrderMode::Parallel,
+            sort_key,
+            defer_at: None,
+            due_at: None,
+            flagged: false,
+            estimated_minutes: None,
+            repeat_rule: None,
+            completed_at: None,
+            dropped_at: None,
+            created_at: now.clone(),
+            modified_at: now,
+            deleted_at: None,
+        };
+
+        let view = hydrate_task_views_at(&tx, vec![created], now_local)?
+            .pop()
+            .ok_or_else(|| {
+                CoreError::Storage(format!("failed to hydrate newly created task '{id}'"))
+            })?;
+
+        tx.commit()?;
+        Ok(view)
+    }
+
+    /// Convenience wrapper over [`Storage::create_project_next_action_at`] using the current
+    /// local wall clock.
+    pub fn create_project_next_action(
+        &mut self,
+        project_id: impl EntityId,
+        title: &str,
+    ) -> CoreResult<TaskItemView> {
+        self.create_project_next_action_at(project_id, title, Local::now().naive_local())
+    }
+
     /// Retrieves a non-soft-deleted raw task record by ID.
     pub fn get_task(&self, id: impl EntityId) -> CoreResult<Option<Task>> {
         let uuid = id.parse_uuid()?;
@@ -366,7 +473,7 @@ impl Storage {
             ),
         )?;
 
-        for (desc_id, _) in descendants {
+        for (desc_id, _) in &descendants {
             tx.execute(
                 "UPDATE tasks SET project_id = ?1, modified_at = ?2 WHERE id = ?3",
                 (
@@ -375,6 +482,24 @@ impl Storage {
                     desc_id.to_string(),
                 ),
             )?;
+        }
+
+        // Clear stale notification fingerprints/snoozes whenever due schedule or container
+        // hierarchy changes (which can change effective_due_at for this task or its descendants).
+        if new_due_at != existing.due_at
+            || new_project_id != existing.project_id
+            || new_parent_task_id != existing.parent_task_id
+        {
+            let mut affected_ids = vec![uuid];
+            if new_due_at != existing.due_at || new_project_id != existing.project_id {
+                if !descendants.is_empty() {
+                    affected_ids.extend(descendants.iter().map(|(did, _)| *did));
+                } else {
+                    let sub_desc = collect_active_descendant_tasks(&tx, uuid)?;
+                    affected_ids.extend(sub_desc.into_iter().map(|(did, _)| did));
+                }
+            }
+            clear_task_notification_state(&tx, &affected_ids)?;
         }
 
         tx.commit()?;
@@ -416,6 +541,7 @@ impl Storage {
 
         let existing = load_active_task(&tx, uuid)?
             .ok_or_else(|| CoreError::NotFound(format!("task '{uuid}'")))?;
+        let existing_spawned_next_id = load_spawned_next_task_id(&tx, uuid)?;
         let was_open = !existing.lifecycle_status().is_closed();
         let next_ts = existing.modified_at.advance_monotonically();
 
@@ -453,11 +579,59 @@ impl Storage {
             ),
         )?;
 
+        if status.is_closed() {
+            let desc = collect_active_descendant_tasks(&tx, uuid)?;
+            let mut affected = Vec::with_capacity(1 + desc.len());
+            affected.push(uuid);
+            affected.extend(desc.into_iter().map(|(did, _)| did));
+            clear_task_notification_state(&tx, &affected)?;
+        } else if status == TaskLifecycleStatus::Active
+            && let Some(next_id) = existing_spawned_next_id
+        {
+            // When reopening a previously completed/dropped repeating task:
+            // - If its auto-spawned successor B is still Active, non-deleted, and has NOT
+            //   spawned a further generation, soft-delete B and clear A's link so re-completing
+            //   A later regenerates a single fresh successor without forking.
+            // - If B is already completed/dropped or spawned a further generation, keep B and
+            //   keep A.spawned_next_task_id = B.id so re-completing A never forks a second chain.
+            match load_task_lineage_row(&tx, next_id)? {
+                Some(successor) if successor.deleted_at.is_none() => {
+                    let successor_is_untouched_active = successor.completed_at.is_none()
+                        && successor.dropped_at.is_none()
+                        && successor.spawned_next_task_id.is_none();
+                    if successor_is_untouched_active {
+                        soft_delete_task_subtree_in_tx(&tx, next_id, &successor.modified_at)?;
+                        tx.execute(
+                            "UPDATE tasks SET spawned_next_task_id = NULL WHERE id = ?1",
+                            [uuid.to_string()],
+                        )?;
+                    }
+                }
+                _ => {
+                    tx.execute(
+                        "UPDATE tasks SET spawned_next_task_id = NULL WHERE id = ?1",
+                        [uuid.to_string()],
+                    )?;
+                }
+            }
+        }
+
+        let has_live_successor = match existing_spawned_next_id {
+            Some(next_id) => query_active_entity_exists(&tx, "tasks", next_id)?,
+            None => false,
+        };
+
         let spawned_raw = if was_open
             && status == TaskLifecycleStatus::Completed
+            && !has_live_successor
             && let Some(rule) = &existing.repeat_rule
         {
-            Some(spawn_next_repeating_task(&tx, &existing, rule, now_local)?)
+            let next_task = spawn_next_repeating_task(&tx, &existing, rule, now_local)?;
+            tx.execute(
+                "UPDATE tasks SET spawned_next_task_id = ?1 WHERE id = ?2",
+                (next_task.id.to_string(), uuid.to_string()),
+            )?;
+            Some(next_task)
         } else {
             None
         };
@@ -471,6 +645,13 @@ impl Storage {
             None
         };
 
+        // Hydrate return value INSIDE the transaction before committing so any read/assembly
+        // failure automatically rolls back the write (no half-committed Err!).
+        let spawned_next_task = match spawned_raw {
+            Some(next_task) => hydrate_task_views_at(&tx, vec![next_task], now_local)?.pop(),
+            None => None,
+        };
+
         tx.commit()?;
 
         let updated_task = Task {
@@ -478,11 +659,6 @@ impl Storage {
             dropped_at: new_dropped_at,
             modified_at: next_ts,
             ..existing
-        };
-
-        let spawned_next_task = match spawned_raw {
-            Some(next_task) => hydrate_task_views_at(&self.conn, vec![next_task], now_local)?.pop(),
-            None => None,
         };
 
         Ok(TaskStatusChangeResult {
@@ -529,6 +705,7 @@ impl Storage {
         let rule = existing.repeat_rule.clone().ok_or_else(|| {
             CoreError::Validation("cannot skip occurrence of a non-repeating task".to_string())
         })?;
+        let existing_spawned_next_id = load_spawned_next_task_id(&tx, uuid)?;
 
         let next_ts = existing.modified_at.advance_monotonically();
         tx.execute(
@@ -538,7 +715,34 @@ impl Storage {
             (next_ts.as_str(), uuid.to_string()),
         )?;
 
-        let spawned_raw = spawn_next_repeating_task(&tx, &existing, &rule, now_local)?;
+        let desc = collect_active_descendant_tasks(&tx, uuid)?;
+        let mut affected = Vec::with_capacity(1 + desc.len());
+        affected.push(uuid);
+        affected.extend(desc.into_iter().map(|(did, _)| did));
+        clear_task_notification_state(&tx, &affected)?;
+
+        let has_live_successor = match existing_spawned_next_id {
+            Some(next_id) => query_active_entity_exists(&tx, "tasks", next_id)?,
+            None => false,
+        };
+
+        let spawned_raw = if !has_live_successor {
+            let next_task = spawn_next_repeating_task(&tx, &existing, &rule, now_local)?;
+            tx.execute(
+                "UPDATE tasks SET spawned_next_task_id = ?1 WHERE id = ?2",
+                (next_task.id.to_string(), uuid.to_string()),
+            )?;
+            Some(next_task)
+        } else {
+            None
+        };
+
+        // Hydrate INSIDE the transaction before commit so any failure rolls back cleanly.
+        let spawned_next_task = match spawned_raw {
+            Some(next_task) => hydrate_task_views_at(&tx, vec![next_task], now_local)?.pop(),
+            None => None,
+        };
+
         tx.commit()?;
 
         let updated_task = Task {
@@ -547,8 +751,6 @@ impl Storage {
             modified_at: next_ts,
             ..existing
         };
-        let spawned_next_task =
-            hydrate_task_views_at(&self.conn, vec![spawned_raw], now_local)?.pop();
 
         Ok(TaskStatusChangeResult {
             task: updated_task,
@@ -565,26 +767,60 @@ impl Storage {
         self.skip_repeating_occurrence_at(id, Local::now().naive_local())
     }
 
-    /// Indents an active task under its immediately preceding sibling in the same container,
-    /// enforcing cycle protection and [`MAX_HIERARCHY_DEPTH`](crate::storage::MAX_HIERARCHY_DEPTH).
-    pub fn indent_task(&mut self, id: impl EntityId) -> CoreResult<Task> {
+    /// Indents a task under its immediately preceding **visible** sibling at the same
+    /// `parent_task_id` level under `(filter, now_local)`, enforcing cycle protection and
+    /// [`MAX_HIERARCHY_DEPTH`](crate::storage::MAX_HIERARCHY_DEPTH), and returns the hydrated
+    /// [`TaskDetail`] atomically within the same transaction.
+    ///
+    /// Returns [`CoreError::Validation`] if no preceding sibling at the same hierarchy level is
+    /// visible under `filter`.
+    pub fn indent_task_with_filter(
+        &mut self,
+        id: impl EntityId,
+        filter: TaskViewFilter,
+        now_local: NaiveDateTime,
+    ) -> CoreResult<TaskDetail> {
         let uuid = id.parse_uuid()?;
         let tx = self.conn.transaction()?;
 
         let existing = load_active_task(&tx, uuid)?
             .ok_or_else(|| CoreError::NotFound(format!("task '{uuid}'")))?;
+
+        // Compute the exact visible task set for this container under `(filter, now_local)`
+        // using the same container evaluation pipeline as `list_*_tasks_filtered`.
+        let container_tasks = match existing.project_id {
+            Some(pid) => load_tasks_for_containers(&tx, false, &[pid])?,
+            None => load_tasks_for_containers(&tx, true, &[])?,
+        };
+        let evaluated_views = hydrate_single_container_in_dfs_order(
+            &tx,
+            existing.project_id,
+            container_tasks,
+            now_local,
+        )?;
+        let visible_ids: HashSet<Uuid> = evaluated_views
+            .into_iter()
+            .filter(|v| filter.matches(v.availability, v.is_next_action, v.is_effectively_closed()))
+            .map(|v| v.task.id)
+            .collect();
+
         let siblings = load_task_siblings(&tx, existing.project_id, existing.parent_task_id)?;
         let pos = siblings
             .iter()
             .position(|s| s.id == uuid)
             .ok_or_else(|| CoreError::NotFound(format!("task '{uuid}'")))?;
-        if pos == 0 {
-            return Err(CoreError::Validation(
-                "cannot indent task without a preceding sibling".to_string(),
-            ));
-        }
 
-        let new_parent_id = siblings[pos - 1].id;
+        let new_parent_id = siblings[..pos]
+            .iter()
+            .rev()
+            .find(|s| visible_ids.contains(&s.id))
+            .map(|s| s.id)
+            .ok_or_else(|| {
+                CoreError::Validation(
+                    "cannot indent task without a visible preceding sibling".to_string(),
+                )
+            })?;
+
         let parent_depth =
             measure_ancestor_chain_depth("task", Some(uuid), new_parent_id, |nid| {
                 fetch_active_task_parent(&tx, nid)
@@ -608,14 +844,41 @@ impl Storage {
             ),
         )?;
 
-        tx.commit()?;
+        clear_task_notification_state(&tx, &[uuid])?;
 
-        Ok(Task {
+        let updated = Task {
             parent_task_id: Some(new_parent_id),
             sort_key: new_sort_key,
             modified_at: next_ts,
             ..existing
-        })
+        };
+        let detail = hydrate_task_views_at(&tx, vec![updated], now_local)?
+            .pop()
+            .ok_or_else(|| {
+                CoreError::Storage(format!("failed to hydrate indented task '{uuid}'"))
+            })?;
+
+        tx.commit()?;
+        Ok(detail)
+    }
+
+    /// Indents a task under its immediately preceding sibling in the same container, enforcing
+    /// cycle protection and [`MAX_HIERARCHY_DEPTH`](crate::storage::MAX_HIERARCHY_DEPTH).
+    ///
+    /// When the task being indented is [`TaskLifecycleStatus::Active`], defaults to
+    /// [`TaskViewFilter::Remaining`] (skipping completed/dropped preceding siblings) so active
+    /// tasks are never silently hidden beneath closed siblings.
+    pub fn indent_task(&mut self, id: impl EntityId) -> CoreResult<Task> {
+        let uuid = id.parse_uuid()?;
+        let existing = load_active_task(&self.conn, uuid)?
+            .ok_or_else(|| CoreError::NotFound(format!("task '{uuid}'")))?;
+        let filter = if existing.lifecycle_status() == TaskLifecycleStatus::Active {
+            TaskViewFilter::Remaining
+        } else {
+            TaskViewFilter::All
+        };
+        self.indent_task_with_filter(uuid, filter, Local::now().naive_local())
+            .map(|detail| detail.task)
     }
 
     /// Outdents a subtask one level up, placing it immediately after its former parent among the
@@ -800,12 +1063,14 @@ impl Storage {
             )?;
         }
 
-        for task_id in subtree_ids {
+        for task_id in &subtree_ids {
             tx.execute(
                 "UPDATE tasks SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",
                 (commit_ts.as_str(), task_id.to_string()),
             )?;
         }
+
+        clear_task_notification_state(&tx, &subtree_ids)?;
 
         tx.commit()?;
 
@@ -1031,14 +1296,15 @@ impl Storage {
         )
     }
 
-    /// Performs Unicode/CJK-friendly case-insensitive substring search across task titles and notes.
+    /// Performs Unicode/CJK-friendly case-insensitive whitespace-tokenized AND search across task
+    /// titles, notes, attached tags, and full project/folder breadcrumb paths.
     ///
     /// Returns an empty list when `query` is empty or whitespace-only.
-    /// For cross-view multi-token search across tasks (including project/tag names), projects,
-    /// and tags, see [`Storage::search_workspace`].
+    /// For strict in-view filtering over an already-loaded task list, see
+    /// [`Storage::filter_tasks_by_query`]. For cross-view search across tasks, projects, and tags,
+    /// see [`Storage::search_workspace`].
     pub fn search_tasks(&self, query: &str, include_closed: bool) -> CoreResult<Vec<TaskItemView>> {
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
+        if query.trim().is_empty() {
             return Ok(Vec::new());
         }
 
@@ -1050,18 +1316,8 @@ impl Storage {
              ORDER BY t.sort_key ASC, t.created_at ASC, t.id ASC"
         );
         let candidates = query_tasks_with_flag(&self.conn, &sql, include_closed)?;
-        let matched: Vec<Task> = candidates
-            .into_iter()
-            .filter(|task| {
-                task.title.to_lowercase().contains(&needle)
-                    || task
-                        .note
-                        .as_deref()
-                        .is_some_and(|n| n.to_lowercase().contains(&needle))
-            })
-            .collect();
-
-        hydrate_task_views_at(&self.conn, matched, Local::now().naive_local())
+        let views = hydrate_task_views_at(&self.conn, candidates, Local::now().naive_local())?;
+        self.filter_tasks_by_query(views, query)
     }
 
     /// Retrieves a single hydrated [`TaskDetail`] (alias of [`TaskItemView`]) at an explicit
@@ -1088,6 +1344,224 @@ impl Storage {
 // ---------------------------------------------------------------------------
 // Repeat-rule spawning & F-24 auto-complete transactional helpers
 // ---------------------------------------------------------------------------
+
+struct TaskLineageRow {
+    completed_at: Option<String>,
+    dropped_at: Option<String>,
+    deleted_at: Option<String>,
+    spawned_next_task_id: Option<Uuid>,
+    modified_at: UtcTimestamp,
+}
+
+fn load_spawned_next_task_id(conn: &Connection, id: Uuid) -> CoreResult<Option<Uuid>> {
+    let raw: Option<Option<String>> = conn
+        .query_row(
+            "SELECT spawned_next_task_id FROM tasks WHERE id = ?1",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(opt) => parse_opt_uuid_col(opt, "tasks.spawned_next_task_id"),
+        None => Ok(None),
+    }
+}
+
+type RawTaskLineageRow = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    String,
+);
+
+fn load_task_lineage_row(conn: &Connection, id: Uuid) -> CoreResult<Option<TaskLineageRow>> {
+    let raw: Option<RawTaskLineageRow> = conn
+        .query_row(
+            "SELECT completed_at, dropped_at, deleted_at, spawned_next_task_id, modified_at
+             FROM tasks
+             WHERE id = ?1",
+            [id.to_string()],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    match raw {
+        Some((completed_at, dropped_at, deleted_at, spawned_raw, modified_raw)) => {
+            Ok(Some(TaskLineageRow {
+                completed_at,
+                dropped_at,
+                deleted_at,
+                spawned_next_task_id: parse_opt_uuid_col(
+                    spawned_raw,
+                    "tasks.spawned_next_task_id",
+                )?,
+                modified_at: parse_utc_col(modified_raw, "tasks.modified_at")?,
+            }))
+        }
+        None => Ok(None),
+    }
+}
+
+fn soft_delete_task_subtree_in_tx(
+    tx: &Transaction<'_>,
+    root_id: Uuid,
+    root_modified_at: &UtcTimestamp,
+) -> CoreResult<()> {
+    let descendants = collect_active_descendant_tasks(tx, root_id)?;
+    let mut subtree_ids: Vec<Uuid> = Vec::with_capacity(1 + descendants.len());
+    subtree_ids.push(root_id);
+    subtree_ids.extend(descendants.iter().map(|(did, _)| *did));
+
+    let mut active_links: Vec<(Uuid, UtcTimestamp)> = Vec::new();
+    for chunk in subtree_ids.chunks(SQL_IN_CHUNK_SIZE) {
+        let placeholders = sql_placeholders(chunk.len(), 1);
+        let sql = format!(
+            "SELECT id, modified_at
+             FROM task_tags
+             WHERE deleted_at IS NULL AND task_id IN ({placeholders})"
+        );
+        let mut stmt = tx.prepare(&sql)?;
+        let params: Vec<String> = chunk.iter().map(Uuid::to_string).collect();
+        let raw: Vec<(String, String)> = stmt
+            .query_map(params_from_iter(params.iter()), |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        for (lid, lmod) in raw {
+            active_links.push((
+                parse_uuid_col(lid, "task_tags.id")?,
+                parse_utc_col(lmod, "task_tags.modified_at")?,
+            ));
+        }
+    }
+
+    let commit_ts = advance_from_max(
+        std::iter::once(root_modified_at.clone())
+            .chain(descendants.iter().map(|(_, m)| m.clone()))
+            .chain(active_links.iter().map(|(_, m)| m.clone())),
+    );
+
+    for (link_id, _) in active_links {
+        tx.execute(
+            "UPDATE task_tags SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",
+            (commit_ts.as_str(), link_id.to_string()),
+        )?;
+    }
+    for task_id in &subtree_ids {
+        tx.execute(
+            "UPDATE tasks SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",
+            (commit_ts.as_str(), task_id.to_string()),
+        )?;
+    }
+
+    clear_task_notification_state(tx, &subtree_ids)?;
+    Ok(())
+}
+
+struct TopLevelSiblingWithStatus {
+    entry: SiblingEntry,
+    is_active: bool,
+}
+
+type RawTopLevelSiblingRow = (String, String, String, Option<String>, Option<String>);
+
+fn load_top_level_project_siblings_with_status(
+    tx: &Transaction<'_>,
+    project_id: Uuid,
+) -> CoreResult<Vec<TopLevelSiblingWithStatus>> {
+    let mut stmt = tx.prepare(
+        "SELECT id, sort_key, modified_at, completed_at, dropped_at
+         FROM tasks
+         WHERE deleted_at IS NULL
+           AND project_id = ?1
+           AND parent_task_id IS NULL
+         ORDER BY sort_key ASC, created_at ASC, id ASC",
+    )?;
+    let raw_rows: Vec<RawTopLevelSiblingRow> = stmt
+        .query_map([project_id.to_string()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    raw_rows
+        .into_iter()
+        .map(|(id, sort_key, modified_at, completed_at, dropped_at)| {
+            Ok(TopLevelSiblingWithStatus {
+                entry: SiblingEntry {
+                    id: parse_uuid_col(id, "tasks.id")?,
+                    sort_key,
+                    modified_at: parse_utc_col(modified_at, "tasks.modified_at")?,
+                },
+                is_active: completed_at.is_none() && dropped_at.is_none(),
+            })
+        })
+        .collect()
+}
+
+type InsertBeforePlan = (String, Option<Vec<(Uuid, String)>>);
+
+fn plan_insert_before_first_active(
+    siblings: &[TopLevelSiblingWithStatus],
+) -> CoreResult<InsertBeforePlan> {
+    if siblings.is_empty() {
+        return Ok((sort_key_between(None, None)?, None));
+    }
+
+    let Some(first_active_idx) = siblings.iter().position(|s| s.is_active) else {
+        let entries: Vec<SiblingEntry> = siblings.iter().map(|s| s.entry.clone()).collect();
+        return Ok((
+            compute_insert_sort_key(&entries, InsertPosition::Back)?,
+            None,
+        ));
+    };
+
+    let prev_key = if first_active_idx > 0 {
+        Some(siblings[first_active_idx - 1].entry.sort_key.as_str())
+    } else {
+        None
+    };
+    let next_key = Some(siblings[first_active_idx].entry.sort_key.as_str());
+
+    if let Ok(key) = sort_key_between(prev_key, next_key) {
+        return Ok((key, None));
+    }
+
+    // Fallback 1: insert strictly ahead of all top-level siblings.
+    if let Ok(key) = sort_key_between(None, Some(siblings[0].entry.sort_key.as_str())) {
+        return Ok((key, None));
+    }
+
+    // Fallback 2: rebalance all top-level siblings cleanly so the new task sits right before
+    // `first_active_idx`.
+    let total = siblings.len() + 1;
+    let fresh_keys = generate_n_sort_keys_between(None, None, total)?;
+    let mut new_task_key = String::new();
+    let mut existing_updates = Vec::with_capacity(siblings.len());
+    for (slot_idx, key) in fresh_keys.into_iter().enumerate() {
+        if slot_idx < first_active_idx {
+            existing_updates.push((siblings[slot_idx].entry.id, key));
+        } else if slot_idx == first_active_idx {
+            new_task_key = key;
+        } else {
+            existing_updates.push((siblings[slot_idx - 1].entry.id, key));
+        }
+    }
+    Ok((new_task_key, Some(existing_updates)))
+}
 
 fn spawn_next_repeating_task(
     tx: &Transaction<'_>,
