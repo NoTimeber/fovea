@@ -997,7 +997,8 @@ impl ProjectInspectorDrafts {
 pub struct InspectorState {
     /// When `true` and a context project exists alongside a selected task, shows Project Inspector.
     pub inspect_project_override: bool,
-    /// One-shot focus target triggered by clicking `项目`/`标签`/`添加备注` on the blue task card.
+    /// One-shot focus target triggered by clicking `项目`/`标签`/`添加备注` on the blue task card,
+    /// or by the `F2` edit-title command (which also focuses a shown project's title).
     pub focus_request: Option<InspectorFocusRequest>,
     pub task_drafts: TaskInspectorDrafts,
     pub project_drafts: ProjectInspectorDrafts,
@@ -1119,6 +1120,7 @@ pub fn render_inspector_panel(
                                     ui,
                                     palette,
                                     &mut state.project_drafts,
+                                    &mut state.focus_request,
                                     text_edit,
                                     summary,
                                     ctx.folders,
@@ -1650,6 +1652,7 @@ fn render_project_inspector(
     ui: &mut Ui<'_>,
     palette: &Palette,
     drafts: &mut ProjectInspectorDrafts,
+    focus_request: &mut Option<InspectorFocusRequest>,
     text_edit: &mut TextEditTracker,
     summary: &ProjectSummary,
     folders: &[Folder],
@@ -1710,6 +1713,11 @@ fn render_project_inspector(
                         .response()
                 },
             );
+            // `F2` asks for the title of whatever the inspector shows, a project included.
+            if *focus_request == Some(InspectorFocusRequest::Title) {
+                *focus_request = None;
+                ui.focus(&out.response);
+            }
             drafts.title_was_focused = out.focused;
 
             if out.submitted || out.blurred {

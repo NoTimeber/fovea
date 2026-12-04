@@ -729,6 +729,19 @@ mod win32_notifier {
                             continue;
                         }
 
+                        // While Fovea's tray icon is resident (`crate::tray`), show the balloon on
+                        // it: the user must never see two Fovea icons. Any icon of our own from
+                        // before the tray started is removed by dropping the session.
+                        if let Some(target) = crate::tray::shared_icon_target() {
+                            session = None;
+                            if crate::tray::show_balloon(target, &notification) {
+                                delivered_ref.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                error_ref.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+
                         if session.is_none() {
                             session = Win32ShellSession::create(icon_id);
                         }

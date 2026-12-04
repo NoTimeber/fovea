@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
 use cpui::{
-    Align, App, Color, CursorIcon, IconName, Key, Rect, Response, Style, Ui, Waker, Window,
+    Align, App, Color, CursorIcon, IconName, Key, KeyCode, Mods, Rect, Response, Shortcut, Style,
+    Ui, Waker, Window,
 };
 use fovea_core::{
     BlockReason, CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput,
@@ -63,6 +64,7 @@ use crate::search_ui::{
     GlobalSearchViewModel, SearchProjectHit, SearchScope, SearchStageScrollState, SearchTagHit,
     SearchTaskHit, SearchUiAction, render_global_search_stage_with_palette,
 };
+use crate::shortcuts_ui::{SHORTCUT_DIALOG_KEY, render_shortcut_reference_dialog};
 use crate::text_edit::{CloseInputItem, TextEditEvent, TextEditTracker, TextFieldKey};
 use crate::theme::{
     COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
@@ -350,6 +352,10 @@ pub struct FoveaApp {
     next_temporal_boundary_at: Option<DateTime<Utc>>,
     /// Optional shared wake schedule slot connected to the desktop wake timer thread in `lib.rs`.
     wake_slot: Option<Arc<(Mutex<WakeScheduleState>, Condvar)>>,
+    /// Hand-off with the system-wide quick-entry hotkey thread (`F-03`); `None` until
+    /// [`FoveaApp::enable_global_quick_entry_hotkey`] or [`FoveaApp::global_quick_entry_signal`]
+    /// attaches one, so `open`/`with_storage` never register anything.
+    global_quick_entry: Option<crate::global_hotkey::QuickEntrySignal>,
     /// Deterministic UTC wall-clock override for headless tests (`None` in production).
     test_clock_utc: Option<DateTime<Utc>>,
 
@@ -400,6 +406,9 @@ pub struct FoveaApp {
     focus_quick_capture_requested: bool,
     focus_search_requested: bool,
     sync_rail_focus_requested: bool,
+    /// Highlighted row of the open shortcut reference, moved with the arrow and page keys
+    /// (`None` until the keyboard is used in it).
+    shortcut_reference_cursor: Option<usize>,
     /// Unified focus, cursor/selection mirror, same-frame blur replay, and cross-input click
     /// isolation across all editable text inputs in the shell.
     text_edit: TextEditTracker,
@@ -410,6 +419,12 @@ pub struct FoveaApp {
     /// frame (`runner.rs:360-365`) to consume any queued text/IME commit before flushing & closing
     /// via [`Ui::close_window`].
     pending_close_window: bool,
+    /// What a deferred close turns into once its redraw frame has flushed the drafts: closing
+    /// the window (always, outside tray mode), hiding it to the tray, or exiting from the tray.
+    pending_close_intent: crate::tray::CloseIntent,
+    /// System tray residency (`F-05`); `None` until [`FoveaApp::enable_tray_mode`], so closing
+    /// the window ends the process exactly as before.
+    tray: Option<crate::tray::TrayLink>,
     last_error: Option<String>,
     /// Outcome of the most recent successful JSON export or import in this session.
     last_data_transfer_notice: Option<DataTransferNotice>,
@@ -516,6 +531,7 @@ impl FoveaApp {
             last_loaded_local_date: None,
             next_temporal_boundary_at: None,
             wake_slot: None,
+            global_quick_entry: None,
             test_clock_utc: None,
             show_sidebar: true,
             show_inspector: true,
@@ -556,9 +572,12 @@ impl FoveaApp {
             focus_quick_capture_requested: false,
             focus_search_requested: false,
             sync_rail_focus_requested: false,
+            shortcut_reference_cursor: None,
             text_edit: TextEditTracker::default(),
             deferred_shell_actions: Vec::new(),
             pending_close_window: false,
+            pending_close_intent: crate::tray::CloseIntent::Close,
+            tray: None,
             last_error: None,
             last_data_transfer_notice: None,
             daily_backup: None,
@@ -662,6 +681,94 @@ impl FoveaApp {
             state.next_wakeup_at = Some(target);
             cvar.notify_one();
         }
+    }
+
+    /// Registers the system-wide hotkey that summons Inbox quick entry from anywhere (`F-03`).
+    ///
+    /// Opt-in for the real desktop runner ([`crate::run`]); [`FoveaApp::open`] and
+    /// [`FoveaApp::with_storage`] never register anything. Keep the returned guard alive while the
+    /// window runs: dropping it unregisters the hotkey and stops its listener thread.
+    ///
+    /// When another program already owns `combo`, records a Chinese message naming it in the
+    /// error banner and returns `None`; the app keeps working and `Ctrl+Shift+N` still opens quick
+    /// entry inside the window. Platforms without a global-hotkey backend return `None` quietly.
+    pub fn enable_global_quick_entry_hotkey(
+        &mut self,
+        combo: crate::global_hotkey::HotkeyCombo,
+    ) -> Option<crate::global_hotkey::GlobalHotkeyGuard> {
+        self.enable_global_quick_entry_hotkey_with(|signal| {
+            crate::global_hotkey::GlobalHotkeyGuard::register(combo, signal)
+        })
+    }
+
+    /// [`FoveaApp::enable_global_quick_entry_hotkey`] with the registration step injected, so
+    /// tests can exercise the failure path without registering a real system-wide hotkey.
+    fn enable_global_quick_entry_hotkey_with(
+        &mut self,
+        register: impl FnOnce(
+            crate::global_hotkey::QuickEntrySignal,
+        ) -> Result<
+            crate::global_hotkey::GlobalHotkeyGuard,
+            crate::global_hotkey::HotkeyRegisterError,
+        >,
+    ) -> Option<crate::global_hotkey::GlobalHotkeyGuard> {
+        match register(self.global_quick_entry_signal()) {
+            Ok(guard) => Some(guard),
+            Err(crate::global_hotkey::HotkeyRegisterError::Unsupported(_)) => None,
+            Err(err) => {
+                self.last_error = Some(err.to_string());
+                None
+            }
+        }
+    }
+
+    /// Handle through which other threads summon quick entry (`F-03`): the hotkey listener, or
+    /// any other host integration such as a tray menu item. A
+    /// [`request`](crate::global_hotkey::QuickEntrySignal::request) followed by
+    /// [`wake`](crate::global_hotkey::QuickEntrySignal::wake) opens Inbox quick entry on the next
+    /// frame, exactly like `Ctrl+Shift+N`.
+    ///
+    /// Attaches a signal on first use; registers nothing by itself.
+    pub fn global_quick_entry_signal(&mut self) -> crate::global_hotkey::QuickEntrySignal {
+        self.global_quick_entry
+            .get_or_insert_with(crate::global_hotkey::QuickEntrySignal::new)
+            .clone()
+    }
+
+    /// Behaves as if the system-wide quick-entry hotkey had just been pressed (`F-03`), without
+    /// Win32: the next frame saves pending drafts, opens Inbox quick entry from whatever view is
+    /// showing, and puts the caret in the capture field. Repeated calls before that frame count
+    /// once.
+    pub fn trigger_global_quick_entry(&mut self) {
+        self.global_quick_entry_signal().request();
+    }
+
+    /// Takes a pending global-hotkey request (`F-03`) and runs the `Ctrl+Shift+N` command for it.
+    ///
+    /// Called after every input on the pass has updated its draft, like the other deferred
+    /// commands, so the draft flush that quick entry performs first never drops trailing text.
+    /// Also publishes the UI waker the listener thread uses to wake a resting window.
+    fn handle_global_quick_entry_request(&mut self, ui: &mut Ui<'_>) {
+        // The capture field lives in the main window; any other window must not take the request.
+        let Some(signal) = self
+            .global_quick_entry
+            .as_ref()
+            .filter(|_| ui.window() == Window::MAIN)
+        else {
+            return;
+        };
+        signal.publish_waker(|| ui.waker());
+        if !signal.take_request() {
+            return;
+        }
+        // `ui.action(FocusQuickEntry)` reports a triggered action on the next pass of this same
+        // frame, where `handle_commands` saves pending drafts and focuses the capture field, so
+        // the caret is in place by the end of the frame.
+        ui.trigger(AppCommand::FocusQuickEntry);
+        // The listener thread already restored and foregrounded the window; this is CPUI's
+        // fallback for when Windows refused that, and a no-op for a window already in front.
+        ui.focus_window();
+        ui.request_repaint();
     }
 
     /// Returns the cached next temporal boundary (for diagnostics and deterministic tests).
@@ -5343,6 +5450,12 @@ impl FoveaApp {
     }
 
     fn handle_commands(&mut self, ui: &mut Ui<'_>) {
+        // Declared before any command is read: while the reference is open CPUI keeps the
+        // keyboard inside it, so every command below stays inert until it closes.
+        let palette = Palette::from_theme(&ui.theme());
+        render_shortcut_reference_dialog(ui, &palette, &mut self.shortcut_reference_cursor);
+        let reference_open = ui.is_dialog_open(SHORTCUT_DIALOG_KEY);
+
         let mut view_switched = false;
         if ui.action(AppCommand::ViewInbox) {
             view_switched = self.navigate_to_view(BuiltInView::Inbox);
@@ -5428,14 +5541,86 @@ impl FoveaApp {
             ui.request_repaint();
         }
 
-        // Unclaimed keyboard shortcuts (automatically ignored while TextInput or rail has focus).
-        if ui.key_pressed(Key::Delete) {
+        // Every command below calls the same method as its mouse equivalent, so pending inspector
+        // or outline drafts are flushed (or block the command) exactly as they would for a click.
+        if ui.action(AppCommand::ShowShortcuts) {
+            self.shortcut_reference_cursor = None;
+            ui.open_dialog(SHORTCUT_DIALOG_KEY);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::ToggleTaskComplete)
+            && let Some(task_id) = self.selected_task_id
+        {
+            let _ = self.toggle_task_completion(task_id);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::ToggleFlag) {
+            let _ = self.toggle_selected_flag();
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::AddSubtask)
+            && let Some(task_id) = self.selected_task_id
+        {
+            let _ = self.add_subtask(task_id, None);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::EditTitle) {
+            let _ = self.edit_selected_title();
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::PrevOutlineItem) {
+            let _ = self.select_adjacent_outline_item(-1);
+            ui.request_repaint();
+        } else if ui.action(AppCommand::NextOutlineItem) {
+            let _ = self.select_adjacent_outline_item(1);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::NewProject) && self.show_outline_of(BuiltInView::Projects) {
+            let folder_id = self.default_target_folder_id();
+            self.open_outline_editor(OutlineEditorMode::CreateProject { folder_id });
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::NewFolder) && self.show_outline_of(BuiltInView::Projects) {
+            let parent_folder_id = self.default_target_folder_id();
+            self.open_outline_editor(OutlineEditorMode::CreateFolder { parent_folder_id });
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::NewTag) && self.show_outline_of(BuiltInView::Tags) {
+            self.open_outline_editor(OutlineEditorMode::CreateTag {
+                parent_tag_id: None,
+            });
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::MarkReviewed)
+            && !self.is_searching()
+            && self.active_view == BuiltInView::Review
+            && let Some(project_id) = self.selected_review_project_id
+        {
+            let _ = self.mark_project_reviewed(project_id);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::ExportData) {
+            self.request_data_export(ui);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::ImportData) {
+            self.request_data_import(ui);
+            ui.request_repaint();
+        }
+
+        // Plain keys the shell reads directly. A focused text input or rail item claims them, so
+        // they never act while typing; the open reference dialog does not claim them, so they
+        // are skipped explicitly while it shows.
+        if reference_open {
+            return;
+        }
+        if plain_key_pressed(ui, Key::Delete) {
             let _ = self.soft_delete_selected_task();
             ui.request_repaint();
-        } else if ui.key_pressed(Key::Down) && !self.tasks.is_empty() {
+        } else if plain_key_pressed(ui, Key::Down) && !self.tasks.is_empty() {
             self.select_adjacent_task(1);
             ui.request_repaint();
-        } else if ui.key_pressed(Key::Up) && !self.tasks.is_empty() {
+        } else if plain_key_pressed(ui, Key::Up) && !self.tasks.is_empty() {
             self.select_adjacent_task(-1);
             ui.request_repaint();
         } else if ui.key_pressed(Key::Escape) {
@@ -5463,6 +5648,184 @@ impl FoveaApp {
         self.focus_quick_capture_requested = true;
     }
 
+    /// Project the inspector shows for the current selection: the selected task's project, else
+    /// the project selected in the Projects or Review view.
+    fn inspector_context_project_id(&self) -> Option<Uuid> {
+        let selected_task = self
+            .selected_task_id
+            .and_then(|id| self.tasks.iter().find(|item| item.task.id == id));
+        if let Some(item) = selected_task
+            && let Some(pid) = item.task.project_id
+        {
+            self.all_projects
+                .iter()
+                .find(|s| s.project.id == pid)
+                .map(|s| s.project.id)
+        } else if !self.is_searching() && self.active_view == BuiltInView::Projects {
+            self.selected_project_id.and_then(|pid| {
+                self.projects
+                    .iter()
+                    .find(|s| s.project.id == pid)
+                    .map(|s| s.project.id)
+            })
+        } else if !self.is_searching() && self.active_view == BuiltInView::Review {
+            self.selected_review_project_id.and_then(|pid| {
+                self.all_projects
+                    .iter()
+                    .find(|s| s.project.id == pid)
+                    .map(|s| s.project.id)
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Selects `project_id` in the Review outline and loads its tasks, once pending drafts are
+    /// saved.
+    fn select_review_project(&mut self, project_id: Uuid) {
+        if self.flush_pending_edits() {
+            self.selected_review_project_id = Some(project_id);
+            self.selected_task_id = None;
+            self.inspector.inspect_project_override = false;
+            self.appear.clear_tasks();
+            self.reload_current_view_recording_error();
+        }
+    }
+
+    /// Toggles the flag of the selected task, or of the shown project when no task is selected,
+    /// matching the flag buttons on task rows and on the project header.
+    fn toggle_selected_flag(&mut self) -> bool {
+        if let Some(task_id) = self.selected_task_id {
+            return self.toggle_task_flagged(task_id);
+        }
+        match self.inspector_context_project_id() {
+            Some(project_id) => self.toggle_project_flagged(project_id),
+            None => false,
+        }
+    }
+
+    /// Starts editing the selection's title from the keyboard (`F2`): the inspector title of the
+    /// selected task or shown project (revealing the inspector), otherwise the outline rename
+    /// editor of the selected folder or tag. Returns whether anything was focused or opened.
+    fn edit_selected_title(&mut self) -> bool {
+        if self.selected_task().is_some() || self.inspector_context_project_id().is_some() {
+            self.show_inspector = true;
+            self.inspector.focus_request = Some(InspectorFocusRequest::Title);
+            return true;
+        }
+        let rename = match self.active_view {
+            BuiltInView::Projects => self
+                .selected_folder_id
+                .map(|folder_id| OutlineEditorMode::RenameFolder { folder_id }),
+            BuiltInView::Tags => self
+                .selected_tag_id
+                .map(|tag_id| OutlineEditorMode::RenameTag { tag_id }),
+            BuiltInView::Inbox
+            | BuiltInView::Forecast
+            | BuiltInView::Flagged
+            | BuiltInView::Review => None,
+        };
+        let Some(mode) = rename else {
+            return false;
+        };
+        self.show_sidebar = true;
+        self.open_outline_editor(mode);
+        true
+    }
+
+    /// Switches to `view` as its rail item would (unless already there) and reveals the sidebar
+    /// so the outline's inline editor can show. Returns `false` when pending drafts block the
+    /// switch.
+    fn show_outline_of(&mut self, view: BuiltInView) -> bool {
+        if self.active_view != view {
+            if !self.navigate_to_view(view) {
+                return false;
+            }
+            self.sync_rail_focus_requested = true;
+        }
+        self.show_sidebar = true;
+        true
+    }
+
+    /// Selects the outline row `delta` rows away from the current one in the Projects, Tags, or
+    /// Review view, going through the same selection methods as a click on the row. Stops at
+    /// either end; from no selection it starts at the first (or, going up, the last) row.
+    fn select_adjacent_outline_item(&mut self, delta: isize) -> bool {
+        match self.active_view {
+            BuiltInView::Projects => {
+                let rows = flatten_project_outline(
+                    &self.folders,
+                    &self.projects,
+                    &self.collapsed_folder_ids,
+                );
+                let current = rows.iter().position(|row| match row.kind {
+                    ProjectOutlineRowKind::Folder { folder_id, .. } => {
+                        self.selected_project_id.is_none()
+                            && self.selected_folder_id == Some(folder_id)
+                    }
+                    ProjectOutlineRowKind::Project { project_id } => {
+                        self.selected_project_id == Some(project_id)
+                    }
+                });
+                let Some(target) = adjacent_index(current, delta, rows.len()) else {
+                    return false;
+                };
+                match rows[target].kind {
+                    ProjectOutlineRowKind::Folder { folder_id, .. } => {
+                        self.select_folder(folder_id);
+                        if self.selected_folder_id != Some(folder_id) {
+                            return false;
+                        }
+                        self.pending_scroll_to_project_outline =
+                            Some(AppearEntity::Folder(folder_id));
+                    }
+                    ProjectOutlineRowKind::Project { project_id } => {
+                        self.select_project(project_id);
+                        if self.selected_project_id != Some(project_id) {
+                            return false;
+                        }
+                        self.pending_scroll_to_project_outline =
+                            Some(AppearEntity::Project(project_id));
+                    }
+                }
+                true
+            }
+            BuiltInView::Tags => {
+                let rows = flatten_tag_outline(&self.tags, &self.collapsed_tag_ids);
+                let current = rows
+                    .iter()
+                    .position(|row| self.selected_tag_id == Some(row.tag_id));
+                let Some(target) = adjacent_index(current, delta, rows.len()) else {
+                    return false;
+                };
+                let tag_id = rows[target].tag_id;
+                self.select_tag(tag_id);
+                if self.selected_tag_id != Some(tag_id) {
+                    return false;
+                }
+                self.pending_scroll_to_tag_outline = Some(tag_id);
+                true
+            }
+            BuiltInView::Review => {
+                let ids: Vec<Uuid> = self
+                    .review_model
+                    .visible_outline_projects()
+                    .into_iter()
+                    .map(|project| project.project_id)
+                    .collect();
+                let current = ids
+                    .iter()
+                    .position(|&id| self.selected_review_project_id == Some(id));
+                let Some(target) = adjacent_index(current, delta, ids.len()) else {
+                    return false;
+                };
+                self.select_review_project(ids[target]);
+                self.selected_review_project_id == Some(ids[target])
+            }
+            BuiltInView::Inbox | BuiltInView::Forecast | BuiltInView::Flagged => false,
+        }
+    }
+
     fn render_toolbar(&mut self, ui: &mut Ui<'_>, palette: &Palette, window_w: f32) {
         let search_w = if window_w < 620.0 {
             (window_w * 0.2).clamp(80.0, 140.0)
@@ -5486,6 +5849,10 @@ impl FoveaApp {
                     } else {
                         IconName::SidebarCollapsed
                     };
+                    let sidebar_tip = format!(
+                        "显示或隐藏左侧图标轨{}",
+                        shortcut_hint(ui, AppCommand::ToggleSidebar)
+                    );
                     if toolbar_button(
                         ui,
                         palette,
@@ -5494,7 +5861,7 @@ impl FoveaApp {
                         44.0,
                         false,
                         false,
-                        "显示或隐藏左侧图标轨 (Ctrl+B)",
+                        &sidebar_tip,
                     ) {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::ToggleSidebar);
@@ -5516,8 +5883,12 @@ impl FoveaApp {
 
                     let filter_label =
                         ViewAvailabilityFilter::from_core(self.view_filter).label();
+                    let filter_hint = ui
+                        .key_for(AppCommand::ToggleIncludeClosed)
+                        .map(|key| format!(" ({key} 切换过滤)"))
+                        .unwrap_or_default();
                     let display_tip = format!(
-                        "显示选项：当前「{filter_label}」· 即将到期 {} 天内 (Ctrl+Shift+H 切换过滤)",
+                        "显示选项：当前「{filter_label}」· 即将到期 {} 天内{filter_hint}",
                         self.due_soon_days
                     );
                     let display_resp = toolbar_button_response(
@@ -5563,6 +5934,14 @@ impl FoveaApp {
                         self.display_options.due_soon_was_focused = false;
                     }
 
+                    let export_key = ui.key_for(AppCommand::ExportData);
+                    let import_key = ui.key_for(AppCommand::ImportData);
+                    let data_tip = match (export_key, import_key) {
+                        (Some(export_key), Some(import_key)) => format!(
+                            "导出全部数据为 JSON，或从 JSON 导入并合并 (导出 {export_key} · 导入 {import_key})"
+                        ),
+                        _ => "导出全部数据为 JSON，或从 JSON 导入并合并".to_string(),
+                    };
                     let data_resp = toolbar_button_response(
                         ui,
                         palette,
@@ -5571,7 +5950,7 @@ impl FoveaApp {
                         44.0,
                         false,
                         false,
-                        "导出全部数据为 JSON，或从 JSON 导入并合并",
+                        &data_tip,
                     );
                     ui.popover(&data_resp)
                         .w(300)
@@ -5601,6 +5980,10 @@ impl FoveaApp {
 
                 // Center group: + New Action, Quick Entry
                 ui.row().gap(6).items_center().children(|ui| {
+                    let new_action_tip = format!(
+                        "在当前视图新建一条动作并选中{}",
+                        shortcut_hint(ui, AppCommand::NewTask)
+                    );
                     if toolbar_button(
                         ui,
                         palette,
@@ -5609,17 +5992,21 @@ impl FoveaApp {
                         58.0,
                         false,
                         false,
-                        "在当前视图新建一条动作并选中 (Ctrl+N)",
+                        &new_action_tip,
                     ) {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::CreateNewAction);
                     }
 
+                    let quick_entry_tip = format!(
+                        "快速入口：直接收集新任务到收件箱{}",
+                        shortcut_hint(ui, AppCommand::FocusQuickEntry)
+                    );
                     if toolbar_quick_entry_button(
                         ui,
                         palette,
                         self.inbox_quick_entry_mode,
-                        "快速入口：直接收集新任务到收件箱 (Ctrl+Shift+N)",
+                        &quick_entry_tip,
                     ) {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::RequestFocusQuickEntry);
@@ -5667,6 +6054,10 @@ impl FoveaApp {
                                 .text_color(palette.toolbar_label);
                         });
 
+                    let inspector_tip = format!(
+                        "显示或隐藏右侧检查器{}",
+                        shortcut_hint(ui, AppCommand::ToggleInspector)
+                    );
                     if toolbar_button(
                         ui,
                         palette,
@@ -5675,7 +6066,7 @@ impl FoveaApp {
                         48.0,
                         false,
                         false,
-                        "显示或隐藏右侧检查器 (Ctrl+I)",
+                        &inspector_tip,
                     ) {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::ToggleInspector);
@@ -5771,12 +6162,16 @@ impl FoveaApp {
 
                 ui.spacer();
 
+                let refresh_tip = format!(
+                    "刷新工作区计数与任务列表{}",
+                    shortcut_hint(ui, AppCommand::Refresh)
+                );
                 if stage_action_icon_button(
                     ui,
                     palette,
                     IconName::Refresh,
                     "刷新工作区",
-                    "刷新工作区计数与任务列表 (F5)",
+                    &refresh_tip,
                     false,
                     false,
                 ) {
@@ -5848,12 +6243,20 @@ impl FoveaApp {
                             .w_fill()
                             .truncate();
 
+                        let new_project_tip = format!(
+                            "新建项目（在选中文件夹内或根级）{}",
+                            shortcut_hint(ui, AppCommand::NewProject)
+                        );
+                        let new_folder_tip = format!(
+                            "新建文件夹（在选中文件夹内或根级）{}",
+                            shortcut_hint(ui, AppCommand::NewFolder)
+                        );
                         if outline_icon_button(
                             ui,
                             palette,
                             IconName::Plus,
                             "新建项目",
-                            "新建项目（在选中文件夹内或根级）",
+                            &new_project_tip,
                             matches!(
                                 self.outline_editor.as_ref().map(|e| &e.mode),
                                 Some(OutlineEditorMode::CreateProject { .. })
@@ -5868,7 +6271,7 @@ impl FoveaApp {
                             palette,
                             IconName::FolderPlus,
                             "新建文件夹",
-                            "新建文件夹（在选中文件夹内或根级）",
+                            &new_folder_tip,
                             matches!(
                                 self.outline_editor.as_ref().map(|e| &e.mode),
                                 Some(OutlineEditorMode::CreateFolder { .. })
@@ -6194,12 +6597,16 @@ impl FoveaApp {
                                 .text_color(palette.text_secondary)
                                 .truncate();
                             ui.row().w_fill().gap(2).items_center().children(|ui| {
+                                let rename_tip = format!(
+                                    "重命名当前选中文件夹{}",
+                                    shortcut_hint(ui, AppCommand::EditTitle)
+                                );
                                 if outline_icon_button(
                                     ui,
                                     palette,
                                     IconName::Edit,
                                     "重命名文件夹",
-                                    "重命名当前选中文件夹",
+                                    &rename_tip,
                                     false,
                                     false,
                                     false,
@@ -6276,12 +6683,18 @@ impl FoveaApp {
                                 ) {
                                     toggle_flag_project = Some(project.id);
                                 }
+                                let rename_tip = match ui.key_for(AppCommand::EditTitle) {
+                                    Some(key) => {
+                                        format!("重命名当前选中项目（{key} 可在检查器中编辑标题）")
+                                    }
+                                    None => "重命名当前选中项目".to_string(),
+                                };
                                 if outline_icon_button(
                                     ui,
                                     palette,
                                     IconName::Edit,
                                     "重命名项目",
-                                    "重命名当前选中项目",
+                                    &rename_tip,
                                     false,
                                     false,
                                     false,
@@ -6420,12 +6833,14 @@ impl FoveaApp {
                             .w_fill()
                             .truncate();
 
+                        let new_tag_tip =
+                            format!("新建根级标签{}", shortcut_hint(ui, AppCommand::NewTag));
                         if outline_icon_button(
                             ui,
                             palette,
                             IconName::Plus,
                             "新建根标签",
-                            "新建根级标签",
+                            &new_tag_tip,
                             matches!(
                                 self.outline_editor.as_ref().map(|e| &e.mode),
                                 Some(OutlineEditorMode::CreateTag {
@@ -6632,12 +7047,18 @@ impl FoveaApp {
                             .text_color(palette.text_secondary)
                             .truncate();
                             ui.row().w_fill().gap(2).items_center().children(|ui| {
+                                let rename_tip = match ui.key_for(AppCommand::EditTitle) {
+                                    Some(key) => {
+                                        format!("重命名当前选中标签（未选中任务时按 {key}）")
+                                    }
+                                    None => "重命名当前选中标签".to_string(),
+                                };
                                 if outline_icon_button(
                                     ui,
                                     palette,
                                     IconName::Edit,
                                     "重命名标签",
-                                    "重命名当前选中标签",
+                                    &rename_tip,
                                     false,
                                     false,
                                     false,
@@ -7154,6 +7575,16 @@ impl FoveaApp {
         let has_selected_task = self.selected_task().is_some();
         let can_move_up = self.can_move_selected_up();
         let can_move_down = self.can_move_selected_down();
+        let move_up_tip = format!(
+            "上移当前选中任务{}",
+            shortcut_hint(ui, AppCommand::MoveTaskUp)
+        );
+        let move_down_tip = format!(
+            "下移当前选中任务{}",
+            shortcut_hint(ui, AppCommand::MoveTaskDown)
+        );
+        let delete_tip = format!("删除当前选中任务{}", plain_key_hint(Key::Delete));
+        let new_task_hint = shortcut_hint(ui, AppCommand::NewTask);
 
         let mut move_up_clicked = false;
         let mut move_down_clicked = false;
@@ -7330,7 +7761,7 @@ impl FoveaApp {
                                         palette,
                                         IconName::ArrowUp,
                                         "上移任务",
-                                        "上移当前选中任务 (Ctrl+Shift+Up)",
+                                        &move_up_tip,
                                         !can_move_up,
                                         false,
                                     ) {
@@ -7341,7 +7772,7 @@ impl FoveaApp {
                                         palette,
                                         IconName::ArrowDown,
                                         "下移任务",
-                                        "下移当前选中任务 (Ctrl+Shift+Down)",
+                                        &move_down_tip,
                                         !can_move_down,
                                         false,
                                     ) {
@@ -7352,7 +7783,7 @@ impl FoveaApp {
                                         palette,
                                         IconName::Trash,
                                         "删除任务",
-                                        "删除当前选中任务 (Delete)",
+                                        &delete_tip,
                                         false,
                                         true,
                                     ) {
@@ -7631,7 +8062,7 @@ impl FoveaApp {
                                         palette,
                                         IconName::ArrowUp,
                                         "上移任务",
-                                        "上移当前选中任务 (Ctrl+Shift+Up)",
+                                        &move_up_tip,
                                         !can_move_up,
                                         false,
                                     ) {
@@ -7642,7 +8073,7 @@ impl FoveaApp {
                                         palette,
                                         IconName::ArrowDown,
                                         "下移任务",
-                                        "下移当前选中任务 (Ctrl+Shift+Down)",
+                                        &move_down_tip,
                                         !can_move_down,
                                         false,
                                     ) {
@@ -7653,7 +8084,7 @@ impl FoveaApp {
                                         palette,
                                         IconName::Trash,
                                         "删除任务",
-                                        "删除当前选中任务 (Delete)",
+                                        &delete_tip,
                                         false,
                                         true,
                                     ) {
@@ -7764,7 +8195,7 @@ impl FoveaApp {
                                     palette,
                                     IconName::ArrowUp,
                                     "上移任务",
-                                    "上移当前选中任务 (Ctrl+Shift+Up)",
+                                    &move_up_tip,
                                     !can_move_up,
                                     false,
                                 ) {
@@ -7775,7 +8206,7 @@ impl FoveaApp {
                                     palette,
                                     IconName::ArrowDown,
                                     "下移任务",
-                                    "下移当前选中任务 (Ctrl+Shift+Down)",
+                                    &move_down_tip,
                                     !can_move_down,
                                     false,
                                 ) {
@@ -7786,7 +8217,7 @@ impl FoveaApp {
                                     palette,
                                     IconName::Trash,
                                     "删除任务",
-                                    "删除当前选中任务 (Delete)",
+                                    &delete_tip,
                                     false,
                                     true,
                                 ) {
@@ -8091,15 +8522,15 @@ impl FoveaApp {
                                 } else if let Some(summary) = &selected_project {
                                     ui.empty(format!("「{}」暂无动作", summary.project.title))
                                         .icon(IconName::Folders)
-                                        .description(
-                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动归属到本项目。",
-                                        );
+                                        .description(format!(
+                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」{new_task_hint} 自动归属到本项目。"
+                                        ));
                                 } else if let Some(summary) = &selected_tag {
                                     ui.empty(format!("标签「{}」暂无关联任务", summary.tag.title))
                                         .icon(IconName::Tag)
-                                        .description(
-                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」(Ctrl+N) 自动打上该标签。",
-                                        );
+                                        .description(format!(
+                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」{new_task_hint} 自动打上该标签。"
+                                        ));
                                 } else {
                                     ui.empty(view.empty_title())
                                         .icon(view.icon())
@@ -8397,35 +8828,7 @@ impl FoveaApp {
     }
 
     fn render_inspector(&mut self, ui: &mut Ui<'_>, palette: &Palette, now_local: NaiveDateTime) {
-        let context_project_id = {
-            let selected_task = self
-                .selected_task_id
-                .and_then(|id| self.tasks.iter().find(|item| item.task.id == id));
-            if let Some(item) = selected_task
-                && let Some(pid) = item.task.project_id
-            {
-                self.all_projects
-                    .iter()
-                    .find(|s| s.project.id == pid)
-                    .map(|s| s.project.id)
-            } else if !self.is_searching() && self.active_view == BuiltInView::Projects {
-                self.selected_project_id.and_then(|pid| {
-                    self.projects
-                        .iter()
-                        .find(|s| s.project.id == pid)
-                        .map(|s| s.project.id)
-                })
-            } else if !self.is_searching() && self.active_view == BuiltInView::Review {
-                self.selected_review_project_id.and_then(|pid| {
-                    self.all_projects
-                        .iter()
-                        .find(|s| s.project.id == pid)
-                        .map(|s| s.project.id)
-                })
-            } else {
-                None
-            }
-        };
+        let context_project_id = self.inspector_context_project_id();
 
         // If the inspector is binding to `context_project_id` for the first time while a
         // main-stage or outline inline editor already holds unsaved edits for that project,
@@ -8759,13 +9162,7 @@ impl FoveaApp {
                 },
                 DeferredShellAction::Review(review_action) => match review_action {
                     ReviewUiAction::SelectProject(pid) => {
-                        if self.flush_pending_edits() {
-                            self.selected_review_project_id = Some(pid);
-                            self.selected_task_id = None;
-                            self.inspector.inspect_project_override = false;
-                            self.appear.clear_tasks();
-                            self.reload_current_view_recording_error();
-                        }
+                        self.select_review_project(pid);
                     }
                     ReviewUiAction::ToggleOutlineMode => {
                         if self.flush_pending_edits() {
@@ -8919,6 +9316,45 @@ impl FoveaApp {
         }
         ui.request_repaint();
     }
+}
+
+/// Index `delta` rows away from `current` within `len` rows, clamped to the ends. From no
+/// current row, moving down starts at the first row and moving up at the last. `None` when there
+/// are no rows or the selection would not move.
+fn adjacent_index(current: Option<usize>, delta: isize, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let target = match current {
+        Some(idx) => idx.saturating_add_signed(delta).min(last),
+        None if delta >= 0 => 0,
+        None => last,
+    };
+    (Some(target) != current).then_some(target)
+}
+
+/// Whether `key` was pressed on its own and left unclaimed by the focused widget.
+///
+/// CPUI also reports the bare key of a chord such as `Ctrl+Shift+Up` or `Alt+Down`, so without
+/// this check a chord would run its own command and then move the task selection as well.
+fn plain_key_pressed(ui: &Ui<'_>, key: Key) -> bool {
+    ui.key_pressed(key)
+        && !ui
+            .input()
+            .shortcuts
+            .iter()
+            .any(|shortcut| shortcut.key == KeyCode::Named(key) && shortcut.mods != Mods::default())
+}
+
+/// ` (key)` naming the first key bound to `command` on this platform (`Ctrl+B`, `⌘B`), or nothing
+/// when it is unbound, so tooltips always show the key that actually works.
+fn shortcut_hint(ui: &Ui<'_>, command: AppCommand) -> String {
+    ui.key_for(command)
+        .map(|key| format!(" ({key})"))
+        .unwrap_or_default()
+}
+
+/// ` (key)` for a key the shell reads directly, formatted the platform's way (`Delete`, `⌦`).
+fn plain_key_hint(key: Key) -> String {
+    format!(" ({})", Shortcut::new(key))
 }
 
 fn task_availability_badge(item: &TaskItemView) -> Option<AvailabilityBadgeKind> {
@@ -9890,6 +10326,114 @@ impl FoveaApp {
         }
         flushed
     }
+
+    /// Turns on system tray residency (`F-05`): from now on closing the main window flushes
+    /// drafts exactly as closing did and then hides the window instead of ending the process,
+    /// and the tray menu's `退出` flushes and really exits. Only `crate::run` enables it, so
+    /// [`FoveaApp::open`], [`FoveaApp::with_storage`] and headless tests keep closing = exiting.
+    pub(crate) fn enable_tray_mode(&mut self, link: crate::tray::TrayLink) {
+        link.signals().mark_app_attached();
+        self.tray = Some(link);
+    }
+
+    /// Whether closing the main window hides it to the system tray instead of exiting.
+    pub fn is_tray_mode_enabled(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    /// Makes the next close request end the process even in tray mode, after the same draft
+    /// flush as any close (the tray menu's `退出` does this). Without tray mode every close
+    /// already exits, so this does nothing.
+    pub fn request_exit(&mut self) {
+        if let Some(tray) = &self.tray {
+            tray.signals().request_exit();
+        }
+    }
+
+    /// Tray-aware close handling behind [`App::close_requested`]; `window_minimized` as for
+    /// [`Self::handle_close_requested`], which does the draining and flushing in every case.
+    /// Returns `true` only when CPUI should close the window and so end the process.
+    fn handle_tray_close_requested(&mut self, window_minimized: bool) -> bool {
+        use crate::tray::CloseIntent;
+
+        let intent = self
+            .tray
+            .as_ref()
+            .map_or(CloseIntent::Close, crate::tray::TrayLink::take_close_intent);
+        self.pending_close_intent = intent;
+        match intent {
+            CloseIntent::Close => self.handle_close_requested(window_minimized),
+            CloseIntent::HideToTray => {
+                // A deferred close (focused input) hides from its redraw frame instead; a failed
+                // flush keeps the window open with the error banner, as a failed close does.
+                if self.handle_close_requested(window_minimized) {
+                    self.hide_to_tray();
+                }
+                if !self.pending_close_window {
+                    self.pending_close_intent = CloseIntent::Close;
+                }
+                false
+            }
+            CloseIntent::Exit => {
+                // A hidden window draws no frames, so like a minimized one it must flush now
+                // rather than wait for a redraw frame that never comes.
+                let hidden = self
+                    .tray
+                    .as_ref()
+                    .is_some_and(|tray| tray.window().is_hidden());
+                if self.handle_close_requested(window_minimized || hidden) {
+                    return true;
+                }
+                if !self.pending_close_window {
+                    // The flush failed. Never lose the drafts silently: bring the window back so
+                    // the error banner is seen; the drafts stay in memory for a retry.
+                    self.pending_close_intent = CloseIntent::Close;
+                    if let Some(tray) = &self.tray {
+                        let _ = tray.window().show();
+                    }
+                }
+                false
+            }
+            CloseIntent::KeepHidden => {
+                self.pending_close_intent = CloseIntent::Close;
+                self.run_background_tick();
+                false
+            }
+        }
+    }
+
+    fn hide_to_tray(&mut self) {
+        if let Some(tray) = &self.tray {
+            let _ = tray.window().hide();
+        }
+    }
+
+    /// The housekeeping a frame starts with, for when no frame can run because the window is
+    /// hidden in the tray (or minimized): due notifications, temporal refreshes and the daily
+    /// backup, then re-arming the desktop wake timer. Called through the tray host's background
+    /// tick (see `crate::tray`); renders nothing.
+    fn run_background_tick(&mut self) {
+        let now_utc = self.now_utc();
+        let now_local = now_utc.with_timezone(&Local).naive_local();
+        let _ = self.maybe_refresh_temporal_and_due_on_frame(now_local, now_utc);
+        let _ = self.run_daily_backup_if_due(now_local.date());
+        self.arm_desktop_wakeup(self.now_utc());
+    }
+
+    /// Publishes the next wake boundary to the desktop wake timer without a [`Ui`] (the waker is
+    /// already installed by then).
+    fn arm_desktop_wakeup(&self, now_utc: DateTime<Utc>) {
+        let Some(slot) = &self.wake_slot else {
+            return;
+        };
+        let target = self.next_wakeup_at(now_utc);
+        let (lock, cvar) = &**slot;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.next_wakeup_at != Some(target) {
+            state.next_wakeup_at = Some(target);
+            cvar.notify_one();
+        }
+    }
 }
 
 impl App for FoveaApp {
@@ -9949,6 +10493,7 @@ impl App for FoveaApp {
         self.execute_deferred_shell_actions(ui);
         self.handle_commands(ui);
         self.handle_data_transfer_dialog_results(ui);
+        self.handle_global_quick_entry_request(ui);
 
         if temporal_changed {
             ui.request_repaint();
@@ -9965,8 +10510,16 @@ impl App for FoveaApp {
                 ui.request_repaint();
             } else {
                 self.pending_close_window = false;
+                let intent = std::mem::replace(
+                    &mut self.pending_close_intent,
+                    crate::tray::CloseIntent::Close,
+                );
                 if self.flush_pending_edits() {
-                    ui.close_window();
+                    if intent == crate::tray::CloseIntent::HideToTray {
+                        self.hide_to_tray();
+                    } else {
+                        ui.close_window();
+                    }
                 } else {
                     ui.request_repaint();
                 }
@@ -9978,7 +10531,18 @@ impl App for FoveaApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        self.handle_close_requested(crate::text_edit::is_main_window_minimized())
+        // In tray mode the wake timer delivers background ticks as close requests while the
+        // window is hidden or minimized: CPUI draws no frames then, and this is the only callback
+        // that reaches the app. The marker is set and consumed within one synchronous send.
+        if self
+            .tray
+            .as_ref()
+            .is_some_and(|tray| tray.signals().take_background_tick())
+        {
+            self.run_background_tick();
+            return false;
+        }
+        self.handle_tray_close_requested(crate::text_edit::is_main_window_minimized())
     }
 }
 
@@ -21577,5 +22141,1445 @@ mod tests {
         assert!(app.create_new_action().is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Label of the widget holding keyboard focus in CPUI's accessibility tree, if any.
+    fn focused_access_label(ctx: &Context) -> Option<String> {
+        let tree = ctx.accessibility();
+        tree.nodes
+            .iter()
+            .find(|(id, _)| *id == tree.focus)
+            .and_then(|(_, node)| node.label().map(str::to_string))
+    }
+
+    /// Whether the quick-capture field holds the caret, according to both the shell's text
+    /// tracker and CPUI's focus.
+    fn quick_capture_has_caret(ctx: &Context, app: &FoveaApp) -> bool {
+        app.text_edit.focused_field() == Some(crate::text_edit::TextFieldKey::QuickCapture)
+            && focused_access_label(ctx).as_deref() == Some("快速收集任务标题")
+    }
+
+    #[test]
+    fn global_quick_entry_hotkey_is_opt_in_and_inert_by_default() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        assert!(
+            app.global_quick_entry.is_none(),
+            "with_storage must not attach the global hotkey"
+        );
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        for _ in 0..3 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(!out.focus_window, "nothing may pull the window forward");
+        }
+        assert!(app.global_quick_entry.is_none());
+        assert!(!app.is_inbox_quick_entry_mode());
+        assert!(app.last_error().is_none());
+    }
+
+    #[test]
+    fn offscreen_global_quick_entry_hotkey_opens_inbox_capture_from_every_view() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "热键项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "热键标签".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create tag");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Every built-in view, then the global search stage.
+        let mut stages: Vec<(BuiltInView, bool)> = BuiltInView::all()
+            .iter()
+            .map(|&view| (view, false))
+            .collect();
+        stages.push((BuiltInView::Forecast, true));
+
+        for (view, global_search) in stages {
+            app.set_active_view(view);
+            match view {
+                BuiltInView::Projects => app.select_project(project.id),
+                BuiltInView::Tags => app.select_tag(tag.id),
+                _ => {}
+            }
+            if global_search {
+                app.set_search_scope(SearchScope::Everywhere);
+                app.set_search_query("热键");
+            }
+            assert!(!app.is_inbox_quick_entry_mode());
+
+            // Put the caret somewhere else first, so the hotkey has to move it.
+            ctx.input.shortcuts.push(Shortcut::command('f'));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(
+                focused_access_label(&ctx).as_deref(),
+                Some("搜索此处"),
+                "{view:?}: precondition, the search field has the caret"
+            );
+
+            app.trigger_global_quick_entry();
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                app.is_inbox_quick_entry_mode(),
+                "{view:?} (global search: {global_search}): the very next frame enters quick entry"
+            );
+            assert!(
+                quick_capture_has_caret(&ctx, &app),
+                "{view:?} (global search: {global_search}): the capture field needs the caret; \
+                 focus={:?}",
+                focused_access_label(&ctx)
+            );
+            assert!(out.ime, "{view:?}: the IME follows the capture field");
+            assert!(out.focus_window, "{view:?}: the window is brought forward");
+            assert_eq!(
+                app.active_view(),
+                view,
+                "quick entry captures into the Inbox without leaving the browsed view"
+            );
+            assert_eq!(app.is_searching(), global_search);
+            assert!(!app.global_quick_entry_signal().is_pending());
+
+            if global_search {
+                app.clear_search();
+                app.set_search_scope(SearchScope::CurrentView);
+            }
+        }
+        assert!(app.last_error().is_none(), "{:?}", app.last_error());
+    }
+
+    #[test]
+    fn offscreen_global_quick_entry_hotkey_flushes_unsaved_inspector_draft_first() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "热键前的标题".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Retitle the task in the inspector without pressing Enter or leaving the field.
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.pointer = None;
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("热键前未保存的标题");
+        let typing = ctx.frame(&mut target, &mut app);
+        assert!(typing.ime, "the inspector title still has the caret");
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .expect("query task")
+                .expect("task exists")
+                .title,
+            "热键前的标题",
+            "precondition: the draft is not saved yet"
+        );
+
+        // The hotkey fires from another program while the draft is pending.
+        app.trigger_global_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert!(app.last_error().is_none(), "{:?}", app.last_error());
+        let persisted = app
+            .storage()
+            .get_task(task.id)
+            .expect("query task")
+            .expect("task exists");
+        assert_eq!(
+            persisted.title, "热键前未保存的标题",
+            "the inspector draft must be saved before quick entry takes the caret"
+        );
+        assert_eq!(
+            app.tasks()
+                .iter()
+                .find(|item| item.task.id == task.id)
+                .map(|item| item.task.title.as_str()),
+            Some("热键前未保存的标题")
+        );
+        assert!(app.is_inbox_quick_entry_mode());
+        assert!(quick_capture_has_caret(&ctx, &app));
+
+        // Later frames keep the saved title and never resurrect the old one.
+        for _ in 0..2 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .expect("query task")
+                .expect("task exists")
+                .title,
+            "热键前未保存的标题"
+        );
+    }
+
+    #[test]
+    fn offscreen_repeated_global_quick_entry_triggers_are_idempotent() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "连按项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let io_before = app.sqlite_io_count();
+
+        // Several presses before the UI gets to them open quick entry once.
+        let from_listener = app.global_quick_entry_signal();
+        from_listener.request();
+        from_listener.request();
+        app.trigger_global_quick_entry();
+        let out = ctx.frame(&mut target, &mut app);
+        assert!(out.focus_window);
+        assert!(app.is_inbox_quick_entry_mode());
+        assert!(quick_capture_has_caret(&ctx, &app));
+        assert!(!from_listener.is_pending(), "the request is consumed once");
+        let idle = ctx.frame(&mut target, &mut app);
+        assert!(!idle.focus_window, "a consumed request is not replayed");
+
+        // A half-typed title survives another press, and nothing is created.
+        ctx.input.text.push_str("半句标题");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.quick_capture_draft(), "半句标题");
+
+        app.trigger_global_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.trigger_global_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_inbox_quick_entry_mode());
+        assert!(quick_capture_has_caret(&ctx, &app));
+        assert_eq!(app.quick_capture_draft(), "半句标题");
+        assert_eq!(app.counts().inbox_tasks, 0);
+        assert!(app.tasks().is_empty());
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert_eq!(app.selected_project_id(), Some(project.id));
+        assert_eq!(
+            app.sqlite_io_count(),
+            io_before,
+            "re-opening quick entry with nothing to save touches no SQLite"
+        );
+
+        // Typing continues where it left off.
+        ctx.input.text.push_str("补全");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.quick_capture_draft(), "半句标题补全");
+    }
+
+    #[test]
+    fn offscreen_global_quick_entry_hotkey_then_title_and_enter_creates_inbox_task() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        storage
+            .create_project(CreateProjectInput {
+                title: "其他项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        app.set_active_view(BuiltInView::Forecast);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 0);
+
+        app.trigger_global_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(quick_capture_has_caret(&ctx, &app));
+
+        // Type a title and press Enter, with no click in between.
+        ctx.input.text.push_str("从任意位置收集的想法");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(app.counts().inbox_tasks, 1);
+        let inbox = app
+            .storage()
+            .list_inbox_tasks(false)
+            .expect("list inbox tasks");
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].task.title, "从任意位置收集的想法");
+        assert_eq!(inbox[0].task.project_id, None);
+        assert_eq!(app.active_view(), BuiltInView::Forecast);
+        assert!(!app.is_inbox_quick_entry_mode());
+        assert!(app.quick_capture_draft().is_empty());
+        assert!(app.last_error().is_none(), "{:?}", app.last_error());
+    }
+
+    #[test]
+    fn offscreen_global_hotkey_registration_failure_is_reported_and_never_blocks_the_app() {
+        use crate::global_hotkey::{DEFAULT_QUICK_ENTRY_HOTKEY, HotkeyRegisterError};
+
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let combo = DEFAULT_QUICK_ENTRY_HOTKEY;
+
+        // Another program owns the combination.
+        let guard = app.enable_global_quick_entry_hotkey_with(|signal| {
+            assert!(!signal.is_pending());
+            Err(HotkeyRegisterError::AlreadyRegistered(combo))
+        });
+        assert!(guard.is_none());
+        let err = app
+            .last_error()
+            .expect("the failure must be surfaced")
+            .to_string();
+        assert!(
+            err.contains("Ctrl+Alt+Space") && err.contains("占用"),
+            "the banner must name the combination: {err}"
+        );
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let texts = all_access_texts(&ctx);
+        assert!(
+            texts.iter().any(|t| t.contains("Ctrl+Alt+Space")),
+            "the error banner shows the message; texts={texts:?}"
+        );
+
+        // The UI published its waker for the listener, and quick entry still works in-process.
+        let signal = app.global_quick_entry_signal();
+        assert!(signal.has_waker());
+        assert!(signal.wake());
+        app.trigger_global_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_inbox_quick_entry_mode());
+        assert!(quick_capture_has_caret(&ctx, &app));
+
+        // A platform without a backend stays quiet.
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut quiet = FoveaApp::with_storage(storage).expect("init app");
+        let guard = quiet.enable_global_quick_entry_hotkey_with(|_| {
+            Err(HotkeyRegisterError::Unsupported(combo))
+        });
+        assert!(guard.is_none());
+        assert!(quiet.last_error().is_none());
+    }
+
+    /// Runs frames until the text field focused at the end of a pass is `field`, so tests do not
+    /// depend on how many passes a focus request takes to land.
+    fn frames_until_focused(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut FoveaApp,
+        field: crate::text_edit::TextFieldKey,
+    ) -> bool {
+        for _ in 0..4 {
+            assert!(ctx.frame(target, app).drawn);
+            if app.text_edit.focused_field() == Some(field) {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn offscreen_keyboard_task_commands_complete_flag_and_add_subtask_after_flushing_drafts() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        for title in ["键盘任务甲", "键盘任务乙"] {
+            storage
+                .create_task(CreateTaskInput {
+                    title: title.to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .expect("create inbox task");
+        }
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let first_id = app.tasks()[0].task.id;
+        let flagged = |app: &FoveaApp, id: Uuid| {
+            app.storage()
+                .get_task(id)
+                .expect("query task")
+                .expect("task exists")
+                .flagged
+        };
+
+        // 1. Without a selection the task commands do nothing.
+        ctx.input.shortcuts.push(Shortcut::command('k'));
+        ctx.input.shortcuts.push(Shortcut::command('l').shift());
+        ctx.input.shortcuts.push(Shortcut::command(']').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 2);
+        assert_eq!(app.tasks().len(), 2);
+        assert!(!flagged(&app, first_id));
+
+        // 2. Down selects the first task; Ctrl+Shift+L flags and unflags it.
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(first_id));
+        ctx.input.shortcuts.push(Shortcut::command('l').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(flagged(&app, first_id));
+        ctx.input.shortcuts.push(Shortcut::command('l').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!flagged(&app, first_id));
+
+        // 3. Ctrl+Shift+] creates a subtask beneath it and selects the new subtask.
+        ctx.input.shortcuts.push(Shortcut::command(']').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let sub_id = app.selected_task_id().expect("new subtask is selected");
+        assert_ne!(sub_id, first_id);
+        let sub = app
+            .storage()
+            .get_task(sub_id)
+            .expect("query subtask")
+            .expect("subtask exists");
+        assert_eq!(sub.parent_task_id, Some(first_id));
+        assert_eq!(sub.title, "新建子动作");
+
+        // 4. An unsaved inspector title is saved before Ctrl+K completes the task, exactly as a
+        //    click on the completion circle would.
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("先保存再完成");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command('k'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let sub = app
+            .storage()
+            .get_task(sub_id)
+            .expect("query subtask")
+            .expect("subtask exists");
+        assert_eq!(sub.title, "先保存再完成");
+        assert_eq!(sub.lifecycle_status(), TaskLifecycleStatus::Completed);
+        assert!(
+            !app.tasks().iter().any(|item| item.task.id == sub_id),
+            "a completed task leaves the Remaining list"
+        );
+
+        // 5. Ctrl+K toggles back: show closed tasks, select the subtask, and reopen it.
+        app.set_view_filter(TaskViewFilter::All);
+        app.selected_task_id = Some(sub_id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command('k'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(sub_id)
+                .expect("query subtask")
+                .expect("subtask exists")
+                .lifecycle_status(),
+            TaskLifecycleStatus::Active
+        );
+
+        // 6. Typing stays typing: chords leave the quick-capture draft alone, and a plain Delete
+        //    typed into it deletes nothing.
+        let selected = app.selected_task_id().expect("a task stays selected");
+        let was_flagged = flagged(&app, selected);
+        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
+            .expect("quick capture input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        ctx.input.text.push_str("草稿");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command('l').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(flagged(&app, selected), !was_flagged);
+        let tasks_before = app.tasks().len();
+        ctx.input.push_key(Key::Delete);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.quick_capture_draft(), "草稿");
+        assert_eq!(app.tasks().len(), tasks_before, "no task may be deleted");
+        assert!(
+            app.storage()
+                .get_task(selected)
+                .expect("query task")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn offscreen_modified_arrow_chords_do_not_also_move_the_task_selection() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        for title in ["箭头任务一", "箭头任务二", "箭头任务三"] {
+            storage
+                .create_task(CreateTaskInput {
+                    title: title.to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .expect("create inbox task");
+        }
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let ids: Vec<Uuid> = app.tasks().iter().map(|item| item.task.id).collect();
+        app.selected_task_id = Some(ids[0]);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // A real Ctrl+Shift+Down also reports the bare Down key, as winit does.
+        ctx.input
+            .shortcuts
+            .push(Shortcut::command(Key::Down).shift());
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.tasks()[1].task.id, ids[0], "the task moved down");
+        assert_eq!(
+            app.selected_task_id(),
+            Some(ids[0]),
+            "the moved task must stay selected instead of the selection stepping again"
+        );
+
+        // Ctrl+Up has nothing to do in the Inbox and must not step the selection either.
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        ctx.input.push_key(Key::Up);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(ids[0]));
+
+        // The plain arrows keep moving the selection.
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(app.tasks()[2].task.id));
+        ctx.input.push_key(Key::Up);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(ids[0]));
+    }
+
+    #[test]
+    fn offscreen_f2_edits_the_title_of_the_selected_task_project_folder_or_tag() {
+        use super::OutlineEditorMode;
+        use crate::text_edit::TextFieldKey;
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let folder = storage
+            .create_folder(CreateFolderInput {
+                title: "键盘文件夹".to_string(),
+                ..CreateFolderInput::default()
+            })
+            .expect("create folder");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "键盘项目".to_string(),
+                folder_id: Some(folder.id),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        storage
+            .create_tag(CreateTagInput {
+                title: "键盘标签".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create tag");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "键盘收件任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. F2 reveals a hidden inspector and focuses the selected task's title.
+        ctx.input.shortcuts.push(Shortcut::command('i'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.show_inspector);
+        ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+        assert!(frames_until_focused(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            TextFieldKey::InspectorTaskTitle(task.id)
+        ));
+        assert!(app.show_inspector);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("键盘改名任务");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .expect("query task")
+                .expect("task exists")
+                .title,
+            "键盘改名任务"
+        );
+
+        // 2. From a focused quick-capture input F2 moves focus without touching its draft.
+        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
+            .expect("quick capture input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        ctx.input.text.push_str("未提交草稿");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+        assert!(frames_until_focused(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            TextFieldKey::InspectorTaskTitle(task.id)
+        ));
+        assert_eq!(app.quick_capture_draft(), "未提交草稿");
+        assert_eq!(app.counts().inbox_tasks, 1);
+
+        // 3. In Projects with a project and no task selected, F2 focuses the project's title.
+        ctx.input.shortcuts.push(Shortcut::command('2'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert_eq!(app.selected_project_id, Some(project.id));
+        assert_eq!(app.selected_task_id(), None);
+        ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+        assert!(frames_until_focused(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            TextFieldKey::InspectorProjectTitle(project.id)
+        ));
+
+        // 4. Outside text inputs (a focused title claims Ctrl+Up for its caret), Ctrl+Up selects
+        //    the folder row above the project; F2 then opens the folder's rename editor.
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.selected_project_id,
+            Some(project.id),
+            "Ctrl+Up must stay inert while the project title input has focus"
+        );
+        let project_label = find_label_bounds(&ctx, "键盘项目").expect("project label");
+        click_bounds(&mut ctx, &mut target, &mut app, project_label);
+        assert_eq!(app.text_edit.focused_field(), None);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_folder_id, Some(folder.id));
+        assert_eq!(app.selected_project_id, None);
+        ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+        assert!(frames_until_focused(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            TextFieldKey::OutlineEditor
+        ));
+        assert!(matches!(
+            app.outline_editor.as_ref().map(|editor| &editor.mode),
+            Some(OutlineEditorMode::RenameFolder { folder_id }) if *folder_id == folder.id
+        ));
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("改名文件夹");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.outline_editor.is_none());
+        assert_eq!(
+            app.folders()
+                .iter()
+                .find(|f| f.id == folder.id)
+                .map(|f| f.title.as_str()),
+            Some("改名文件夹")
+        );
+
+        // 5. In Tags with a tag and no task selected, F2 opens the tag's rename editor; Escape
+        //    cancels it without renaming.
+        ctx.input.shortcuts.push(Shortcut::command('3'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Tags);
+        let tag_id = app.selected_tag_id.expect("first tag is selected");
+        ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+        assert!(frames_until_focused(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            TextFieldKey::OutlineEditor
+        ));
+        assert!(matches!(
+            app.outline_editor.as_ref().map(|editor| &editor.mode),
+            Some(OutlineEditorMode::RenameTag { tag_id: id }) if *id == tag_id
+        ));
+        ctx.input.text.push_str("不保存");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.outline_editor.is_none());
+        assert_eq!(
+            app.tags()
+                .iter()
+                .find(|s| s.tag.id == tag_id)
+                .map(|s| s.tag.title.as_str()),
+            Some("键盘标签")
+        );
+
+        // 6. With nothing to edit (empty Forecast), F2 does nothing and asks for no focus.
+        ctx.input.shortcuts.push(Shortcut::command('5'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.inspector.focus_request, None);
+        assert!(app.outline_editor.is_none());
+    }
+
+    #[test]
+    fn offscreen_keyboard_creates_projects_folders_and_tags_and_walks_the_outlines() {
+        use super::OutlineEditorMode;
+
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let field = crate::text_edit::TextFieldKey::OutlineEditor;
+
+        // 1. Ctrl+Shift+P from the Inbox (sidebar hidden) goes to Projects, reveals the sidebar,
+        //    and focuses the new-project editor.
+        ctx.input.shortcuts.push(Shortcut::command('b'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.show_sidebar);
+        ctx.input.shortcuts.push(Shortcut::command('p').shift());
+        assert!(frames_until_focused(&mut ctx, &mut target, &mut app, field));
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert!(app.show_sidebar);
+        assert!(matches!(
+            app.outline_editor.as_ref().map(|editor| &editor.mode),
+            Some(OutlineEditorMode::CreateProject { folder_id: None })
+        ));
+        ctx.input.text.push_str("键盘新项目");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let project_id = app.selected_project_id.expect("new project is selected");
+        assert_eq!(
+            app.storage()
+                .get_project(project_id)
+                .expect("query project")
+                .expect("project exists")
+                .title,
+            "键盘新项目"
+        );
+
+        // 2. Ctrl+Shift+D opens the new-folder editor in place.
+        ctx.input.shortcuts.push(Shortcut::command('d').shift());
+        assert!(frames_until_focused(&mut ctx, &mut target, &mut app, field));
+        assert!(matches!(
+            app.outline_editor.as_ref().map(|editor| &editor.mode),
+            Some(OutlineEditorMode::CreateFolder { .. })
+        ));
+        ctx.input.text.push_str("键盘新文件夹");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let folder_id = app.selected_folder_id.expect("new folder is selected");
+
+        // 3. Ctrl+Up / Ctrl+Down walk the outline rows in display order and stop at the ends.
+        let rows: Vec<Option<Uuid>> = crate::outline::flatten_project_outline(
+            app.folders(),
+            app.projects(),
+            &app.collapsed_folder_ids,
+        )
+        .into_iter()
+        .map(|row| match row.kind {
+            crate::outline::ProjectOutlineRowKind::Folder { folder_id, .. } => Some(folder_id),
+            crate::outline::ProjectOutlineRowKind::Project { project_id } => Some(project_id),
+        })
+        .collect();
+        assert_eq!(rows.len(), 2);
+        let selected_row = |app: &FoveaApp| app.selected_project_id.or(app.selected_folder_id);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            selected_row(&app),
+            rows[0],
+            "Ctrl+Up stops at the first row"
+        );
+        ctx.input.shortcuts.push(Shortcut::command(Key::Down));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(selected_row(&app), rows[1]);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Down));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            selected_row(&app),
+            rows[1],
+            "Ctrl+Down stops at the last row"
+        );
+        assert!(rows.contains(&Some(project_id)) && rows.contains(&Some(folder_id)));
+
+        // 4. Ctrl+Shift+T goes to Tags and opens the root-tag editor; two tags can then be walked.
+        for title in ["键盘标签一", "键盘标签二"] {
+            ctx.input.shortcuts.push(Shortcut::command('t').shift());
+            assert!(frames_until_focused(&mut ctx, &mut target, &mut app, field));
+            assert_eq!(app.active_view(), BuiltInView::Tags);
+            assert!(matches!(
+                app.outline_editor.as_ref().map(|editor| &editor.mode),
+                Some(OutlineEditorMode::CreateTag {
+                    parent_tag_id: None
+                })
+            ));
+            ctx.input.text.push_str(title);
+            ctx.input.push_key(Key::Enter);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+        assert_eq!(app.tags().len(), 2);
+        let tag_rows: Vec<Uuid> = crate::outline::flatten_tag_outline(app.tags(), &HashSet::new())
+            .into_iter()
+            .map(|row| row.tag_id)
+            .collect();
+        app.select_tag(tag_rows[1]);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_tag_id, Some(tag_rows[0]));
+
+        // 5. Outline chords are inert while the outline editor input is focused.
+        ctx.input.shortcuts.push(Shortcut::command('t').shift());
+        assert!(frames_until_focused(&mut ctx, &mut target, &mut app, field));
+        ctx.input.text.push_str("半截");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Down));
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_tag_id, Some(tag_rows[0]));
+        assert_eq!(
+            app.outline_editor
+                .as_ref()
+                .map(|editor| editor.draft.as_str()),
+            Some("半截")
+        );
+    }
+
+    #[test]
+    fn offscreen_mark_reviewed_shortcut_acts_only_in_review_and_advances_the_queue() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let ten_days_ago = UtcTimestamp::parse(
+            &(Utc::now() - chrono::TimeDelta::days(10))
+                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+        )
+        .expect("parse timestamp");
+        for title in ["待检查甲", "待检查乙"] {
+            let project = storage
+                .create_project(CreateProjectInput {
+                    title: title.to_string(),
+                    review_interval_days: Some(7),
+                    ..CreateProjectInput::default()
+                })
+                .expect("create project");
+            storage
+                .mark_project_reviewed_at(project.id, ten_days_ago.clone())
+                .expect("backdate review");
+        }
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().due_review_projects, 2);
+
+        // 1. Outside the Review view the shortcut changes nothing.
+        ctx.input.shortcuts.push(Shortcut::command('r').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().due_review_projects, 2);
+
+        // 2. In Review, Ctrl+Down / Ctrl+Up walk the review outline.
+        ctx.input.shortcuts.push(Shortcut::command('6'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let queue: Vec<Uuid> = app
+            .review_model()
+            .visible_outline_projects()
+            .into_iter()
+            .map(|project| project.project_id)
+            .collect();
+        assert_eq!(queue.len(), 2);
+        assert_eq!(app.selected_review_project_id(), Some(queue[0]));
+        ctx.input.shortcuts.push(Shortcut::command(Key::Down));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_review_project_id(), Some(queue[1]));
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_review_project_id(), Some(queue[0]));
+
+        // 3. Ctrl+Shift+R marks it reviewed and moves on to the next due project.
+        ctx.input.shortcuts.push(Shortcut::command('r').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().due_review_projects, 1);
+        assert_eq!(app.selected_review_project_id(), Some(queue[1]));
+        assert!(
+            app.storage()
+                .get_project(queue[0])
+                .expect("query project")
+                .expect("project exists")
+                .last_reviewed_at
+                != Some(ten_days_ago),
+            "the reviewed project's timestamp must advance"
+        );
+
+        // 4. Ctrl+Shift+L with no task selected flags the shown project, like the inspector's flag.
+        ctx.input.shortcuts.push(Shortcut::command('l').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.storage()
+                .get_project(queue[1])
+                .expect("query project")
+                .expect("project exists")
+                .flagged
+        );
+    }
+
+    #[test]
+    fn offscreen_data_shortcuts_open_the_file_dialogs_after_flushing_drafts() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "导出前标题".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Retitle the task without blurring; Ctrl+Shift+E saves the draft, then asks where to save.
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("导出前已保存");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command('e').shift());
+        let out = ctx.frame(&mut target, &mut app);
+        let (save_id, save_dialog) = out
+            .file_dialog
+            .expect("Ctrl+Shift+E must open the system save dialog");
+        assert_eq!(save_dialog.kind, cpui::FileDialogKind::SaveFile);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .expect("query task")
+                .expect("task exists")
+                .title,
+            "导出前已保存"
+        );
+        ctx.input.file_dialog = Some((save_id, Vec::new()));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.last_error().is_none(), "{:?}", app.last_error());
+
+        // Ctrl+Shift+I asks which file to import; cancelling it changes nothing.
+        ctx.input.shortcuts.push(Shortcut::command('i').shift());
+        let out = ctx.frame(&mut target, &mut app);
+        let (open_id, open_dialog) = out
+            .file_dialog
+            .expect("Ctrl+Shift+I must open the system open dialog");
+        assert_eq!(open_dialog.kind, cpui::FileDialogKind::OpenFile);
+        assert!(
+            app.show_inspector,
+            "Ctrl+Shift+I must not toggle the inspector"
+        );
+        ctx.input.file_dialog = Some((open_id, Vec::new()));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert!(app.last_data_transfer_notice().is_none());
+    }
+
+    #[test]
+    fn offscreen_shortcut_reference_lists_every_binding_blocks_other_keys_and_closes() {
+        use crate::shortcuts_ui::SHORTCUT_DIALOG_TITLE;
+        use crate::views::{AppCommand, SHORTCUT_SPECS};
+        use cpui::Action;
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "参考面板下的任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+        app.selected_task_id = Some(task.id);
+        frame_at(&mut ctx, &mut target, &mut app, now);
+        let dialog_shown =
+            |ctx: &Context| find_node_bounds(ctx, Role::Dialog, SHORTCUT_DIALOG_TITLE).is_some();
+        assert!(!dialog_shown(&ctx));
+
+        // 1. F1 opens the reference over the shell.
+        ctx.input.shortcuts.push(Shortcut::new(Key::F1));
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 400);
+        assert!(dialog_shown(&ctx), "F1 must open the shortcut reference");
+
+        // 2. It lists every description and every live key, platform-formatted.
+        let texts = all_access_texts(&ctx);
+        let keymap = default_keymap();
+        for spec in SHORTCUT_SPECS {
+            assert!(
+                texts.iter().any(|t| t == spec.description),
+                "reference must list {:?}; texts={texts:?}",
+                spec.description
+            );
+        }
+        for &command in AppCommand::all() {
+            for key in keymap.keys(command) {
+                let label = key.to_string();
+                assert!(
+                    texts.contains(&label),
+                    "reference must show {label} for {command:?}"
+                );
+            }
+        }
+        assert!(texts.contains(&Shortcut::new(Key::Delete).to_string()));
+
+        // 2b. Arrow and page keys scroll the list (CPUI scroll areas do not) and never reach the
+        //     task list behind it.
+        let in_window = |ctx: &Context, text: &str| {
+            find_label_bounds(ctx, text).is_some_and(|b| b.y0 >= 0.0 && b.y1 <= 740.0)
+        };
+        let first_row = SHORTCUT_SPECS[0].description;
+        let last_row = SHORTCUT_SPECS[SHORTCUT_SPECS.len() - 1].description;
+        assert!(
+            !in_window(&ctx, last_row),
+            "the last row starts below the fold"
+        );
+        app.selected_task_id = None;
+        ctx.input.push_key(Key::Down);
+        ctx.input.push_key(Key::End);
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 100);
+        assert!(
+            in_window(&ctx, last_row),
+            "End must bring the last row into view"
+        );
+        assert!(!in_window(&ctx, first_row));
+        assert_eq!(
+            app.shortcut_reference_cursor,
+            Some(SHORTCUT_SPECS.len() - 1)
+        );
+        ctx.input.push_key(Key::PageUp);
+        ctx.input.push_key(Key::Up);
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 100);
+        assert_eq!(
+            app.shortcut_reference_cursor,
+            Some(SHORTCUT_SPECS.len() - 10)
+        );
+        ctx.input.push_key(Key::Home);
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 100);
+        assert!(
+            in_window(&ctx, first_row),
+            "Home must bring the first row back"
+        );
+        assert_eq!(
+            app.selected_task_id(),
+            None,
+            "arrow keys inside the reference must not select tasks behind it"
+        );
+        app.selected_task_id = Some(task.id);
+
+        // 3. While it is open, other keys and commands do nothing.
+        ctx.input.push_key(Key::Delete);
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        ctx.input.shortcuts.push(Shortcut::command('2'));
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 32);
+        assert_eq!(app.counts().inbox_tasks, 1, "no task created or deleted");
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert!(dialog_shown(&ctx));
+
+        // 4. Escape closes it; the keyboard then reaches the shell again.
+        ctx.input.push_key(Key::Escape);
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 400);
+        assert!(!dialog_shown(&ctx), "Escape must close the reference");
+        ctx.input.shortcuts.push(Shortcut::command('4'));
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert_eq!(app.active_view(), BuiltInView::Flagged);
+        ctx.input.shortcuts.push(Shortcut::command('1'));
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+
+        // 5. Ctrl+/ opens it from a focused text input, F1 closes it again, and the draft is kept.
+        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
+            .expect("quick capture input should exist");
+        let center = (
+            ((qc_bounds.x0 + qc_bounds.x1) / 2.0) as f32,
+            ((qc_bounds.y0 + qc_bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        ctx.input.text.push_str("帮助前草稿");
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        ctx.input.shortcuts.push(Shortcut::command('/'));
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 400);
+        assert!(
+            dialog_shown(&ctx),
+            "Ctrl+/ must open the reference while typing"
+        );
+        ctx.input.shortcuts.push(Shortcut::new(Key::F1));
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 400);
+        assert!(!dialog_shown(&ctx), "F1 must close the open reference");
+        assert_eq!(app.quick_capture_draft(), "帮助前草稿");
+        assert_eq!(app.counts().inbox_tasks, 1);
+
+        // 6. With the reference closed, Delete reaches the shell again outside text inputs.
+        let row = find_label_bounds(&ctx, "参考面板下的任务").expect("task row label");
+        click_bounds(&mut ctx, &mut target, &mut app, row);
+        assert_eq!(app.selected_task_id(), Some(task.id));
+        ctx.input.push_key(Key::Delete);
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert_eq!(app.counts().inbox_tasks, 0);
+    }
+
+    /// System tray residency (`F-05`) through [`cpui::App::close_requested`], with a recording
+    /// stand-in for the native main window so no real window or tray icon is touched.
+    mod tray_residency {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use super::*;
+        use crate::tray::{MainWindowControl, TrayLink, TraySignals};
+
+        #[derive(Default)]
+        struct WindowLog {
+            hidden: AtomicBool,
+            hides: AtomicUsize,
+            shows: AtomicUsize,
+        }
+
+        impl WindowLog {
+            fn hidden(&self) -> bool {
+                self.hidden.load(Ordering::SeqCst)
+            }
+
+            fn hides(&self) -> usize {
+                self.hides.load(Ordering::SeqCst)
+            }
+
+            fn shows(&self) -> usize {
+                self.shows.load(Ordering::SeqCst)
+            }
+        }
+
+        struct RecordingWindow(Arc<WindowLog>);
+
+        impl MainWindowControl for RecordingWindow {
+            fn hide(&self) -> bool {
+                self.0.hidden.store(true, Ordering::SeqCst);
+                self.0.hides.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+
+            fn show(&self) -> bool {
+                self.0.hidden.store(false, Ordering::SeqCst);
+                self.0.shows.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+
+            fn is_hidden(&self) -> bool {
+                self.0.hidden()
+            }
+        }
+
+        /// Puts `app` into tray mode with a resident icon, as `crate::run` does.
+        fn enable_recording_tray(app: &mut FoveaApp) -> (Arc<TraySignals>, Arc<WindowLog>) {
+            let signals = Arc::new(TraySignals::default());
+            signals.set_icon_visible(true);
+            let log = Arc::new(WindowLog::default());
+            app.enable_tray_mode(TrayLink::new(
+                Arc::clone(&signals),
+                Box::new(RecordingWindow(Arc::clone(&log))),
+            ));
+            (signals, log)
+        }
+
+        fn close_requested(app: &mut FoveaApp) -> bool {
+            cpui::App::close_requested(app, cpui::Window::MAIN)
+        }
+
+        /// Creates a task titled `original`, renders it, and leaves `typed` unsaved in the
+        /// focused inspector title input.
+        fn type_unsaved_title(
+            ctx: &mut Context,
+            target: &mut Offscreen,
+            app: &mut FoveaApp,
+            original: &str,
+            typed: &str,
+        ) -> Uuid {
+            app.quick_capture_draft = original.to_string();
+            let task_id = app.submit_quick_capture().expect("create task");
+            assert!(ctx.frame(target, app).drawn);
+            let title_input = find_node_bounds(ctx, Role::TextInput, "检查器任务标题")
+                .expect("inspector title input");
+            click_bounds(ctx, target, app, title_input);
+            ctx.input.pointer = None;
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.text.push_str(typed);
+            let typed_frame = ctx.frame(target, app);
+            assert!(typed_frame.drawn);
+            assert!(typed_frame.ime, "the title input must still hold focus");
+            task_id
+        }
+
+        fn stored_title(app: &FoveaApp, task_id: Uuid) -> String {
+            app.storage()
+                .get_task(task_id)
+                .expect("read task")
+                .expect("task exists")
+                .title
+        }
+
+        #[test]
+        fn tray_close_flushes_the_focused_draft_then_hides_and_tray_exit_really_exits() {
+            let storage = Storage::open_in_memory().expect("in-memory storage");
+            let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+            assert!(!app.is_tray_mode_enabled(), "tray mode is opt-in");
+            let (signals, window) = enable_recording_tray(&mut app);
+            assert!(app.is_tray_mode_enabled());
+            assert!(
+                signals.app_attached(),
+                "the host may now send background ticks"
+            );
+
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            let task_id = type_unsaved_title(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                "托盘前原标题",
+                "隐藏到托盘前落盘",
+            );
+
+            // Title-bar X with a focused input: deferred to one redraw frame, which drains the
+            // queued text, flushes it to SQLite and then hides instead of closing.
+            assert!(
+                !simulate_window_close(&mut ctx, &mut target, &mut app),
+                "closing in tray mode must not end the process"
+            );
+            assert!(!app.pending_close_window);
+            assert!(window.hidden());
+            assert_eq!(window.hides(), 1);
+            assert_eq!(window.shows(), 0);
+            assert_eq!(stored_title(&app, task_id), "隐藏到托盘前落盘");
+            assert!(app.last_error().is_none());
+
+            // A stray close request reaching the hidden window keeps it hidden and alive.
+            assert!(!close_requested(&mut app));
+            assert_eq!((window.hides(), window.shows()), (1, 0));
+            assert!(window.hidden());
+
+            // `退出` from the tray menu while hidden: no frame can run, so it flushes right away
+            // and really exits.
+            app.request_exit();
+            assert!(
+                close_requested(&mut app),
+                "the tray menu's exit must end the process"
+            );
+            assert_eq!(window.shows(), 0);
+            assert!(
+                !signals.take_exit_request(),
+                "the exit request was answered"
+            );
+        }
+
+        #[test]
+        fn tray_close_and_exit_veto_on_failed_flush_and_exit_brings_the_window_back() {
+            let storage = Storage::open_in_memory().expect("in-memory storage");
+            let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+            let (signals, window) = enable_recording_tray(&mut app);
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            let task_id = type_unsaved_title(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                "退出前原标题",
+                "退出前未保存",
+            );
+            app.storage()
+                .connection()
+                .execute_batch(
+                    "CREATE TEMP TRIGGER reject_task_title_update
+                     BEFORE UPDATE OF title ON tasks
+                     BEGIN
+                         SELECT RAISE(ABORT, 'simulated write failure');
+                     END;",
+                )
+                .expect("install update rejection trigger");
+
+            // 1. Closing to the tray with a draft that cannot be saved keeps the window open.
+            assert!(!simulate_window_close(&mut ctx, &mut target, &mut app));
+            assert_eq!(window.hides(), 0, "a failed flush must veto hiding");
+            assert!(!window.hidden());
+            assert!(app.last_error().is_some());
+            assert_eq!(app.inspector.task_drafts.title, "退出前未保存");
+
+            // 2. Hidden without a flush (as the global hotkey's hide does), then `退出` while the
+            //    write still fails: the exit is vetoed and the window comes back for the banner.
+            window.hidden.store(true, Ordering::SeqCst);
+            app.request_exit();
+            assert!(
+                !close_requested(&mut app),
+                "a failed flush must veto the exit"
+            );
+            assert_eq!(
+                window.shows(),
+                1,
+                "the window must come back to show the error"
+            );
+            assert!(!window.hidden());
+            assert!(app.last_error().is_some());
+            assert_eq!(app.inspector.task_drafts.title, "退出前未保存");
+            assert!(
+                !signals.take_exit_request(),
+                "a failed exit is not left armed"
+            );
+            assert_eq!(stored_title(&app, task_id), "退出前原标题");
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // 3. Once writing works again, `退出` with the window visible and the input focused is
+            //    deferred to a redraw frame like any close, then saves and really closes.
+            app.storage()
+                .connection()
+                .execute_batch("DROP TRIGGER reject_task_title_update;")
+                .expect("drop trigger");
+            app.request_exit();
+            assert!(
+                simulate_window_close(&mut ctx, &mut target, &mut app),
+                "the retried exit must close the window"
+            );
+            assert_eq!(window.hides(), 0);
+            assert_eq!(stored_title(&app, task_id), "退出前未保存");
+        }
+
+        #[test]
+        fn tray_background_tick_delivers_due_notifications_while_hidden_without_closing() {
+            use crate::notifier::{DueAlertKind, RecordingSystemNotifier, SafeDesktopNotifier};
+
+            let storage = Storage::open_in_memory().expect("in-memory storage");
+            let base_date = Local::now().date_naive();
+            let t0_local = base_date.and_hms_opt(10, 0, 0).expect("valid time");
+            let t0_utc = local_naive_to_utc(t0_local, None);
+            let due = FloatingLocalDateTime::from_date_and_time(base_date, 10, 1).expect("due");
+
+            let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+            let sink = Arc::new(RecordingSystemNotifier::new(true));
+            app.set_desktop_notifier(SafeDesktopNotifier::from_system_notifier(Arc::clone(&sink)));
+            app.set_test_clock(Some(t0_utc));
+            let task = app
+                .storage_mut()
+                .create_task(CreateTaskInput {
+                    title: "隐藏期间到期的任务".to_string(),
+                    due_at: Some(due),
+                    ..CreateTaskInput::default()
+                })
+                .expect("create task");
+            app.load_current_view_at(t0_local, t0_utc)
+                .expect("load view");
+            app.due_scheduler.mark_dirty();
+            let slot = app.attach_desktop_wake_slot();
+            // As after the wake thread fired: nothing is scheduled until someone re-arms it.
+            slot.0.lock().expect("wake slot").next_wakeup_at = None;
+
+            let (signals, window) = enable_recording_tray(&mut app);
+            window.hidden.store(true, Ordering::SeqCst);
+            let kinds = |sink: &RecordingSystemNotifier| {
+                sink.recorded().iter().map(|n| n.kind).collect::<Vec<_>>()
+            };
+
+            // A wake boundary while hidden arrives as a marked close request: no frame is drawn,
+            // yet the due notification fires and the wake timer is re-armed.
+            signals.request_background_tick();
+            assert!(!close_requested(&mut app), "a tick never closes the window");
+            assert!(
+                !signals.take_background_tick(),
+                "the tick marker is consumed"
+            );
+            assert_eq!(kinds(&sink), vec![DueAlertKind::DueSoon]);
+            assert_eq!(app.active_due_toasts().len(), 1);
+            assert_eq!(app.active_due_toasts()[0].task_id, task.id);
+            assert!(
+                slot.0.lock().expect("wake slot").next_wakeup_at.is_some(),
+                "the tick must re-arm the wake timer"
+            );
+            assert!(window.hidden());
+            assert_eq!((window.hides(), window.shows()), (0, 0));
+
+            // Crossing the deadline while still hidden escalates to Overdue on the next tick.
+            app.set_test_clock(Some(t0_utc + TimeDelta::seconds(65)));
+            signals.request_background_tick();
+            assert!(!close_requested(&mut app));
+            assert_eq!(
+                kinds(&sink),
+                vec![DueAlertKind::DueSoon, DueAlertKind::Overdue]
+            );
+            assert_eq!(app.active_due_toasts()[0].kind, DueAlertKind::Overdue);
+
+            // A tick that lands after the window came back (or while minimized) never hides or
+            // closes it either.
+            window.hidden.store(false, Ordering::SeqCst);
+            signals.request_background_tick();
+            assert!(!close_requested(&mut app));
+            assert_eq!((window.hides(), window.shows()), (0, 0));
+            assert_eq!(sink.count(), 2, "no duplicate notification");
+        }
+
+        #[test]
+        fn closing_without_tray_mode_or_without_a_tray_icon_still_exits() {
+            // Default mode: unchanged, closing ends the process.
+            let mut plain = FoveaApp::with_storage(Storage::open_in_memory().expect("storage"))
+                .expect("FoveaApp should initialize");
+            plain.request_exit();
+            assert!(close_requested(&mut plain));
+
+            // Tray mode whose icon the shell has not accepted: nothing to come back through, so
+            // closing exits instead of stranding a hidden window.
+            let mut no_icon = FoveaApp::with_storage(Storage::open_in_memory().expect("storage"))
+                .expect("FoveaApp should initialize");
+            let (signals, window) = enable_recording_tray(&mut no_icon);
+            signals.set_icon_visible(false);
+            assert!(close_requested(&mut no_icon));
+            assert_eq!(window.hides(), 0);
+
+            // Tray mode with an icon and nothing focused: hides at once.
+            let mut resident = FoveaApp::with_storage(Storage::open_in_memory().expect("storage"))
+                .expect("FoveaApp should initialize");
+            let (_signals, window) = enable_recording_tray(&mut resident);
+            assert!(!close_requested(&mut resident));
+            assert!(window.hidden());
+            assert_eq!(window.hides(), 1);
+            resident.request_exit();
+            assert!(close_requested(&mut resident));
+        }
     }
 }
