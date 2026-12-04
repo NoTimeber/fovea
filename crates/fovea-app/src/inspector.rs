@@ -189,6 +189,13 @@ pub enum InspectorAction {
         project_id: Uuid,
         due_at: Option<FloatingLocalDateTime>,
     },
+    SetProjectReviewInterval {
+        project_id: Uuid,
+        review_interval_days: Option<u32>,
+    },
+    MarkProjectReviewed {
+        project_id: Uuid,
+    },
     UpdateProjectNote {
         project_id: Uuid,
         note: String,
@@ -1905,6 +1912,158 @@ fn render_project_inspector(
                         project_id,
                         note: drafts.note.clone(),
                     });
+                }
+            });
+    });
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 8. Project `定期检查` (Review cadence & last reviewed date, `F-52`)
+    // -----------------------------------------------------------------------
+    render_project_review_section(ui, palette, project, actions);
+}
+
+// ---------------------------------------------------------------------------
+// Project Review Cadence & Last Reviewed Section (`F-52`)
+// ---------------------------------------------------------------------------
+
+fn render_project_review_section(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    project: &Project,
+    actions: &mut Vec<InspectorAction>,
+) {
+    const PRESETS: [(u32, &str, &str); 4] = [
+        (3, "3天", "项目检查周期：每 3 天"),
+        (7, "1周", "项目检查周期：每 1 周"),
+        (14, "2周", "项目检查周期：每 2 周"),
+        (30, "1月", "项目检查周期：每 1 个月"),
+    ];
+
+    let project_id = project.id;
+    let last_reviewed_label = match &project.last_reviewed_at {
+        Some(ts) => {
+            let raw = ts.as_str();
+            if raw.len() >= 10 {
+                format!("上次检查：{}", &raw[..10])
+            } else {
+                format!("上次检查：{raw}")
+            }
+        }
+        None => "上次检查：从未检查".to_string(),
+    };
+    let cadence_label = match project.review_interval_days {
+        Some(days) => format!("检查周期（每 {days} 天）"),
+        None => "检查周期（已关闭）".to_string(),
+    };
+    let next_review_hint = project.next_review_at().map(|ts| {
+        let raw = ts.as_str();
+        let date_str = if raw.len() >= 10 { &raw[..10] } else { raw };
+        format!("下次检查：{date_str}")
+    });
+
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .children(|ui| {
+                section_heading(ui, palette, &cadence_label);
+                ui.text(&last_reviewed_label)
+                    .text_size(11)
+                    .text_color(palette.text_muted)
+                    .truncate();
+            });
+
+        // 5-segment cadence bar: 3天 | 1周 | 2周 | 1月 | ✕ (关闭)
+        ui.row()
+            .w_fill()
+            .h(26)
+            .p(1)
+            .bg(palette.inspector_field_bg)
+            .rounded(6)
+            .items_center()
+            .children(|ui| {
+                for (idx, &(days, label, aria)) in PRESETS.iter().enumerate() {
+                    if idx > 0 {
+                        let prev_active = project.review_interval_days == Some(PRESETS[idx - 1].0);
+                        let this_active = project.review_interval_days == Some(days);
+                        let div_color = if prev_active || this_active {
+                            COLOR_TRANSPARENT
+                        } else {
+                            palette.inspector_seg_divider
+                        };
+                        ui.container(Style::default().w(1).h(12).bg(div_color));
+                    }
+                    let active = project.review_interval_days == Some(days);
+                    if segment_text_button(
+                        ui,
+                        palette,
+                        label,
+                        aria,
+                        &format!("每 {days} 天检查一次"),
+                        active,
+                        false,
+                        46.0,
+                        24.0,
+                    ) && !active
+                    {
+                        actions.push(InspectorAction::SetProjectReviewInterval {
+                            project_id,
+                            review_interval_days: Some(days),
+                        });
+                    }
+                }
+
+                ui.container(
+                    Style::default()
+                        .w(1)
+                        .h(12)
+                        .bg(palette.inspector_seg_divider),
+                );
+                if quick_clear_segment_button(
+                    ui,
+                    palette,
+                    "关闭项目定期检查",
+                    "关闭定期检查",
+                    project.review_interval_days.is_none(),
+                ) {
+                    actions.push(InspectorAction::SetProjectReviewInterval {
+                        project_id,
+                        review_interval_days: None,
+                    });
+                }
+            });
+
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .children(|ui| {
+                if let Some(hint) = &next_review_hint {
+                    ui.text(hint)
+                        .text_size(11)
+                        .text_color(palette.text_secondary)
+                        .truncate();
+                } else {
+                    ui.text("已关闭该项目的定期检查提醒")
+                        .text_size(11)
+                        .text_color(palette.text_muted)
+                        .truncate();
+                }
+
+                if !project.status.is_closed()
+                    && ui
+                        .button("标记已检查")
+                        .outline()
+                        .small()
+                        .aria_label("检查器标记项目已检查")
+                        .clicked()
+                {
+                    actions.push(InspectorAction::MarkProjectReviewed { project_id });
                 }
             });
     });

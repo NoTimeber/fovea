@@ -3,9 +3,11 @@
 use cpui::{Color, IconName, Keymap};
 use fovea_core::{TaskViewFilter, WorkspaceCounts};
 
-use crate::theme::{COLOR_FLAGGED, COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS};
+use crate::theme::{
+    COLOR_FLAGGED, COLOR_FORECAST, COLOR_INBOX, COLOR_PROJECTS, COLOR_REVIEW, COLOR_TAGS,
+};
 
-/// Built-in v0.1 navigation views specified by requirement `F-50`.
+/// Built-in v0.2 navigation views specified by requirements `F-50`, `F-51`, and `F-52`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BuiltInView {
     /// Unassigned tasks (`project_id IS NULL`).
@@ -15,17 +17,23 @@ pub enum BuiltInView {
     Projects,
     /// Cross-cutting context/person/energy tags.
     Tags,
+    /// Chronological Forecast calendar timeline (`F-51`).
+    Forecast,
     /// Directly flagged or project-inherited flagged tasks.
     Flagged,
+    /// Periodic GTD project review workbench (`F-52`).
+    Review,
 }
 
 impl BuiltInView {
-    /// All built-in views in sidebar rail display order.
-    pub const ALL: [BuiltInView; 4] = [
+    /// All built-in views in sidebar rail display order (matching the OmniFocus 4 reference).
+    pub const ALL: [BuiltInView; 6] = [
         BuiltInView::Inbox,
         BuiltInView::Projects,
         BuiltInView::Tags,
+        BuiltInView::Forecast,
         BuiltInView::Flagged,
+        BuiltInView::Review,
     ];
 
     /// Returns all built-in views in display order.
@@ -39,7 +47,9 @@ impl BuiltInView {
             Self::Inbox => "收件箱",
             Self::Projects => "项目",
             Self::Tags => "标签",
+            Self::Forecast => "预测",
             Self::Flagged => "已标注",
+            Self::Review => "检查",
         }
     }
 
@@ -50,14 +60,18 @@ impl BuiltInView {
                 Self::Inbox => Color::hex(0x7C88E8),
                 Self::Projects => Color::hex(0x53A8FF),
                 Self::Tags => Color::hex(0xA47FFF),
+                Self::Forecast => Color::hex(0xF97066),
                 Self::Flagged => Color::hex(0xFB9E28),
+                Self::Review => Color::hex(0x8098F9),
             }
         } else {
             match self {
                 Self::Inbox => COLOR_INBOX,
                 Self::Projects => COLOR_PROJECTS,
                 Self::Tags => COLOR_TAGS,
+                Self::Forecast => COLOR_FORECAST,
                 Self::Flagged => COLOR_FLAGGED,
+                Self::Review => COLOR_REVIEW,
             }
         }
     }
@@ -73,7 +87,9 @@ impl BuiltInView {
             Self::Inbox => format!("{count} 个收件箱项"),
             Self::Projects => format!("{count} 个项目"),
             Self::Tags => format!("{count} 个标签"),
+            Self::Forecast => format!("{count} 个排期项"),
             Self::Flagged => format!("{count} 个已标注项"),
+            Self::Review => format!("{count} 个待检查项目"),
         };
         match filter {
             TaskViewFilter::NextOnly => format!("{base} · 仅下一步"),
@@ -89,7 +105,9 @@ impl BuiltInView {
             Self::Inbox => "收件箱已清空",
             Self::Projects => "暂无进行中的项目",
             Self::Tags => "暂无活跃标签",
+            Self::Forecast => "近期暂无排期任务",
             Self::Flagged => "暂无已标注任务",
+            Self::Review => "所有项目均已按期检查完毕 ☕",
         }
     }
 
@@ -103,7 +121,11 @@ impl BuiltInView {
                 "项目按文件夹组织多步骤成果，项目截止日期与旗标会自动向下继承至子任务。"
             }
             Self::Tags => "标签用于按场景、人物或精力横向筛选任务，单个任务可关联多个标签。",
+            Self::Forecast => {
+                "为任务设置截止或推迟日期后，即可在此按逾期、今日与未来日程清晰统筹安排。"
+            }
             Self::Flagged => "点击任意任务右侧的旗标按钮即可将其标为重点行动并汇总至此视图。",
+            Self::Review => "定期回顾活跃与搁置项目，确保每个进行中的项目都有清晰的下一步行动。",
         }
     }
 
@@ -113,7 +135,9 @@ impl BuiltInView {
             Self::Inbox => IconName::Inbox,
             Self::Projects => IconName::Folders,
             Self::Tags => IconName::Tag,
+            Self::Forecast => IconName::Calendar,
             Self::Flagged => IconName::Flag,
+            Self::Review => IconName::Coffee,
         }
     }
 
@@ -123,7 +147,9 @@ impl BuiltInView {
             Self::Inbox => counts.inbox_tasks,
             Self::Projects => counts.active_projects,
             Self::Tags => counts.active_tags,
+            Self::Forecast => counts.forecast_due_tasks,
             Self::Flagged => counts.flagged_tasks,
+            Self::Review => counts.due_review_projects,
         }
     }
 
@@ -133,7 +159,9 @@ impl BuiltInView {
             Self::Inbox => 0,
             Self::Projects => 1,
             Self::Tags => 2,
-            Self::Flagged => 3,
+            Self::Forecast => 3,
+            Self::Flagged => 4,
+            Self::Review => 5,
         }
     }
 
@@ -153,7 +181,9 @@ impl BuiltInView {
             Self::Inbox => AppCommand::ViewInbox,
             Self::Projects => AppCommand::ViewProjects,
             Self::Tags => AppCommand::ViewTags,
+            Self::Forecast => AppCommand::ViewForecast,
             Self::Flagged => AppCommand::ViewFlagged,
+            Self::Review => AppCommand::ViewReview,
         }
     }
 }
@@ -169,6 +199,10 @@ cpui::actions! {
         ViewTags = "view-tags",
         /// Switch to the Flagged view (`Ctrl+4` / `⌘4`).
         ViewFlagged = "view-flagged",
+        /// Switch to the Forecast view (`Ctrl+5` / `⌘5`).
+        ViewForecast = "view-forecast",
+        /// Switch to the Review view (`Ctrl+6` / `⌘6`).
+        ViewReview = "view-review",
         /// Switch to the previous built-in view (`Alt+Up`).
         PrevView = "prev-view",
         /// Switch to the next built-in view (`Alt+Down`).
@@ -183,6 +217,8 @@ cpui::actions! {
         FocusQuickEntry = "focus-quick-entry",
         /// Focus the top toolbar search input (`Ctrl+F` / `⌘F`).
         FocusSearch = "focus-search",
+        /// Focus the top toolbar search input in global Everywhere scope (`Ctrl+Shift+F` / `⌘Shift+F`).
+        FocusGlobalSearch = "focus-global-search",
         /// Toggle left narrow icon rail visibility (`Ctrl+B` / `⌘B`).
         ToggleSidebar = "toggle-sidebar",
         /// Toggle right inspector panel visibility (`Ctrl+I` / `⌘I`).
@@ -204,13 +240,13 @@ cpui::actions! {
 
 /// Builds Fovea's default cross-platform [`Keymap`].
 ///
-/// Uses standard non-leaking desktop shortcuts: `mod-1`..`mod-4` (`Ctrl+1..4` on Windows/Linux,
-/// `⌘1..4` on macOS) for direct built-in view switching, `mod-n` for new action, `alt-up` /
-/// `alt-down` for cycling views, `alt-left` / `alt-right` for navigation history, and `f5` /
-/// `mod-r` for manual workspace refresh with the platform-idiomatic primary key listed first
-/// (`⌘R` on macOS, `F5` on Windows/Linux). Printable `Alt+<char>` bindings (`alt-1`..`alt-4`,
-/// `alt-r`) are intentionally omitted because Windows `winit` emits printable text in the same
-/// frame when a `TextInput` is focused.
+/// Uses standard non-leaking desktop shortcuts: `mod-1`..`mod-6` (`Ctrl+1..6` on Windows/Linux,
+/// `⌘1..6` on macOS) for direct built-in view switching, `mod-n` for new action, `mod-f` for
+/// search, `mod-shift-f` for global search, `alt-up` / `alt-down` for cycling views, `alt-left` /
+/// `alt-right` for navigation history, and `f5` / `mod-r` for manual workspace refresh with the
+/// platform-idiomatic primary key listed first (`⌘R` on macOS, `F5` on Windows/Linux). Printable
+/// `Alt+<char>` bindings (`alt-1`..`alt-6`, `alt-r`) are intentionally omitted because Windows
+/// `winit` emits printable text in the same frame when a `TextInput` is focused.
 pub fn default_keymap() -> Keymap {
     default_keymap_for(cfg!(target_os = "macos"))
 }
@@ -221,6 +257,8 @@ fn default_keymap_for(is_macos: bool) -> Keymap {
         .bind("mod-2", AppCommand::ViewProjects)
         .bind("mod-3", AppCommand::ViewTags)
         .bind("mod-4", AppCommand::ViewFlagged)
+        .bind("mod-5", AppCommand::ViewForecast)
+        .bind("mod-6", AppCommand::ViewReview)
         .bind("alt-up", AppCommand::PrevView)
         .bind("alt-down", AppCommand::NextView)
         .bind("alt-left", AppCommand::NavBack)
@@ -228,6 +266,7 @@ fn default_keymap_for(is_macos: bool) -> Keymap {
         .bind("mod-n", AppCommand::NewTask)
         .bind("mod-shift-n", AppCommand::FocusQuickEntry)
         .bind("mod-f", AppCommand::FocusSearch)
+        .bind("mod-shift-f", AppCommand::FocusGlobalSearch)
         .bind("mod-b", AppCommand::ToggleSidebar)
         .bind("mod-i", AppCommand::ToggleInspector)
         .bind("mod-shift-h", AppCommand::ToggleIncludeClosed)
@@ -293,6 +332,8 @@ mod tests {
             ('2', AppCommand::ViewProjects),
             ('3', AppCommand::ViewTags),
             ('4', AppCommand::ViewFlagged),
+            ('5', AppCommand::ViewForecast),
+            ('6', AppCommand::ViewReview),
         ] {
             let keys: Vec<Shortcut> = keymap.keys(cmd).collect();
             assert_eq!(keys, vec![Shortcut::command(digit)]);
@@ -302,6 +343,12 @@ mod tests {
             );
         }
 
+        assert_eq!(
+            keymap
+                .keys(AppCommand::FocusGlobalSearch)
+                .collect::<Vec<_>>(),
+            vec![Shortcut::command('f').shift()]
+        );
         assert_eq!(
             keymap.keys(AppCommand::PrevView).collect::<Vec<_>>(),
             vec![Shortcut::new(Key::Up).alt()]
@@ -323,10 +370,15 @@ mod tests {
             vec![Shortcut::command('b')]
         );
 
-        assert_eq!(BuiltInView::Inbox.prev(), BuiltInView::Flagged);
-        assert_eq!(BuiltInView::Flagged.next(), BuiltInView::Inbox);
+        assert_eq!(BuiltInView::Inbox.prev(), BuiltInView::Review);
+        assert_eq!(BuiltInView::Review.next(), BuiltInView::Inbox);
         assert_eq!(BuiltInView::Inbox.next(), BuiltInView::Projects);
         assert_eq!(BuiltInView::Projects.prev(), BuiltInView::Inbox);
+        assert_eq!(BuiltInView::Tags.next(), BuiltInView::Forecast);
+        assert_eq!(BuiltInView::Forecast.next(), BuiltInView::Flagged);
+        assert_eq!(BuiltInView::Flagged.next(), BuiltInView::Review);
+        assert_eq!(BuiltInView::Forecast.label(), "预测");
         assert_eq!(BuiltInView::Flagged.label(), "已标注");
+        assert_eq!(BuiltInView::Review.label(), "检查");
     }
 }

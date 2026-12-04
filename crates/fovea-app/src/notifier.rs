@@ -1370,6 +1370,7 @@ mod tests {
                 deleted_at: None,
             },
             project_title: Some("财务 Q4".to_string()),
+            project_type: Some(fovea_core::ProjectType::Parallel),
             project_status: Some(ProjectStatus::Active),
             has_closed_ancestor: false,
             tags: Vec::new(),
@@ -1378,6 +1379,12 @@ mod tests {
                 ..Default::default()
             },
             due_soon_days: 2,
+            availability: fovea_core::TaskAvailability::Available,
+            block_reason: None,
+            is_next_action: true,
+            subtask_count: 0,
+            completed_subtask_count: 0,
+            depth: 0,
         };
 
         let toast = ActiveDueToast::from_task_view(&item, dt(2026, 12, 4, 10, 0), 2)

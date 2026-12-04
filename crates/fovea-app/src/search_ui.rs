@@ -1758,6 +1758,7 @@ mod tests {
         let item = TaskItemView {
             task,
             project_title: project_path.map(str::to_string),
+            project_type: project_path.map(|_| ProjectType::Parallel),
             project_status: project_path.map(|_| ProjectStatus::Active),
             has_closed_ancestor: false,
             tags: tag_models,
@@ -1766,6 +1767,12 @@ mod tests {
                 ..Default::default()
             },
             due_soon_days: 2,
+            availability,
+            block_reason: None,
+            is_next_action: is_next,
+            subtask_count: 0,
+            completed_subtask_count: 0,
+            depth: 0,
         };
         SearchTaskHit::from_task_view(
             item,
@@ -2131,6 +2138,7 @@ mod tests {
                 defer_at: None,
                 due_at: None,
                 flagged: true,
+                auto_complete: false,
                 review_interval_days: Some(7),
                 last_reviewed_at: None,
                 completed_at: None,

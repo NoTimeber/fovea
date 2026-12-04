@@ -3,15 +3,17 @@
 use chrono::{Datelike, NaiveDateTime};
 use cpui::{Color, IconName, Theme};
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, TagStatus, TaskItemView, TaskLifecycleStatus,
-    TaskUrgency, compute_project_urgency,
+    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency, compute_project_urgency,
 };
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
 pub const COLOR_INBOX: Color = Color::hex(0x5E6AD2);
 pub const COLOR_PROJECTS: Color = Color::hex(0x2E90FA);
 pub const COLOR_TAGS: Color = Color::hex(0x875BF7);
+pub const COLOR_FORECAST: Color = Color::hex(0xF04438);
 pub const COLOR_FLAGGED: Color = Color::hex(0xF79009);
+pub const COLOR_REVIEW: Color = Color::hex(0x6172F3);
 pub const COLOR_DUE_SOON: Color = Color::hex(0xB54708);
 pub const COLOR_OVERDUE: Color = Color::hex(0xD92D20);
 
@@ -272,6 +274,15 @@ pub const fn project_status_label(status: ProjectStatus) -> &'static str {
         ProjectStatus::OnHold => "搁置",
         ProjectStatus::Completed => "已完成",
         ProjectStatus::Dropped => "已放弃",
+    }
+}
+
+/// Concise Simplified Chinese label for [`ProjectType`] (`顺序` / `并行` / `单项`).
+pub const fn project_type_short_label(project_type: ProjectType) -> &'static str {
+    match project_type {
+        ProjectType::Sequential => "顺序",
+        ProjectType::Parallel => "并行",
+        ProjectType::SingleActions => "单项",
     }
 }
 

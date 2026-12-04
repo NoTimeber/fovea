@@ -16,6 +16,7 @@ use fovea_core::{
 };
 use uuid::Uuid;
 
+use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
 };
@@ -464,6 +465,17 @@ pub fn render_forecast_stage(
     model: &ForecastUiModel,
     state: &mut ForecastUiState,
 ) -> Vec<ForecastUiAction> {
+    render_forecast_stage_with_appear(ui, model, state, None)
+}
+
+/// Renders the Forecast stage while optionally playing [`AppearTracker`] 220ms entrance
+/// animations for newly created tasks.
+pub(crate) fn render_forecast_stage_with_appear(
+    ui: &mut Ui<'_>,
+    model: &ForecastUiModel,
+    state: &mut ForecastUiState,
+    appear: Option<&mut AppearTracker>,
+) -> Vec<ForecastUiAction> {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
     let accent = forecast_accent(palette.is_dark);
@@ -485,7 +497,7 @@ pub fn render_forecast_stage(
         }
 
         // 3. Virtualized grouped schedule task list
-        render_forecast_timeline(ui, &palette, accent, model, state, &mut actions);
+        render_forecast_timeline(ui, &palette, accent, model, state, appear, &mut actions);
     });
 
     actions
@@ -1218,6 +1230,7 @@ fn render_forecast_timeline(
     accent: Color,
     model: &ForecastUiModel,
     state: &mut ForecastUiState,
+    mut appear: Option<&mut AppearTracker>,
     actions: &mut Vec<ForecastUiAction>,
 ) {
     let flat_items = build_flat_timeline(model, palette, accent);
@@ -1320,35 +1333,51 @@ fn render_forecast_timeline(
                                 next_is_selected,
                             } => {
                                 let selected = model.selected_task_id == Some(row.task_id);
+                                let appear_progress =
+                                    appear.as_deref_mut().map_or(1.0, |tracker| {
+                                        tracker.progress(ui, AppearEntity::Task(row.task_id))
+                                    });
+                                let spec = if selected {
+                                    AppearSpec::TASK_SELECTED
+                                } else {
+                                    AppearSpec::TASK_UNSELECTED
+                                };
                                 let resp = ui.key(
                                     ("forecast_task", row.task_id, row.schedule_date),
                                     |ui| {
-                                        let (_, slot_resp) =
-                                            ui.column().w_fill().children_with_response(|ui| {
-                                                render_forecast_task_row(
-                                                    ui,
-                                                    palette,
-                                                    accent,
-                                                    row,
-                                                    selected,
-                                                    model.now_local,
-                                                    actions,
-                                                );
-                                                if !selected && *next_is_task && !*next_is_selected
-                                                {
-                                                    ui.row().w_fill().px(14).children(|ui| {
+                                        appear_reveal(ui, appear_progress, spec, |ui, _anim| {
+                                            let (_, slot_resp) =
+                                                ui.column().w_fill().children_with_response(|ui| {
+                                                    render_forecast_task_row(
+                                                        ui,
+                                                        palette,
+                                                        accent,
+                                                        row,
+                                                        selected,
+                                                        model.now_local,
+                                                        actions,
+                                                    );
+                                                    if !selected
+                                                        && *next_is_task
+                                                        && !*next_is_selected
+                                                    {
+                                                        ui.row().w_fill().px(14).children(|ui| {
+                                                            ui.container(
+                                                                Style::default()
+                                                                    .w_fill()
+                                                                    .h(1)
+                                                                    .bg(palette.row_divider),
+                                                            );
+                                                        });
+                                                    } else if *next_is_task {
                                                         ui.container(
-                                                            Style::default()
-                                                                .w_fill()
-                                                                .h(1)
-                                                                .bg(palette.row_divider),
+                                                            Style::default().w_fill().h(3),
                                                         );
-                                                    });
-                                                } else if *next_is_task {
-                                                    ui.container(Style::default().w_fill().h(3));
-                                                }
-                                            });
-                                        slot_resp
+                                                    }
+                                                });
+                                            let h = slot_resp.rect().h;
+                                            (slot_resp, h)
+                                        })
                                     },
                                 );
                                 let h = resp.rect().h;

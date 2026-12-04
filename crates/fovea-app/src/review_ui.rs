@@ -15,6 +15,7 @@ use fovea_core::{
 };
 use uuid::Uuid;
 
+use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, project_status_icon,
     project_type_short_label, task_urgency,
@@ -640,6 +641,17 @@ pub fn render_review_stage(
     model: &ReviewUiModel,
     state: &mut ReviewUiState,
 ) -> Vec<ReviewUiAction> {
+    render_review_stage_with_appear(ui, model, state, None)
+}
+
+/// Renders the Review workbench while optionally playing [`AppearTracker`] 220ms entrance
+/// animations for newly created tasks.
+pub(crate) fn render_review_stage_with_appear(
+    ui: &mut Ui<'_>,
+    model: &ReviewUiModel,
+    state: &mut ReviewUiState,
+    appear: Option<&mut AppearTracker>,
+) -> Vec<ReviewUiAction> {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
     let accent = review_accent(palette.is_dark);
@@ -694,7 +706,15 @@ pub fn render_review_stage(
                     );
 
                     // 5. Project task checklist
-                    render_review_project_tasks(ui, &palette, accent, model, project, &mut actions);
+                    render_review_project_tasks(
+                        ui,
+                        &palette,
+                        accent,
+                        model,
+                        project,
+                        appear,
+                        &mut actions,
+                    );
                 });
         });
     });
@@ -1294,6 +1314,7 @@ fn render_review_project_tasks(
     accent: Color,
     model: &ReviewUiModel,
     project: &ReviewProjectItem,
+    mut appear: Option<&mut AppearTracker>,
     actions: &mut Vec<ReviewUiAction>,
 ) {
     ui.column().w_fill().gap(4).children(|ui| {
@@ -1349,22 +1370,37 @@ fn render_review_project_tasks(
                 .selected_project_tasks
                 .get(idx + 1)
                 .is_some_and(|next| model.selected_task_id == Some(next.task_id));
+            let appear_progress = appear.as_deref_mut().map_or(1.0, |tracker| {
+                tracker.progress(ui, AppearEntity::Task(row.task_id))
+            });
+            let spec = if selected {
+                AppearSpec::TASK_SELECTED
+            } else {
+                AppearSpec::TASK_UNSELECTED
+            };
 
             ui.key(("review_task", row.task_id), |ui| {
-                render_review_task_row(
-                    ui,
-                    palette,
-                    accent,
-                    row,
-                    selected,
-                    model.now_local,
-                    actions,
-                );
-                if !selected && idx + 1 < total && !next_selected {
-                    ui.row().w_fill().px(12).children(|ui| {
-                        ui.container(Style::default().w_fill().h(1).bg(palette.row_divider));
+                appear_reveal(ui, appear_progress, spec, |ui, _anim| {
+                    let (_, row_resp) = ui.column().w_fill().children_with_response(|ui| {
+                        render_review_task_row(
+                            ui,
+                            palette,
+                            accent,
+                            row,
+                            selected,
+                            model.now_local,
+                            actions,
+                        );
+                        if !selected && idx + 1 < total && !next_selected {
+                            ui.row().w_fill().px(12).children(|ui| {
+                                ui.container(
+                                    Style::default().w_fill().h(1).bg(palette.row_divider),
+                                );
+                            });
+                        }
                     });
-                }
+                    ((), row_resp.rect().h)
+                });
             });
         }
     });
