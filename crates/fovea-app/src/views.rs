@@ -203,31 +203,32 @@ cpui::actions! {
         ViewForecast = "view-forecast",
         /// Switch to the Review view (`Ctrl+6` / `⌘6`).
         ViewReview = "view-review",
-        /// Switch to the previous built-in view (`Alt+Up`).
+        /// Switch to the previous built-in view (`Alt+Up` / `⌥↑`).
         PrevView = "prev-view",
-        /// Switch to the next built-in view (`Alt+Down`).
+        /// Switch to the next built-in view (`Alt+Down` / `⌥↓`).
         NextView = "next-view",
-        /// Navigate backward in view history (`Alt+Left`).
+        /// Navigate backward in view history (`Alt+Left` / `⌥←`).
         NavBack = "nav-back",
-        /// Navigate forward in view history (`Alt+Right`).
+        /// Navigate forward in view history (`Alt+Right` / `⌥→`).
         NavForward = "nav-forward",
         /// Create a new task in the current context (`Ctrl+N` / `⌘N`).
         NewTask = "new-task",
-        /// Focus the quick-entry capture input (`Ctrl+Shift+N` / `⌘Shift+N`).
+        /// Focus the quick-entry capture input (`Ctrl+Shift+N` / `⇧⌘N`).
         FocusQuickEntry = "focus-quick-entry",
         /// Focus the top toolbar search input (`Ctrl+F` / `⌘F`).
         FocusSearch = "focus-search",
-        /// Focus the top toolbar search input in global Everywhere scope (`Ctrl+Shift+F` / `⌘Shift+F`).
+        /// Focus the top toolbar search input in global Everywhere scope (`Ctrl+Shift+F` / `⇧⌘F`).
         FocusGlobalSearch = "focus-global-search",
         /// Toggle left narrow icon rail visibility (`Ctrl+B` / `⌘B`).
         ToggleSidebar = "toggle-sidebar",
         /// Toggle right inspector panel visibility (`Ctrl+I` / `⌘I`).
         ToggleInspector = "toggle-inspector",
-        /// Toggle displaying completed/dropped tasks (`Ctrl+Shift+H` / `⌘Shift+H`).
+        /// Cycle the view filter `Remaining -> AvailableOnly -> NextOnly -> All` (`Ctrl+Shift+H` /
+        /// `⇧⌘H`).
         ToggleIncludeClosed = "toggle-include-closed",
-        /// Move the currently selected task up among its siblings (`Ctrl+Shift+Up`).
+        /// Move the currently selected task up among its siblings (`Ctrl+Shift+Up` / `⇧⌘↑`).
         MoveTaskUp = "move-task-up",
-        /// Move the currently selected task down among its siblings (`Ctrl+Shift+Down`).
+        /// Move the currently selected task down among its siblings (`Ctrl+Shift+Down` / `⇧⌘↓`).
         MoveTaskDown = "move-task-down",
         /// Indent the currently selected task beneath its preceding sibling (`Ctrl+]` / `⌘]`).
         IndentTask = "indent-task",
@@ -235,62 +236,448 @@ cpui::actions! {
         OutdentTask = "outdent-task",
         /// Re-query workspace counts and current view from SQLite (`F5` / `Ctrl+R` / `⌘R`).
         Refresh = "refresh",
+        /// Toggle completion of the selected task (`Ctrl+K` / `⌘K`).
+        ToggleTaskComplete = "toggle-task-complete",
+        /// Toggle the selected task's flag, or the shown project's flag when no task is selected
+        /// (`Ctrl+Shift+L` / `⇧⌘L`).
+        ToggleFlag = "toggle-flag",
+        /// Create a subtask beneath the selected task (`Ctrl+Shift+]` / `⇧⌘]`).
+        AddSubtask = "add-subtask",
+        /// Focus the inspector title of the selected task or shown project, or rename the selected
+        /// folder or tag in its outline (`F2`).
+        EditTitle = "edit-title",
+        /// Select the previous row of the Projects, Tags, or Review outline (`Ctrl+Up` / `⌘↑`).
+        PrevOutlineItem = "prev-outline-item",
+        /// Select the next row of the Projects, Tags, or Review outline (`Ctrl+Down` / `⌘↓`).
+        NextOutlineItem = "next-outline-item",
+        /// Open the outline editor for a new project (`Ctrl+Shift+P` / `⇧⌘P`).
+        NewProject = "new-project",
+        /// Open the outline editor for a new folder (`Ctrl+Shift+D` / `⇧⌘D`).
+        NewFolder = "new-folder",
+        /// Open the outline editor for a new root tag (`Ctrl+Shift+T` / `⇧⌘T`).
+        NewTag = "new-tag",
+        /// Mark the project shown in the Review view as reviewed (`Ctrl+Shift+R` / `⇧⌘R`).
+        MarkReviewed = "mark-reviewed",
+        /// Ask where to save a JSON export of all data (`Ctrl+Shift+E` / `⇧⌘E`).
+        ExportData = "export-data",
+        /// Ask which JSON export to import and merge (`Ctrl+Shift+I` / `⇧⌘I`).
+        ImportData = "import-data",
+        /// Show or hide the keyboard shortcut reference (`F1` / `Ctrl+/` / `⌘/`).
+        ShowShortcuts = "show-shortcuts",
     }
 }
 
-/// Builds Fovea's default cross-platform [`Keymap`].
+/// Area of the shortcut reference a binding is listed under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShortcutGroup {
+    /// View switching, history, and search.
+    Navigation,
+    /// Creating actions, subtasks, projects, folders, and tags.
+    Create,
+    /// Operations on the selected task.
+    Task,
+    /// The Projects, Tags, and Review outlines.
+    Outline,
+    /// Panels, filtering, refresh, and help.
+    Window,
+    /// JSON export and import.
+    Data,
+    /// Focus movement and the keys every widget understands.
+    General,
+}
+
+impl ShortcutGroup {
+    /// Every group in the order the shortcut reference shows them.
+    pub const ALL: [ShortcutGroup; 7] = [
+        ShortcutGroup::Navigation,
+        ShortcutGroup::Create,
+        ShortcutGroup::Task,
+        ShortcutGroup::Outline,
+        ShortcutGroup::Window,
+        ShortcutGroup::Data,
+        ShortcutGroup::General,
+    ];
+
+    /// Simplified Chinese heading of the group.
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Navigation => "视图与导航",
+            Self::Create => "新建与收集",
+            Self::Task => "选中的任务",
+            Self::Outline => "项目、标签与检查",
+            Self::Window => "面板与显示",
+            Self::Data => "数据",
+            Self::General => "通用按键",
+        }
+    }
+}
+
+/// One line of keyboard metadata: either a rebindable [`AppCommand`] or a key the shell reads
+/// directly.
 ///
-/// Uses standard non-leaking desktop shortcuts: `mod-1`..`mod-6` (`Ctrl+1..6` on Windows/Linux,
-/// `⌘1..6` on macOS) for direct built-in view switching, `mod-n` for new action, `mod-f` for
-/// search, `mod-shift-f` for global search, `alt-up` / `alt-down` for cycling views, `alt-left` /
-/// `alt-right` for navigation history, and `f5` / `mod-r` for manual workspace refresh with the
-/// platform-idiomatic primary key listed first (`⌘R` on macOS, `F5` on Windows/Linux). Printable
-/// `Alt+<char>` bindings (`alt-1`..`alt-6`, `alt-r`) are intentionally omitted because Windows
-/// `winit` emits printable text in the same frame when a `TextInput` is focused.
+/// [`SHORTCUT_SPECS`] is the single source of both [`default_keymap`] and the in-app shortcut
+/// reference, so the two cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    /// Area of the shortcut reference the line belongs to.
+    pub group: ShortcutGroup,
+    /// Simplified Chinese description shown in the shortcut reference.
+    pub description: &'static str,
+    /// The keymap command, or `None` for a fixed key read with `Ui::key_pressed`.
+    pub command: Option<AppCommand>,
+    /// Keys in [`cpui::Shortcut::parse`] syntax, in the order bound and shown on Windows and
+    /// Linux. `mod` is `Ctrl` there and `⌘` on macOS.
+    pub keys: &'static [&'static str],
+    /// The same keys in macOS order, when the platform-idiomatic key comes first there.
+    pub mac_keys: Option<&'static [&'static str]>,
+}
+
+impl ShortcutSpec {
+    const fn command(
+        group: ShortcutGroup,
+        command: AppCommand,
+        keys: &'static [&'static str],
+        description: &'static str,
+    ) -> Self {
+        Self {
+            group,
+            description,
+            command: Some(command),
+            keys,
+            mac_keys: None,
+        }
+    }
+
+    const fn fixed(
+        group: ShortcutGroup,
+        keys: &'static [&'static str],
+        description: &'static str,
+    ) -> Self {
+        Self {
+            group,
+            description,
+            command: None,
+            keys,
+            mac_keys: None,
+        }
+    }
+
+    const fn mac_order(mut self, mac_keys: &'static [&'static str]) -> Self {
+        self.mac_keys = Some(mac_keys);
+        self
+    }
+
+    /// Keys of this line on the given platform, in binding order.
+    pub const fn keys_for(&self, is_macos: bool) -> &'static [&'static str] {
+        match self.mac_keys {
+            Some(mac_keys) if is_macos => mac_keys,
+            _ => self.keys,
+        }
+    }
+}
+
+/// Every keyboard binding of the desktop shell, grouped and ordered as the shortcut reference
+/// lists them.
+///
+/// Rules every key here follows (enforced by the tests below):
+/// - No printable `Alt+<char>`: Windows `winit` also types the character into a focused
+///   `TextInput` in the same frame. No `Ctrl+Alt+<char>` either, which is `AltGr` text on many
+///   keyboard layouts.
+/// - A character key always carries `mod`, so typing never triggers a command. Unmodified named
+///   keys are either function keys, which type nothing, or fixed keys that a focused text input
+///   claims (`Delete`, arrows) and the shell therefore only sees outside text inputs.
+/// - Nothing CPUI text editing, Windows, or common Chinese IMEs already use: `mod-a`/`c`/`x`/`v`,
+///   `mod-z`/`y` (reserved for undo), `mod-left`/`right` (word movement), `Ctrl+Space`,
+///   `Shift+Space`, and `Ctrl+.` (IME mode and punctuation switches).
+/// - No `mod-enter` or `mod-space` chords: CPUI also reports the bare `Enter`/`Space`, which
+///   would activate whichever button holds focus.
+pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
+    // 视图与导航
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewInbox,
+        &["mod-1"],
+        "切换到收件箱",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewProjects,
+        &["mod-2"],
+        "切换到项目",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewTags,
+        &["mod-3"],
+        "切换到标签",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewFlagged,
+        &["mod-4"],
+        "切换到已标注",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewForecast,
+        &["mod-5"],
+        "切换到预测",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewReview,
+        &["mod-6"],
+        "切换到检查",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::PrevView,
+        &["alt-up"],
+        "切换到上一个视图",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::NextView,
+        &["alt-down"],
+        "切换到下一个视图",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::NavBack,
+        &["alt-left"],
+        "视图历史后退",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::NavForward,
+        &["alt-right"],
+        "视图历史前进",
+    ),
+    ShortcutSpec::fixed(
+        ShortcutGroup::Navigation,
+        &["up", "down", "home", "end"],
+        "左侧图标轨获得焦点时切换视图",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::FocusSearch,
+        &["mod-f"],
+        "聚焦搜索框（搜索当前视图）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::FocusGlobalSearch,
+        &["mod-shift-f"],
+        "聚焦搜索框并搜索全部内容",
+    ),
+    // 新建与收集
+    ShortcutSpec::command(
+        ShortcutGroup::Create,
+        AppCommand::NewTask,
+        &["mod-n"],
+        "在当前视图新建动作",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Create,
+        AppCommand::FocusQuickEntry,
+        &["mod-shift-n"],
+        "打开收件箱快速入口",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Create,
+        AppCommand::AddSubtask,
+        &["mod-shift-]"],
+        "为选中任务新建子动作",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Create,
+        AppCommand::NewProject,
+        &["mod-shift-p"],
+        "新建项目（转到项目视图）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Create,
+        AppCommand::NewFolder,
+        &["mod-shift-d"],
+        "新建文件夹（转到项目视图）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Create,
+        AppCommand::NewTag,
+        &["mod-shift-t"],
+        "新建根标签（转到标签视图）",
+    ),
+    // 选中的任务
+    ShortcutSpec::fixed(
+        ShortcutGroup::Task,
+        &["up", "down"],
+        "选择上一条 / 下一条任务",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::ToggleTaskComplete,
+        &["mod-k"],
+        "完成或恢复选中任务",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::ToggleFlag,
+        &["mod-shift-l"],
+        "切换旗标（未选中任务时作用于当前项目）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::EditTitle,
+        &["f2"],
+        "编辑标题：任务与项目在检查器中，文件夹与标签在大纲中重命名",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::MoveTaskUp,
+        &["mod-shift-up"],
+        "在同级中上移任务",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::MoveTaskDown,
+        &["mod-shift-down"],
+        "在同级中下移任务",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::IndentTask,
+        &["mod-]"],
+        "缩进为上一条同级任务的子动作",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::OutdentTask,
+        &["mod-["],
+        "提升一个层级",
+    ),
+    ShortcutSpec::fixed(ShortcutGroup::Task, &["delete"], "删除选中任务"),
+    // 项目、标签与检查
+    ShortcutSpec::command(
+        ShortcutGroup::Outline,
+        AppCommand::PrevOutlineItem,
+        &["mod-up"],
+        "选择大纲中的上一项（项目、标签、检查视图）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Outline,
+        AppCommand::NextOutlineItem,
+        &["mod-down"],
+        "选择大纲中的下一项（项目、标签、检查视图）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Outline,
+        AppCommand::MarkReviewed,
+        &["mod-shift-r"],
+        "将检查视图中的当前项目标记为已检查",
+    ),
+    // 面板与显示
+    ShortcutSpec::command(
+        ShortcutGroup::Window,
+        AppCommand::ToggleSidebar,
+        &["mod-b"],
+        "显示或隐藏左侧边栏",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Window,
+        AppCommand::ToggleInspector,
+        &["mod-i"],
+        "显示或隐藏右侧检查器",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Window,
+        AppCommand::ToggleIncludeClosed,
+        &["mod-shift-h"],
+        "循环切换显示过滤（剩余 / 可执行 / 下一步 / 全部）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Window,
+        AppCommand::Refresh,
+        &["f5", "mod-r"],
+        "刷新工作区",
+    )
+    .mac_order(&["mod-r", "f5"]),
+    ShortcutSpec::command(
+        ShortcutGroup::Window,
+        AppCommand::ShowShortcuts,
+        &["f1", "mod-/"],
+        "显示或关闭本快捷键参考",
+    )
+    .mac_order(&["mod-/", "f1"]),
+    // 数据
+    ShortcutSpec::command(
+        ShortcutGroup::Data,
+        AppCommand::ExportData,
+        &["mod-shift-e"],
+        "导出全部数据为 JSON 文件…",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Data,
+        AppCommand::ImportData,
+        &["mod-shift-i"],
+        "从 JSON 文件导入并合并…",
+    ),
+    // 通用按键
+    ShortcutSpec::fixed(
+        ShortcutGroup::General,
+        &["escape"],
+        "关闭弹出层，退出快速入口、取消行内编辑或清除搜索",
+    ),
+    ShortcutSpec::fixed(
+        ShortcutGroup::General,
+        &["tab", "shift-tab"],
+        "在按钮与输入框之间移动焦点",
+    ),
+    ShortcutSpec::fixed(
+        ShortcutGroup::General,
+        &["space", "enter"],
+        "按下获得焦点的按钮；在输入框中按 Enter 提交",
+    ),
+];
+
+/// Returns the metadata line of `command` in [`SHORTCUT_SPECS`].
+pub fn command_spec(command: AppCommand) -> Option<&'static ShortcutSpec> {
+    SHORTCUT_SPECS
+        .iter()
+        .find(|spec| spec.command == Some(command))
+}
+
+/// Builds Fovea's default cross-platform [`Keymap`] from [`SHORTCUT_SPECS`].
+///
+/// `mod` is `Ctrl` on Windows/Linux and `⌘` on macOS; commands with several keys list the
+/// platform-idiomatic one first (`F5` before `Ctrl+R` for refresh on Windows/Linux, `⌘R` first on
+/// macOS) because tooltips show the first key. See [`SHORTCUT_SPECS`] for the rules every binding
+/// follows, such as never binding printable `Alt+<char>` keys, which Windows `winit` also types
+/// into a focused `TextInput`.
 pub fn default_keymap() -> Keymap {
     default_keymap_for(cfg!(target_os = "macos"))
 }
 
 fn default_keymap_for(is_macos: bool) -> Keymap {
-    let keymap = Keymap::new()
-        .bind("mod-1", AppCommand::ViewInbox)
-        .bind("mod-2", AppCommand::ViewProjects)
-        .bind("mod-3", AppCommand::ViewTags)
-        .bind("mod-4", AppCommand::ViewFlagged)
-        .bind("mod-5", AppCommand::ViewForecast)
-        .bind("mod-6", AppCommand::ViewReview)
-        .bind("alt-up", AppCommand::PrevView)
-        .bind("alt-down", AppCommand::NextView)
-        .bind("alt-left", AppCommand::NavBack)
-        .bind("alt-right", AppCommand::NavForward)
-        .bind("mod-n", AppCommand::NewTask)
-        .bind("mod-shift-n", AppCommand::FocusQuickEntry)
-        .bind("mod-f", AppCommand::FocusSearch)
-        .bind("mod-shift-f", AppCommand::FocusGlobalSearch)
-        .bind("mod-b", AppCommand::ToggleSidebar)
-        .bind("mod-i", AppCommand::ToggleInspector)
-        .bind("mod-shift-h", AppCommand::ToggleIncludeClosed)
-        .bind("mod-shift-up", AppCommand::MoveTaskUp)
-        .bind("mod-shift-down", AppCommand::MoveTaskDown)
-        .bind("mod-]", AppCommand::IndentTask)
-        .bind("mod-[", AppCommand::OutdentTask);
-
-    if is_macos {
-        keymap
-            .bind("mod-r", AppCommand::Refresh)
-            .bind("f5", AppCommand::Refresh)
-    } else {
-        keymap
-            .bind("f5", AppCommand::Refresh)
-            .bind("mod-r", AppCommand::Refresh)
-    }
+    SHORTCUT_SPECS.iter().fold(Keymap::new(), |keymap, spec| {
+        let Some(command) = spec.command else {
+            return keymap;
+        };
+        spec.keys_for(is_macos)
+            .iter()
+            .fold(keymap, |keymap, key| keymap.bind(key, command))
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use cpui::{Key, Shortcut};
+    use std::collections::{HashMap, HashSet};
 
-    use super::{AppCommand, BuiltInView, default_keymap, default_keymap_for};
+    use cpui::{Action, Key, KeyCode, Mods, Shortcut};
+
+    use super::{
+        AppCommand, BuiltInView, SHORTCUT_SPECS, ShortcutGroup, command_spec, default_keymap,
+        default_keymap_for,
+    };
 
     #[test]
     fn refresh_keymap_prefers_platform_primary_key_without_alt_char_alias() {
@@ -380,5 +767,288 @@ mod tests {
         assert_eq!(BuiltInView::Forecast.label(), "预测");
         assert_eq!(BuiltInView::Flagged.label(), "已标注");
         assert_eq!(BuiltInView::Review.label(), "检查");
+    }
+
+    /// The documented Windows/Linux bindings of every command, in binding order.
+    ///
+    /// Written out by hand rather than derived from `SHORTCUT_SPECS`, so changing a key fails
+    /// here and prompts updating the README table this mirrors.
+    fn documented_bindings() -> Vec<(AppCommand, Vec<Shortcut>)> {
+        vec![
+            (AppCommand::ViewInbox, vec![Shortcut::command('1')]),
+            (AppCommand::ViewProjects, vec![Shortcut::command('2')]),
+            (AppCommand::ViewTags, vec![Shortcut::command('3')]),
+            (AppCommand::ViewFlagged, vec![Shortcut::command('4')]),
+            (AppCommand::ViewForecast, vec![Shortcut::command('5')]),
+            (AppCommand::ViewReview, vec![Shortcut::command('6')]),
+            (AppCommand::PrevView, vec![Shortcut::new(Key::Up).alt()]),
+            (AppCommand::NextView, vec![Shortcut::new(Key::Down).alt()]),
+            (AppCommand::NavBack, vec![Shortcut::new(Key::Left).alt()]),
+            (
+                AppCommand::NavForward,
+                vec![Shortcut::new(Key::Right).alt()],
+            ),
+            (AppCommand::NewTask, vec![Shortcut::command('n')]),
+            (
+                AppCommand::FocusQuickEntry,
+                vec![Shortcut::command('n').shift()],
+            ),
+            (AppCommand::FocusSearch, vec![Shortcut::command('f')]),
+            (
+                AppCommand::FocusGlobalSearch,
+                vec![Shortcut::command('f').shift()],
+            ),
+            (AppCommand::ToggleSidebar, vec![Shortcut::command('b')]),
+            (AppCommand::ToggleInspector, vec![Shortcut::command('i')]),
+            (
+                AppCommand::ToggleIncludeClosed,
+                vec![Shortcut::command('h').shift()],
+            ),
+            (
+                AppCommand::MoveTaskUp,
+                vec![Shortcut::command(Key::Up).shift()],
+            ),
+            (
+                AppCommand::MoveTaskDown,
+                vec![Shortcut::command(Key::Down).shift()],
+            ),
+            (AppCommand::IndentTask, vec![Shortcut::command(']')]),
+            (AppCommand::OutdentTask, vec![Shortcut::command('[')]),
+            (
+                AppCommand::Refresh,
+                vec![Shortcut::new(Key::F5), Shortcut::command('r')],
+            ),
+            (AppCommand::ToggleTaskComplete, vec![Shortcut::command('k')]),
+            (AppCommand::ToggleFlag, vec![Shortcut::command('l').shift()]),
+            (AppCommand::AddSubtask, vec![Shortcut::command(']').shift()]),
+            (AppCommand::EditTitle, vec![Shortcut::new(Key::F2)]),
+            (
+                AppCommand::PrevOutlineItem,
+                vec![Shortcut::command(Key::Up)],
+            ),
+            (
+                AppCommand::NextOutlineItem,
+                vec![Shortcut::command(Key::Down)],
+            ),
+            (AppCommand::NewProject, vec![Shortcut::command('p').shift()]),
+            (AppCommand::NewFolder, vec![Shortcut::command('d').shift()]),
+            (AppCommand::NewTag, vec![Shortcut::command('t').shift()]),
+            (
+                AppCommand::MarkReviewed,
+                vec![Shortcut::command('r').shift()],
+            ),
+            (AppCommand::ExportData, vec![Shortcut::command('e').shift()]),
+            (AppCommand::ImportData, vec![Shortcut::command('i').shift()]),
+            (
+                AppCommand::ShowShortcuts,
+                vec![Shortcut::new(Key::F1), Shortcut::command('/')],
+            ),
+        ]
+    }
+
+    /// The documented macOS bindings: the same keys, with `⌘R` and `⌘/` listed first.
+    fn documented_mac_bindings() -> Vec<(AppCommand, Vec<Shortcut>)> {
+        documented_bindings()
+            .into_iter()
+            .map(|(command, keys)| match command {
+                AppCommand::Refresh => (
+                    command,
+                    vec![Shortcut::command('r'), Shortcut::new(Key::F5)],
+                ),
+                AppCommand::ShowShortcuts => (
+                    command,
+                    vec![Shortcut::command('/'), Shortcut::new(Key::F1)],
+                ),
+                _ => (command, keys),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn keymap_binds_exactly_the_documented_keys_of_every_command_on_both_platforms() {
+        let documented = documented_bindings();
+        for &command in AppCommand::all() {
+            let entries = documented.iter().filter(|(c, _)| *c == command).count();
+            assert_eq!(entries, 1, "{command:?} must be documented exactly once");
+        }
+
+        for (is_macos, expected) in [
+            (false, documented_bindings()),
+            (true, documented_mac_bindings()),
+        ] {
+            let keymap = default_keymap_for(is_macos);
+            for (command, keys) in expected {
+                let bound: Vec<Shortcut> = keymap.keys(command).collect();
+                assert_eq!(
+                    bound, keys,
+                    "{command:?} has undocumented bindings (macOS = {is_macos})"
+                );
+            }
+        }
+
+        let current = default_keymap();
+        let expected = if cfg!(target_os = "macos") {
+            documented_mac_bindings()
+        } else {
+            documented_bindings()
+        };
+        for (command, keys) in expected {
+            assert_eq!(current.keys(command).collect::<Vec<_>>(), keys);
+        }
+    }
+
+    #[test]
+    fn every_binding_types_nothing_and_avoids_alt_chars_and_reserved_chords() {
+        let reserved: Vec<Shortcut> = [
+            // CPUI text editing and the undo/redo every user expects.
+            "mod-a",
+            "mod-c",
+            "mod-x",
+            "mod-v",
+            "mod-z",
+            "mod-y",
+            "mod-shift-z",
+            "mod-left",
+            "mod-right",
+            "mod-backspace",
+            "mod-delete",
+            // IME mode, full-width, and punctuation switches on Windows.
+            "ctrl-space",
+            "shift-space",
+            "ctrl-.",
+            // Window management on Windows and macOS.
+            "alt-f4",
+            "alt-space",
+            "mod-q",
+            "mod-w",
+            "mod-h",
+            "mod-m",
+        ]
+        .iter()
+        .map(|spec| Shortcut::parse(spec).expect("reserved key spec parses"))
+        .collect();
+
+        for is_macos in [false, true] {
+            for spec in SHORTCUT_SPECS {
+                for key in spec.keys_for(is_macos) {
+                    let shortcut = Shortcut::parse(key)
+                        .unwrap_or_else(|| panic!("`{key}` of {:?} must parse", spec.command));
+                    let Some(command) = spec.command else {
+                        continue;
+                    };
+                    let has_command_mod = shortcut.mods.ctrl || shortcut.mods.cmd;
+                    match shortcut.key {
+                        KeyCode::Char(c) => {
+                            assert!(
+                                !shortcut.mods.alt,
+                                "`{key}` ({command:?}): Alt+{c} types text on Windows, and \
+                                 Ctrl+Alt+{c} is AltGr text on many layouts"
+                            );
+                            assert!(
+                                has_command_mod,
+                                "`{key}` ({command:?}) would trigger while typing"
+                            );
+                        }
+                        KeyCode::Named(named) => {
+                            let function_key = matches!(
+                                named,
+                                Key::F1
+                                    | Key::F2
+                                    | Key::F3
+                                    | Key::F4
+                                    | Key::F5
+                                    | Key::F6
+                                    | Key::F7
+                                    | Key::F8
+                                    | Key::F9
+                                    | Key::F10
+                                    | Key::F11
+                                    | Key::F12
+                            );
+                            assert!(
+                                function_key || shortcut.mods != Mods::default(),
+                                "unmodified `{key}` ({command:?}) is a typing or editing key"
+                            );
+                            assert!(
+                                !matches!(named, Key::Enter | Key::Space | Key::Tab),
+                                "`{key}` ({command:?}) also reports the bare key, which \
+                                 activates the focused button or moves focus"
+                            );
+                        }
+                    }
+                    assert!(
+                        !reserved.contains(&shortcut),
+                        "`{key}` ({command:?}) is reserved by text editing, an IME, or the OS"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_key_is_shared_and_every_command_has_exactly_one_reference_line() {
+        for is_macos in [false, true] {
+            let mut owners: HashMap<Shortcut, AppCommand> = HashMap::new();
+            for spec in SHORTCUT_SPECS {
+                let Some(command) = spec.command else {
+                    continue;
+                };
+                for key in spec.keys_for(is_macos) {
+                    let shortcut = Shortcut::parse(key).expect("key spec parses");
+                    if let Some(other) = owners.insert(shortcut, command) {
+                        panic!("`{key}` is bound to both {other:?} and {command:?}");
+                    }
+                }
+            }
+            // Keys the shell reads directly must never also be keymap bindings.
+            for spec in SHORTCUT_SPECS.iter().filter(|spec| spec.command.is_none()) {
+                for key in spec.keys_for(is_macos) {
+                    let shortcut = Shortcut::parse(key).expect("fixed key spec parses");
+                    assert!(
+                        !owners.contains_key(&shortcut),
+                        "fixed key `{key}` is also bound to {:?}",
+                        owners.get(&shortcut)
+                    );
+                }
+            }
+            let keymap = default_keymap_for(is_macos);
+            let bound: usize = AppCommand::all()
+                .iter()
+                .map(|&command| keymap.keys(command).count())
+                .sum();
+            assert_eq!(bound, owners.len(), "keymap and specs disagree");
+        }
+
+        for &command in AppCommand::all() {
+            let lines = SHORTCUT_SPECS
+                .iter()
+                .filter(|spec| spec.command == Some(command))
+                .count();
+            assert_eq!(lines, 1, "{command:?} needs exactly one reference line");
+            assert_eq!(
+                command_spec(command).and_then(|spec| spec.command),
+                Some(command)
+            );
+        }
+
+        let mut seen_groups = HashSet::new();
+        for spec in SHORTCUT_SPECS {
+            assert!(!spec.description.trim().is_empty());
+            assert!(!spec.keys.is_empty(), "{:?} has no keys", spec.description);
+            if let Some(mac_keys) = spec.mac_keys {
+                let mut mac_sorted = mac_keys.to_vec();
+                let mut sorted = spec.keys.to_vec();
+                mac_sorted.sort_unstable();
+                sorted.sort_unstable();
+                assert_eq!(mac_sorted, sorted, "macOS may only reorder keys");
+            }
+            assert!(ShortcutGroup::ALL.contains(&spec.group));
+            seen_groups.insert(spec.group);
+        }
+        assert_eq!(
+            seen_groups.len(),
+            ShortcutGroup::ALL.len(),
+            "every group must list at least one key"
+        );
     }
 }

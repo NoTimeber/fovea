@@ -5028,6 +5028,7 @@ mod tests {
         const WM_CLOSE: u32 = 0x0010;
         const WM_KEYDOWN: u32 = 0x0100;
         const WM_KEYUP: u32 = 0x0101;
+        const WM_CHAR: u32 = 0x0102;
         const WM_SYSCOMMAND: u32 = 0x0112;
         const WM_TIMER: u32 = 0x0113;
         const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -5111,6 +5112,7 @@ mod tests {
             fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
             fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
             fn IsWindow(hwnd: Hwnd) -> i32;
+            fn RegisterWindowMessageW(lp_string: *const u16) -> u32;
         }
 
         struct ProbeCounters {
@@ -5386,10 +5388,25 @@ mod tests {
         );
 
         // --- Item 5: Normal draw frame between WM_KEYDOWN and WM_CHAR never eats WM_CHAR (3/3) ---
+        let taskbar_button_created = unsafe {
+            let name: Vec<u16> = "TaskbarButtonCreated\0".encode_utf16().collect();
+            RegisterWindowMessageW(name.as_ptr())
+        };
+        assert_ne!(taskbar_button_created, 0, "register TaskbarButtonCreated");
         for run in 0..3 {
             // 1. WM_KEYDOWN('A') pumped by external loop -> TranslateMessage queues WM_CHAR('a').
+            // `main_hwnd` is a visible top-level window by now, so the shell posts its registered
+            // `TaskbarButtonCreated` message to it asynchronously (from explorer.exe, whenever the
+            // taskbar button happens to get created). Odd runs post that same message themselves,
+            // right behind WM_KEYDOWN('A'), so an unrelated posted message sitting between a
+            // keydown and its delayed WM_CHAR is covered on every execution, not only when the
+            // shell's timing produces it.
+            let post_unrelated = run % 2 == 1;
             unsafe {
                 assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'A' as usize, 0), 0);
+                if post_unrelated {
+                    assert_ne!(PostMessageW(main_hwnd, taskbar_button_created, 0, 0), 0);
+                }
                 assert_ne!(
                     PeekMessageW(&mut raw, main_hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE),
                     0
@@ -5399,10 +5416,36 @@ mod tests {
             // Normal draw frame runs BEFORE WM_CHAR('a') is pumped (carries unconfirmed 'a' over).
             let (_segs_1, _dropped_1) =
                 win32_hook::take_frame_segments_with_fallbacks(false, true, false);
-            // Now WM_CHAR('a') arrives and must NOT be swallowed!
-            unsafe {
-                assert_ne!(PeekMessageW(&mut raw, main_hwnd, 0, 0, PM_REMOVE), 0);
+            // Now the external loop pumps WM_CHAR('a'), which must NOT be swallowed! Pump the
+            // way a real message loop does (strict FIFO, dispatching whatever else is queued)
+            // until WM_CHAR('a') itself has been dequeued: it is NOT guaranteed to be the queue
+            // head, and a single unfiltered peek that dequeues an unrelated message instead would
+            // leave WM_CHAR('a') queued for the minimized-close drain below.
+            let mut unrelated_before_char = 0usize;
+            let mut pumped_char_a = false;
+            for _ in 0..64 {
+                unsafe {
+                    assert_ne!(
+                        PeekMessageW(&mut raw, main_hwnd, 0, 0, PM_REMOVE),
+                        0,
+                        "run={run}: WM_CHAR('a') must still be queued"
+                    );
+                    if raw.message == WM_CHAR {
+                        pumped_char_a = true;
+                        break;
+                    }
+                    unrelated_before_char += 1;
+                    let _ = DispatchMessageW(&raw);
+                }
             }
+            assert!(
+                pumped_char_a && raw.hwnd == main_hwnd && raw.wparam == b'a' as usize,
+                "run={run}: external loop must pump WM_CHAR('a')"
+            );
+            assert!(
+                !post_unrelated || unrelated_before_char >= 1,
+                "run={run}: posted TaskbarButtonCreated must be pumped ahead of WM_CHAR('a')"
+            );
             // Click Note + WM_KEYDOWN('B') -> normal draw frame BEFORE WM_CHAR('b').
             unsafe {
                 assert_ne!(PostMessageW(main_hwnd, WM_LBUTTONDOWN, 1, click_lparam), 0);

@@ -8,9 +8,11 @@
 
 pub mod app;
 mod appear;
+pub mod data_transfer;
 pub mod display_popover;
 pub mod error;
 pub mod forecast_ui;
+pub mod global_hotkey;
 mod inspector;
 pub mod notifier;
 mod outline;
@@ -18,8 +20,11 @@ pub mod paths;
 pub mod repeat_ui;
 pub mod review_ui;
 pub mod search_ui;
+pub mod shortcuts_ui;
+mod single_instance;
 mod text_edit;
 mod theme;
+mod tray;
 pub mod views;
 mod widgets;
 
@@ -34,8 +39,9 @@ use uuid::Uuid;
 pub use app::FoveaApp;
 pub use error::{AppError, AppResult};
 pub use paths::{
-    DATABASE_FILENAME, LEGACY_DATA_DIR_NAME, default_data_dir, default_database_path,
-    default_legacy_database_path, legacy_database_path_from,
+    BACKUP_DIR_NAME, DATABASE_FILENAME, LEGACY_DATA_DIR_NAME, backup_dir_for_database,
+    default_data_dir, default_database_path, default_legacy_database_path,
+    legacy_database_path_from,
 };
 pub use views::{AppCommand, BuiltInView, default_keymap};
 
@@ -317,11 +323,46 @@ pub fn open_app_for_data_root(data_root: &Path, target_os: &str) -> AppResult<Fo
 
 /// Resolves the platform local database path (migrating a legacy `app.fovea.desktop/fovea.db`
 /// database if present), opens SQLite WAL storage, and launches Fovea's native CPUI window until
-/// closed.
+/// the user exits.
+///
+/// Only one instance runs per user and database: a second launch asks the running instance to
+/// show its window and returns `Ok(())` without opening the database. On Windows the app resides
+/// in the system tray (`F-05`): closing the window hides it there, and the tray menu's `退出`
+/// ends the process.
 pub fn run() -> AppResult<()> {
     let (db_path, legacy_path) = paths::default_database_paths()?;
+    // Taken before the database is touched (migration included) so two processes never write
+    // it; released by the OS even if this process crashes.
+    let instance_key = single_instance::instance_key_for_database(&db_path);
+    let _instance_lock = match single_instance::acquire(&instance_key) {
+        single_instance::InstanceRole::Primary(lock) => lock,
+        single_instance::InstanceRole::Secondary => {
+            let _ =
+                single_instance::activate_primary(&instance_key, single_instance::ACTIVATION_WAIT);
+            return Ok(());
+        }
+    };
+    // Started before the database opens so due notifications raised while opening already show
+    // on the tray icon rather than on a second one; dropped (removing the icon) after the window.
+    let tray_host = tray::TrayHost::start(&instance_key);
     let mut app = open_app_with_migration(&db_path, &legacy_path)?;
+    // A failed backup must never keep the user out of their data: the failure is surfaced in
+    // the app's error banner instead of aborting startup.
+    if let Some(backup_dir) = backup_dir_for_database(&db_path) {
+        let _ = app.enable_daily_backups(backup_dir);
+    }
+    // --- F-03 global quick-entry hotkey (begin) ---
+    // Opt-in for the real desktop window only. A combination owned by another program is
+    // reported in the error banner and never blocks startup; dropping the guard after
+    // `cpui::run` returns unregisters the hotkey and joins its listener thread.
+    let _quick_entry_hotkey =
+        app.enable_global_quick_entry_hotkey(global_hotkey::DEFAULT_QUICK_ENTRY_HOTKEY);
+    // --- F-03 global quick-entry hotkey (end) ---
     let wake_slot = app.attach_desktop_wake_slot();
+    if let Some(host) = &tray_host {
+        app.enable_tray_mode(host.link());
+        host.install_background_waker(&wake_slot);
+    }
     let _wake_guard = DesktopWakeGuard::start(wake_slot);
     cpui::run(window_options(), app)?;
     Ok(())

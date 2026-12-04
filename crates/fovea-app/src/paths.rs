@@ -13,6 +13,19 @@ use crate::error::{AppError, AppResult};
 /// Default SQLite database filename stored inside Fovea's local data directory.
 pub const DATABASE_FILENAME: &str = "fovea.db";
 
+/// Directory next to the database that holds the daily automatic backups (`F-72`).
+pub const BACKUP_DIR_NAME: &str = "backups";
+
+/// Resolves the daily backup directory for the database at `db_path`
+/// (`<data_dir>/backups`), or `None` when `db_path` has no parent directory.
+pub fn backup_dir_for_database(db_path: impl AsRef<Path>) -> Option<PathBuf> {
+    db_path
+        .as_ref()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join(BACKUP_DIR_NAME))
+}
+
 /// Legacy Tauri v2 application identifier directory (`<data_root>/app.fovea.desktop`).
 pub const LEGACY_DATA_DIR_NAME: &str = "app.fovea.desktop";
 
@@ -182,6 +195,21 @@ mod tests {
         resolve_database_path_for, resolve_database_paths_for, resolve_legacy_database_path_for,
     };
     use crate::error::AppError;
+
+    #[test]
+    fn backup_dir_sits_next_to_the_database() {
+        use std::path::Path;
+
+        use super::{BACKUP_DIR_NAME, backup_dir_for_database};
+
+        let db = Path::new("data").join("Fovea").join(DATABASE_FILENAME);
+        assert_eq!(
+            backup_dir_for_database(&db),
+            Some(Path::new("data").join("Fovea").join(BACKUP_DIR_NAME))
+        );
+        assert_eq!(backup_dir_for_database(DATABASE_FILENAME), None);
+        assert_eq!(backup_dir_for_database(""), None);
+    }
 
     fn map_env(pairs: &[(&str, &str)]) -> impl FnMut(&str) -> Option<OsString> {
         let map: HashMap<String, OsString> = pairs

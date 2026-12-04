@@ -13,6 +13,7 @@ use fovea_core::{
 };
 
 use crate::theme::{COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette};
+use crate::views::AppCommand;
 use crate::widgets::{canvas_activated, focusable_button_canvas};
 
 /// Quick due-soon threshold presets (in days) shown in the topbar Display popover (`F-80`).
@@ -565,9 +566,9 @@ pub struct SubtaskControlState {
     pub order_mode: OrderMode,
     /// Number of direct non-deleted child subtasks.
     pub child_count: usize,
-    /// Whether this task can be indented beneath its preceding sibling (`Tab`).
+    /// Whether this task can be indented beneath its preceding sibling (`Ctrl+]` / `⌘]`).
     pub can_indent: bool,
-    /// Whether this task currently has a parent task and can be promoted (`Shift+Tab`).
+    /// Whether this task currently has a parent task and can be promoted (`Ctrl+[` / `⌘[`).
     pub can_outdent: bool,
 }
 
@@ -578,14 +579,15 @@ pub enum SubtaskControlAction {
     SetOrderMode(OrderMode),
     /// Create a new subtask beneath the current task.
     AddSubtask,
-    /// Indent the current task as a child of its preceding sibling (`Tab`).
+    /// Indent the current task as a child of its preceding sibling (`Ctrl+]` / `⌘]`).
     IndentTask,
-    /// Outdent (promote) the current task one level up (`Shift+Tab`).
+    /// Outdent (promote) the current task one level up (`Ctrl+[` / `⌘[`).
     OutdentTask,
 }
 
 /// Renders the Action Group (Subtask) control card: `并行子任务 | 顺序子任务` segmented control
-/// plus quick action buttons (`+ 添加子动作`, `缩进为子动作 Tab`, `提升层级 Shift+Tab`).
+/// plus quick action buttons (`+ 添加子动作`, `缩进为子动作`, `提升层级`) whose tooltips name the
+/// keymap's keys.
 pub fn render_subtask_control_bar(
     ui: &mut Ui<'_>,
     state: &mut SubtaskControlState,
@@ -667,6 +669,33 @@ pub(crate) fn render_subtask_control_bar_with_palette(
                 .text_size(11)
                 .text_color(palette.text_muted);
 
+            // Tooltips name the keymap's live keys (`Tab` itself moves focus between widgets).
+            let key_hint = |ui: &Ui<'_>, command: AppCommand| {
+                ui.key_for(command)
+                    .map(|key| format!(" ({key})"))
+                    .unwrap_or_default()
+            };
+            let add_tip = format!(
+                "在当前任务下新建一条子动作（使其成为行动组）{}",
+                key_hint(ui, AppCommand::AddSubtask)
+            );
+            let indent_tip = if state.can_indent {
+                format!(
+                    "缩进为上一条同级任务的子动作{}",
+                    key_hint(ui, AppCommand::IndentTask)
+                )
+            } else {
+                "当前任务无前序同级任务或已达最大层级深度".to_string()
+            };
+            let outdent_tip = if state.can_outdent {
+                format!(
+                    "将当前子动作提升一级{}",
+                    key_hint(ui, AppCommand::OutdentTask)
+                )
+            } else {
+                "当前任务已位于顶层，无法继续提升".to_string()
+            };
+
             // Quick add-subtask button
             if hierarchy_action_button(
                 ui,
@@ -674,7 +703,7 @@ pub(crate) fn render_subtask_control_bar_with_palette(
                 IconName::Plus,
                 "+ 添加子动作",
                 "添加子动作",
-                "在当前任务下新建一条子动作（使其成为行动组）",
+                &add_tip,
                 false,
                 true,
                 accent,
@@ -682,19 +711,15 @@ pub(crate) fn render_subtask_control_bar_with_palette(
                 actions.push(SubtaskControlAction::AddSubtask);
             }
 
-            // Indent (`Tab`) & Outdent (`Shift+Tab`) buttons
+            // Indent & outdent buttons
             ui.row().w_fill().gap(6).items_center().children(|ui| {
                 if hierarchy_action_button(
                     ui,
                     palette,
                     IconName::Indent,
-                    "缩进为子动作 Tab",
                     "缩进为子动作",
-                    if state.can_indent {
-                        "缩进为上一条同级任务的子动作 (Tab)"
-                    } else {
-                        "当前任务无前序同级任务或已达最大层级深度"
-                    },
+                    "缩进为子动作",
+                    &indent_tip,
                     !state.can_indent,
                     false,
                     accent,
@@ -706,13 +731,9 @@ pub(crate) fn render_subtask_control_bar_with_palette(
                     ui,
                     palette,
                     IconName::Outdent,
-                    "提升层级 Shift+Tab",
                     "提升层级",
-                    if state.can_outdent {
-                        "将当前子动作提升一级 (Shift+Tab)"
-                    } else {
-                        "当前任务已位于顶层，无法继续提升"
-                    },
+                    "提升层级",
+                    &outdent_tip,
                     !state.can_outdent,
                     false,
                     accent,
