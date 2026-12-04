@@ -5,6 +5,7 @@
 //! and orthogonal task state / attribute inheritance types.
 
 pub mod models;
+pub mod perspective;
 pub mod repeat;
 pub mod sort_key;
 pub mod state;
@@ -19,6 +20,13 @@ pub use models::{
     ReviewProjectItem, Setting, SortOrder, Tag, TagStatus, TagSummary, Task, TaskDetail,
     TaskItemView, TaskLifecycleStatus, TaskStatusChangeResult, TaskTag, WorkspaceCounts,
     WorkspaceSearchResults,
+};
+pub use perspective::{
+    DOABLE_TODAY_TITLE, DateBucket, DateCondition, EstimateCondition,
+    MAX_PERSPECTIVE_RELATIVE_DAYS, MAX_PERSPECTIVE_RULE_DEPTH, PERSPECTIVE_RULES_VERSION,
+    PerspectiveContext, PerspectiveGroup, PerspectiveGroupBy, PerspectiveGroupKey,
+    PerspectiveResult, PerspectiveRule, PerspectiveSortBy, PerspectiveSpec, ProjectCondition,
+    StatusCondition, TagCondition, TaskDateField, evaluate_perspective,
 };
 pub use repeat::{NextRepeatSchedule, RepeatAnchor, RepeatRule, RepeatUnit, RepeatWeekday};
 pub use sort_key::{

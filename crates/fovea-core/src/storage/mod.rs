@@ -10,6 +10,7 @@ pub mod forecast;
 mod helpers;
 pub mod migrations;
 pub mod notifications;
+pub mod perspectives;
 pub mod projects;
 pub mod search;
 pub mod tags;
@@ -36,6 +37,7 @@ pub use backup::{
 pub use folders::{CreateFolderInput, UpdateFolderInput};
 pub use helpers::MAX_HIERARCHY_DEPTH;
 pub use notifications::{SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_NOTIFICATIONS};
+pub use perspectives::{CreatePerspectiveInput, MAX_PERSPECTIVE_KEY_CHARS, UpdatePerspectiveInput};
 pub use projects::{CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, UpdateProjectInput};
 pub use tags::{CreateTagInput, UpdateTagInput};
 pub use tasks::{CreateTaskInput, UpdateTaskInput};
