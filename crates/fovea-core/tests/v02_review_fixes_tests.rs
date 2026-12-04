@@ -1049,3 +1049,241 @@ fn on_hold_project_overdue_task_matches_between_forecast_view_and_workspace_coun
         0
     );
 }
+
+// ===========================================================================
+// 10. Protecting Edited or Subtask-Bearing Spawned Next Occurrences on Reopen
+// ===========================================================================
+
+#[test]
+fn reopening_repeating_task_cleans_untouched_successor_even_with_inherited_tags() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let day1 = dt(2026, 12, 4, 10, 0);
+
+    let inherited_tag = storage
+        .create_tag(CreateTagInput {
+            title: "例行".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let a = storage
+        .create_task(CreateTaskInput {
+            title: "每日例行检查".into(),
+            due_at: Some(normalize_due_at("2026-12-04T18:00").unwrap()),
+            repeat_rule: Some(
+                RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1).unwrap(),
+            ),
+            tag_ids: vec![inherited_tag.id],
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Complete A -> spawns untouched B (with inherited tag, `modified_at == created_at`).
+    let res1 = storage
+        .set_task_status_at(a.id, TaskLifecycleStatus::Completed, day1)
+        .unwrap();
+    let b = res1
+        .spawned_next_task
+        .expect("completing A must spawn next occurrence B");
+    assert_eq!(
+        b.task.modified_at, b.task.created_at,
+        "freshly spawned successor with inherited tags must have modified_at == created_at"
+    );
+    assert_eq!(b.tags.len(), 1);
+
+    // Reopen A without editing B -> untouched B is soft-deleted cleanly.
+    storage
+        .set_task_status_at(a.id, TaskLifecycleStatus::Active, day1)
+        .unwrap();
+    assert!(
+        storage.get_task(b.task.id).unwrap().is_none(),
+        "untouched auto-spawned successor B must be soft-deleted on reopen"
+    );
+
+    // Re-complete A -> only 1 active next occurrence exists.
+    let res2 = storage
+        .set_task_status_at(a.id, TaskLifecycleStatus::Completed, day1)
+        .unwrap();
+    let b2 = res2
+        .spawned_next_task
+        .expect("re-completing A must spawn a single fresh successor B2");
+    assert_ne!(b2.task.id, b.task.id);
+    let active_inbox = storage.list_inbox_tasks(false).unwrap();
+    assert_eq!(active_inbox.len(), 1);
+    assert_eq!(active_inbox[0].task.id, b2.task.id);
+}
+
+#[test]
+fn reopening_repeating_task_preserves_edited_successor_and_subtasks_without_forking() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let day1 = dt(2026, 12, 4, 10, 0);
+
+    let a = storage
+        .create_task(CreateTaskInput {
+            title: "每日站会".into(),
+            due_at: Some(normalize_due_at("2026-12-04T10:00").unwrap()),
+            repeat_rule: Some(
+                RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1).unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Complete A -> spawns B.
+    let res1 = storage
+        .set_task_status_at(a.id, TaskLifecycleStatus::Completed, day1)
+        .unwrap();
+    let b = res1
+        .spawned_next_task
+        .expect("completing A must spawn next occurrence B");
+
+    // Edit B's title immediately (even within the same millisecond) and add subtask C under B.
+    let edited_b = storage
+        .update_task(
+            b.task.id,
+            UpdateTaskInput {
+                title: Some("明日站会（补充议题）".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        edited_b.modified_at > edited_b.created_at,
+        "update_task must strictly advance modified_at beyond created_at even within 1 ms"
+    );
+    let c = storage
+        .create_task(CreateTaskInput {
+            title: "子任务：核对上线清单".into(),
+            parent_task_id: Some(b.task.id),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Reopen A to Active -> B and subtask C MUST NOT be deleted, and A keeps its lineage link.
+    storage
+        .set_task_status_at(a.id, TaskLifecycleStatus::Active, day1)
+        .unwrap();
+    let b_after_reopen = storage
+        .get_task(b.task.id)
+        .unwrap()
+        .expect("edited successor B must survive reopening A");
+    assert_eq!(b_after_reopen.title, "明日站会（补充议题）");
+    let c_after_reopen = storage
+        .get_task(c.id)
+        .unwrap()
+        .expect("subtask C under edited successor B must survive reopening A");
+    assert_eq!(c_after_reopen.parent_task_id, Some(b.task.id));
+
+    // Re-complete A -> MUST NOT spawn a 3rd duplicate successor; B and C stay intact!
+    let res2 = storage
+        .set_task_status_at(a.id, TaskLifecycleStatus::Completed, day1)
+        .unwrap();
+    assert!(
+        res2.spawned_next_task.is_none(),
+        "re-completing A when edited successor B still lives must not fork a duplicate occurrence"
+    );
+
+    let remaining = storage.list_inbox_tasks(false).unwrap();
+    let remaining_ids: Vec<Uuid> = remaining.iter().map(|v| v.task.id).collect();
+    assert_eq!(remaining_ids, vec![b.task.id, c.id]);
+    assert_eq!(remaining[0].task.title, "明日站会（补充议题）");
+    assert_eq!(remaining[1].task.title, "子任务：核对上线清单");
+
+    let all = storage.list_inbox_tasks(true).unwrap();
+    assert_eq!(
+        all.len(),
+        3,
+        "All view must contain only A (completed), B (edited), and C (subtask) — no 3rd clone"
+    );
+    let all_ids: Vec<Uuid> = all.iter().map(|v| v.task.id).collect();
+    assert!(all_ids.contains(&a.id));
+    assert!(all_ids.contains(&b.task.id));
+    assert!(all_ids.contains(&c.id));
+}
+
+#[test]
+fn reopening_repeating_task_protects_successor_with_subtask_only_or_tag_change() {
+    let mut storage = Storage::open_in_memory().unwrap();
+    let day1 = dt(2026, 12, 4, 10, 0);
+
+    // 1. Subtask-only protection (B's own fields untouched, only a child task C added under B).
+    let a_sub = storage
+        .create_task(CreateTaskInput {
+            title: "每周整理".into(),
+            due_at: Some(normalize_due_at("2026-12-04T18:00").unwrap()),
+            repeat_rule: Some(
+                RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Weeks, 1).unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    let b_sub = storage
+        .set_task_status_at(a_sub.id, TaskLifecycleStatus::Completed, day1)
+        .unwrap()
+        .spawned_next_task
+        .unwrap();
+    let child_only = storage
+        .create_task(CreateTaskInput {
+            title: "仅新增子任务".into(),
+            parent_task_id: Some(b_sub.task.id),
+            ..Default::default()
+        })
+        .unwrap();
+
+    storage
+        .set_task_status_at(a_sub.id, TaskLifecycleStatus::Active, day1)
+        .unwrap();
+    assert!(
+        storage.get_task(b_sub.task.id).unwrap().is_some(),
+        "successor with active child task must not be deleted on reopen"
+    );
+    assert!(storage.get_task(child_only.id).unwrap().is_some());
+    assert!(
+        storage
+            .set_task_status_at(a_sub.id, TaskLifecycleStatus::Completed, day1)
+            .unwrap()
+            .spawned_next_task
+            .is_none()
+    );
+
+    // 2. Tag mutation protection (`ensure_and_attach_tag_to_task` / `add_task_tag` / `remove_task_tag`).
+    let a_tag = storage
+        .create_task(CreateTaskInput {
+            title: "每日回顾".into(),
+            due_at: Some(normalize_due_at("2026-12-04T18:00").unwrap()),
+            repeat_rule: Some(
+                RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1).unwrap(),
+            ),
+            ..Default::default()
+        })
+        .unwrap();
+    let b_tag = storage
+        .set_task_status_at(a_tag.id, TaskLifecycleStatus::Completed, day1)
+        .unwrap()
+        .spawned_next_task
+        .unwrap();
+    let attached = storage
+        .ensure_and_attach_tag_to_task(b_tag.task.id, "重点关注", None)
+        .unwrap();
+    let b_tag_after = storage.get_task(b_tag.task.id).unwrap().unwrap();
+    assert!(
+        b_tag_after.modified_at > b_tag_after.created_at,
+        "attaching a tag must strictly advance tasks.modified_at"
+    );
+
+    storage
+        .set_task_status_at(a_tag.id, TaskLifecycleStatus::Active, day1)
+        .unwrap();
+    let survived = storage
+        .get_task_detail_at(b_tag.task.id, day1)
+        .unwrap()
+        .expect("successor with user-attached tag must survive reopening A");
+    assert_eq!(survived.tags.len(), 1);
+    assert_eq!(survived.tags[0].id, attached.id);
+    assert!(
+        storage
+            .set_task_status_at(a_tag.id, TaskLifecycleStatus::Completed, day1)
+            .unwrap()
+            .spawned_next_task
+            .is_none()
+    );
+}

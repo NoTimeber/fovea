@@ -210,6 +210,16 @@ pub trait SystemNotifier: Send + Sync {
     fn notify(&self, notification: &DesktopNotification);
 }
 
+impl<T: SystemNotifier + ?Sized> SystemNotifier for std::sync::Arc<T> {
+    fn is_enabled(&self) -> bool {
+        (**self).is_enabled()
+    }
+
+    fn notify(&self, notification: &DesktopNotification) {
+        (**self).notify(notification);
+    }
+}
+
 /// Silent in-memory [`SystemNotifier`] that records dispatched notifications for unit and
 /// headless `Offscreen` test assertions.
 #[derive(Debug, Default)]
@@ -870,6 +880,18 @@ impl SafeDesktopNotifier {
         }
     }
 
+    /// Creates an enabled notifier backed directly by `notifier` without initializing any
+    /// platform OS notification worker.
+    pub fn from_system_notifier<N>(notifier: N) -> Self
+    where
+        N: SystemNotifier + 'static,
+    {
+        Self {
+            enabled: AtomicBool::new(true),
+            handler: Some(Box::new(notifier)),
+        }
+    }
+
     /// Returns `true` when a backing platform or custom notification handler is attached.
     pub fn has_system_handler(&self) -> bool {
         self.handler.is_some()
@@ -1170,16 +1192,17 @@ impl DueNotificationScheduler {
             if let Some(&(new_kind, new_title, new_due_at)) = valid_map.get(&toast.task_id) {
                 let new_due_key = format_utc_due_key(new_due_at);
                 if toast.due_key != new_due_key {
-                    toast.due_key = new_due_key.clone();
+                    toast.due_key = new_due_key;
                     toast.due_label = format_utc_due_label(new_due_at, self.last_checked_date);
                 }
                 toast.title = new_title.to_string();
                 toast.kind = new_kind;
 
-                if let Some(record) = self.notified_records.get_mut(&toast.task_id) {
-                    record.kind = new_kind;
-                    record.due_key = new_due_key;
-                }
+                // Intentionally leave `notified_records` untouched here: reconciliation never
+                // dispatches desktop notifications, so `notified_records` must continue reflecting
+                // only the last `(due_key, kind)` actually delivered via `poll_if_due*`. Otherwise
+                // a pre-poll reconcile would silently swallow a pending `DueSoon -> Overdue`
+                // desktop notification escalation.
             }
         }
 
@@ -1194,13 +1217,9 @@ impl DueNotificationScheduler {
             if escalated {
                 let new_due_key = format_utc_due_key(new_due_at);
                 let new_due_label = format_utc_due_label(new_due_at, self.last_checked_date);
-                self.notified_records.insert(
-                    *task_id,
-                    NotifiedRecord {
-                        due_key: new_due_key.clone(),
-                        kind: new_kind,
-                    },
-                );
+                // Re-surface the in-app banner, while preserving `notified_records` at its last
+                // actually delivered `(due_key, kind)` so the next poll still dispatches the
+                // escalated desktop notification.
                 self.active_toasts.push(ActiveDueToast {
                     task_id: *task_id,
                     title: new_title.to_string(),
@@ -1231,6 +1250,29 @@ impl DueNotificationScheduler {
     where
         F: FnOnce() -> Vec<ActiveDueToast>,
     {
+        self.poll_if_due_with_authoritative_new(now_monotonic, now_local, system_notifier, || {
+            (scan(), HashSet::new())
+        })
+    }
+
+    /// Like [`Self::poll_if_due`], except `scan` additionally returns the set of `task_id`s that
+    /// the authoritative persistence layer (e.g. `Storage::poll_due_notifications`) newly triggered
+    /// on this poll (such as a fresh `DueSoon -> Overdue` fingerprint or an expired persistent
+    /// snooze).
+    ///
+    /// Every candidate whose `task_id` is in `authoritative_new_ids` is unconditionally delivered
+    /// to `system_notifier` and updated in `active_toasts`, even if an in-memory banner for the
+    /// same `task_id` is already open.
+    pub fn poll_if_due_with_authoritative_new<F>(
+        &mut self,
+        now_monotonic: Instant,
+        now_local: NaiveDateTime,
+        system_notifier: Option<&dyn SystemNotifier>,
+        scan: F,
+    ) -> DuePollOutcome
+    where
+        F: FnOnce() -> (Vec<ActiveDueToast>, HashSet<Uuid>),
+    {
         if !self.should_poll_at(now_monotonic, now_local) {
             return DuePollOutcome::default();
         }
@@ -1244,8 +1286,13 @@ impl DueNotificationScheduler {
         self.last_checked_date = Some(now_local.date());
         self.dirty = false;
 
-        let candidates = scan();
-        let newly_triggered = self.ingest_candidates(candidates, now_local, system_notifier);
+        let (candidates, authoritative_new_ids) = scan();
+        let newly_triggered = self.ingest_candidates(
+            candidates,
+            &authoritative_new_ids,
+            now_local,
+            system_notifier,
+        );
 
         DuePollOutcome {
             polled: true,
@@ -1327,6 +1374,7 @@ impl DueNotificationScheduler {
     fn ingest_candidates(
         &mut self,
         candidates: Vec<ActiveDueToast>,
+        authoritative_new_ids: &HashSet<Uuid>,
         now_local: NaiveDateTime,
         system_notifier: Option<&dyn SystemNotifier>,
     ) -> usize {
@@ -1343,7 +1391,10 @@ impl DueNotificationScheduler {
         let mut newly_triggered = Vec::new();
 
         for candidate in candidates {
-            if self
+            let is_authoritative_new = authoritative_new_ids.contains(&candidate.task_id);
+            if is_authoritative_new {
+                self.snoozed_until.remove(&candidate.task_id);
+            } else if self
                 .snoozed_until
                 .get(&candidate.task_id)
                 .is_some_and(|&until| now_local < until)
@@ -1351,8 +1402,9 @@ impl DueNotificationScheduler {
                 continue;
             }
 
-            let already_notified =
-                self.notified_records
+            let already_notified = !is_authoritative_new
+                && self
+                    .notified_records
                     .get(&candidate.task_id)
                     .is_some_and(|prev| {
                         prev.due_key == candidate.due_key && prev.kind >= candidate.kind
@@ -2816,5 +2868,69 @@ mod tests {
         // Clearing all valid candidates empties active banners immediately.
         scheduler.reconcile_with_valid_candidates(&[]);
         assert!(!scheduler.has_active_toasts());
+    }
+
+    #[test]
+    fn reconcile_before_poll_never_swallows_due_soon_to_overdue_desktop_notification() {
+        let mut scheduler = DueNotificationScheduler::new();
+        let sink = RecordingSystemNotifier::new(true);
+        let task_id = Uuid::new_v4();
+        let due_utc = utc("2026-12-04T10:01:00Z");
+
+        let t0_mono = Instant::now();
+        let t0_local = utc("2026-12-04T10:00:00Z").naive_utc();
+        let due_soon_toast = ActiveDueToast {
+            task_id,
+            title: "提交审批".to_string(),
+            project_name: Some("收件箱".to_string()),
+            kind: DueAlertKind::DueSoon,
+            due_label: "12/4 10:01".to_string(),
+            due_key: "2026-12-04T10:01".to_string(),
+        };
+
+        // 1. Initial poll emits DueSoon desktop notification; keep banner open.
+        let first = scheduler.poll_if_due(t0_mono, t0_local, Some(&sink), || {
+            vec![due_soon_toast.clone()]
+        });
+        assert!(first.polled);
+        assert_eq!(first.newly_triggered, 1);
+        assert_eq!(
+            sink.recorded().iter().map(|n| n.kind).collect::<Vec<_>>(),
+            vec![DueAlertKind::DueSoon]
+        );
+
+        // 2. Even if reconcile_with_valid_candidates runs BEFORE poll after crossing due_at,
+        //    the subsequent poll must STILL deliver the escalated Overdue desktop notification.
+        scheduler.reconcile_with_valid_candidates(&[(
+            task_id,
+            DueAlertKind::Overdue,
+            "提交审批".to_string(),
+            due_utc,
+        )]);
+        assert_eq!(scheduler.active_toasts()[0].kind, DueAlertKind::Overdue);
+
+        let overdue_toast = ActiveDueToast {
+            kind: DueAlertKind::Overdue,
+            ..due_soon_toast
+        };
+        let t1_mono = t0_mono + Duration::from_secs(65);
+        let t1_local = utc("2026-12-04T10:01:05Z").naive_utc();
+        let second = scheduler.poll_if_due(t1_mono, t1_local, Some(&sink), || {
+            vec![overdue_toast.clone()]
+        });
+        assert!(second.polled);
+        assert_eq!(second.newly_triggered, 1);
+        assert_eq!(
+            sink.recorded().iter().map(|n| n.kind).collect::<Vec<_>>(),
+            vec![DueAlertKind::DueSoon, DueAlertKind::Overdue]
+        );
+
+        // 3. Subsequent poll on the next minute does NOT emit a 3rd duplicate notification.
+        let t2_mono = t1_mono + Duration::from_secs(60);
+        let t2_local = utc("2026-12-04T10:02:05Z").naive_utc();
+        let third = scheduler.poll_if_due(t2_mono, t2_local, Some(&sink), || vec![overdue_toast]);
+        assert!(third.polled);
+        assert_eq!(third.newly_triggered, 0);
+        assert_eq!(sink.count(), 2);
     }
 }

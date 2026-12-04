@@ -644,6 +644,12 @@ impl FoveaApp {
         self.next_temporal_boundary_at
     }
 
+    /// Replaces the desktop notification backend (useful for headless tests with
+    /// [`crate::notifier::RecordingSystemNotifier`] or custom host integrations).
+    pub fn set_desktop_notifier(&mut self, notifier: SafeDesktopNotifier) {
+        self.desktop_notifier = notifier;
+    }
+
     /// Returns the currently selected built-in navigation view.
     pub const fn active_view(&self) -> BuiltInView {
         self.active_view
@@ -1593,7 +1599,9 @@ impl FoveaApp {
         self.sqlite_io_count += 1;
         self.journal_mode = self.storage.journal_mode()?.to_ascii_uppercase();
         self.load_current_view_at(now_local, now_utc)?;
-        self.reconcile_due_banners_at(now_local);
+        // Poll due notifications BEFORE reconciling stale banners so crossing a deadline boundary
+        // delivers any newly escalated `DueSoon -> Overdue` desktop notification first, and then
+        // `poll_due_notifications_internal` reconciles active banners against the fresh snapshot.
         self.due_scheduler.mark_dirty();
         let _ = self.poll_due_notifications_internal(Instant::now(), now_local);
         Ok(())
@@ -3762,18 +3770,6 @@ impl FoveaApp {
             .collect()
     }
 
-    fn reconcile_due_banners_at(&mut self, now_local: NaiveDateTime) {
-        if !self.due_scheduler.has_active_toasts() {
-            return;
-        }
-        let valid = self
-            .storage
-            .list_active_due_candidates_at(now_local, self.due_soon_days)
-            .unwrap_or_default();
-        let tuples = Self::due_notifications_to_reconcile_tuples(&valid);
-        self.due_scheduler.reconcile_with_valid_candidates(&tuples);
-    }
-
     /// Handles a user action emitted by the non-blocking due notification banner (`F-60`),
     /// persisting snooze deadlines into SQLite so snoozed alerts re-surface cleanly on expiry.
     pub fn handle_notification_action(
@@ -3832,7 +3828,7 @@ impl FoveaApp {
         let reference_year = now_local.year();
         let mut valid_snapshot: Option<Vec<DueNotification>> = None;
 
-        let outcome = self.due_scheduler.poll_if_due(
+        let outcome = self.due_scheduler.poll_if_due_with_authoritative_new(
             now_monotonic,
             now_local,
             Some(desktop_notifier),
@@ -3872,7 +3868,7 @@ impl FoveaApp {
                     }
                     valid_snapshot = Some(valid_all);
                 }
-                candidates
+                (candidates, newly_ids)
             },
         );
 
@@ -3913,7 +3909,8 @@ impl FoveaApp {
             let _ = self.due_scheduler.take_daily_refresh_flag();
             return prev_task_len != self.tasks.len()
                 || prev_banner_len != self.due_scheduler.active_count()
-                || date_rolled;
+                || date_rolled
+                || boundary_crossed;
         }
 
         let now_monotonic = Instant::now();
@@ -20822,5 +20819,89 @@ mod tests {
                 "steady frame {idx} must perform 0 SQLite queries"
             );
         }
+    }
+
+    #[test]
+    fn offscreen_e2e_open_due_soon_banner_escalates_and_delivers_overdue_system_notification() {
+        use std::sync::Arc;
+
+        use crate::notifier::{DueAlertKind, RecordingSystemNotifier, SafeDesktopNotifier};
+
+        let storage = Storage::open_in_memory().unwrap();
+        let base_date = Local::now().date_naive();
+        let t0_local = base_date.and_hms_opt(10, 0, 0).unwrap();
+        let t0_utc = local_naive_to_utc(t0_local, None);
+        let due_in_one_min = FloatingLocalDateTime::from_date_and_time(base_date, 10, 1).unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        let sink = Arc::new(RecordingSystemNotifier::new(true));
+        app.set_desktop_notifier(SafeDesktopNotifier::from_system_notifier(Arc::clone(&sink)));
+        app.set_test_clock(Some(t0_utc));
+
+        let task = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "一分钟后截止任务".to_string(),
+                due_at: Some(due_in_one_min),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        app.load_current_view_at(t0_local, t0_utc).unwrap();
+        app.due_scheduler.mark_dirty();
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).unwrap();
+
+        // 1. First normal frame triggers DueSoon banner & 1st desktop notification; keep banner open.
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(app.active_due_toasts().len(), 1);
+        assert_eq!(app.active_due_toasts()[0].task_id, task.id);
+        assert_eq!(app.active_due_toasts()[0].kind, DueAlertKind::DueSoon);
+        assert_eq!(
+            sink.recorded().iter().map(|n| n.kind).collect::<Vec<_>>(),
+            vec![DueAlertKind::DueSoon],
+            "first frame must deliver exactly 1 DueSoon system notification"
+        );
+        assert!(
+            app.next_temporal_boundary_at().is_some(),
+            "temporal boundary must be armed for due_at crossing"
+        );
+
+        // 2. Advance clock +65s past due_at WITHOUT dismissing the in-app banner -> next normal
+        //    UI frame crosses the boundary, upgrades the banner to Overdue, and delivers the 2nd
+        //    (Overdue) system notification!
+        let t1_utc = t0_utc + TimeDelta::seconds(65);
+        app.set_test_clock(Some(t1_utc));
+        let _ = ctx.frame(&mut target, &mut app);
+
+        assert_eq!(app.active_due_toasts().len(), 1);
+        assert_eq!(app.active_due_toasts()[0].task_id, task.id);
+        assert_eq!(
+            app.active_due_toasts()[0].kind,
+            DueAlertKind::Overdue,
+            "open DueSoon banner must escalate to Overdue after crossing due_at"
+        );
+        assert_eq!(
+            sink.recorded().iter().map(|n| n.kind).collect::<Vec<_>>(),
+            vec![DueAlertKind::DueSoon, DueAlertKind::Overdue],
+            "crossing due_at with an open DueSoon banner must still deliver the Overdue system notification"
+        );
+
+        // 3. Subsequent steady-state frames (including crossing into the next minute) must NOT
+        //    emit a 3rd duplicate system notification.
+        for _ in 0..3 {
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        app.set_test_clock(Some(t1_utc + TimeDelta::seconds(65)));
+        for _ in 0..2 {
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        assert_eq!(app.active_due_toasts().len(), 1);
+        assert_eq!(app.active_due_toasts()[0].kind, DueAlertKind::Overdue);
+        assert_eq!(
+            sink.count(),
+            2,
+            "steady frames after escalation must never send a 3rd duplicate notification"
+        );
     }
 }

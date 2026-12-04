@@ -81,6 +81,7 @@ impl Storage {
         let last_sort_key = load_last_task_tag_sort_key(&tx, task_uuid)?;
         let link_sort_key = sort_key_between(last_sort_key.as_deref(), None)?;
         let _ = attach_or_restore_task_tag(&tx, task_uuid, tag.id, &link_sort_key)?;
+        touch_task_modified_at(&tx, task_uuid)?;
 
         tx.commit()?;
         Ok(tag)
@@ -130,6 +131,7 @@ impl Storage {
             let last_sort_key = load_last_task_tag_sort_key(&tx, task_uuid)?;
             let link_sort_key = sort_key_between(last_sort_key.as_deref(), None)?;
             let _ = attach_or_restore_task_tag(&tx, task_uuid, tag.id, &link_sort_key)?;
+            touch_task_modified_at(&tx, task_uuid)?;
         }
 
         tx.commit()?;
@@ -427,6 +429,7 @@ impl Storage {
         let new_sort_key = sort_key_between(last_sort_key.as_deref(), None)?;
 
         let result = attach_or_restore_task_tag(&tx, task_uuid, tag_uuid, &new_sort_key)?;
+        touch_task_modified_at(&tx, task_uuid)?;
         tx.commit()?;
         Ok(result)
     }
@@ -459,6 +462,7 @@ impl Storage {
             "UPDATE task_tags SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",
             (next_ts.as_str(), existing.id.to_string()),
         )?;
+        touch_task_modified_at(&tx, task_uuid)?;
 
         tx.commit()?;
         Ok(true)
@@ -500,6 +504,7 @@ impl Storage {
 
         // Load all currently active links for this task.
         let current_links = load_active_task_tags_for_task(&tx, task_uuid)?;
+        let mut tags_mutated = false;
 
         // Soft-delete active links no longer in `desired`.
         let mut active_by_tag: HashMap<Uuid, TaskTag> = HashMap::new();
@@ -512,6 +517,7 @@ impl Storage {
                     "UPDATE task_tags SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",
                     (next_ts.as_str(), link.id.to_string()),
                 )?;
+                tags_mutated = true;
             }
         }
 
@@ -525,10 +531,16 @@ impl Storage {
                         "UPDATE task_tags SET sort_key = ?1, modified_at = ?2 WHERE id = ?3",
                         (target_key, next_ts.as_str(), existing.id.to_string()),
                     )?;
+                    tags_mutated = true;
                 }
             } else {
                 let _ = attach_or_restore_task_tag(&tx, task_uuid, tid, target_key)?;
+                tags_mutated = true;
             }
+        }
+
+        if tags_mutated {
+            touch_task_modified_at(&tx, task_uuid)?;
         }
 
         tx.commit()?;
@@ -608,6 +620,27 @@ fn fetch_active_tag_parent(conn: &Connection, node_id: Uuid) -> CoreResult<Optio
         Some(opt) => parse_opt_uuid_col(opt, "tags.parent_tag_id"),
         None => Ok(None),
     }
+}
+
+/// Strictly advances an active task's `modified_at` timestamp (by at least 1 ms even within the
+/// same wall-clock millisecond) whenever user-initiated tag mutations modify the task's tag set.
+fn touch_task_modified_at(tx: &Transaction<'_>, task_id: Uuid) -> CoreResult<()> {
+    let current_raw: Option<String> = tx
+        .query_row(
+            "SELECT modified_at FROM tasks WHERE id = ?1 AND deleted_at IS NULL",
+            [task_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(raw) = current_raw {
+        let current = parse_utc_col(raw, "tasks.modified_at")?;
+        let next_ts = current.advance_monotonically();
+        tx.execute(
+            "UPDATE tasks SET modified_at = ?1 WHERE id = ?2",
+            (next_ts.as_str(), task_id.to_string()),
+        )?;
+    }
+    Ok(())
 }
 
 /// Restores the most recently modified soft-deleted `(task_id, tag_id)` link if present,

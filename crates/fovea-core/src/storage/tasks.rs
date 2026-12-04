@@ -589,16 +589,22 @@ impl Storage {
             && let Some(next_id) = existing_spawned_next_id
         {
             // When reopening a previously completed/dropped repeating task:
-            // - If its auto-spawned successor B is still Active, non-deleted, and has NOT
-            //   spawned a further generation, soft-delete B and clear A's link so re-completing
-            //   A later regenerates a single fresh successor without forking.
-            // - If B is already completed/dropped or spawned a further generation, keep B and
-            //   keep A.spawned_next_task_id = B.id so re-completing A never forks a second chain.
+            // - Only soft-delete its auto-spawned successor B and clear A's link when B is still
+            //   completely untouched: Active, non-deleted, has NOT spawned a further generation,
+            //   has never been edited (`modified_at == created_at`), and has NO non-deleted child
+            //   tasks. Then re-completing A later regenerates a single fresh successor without
+            //   forking.
+            // - If B is already completed/dropped, spawned a further generation, was edited by the
+            //   user, or has any non-deleted subtasks, keep B (and its subtree) intact AND keep
+            //   `A.spawned_next_task_id = Some(B.id)` so re-completing A never forks a duplicate
+            //   occurrence.
             match load_task_lineage_row(&tx, next_id)? {
                 Some(successor) if successor.deleted_at.is_none() => {
                     let successor_is_untouched_active = successor.completed_at.is_none()
                         && successor.dropped_at.is_none()
-                        && successor.spawned_next_task_id.is_none();
+                        && successor.spawned_next_task_id.is_none()
+                        && successor.modified_at == successor.created_at
+                        && !has_active_child_tasks(&tx, next_id)?;
                     if successor_is_untouched_active {
                         soft_delete_task_subtree_in_tx(&tx, next_id, &successor.modified_at)?;
                         tx.execute(
@@ -1350,6 +1356,7 @@ struct TaskLineageRow {
     dropped_at: Option<String>,
     deleted_at: Option<String>,
     spawned_next_task_id: Option<Uuid>,
+    created_at: UtcTimestamp,
     modified_at: UtcTimestamp,
 }
 
@@ -1367,18 +1374,30 @@ fn load_spawned_next_task_id(conn: &Connection, id: Uuid) -> CoreResult<Option<U
     }
 }
 
+fn has_active_child_tasks(conn: &Connection, parent_id: Uuid) -> CoreResult<bool> {
+    let found: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM tasks WHERE parent_task_id = ?1 AND deleted_at IS NULL LIMIT 1",
+            [parent_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
 type RawTaskLineageRow = (
     Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
     String,
+    String,
 );
 
 fn load_task_lineage_row(conn: &Connection, id: Uuid) -> CoreResult<Option<TaskLineageRow>> {
     let raw: Option<RawTaskLineageRow> = conn
         .query_row(
-            "SELECT completed_at, dropped_at, deleted_at, spawned_next_task_id, modified_at
+            "SELECT completed_at, dropped_at, deleted_at, spawned_next_task_id, created_at, modified_at
              FROM tasks
              WHERE id = ?1",
             [id.to_string()],
@@ -1389,12 +1408,13 @@ fn load_task_lineage_row(conn: &Connection, id: Uuid) -> CoreResult<Option<TaskL
                     row.get(2)?,
                     row.get(3)?,
                     row.get(4)?,
+                    row.get(5)?,
                 ))
             },
         )
         .optional()?;
     match raw {
-        Some((completed_at, dropped_at, deleted_at, spawned_raw, modified_raw)) => {
+        Some((completed_at, dropped_at, deleted_at, spawned_raw, created_raw, modified_raw)) => {
             Ok(Some(TaskLineageRow {
                 completed_at,
                 dropped_at,
@@ -1403,6 +1423,7 @@ fn load_task_lineage_row(conn: &Connection, id: Uuid) -> CoreResult<Option<TaskL
                     spawned_raw,
                     "tasks.spawned_next_task_id",
                 )?,
+                created_at: parse_utc_col(created_raw, "tasks.created_at")?,
                 modified_at: parse_utc_col(modified_raw, "tasks.modified_at")?,
             }))
         }
