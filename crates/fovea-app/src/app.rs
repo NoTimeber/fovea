@@ -16196,4 +16196,168 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Round-11 Item 1 (P2): After a SQLite write lock rejects a minimized close that replayed
+    /// `'a' -> click Note -> 'b'` from Title `"BASE"`, restoring the window when CPUI's unrendered
+    /// `view.ctx.input` still carries a stale `pressed = true` (with empty `input.text` or buffered
+    /// `"ab"`, and stale pointer over blank space, Title, or Note's left edge index `0`) must NOT
+    /// cancel `pending_restore_focus` or reset Note's caret to `0`. Subsequent `'z'` typing and
+    /// closing must persist Title `"BASEa"` and Note `"bz"` (never `"b"` or `"zb"`).
+    #[test]
+    fn offscreen_round11_stale_restore_mouse_press_preserves_focus_and_note_caret() {
+        let dir = std::env::temp_dir().join(format!("fovea-r11-stale-press-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        // Mode 0: stale `pressed = true` with `input.text == ""` and pointer over blank space
+        //         (mirrors Scenario 1A where focus was dropped -> missed 'z' -> "BASEa / b").
+        // Mode 1: stale `pressed = true` with `input.text == ""` and pointer over Note's left edge
+        //         (mirrors Scenario 1B where Note caret reset to 0 -> "BASEa / zb").
+        // Mode 2: stale `pressed = true` with `input.text == ""` and pointer over Title
+        //         (verifies non-target Title cannot steal focus via stale press).
+        // Mode 3: stale `pressed = true` with buffered `input.text == "ab"` and pointer over Note's
+        //         left edge (verifies prefix strip + stale press ignore both keep caret at 1).
+        for mode in 0..4u8 {
+            let task_id = {
+                let mut init = Storage::open(&db_path).expect("init storage");
+                init.create_task(CreateTaskInput {
+                    title: "BASE".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+            {
+                let mut app = FoveaApp::open(&db_path).expect("open app");
+                app.storage()
+                    .connection()
+                    .busy_timeout(Duration::from_millis(0))
+                    .unwrap();
+                let second_conn = Storage::open(&db_path).expect("second conn");
+                let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+                let mut ctx = headless_context(Theme::light());
+
+                app.selected_task_id = Some(task_id);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+                let note_box =
+                    find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+                let title_center = (
+                    ((title_box.x0 + title_box.x1) / 2.0) as f32,
+                    ((title_box.y0 + title_box.y1) / 2.0) as f32,
+                );
+                let note_center = (
+                    ((note_box.x0 + note_box.x1) / 2.0) as f32,
+                    ((note_box.y0 + note_box.y1) / 2.0) as f32,
+                );
+                let note_left_edge = (
+                    (note_box.x0 as f32) + 2.0,
+                    ((note_box.y0 + note_box.y1) / 2.0) as f32,
+                );
+
+                // Focus Title at End before minimizing.
+                click_bounds(&mut ctx, &mut target, &mut app, title_box);
+                ctx.input.pointer = None;
+                ctx.input.push_key(Key::End);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                // Hold SQLite write lock and replay `'a' -> click Note -> 'b'` on minimized close.
+                second_conn
+                    .connection()
+                    .execute_batch("BEGIN IMMEDIATE;")
+                    .unwrap();
+                app.text_edit.set_unconsumed_close_items_for_test(vec![
+                    CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                    CloseInputItem::LeftClick {
+                        x: note_center.0,
+                        y: note_center.1,
+                        is_logical: true,
+                        shift: false,
+                    },
+                    CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+                ]);
+                assert!(
+                    !app.handle_close_requested(true),
+                    "mode={mode}: write lock must refuse minimized close"
+                );
+                assert_eq!(app.inspector.task_drafts.title, "BASEa");
+                assert_eq!(app.inspector.task_drafts.note, "b");
+
+                // Unlock and restore with stale CPUI mouse press (zero new typing on restore frame).
+                second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+                match mode {
+                    0 => {
+                        ctx.input.pointer = Some((4.0, 4.0));
+                        ctx.input.pressed = true;
+                        ctx.input.released = true;
+                        ctx.input.down = false;
+                    }
+                    1 => {
+                        ctx.input.pointer = Some(note_left_edge);
+                        ctx.input.pressed = true;
+                        ctx.input.released = true;
+                        ctx.input.down = false;
+                    }
+                    2 => {
+                        ctx.input.pointer = Some(title_center);
+                        ctx.input.pressed = true;
+                        ctx.input.released = true;
+                        ctx.input.down = false;
+                    }
+                    _ => {
+                        ctx.input.text.push_str("ab");
+                        ctx.input.pointer = Some(note_left_edge);
+                        ctx.input.pressed = true;
+                        ctx.input.released = true;
+                        ctx.input.down = false;
+                    }
+                }
+                let restore_out = ctx.frame(&mut target, &mut app);
+                ctx.input.pointer = None;
+                assert!(restore_out.drawn);
+                let ime = restore_out.ime_area.expect(
+                    "mode={mode}: restored frame must keep Note focused despite stale input.pressed",
+                );
+                assert!(
+                    ime.y >= note_box.y0 as f32 && ime.y <= note_box.y1 as f32,
+                    "mode={mode}: restored IME y ({}) must remain inside Note ({}..{})",
+                    ime.y,
+                    note_box.y0,
+                    note_box.y1
+                );
+
+                // Subsequent typing `'z'` after restore must append after `'b'` -> `"bz"`!
+                ctx.input.text.push('z');
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                assert_eq!(
+                    app.inspector.task_drafts.title, "BASEa",
+                    "mode={mode}: title must stay BASEa"
+                );
+                assert_eq!(
+                    app.inspector.task_drafts.note, "bz",
+                    "mode={mode}: note must become bz (never b or zb)"
+                );
+
+                assert!(!app.handle_close_requested(false));
+                let close_out = ctx.frame(&mut target, &mut app);
+                assert!(close_out.close_window);
+                drop(app);
+                drop(second_conn);
+            }
+
+            let reopened = Storage::open(&db_path).expect("reopen storage");
+            let saved = reopened.get_task(task_id).unwrap().unwrap();
+            assert_eq!(
+                saved.title, "BASEa",
+                "mode={mode}: SQLite title must stay BASEa"
+            );
+            assert_eq!(
+                saved.note.as_deref(),
+                Some("bz"),
+                "mode={mode}: SQLite note must persist bz"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
