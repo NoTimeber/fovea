@@ -5,17 +5,23 @@ use rusqlite::Connection;
 use crate::error::{CoreError, CoreResult};
 
 /// Current SQLite schema version supported by this build of `fovea-core`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+pub const CURRENT_SCHEMA_VERSION: u32 = 2;
 
 struct Migration {
     version: u32,
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    sql: include_str!("migrations/0001_initial_schema.sql"),
-}];
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        sql: include_str!("migrations/0001_initial_schema.sql"),
+    },
+    Migration {
+        version: 2,
+        sql: include_str!("migrations/0002_v02_schema.sql"),
+    },
+];
 
 /// Applies all pending migrations transactionally and returns the resulting schema version.
 pub fn run_migrations(conn: &mut Connection) -> CoreResult<u32> {

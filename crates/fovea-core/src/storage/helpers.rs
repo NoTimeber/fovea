@@ -7,8 +7,8 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, Transaction, ffi, param
 use uuid::Uuid;
 
 use crate::domain::{
-    FloatingLocalDateTime, Folder, OrderMode, Project, ProjectStatus, ProjectType, Tag, TagStatus,
-    Task, TaskTag, UtcTimestamp, generate_n_sort_keys_between, sort_key_between,
+    FloatingLocalDateTime, Folder, OrderMode, Project, ProjectStatus, ProjectType, RepeatRule, Tag,
+    TagStatus, Task, TaskTag, UtcTimestamp, generate_n_sort_keys_between, sort_key_between,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::storage::InsertPosition;
@@ -50,17 +50,6 @@ pub(crate) fn normalize_title(raw: &str, entity: &str) -> CoreResult<String> {
 
 pub(crate) fn normalize_optional_note(raw: Option<String>) -> Option<String> {
     raw.filter(|s| !s.is_empty())
-}
-
-pub(crate) fn normalize_optional_trimmed(raw: Option<String>) -> Option<String> {
-    raw.and_then(|s| {
-        let trimmed = s.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        }
-    })
 }
 
 pub(crate) fn advance_from_max(timestamps: impl IntoIterator<Item = UtcTimestamp>) -> UtcTimestamp {
@@ -351,6 +340,23 @@ pub(crate) fn parse_u64_col(raw: i64, col: &str) -> CoreResult<u64> {
         .map_err(|_| CoreError::Storage(format!("negative count in column '{col}': {raw}")))
 }
 
+pub(crate) fn parse_opt_repeat_rule_col(
+    raw: Option<String>,
+    col: &str,
+) -> CoreResult<Option<RepeatRule>> {
+    raw.and_then(|s| {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(RepeatRule::from_json_str(trimmed).map_err(|err| {
+                CoreError::Storage(format!("invalid repeat rule in column '{col}': {err}"))
+            }))
+        }
+    })
+    .transpose()
+}
+
 // Raw row tuple helpers so rusqlite errors and storage decode errors stay cleanly separated.
 
 pub(crate) type RawFolderRow = (
@@ -399,6 +405,7 @@ pub(crate) type RawProjectRow = (
     Option<String>,
     Option<String>,
     i64,
+    i64,
     Option<i64>,
     Option<String>,
     Option<String>,
@@ -427,6 +434,7 @@ pub(crate) fn extract_raw_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Resu
         row.get(14)?,
         row.get(15)?,
         row.get(16)?,
+        row.get(17)?,
     ))
 }
 
@@ -442,6 +450,7 @@ pub(crate) fn decode_project(raw: RawProjectRow) -> CoreResult<Project> {
         defer_at,
         due_at,
         flagged,
+        auto_complete,
         review_interval_days,
         last_reviewed_at,
         completed_at,
@@ -464,6 +473,7 @@ pub(crate) fn decode_project(raw: RawProjectRow) -> CoreResult<Project> {
         defer_at: parse_opt_local_dt_col(defer_at, "projects.defer_at")?,
         due_at: parse_opt_local_dt_col(due_at, "projects.due_at")?,
         flagged: parse_bool_col(flagged, "projects.flagged")?,
+        auto_complete: parse_bool_col(auto_complete, "projects.auto_complete")?,
         review_interval_days: parse_opt_u32_col(
             review_interval_days,
             "projects.review_interval_days",
@@ -626,7 +636,7 @@ pub(crate) fn decode_task(raw: RawTaskRow) -> CoreResult<Task> {
         due_at: parse_opt_local_dt_col(due_at, "tasks.due_at")?,
         flagged: parse_bool_col(flagged, "tasks.flagged")?,
         estimated_minutes: parse_opt_u32_col(estimated_minutes, "tasks.estimated_minutes")?,
-        repeat_rule,
+        repeat_rule: parse_opt_repeat_rule_col(repeat_rule, "tasks.repeat_rule")?,
         completed_at: parse_opt_utc_col(completed_at, "tasks.completed_at")?,
         dropped_at: parse_opt_utc_col(dropped_at, "tasks.dropped_at")?,
         created_at: parse_utc_col(created_at, "tasks.created_at")?,

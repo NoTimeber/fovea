@@ -10,11 +10,14 @@
 //! `v0.1` uses effective due/flag inheritance from projects; full defer inheritance,
 //! action-group propagation, and availability/next-action rules activate in `v0.2`.
 
+use std::collections::{HashMap, HashSet};
+
 use chrono::{NaiveDateTime, TimeDelta};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
-use crate::domain::models::{ProjectStatus, TaskLifecycleStatus};
-use crate::domain::time::FloatingLocalDateTime;
+use crate::domain::models::{OrderMode, ProjectStatus, ProjectType, TaskLifecycleStatus};
+use crate::domain::time::{FloatingLocalDateTime, UtcTimestamp};
 
 /// Default threshold in days (2 days = 48 hours) for the [`TaskUrgency::DueSoon`] window
 /// per requirements spec F-41 / F-80.
@@ -219,13 +222,112 @@ pub enum TaskAvailability {
     /// Neither completed nor dropped, and not blocked by schedule, hierarchy, or order.
     #[default]
     Available,
-    /// Blocked by future `effective_defer_at`, inactive project, terminated ancestor,
+    /// Blocked by future `effective_defer_at`, inactive project, on-hold tag, terminated ancestor,
     /// preceding unfinished sibling in a sequential container, or active subtasks.
     Blocked,
     /// `completed_at` is set.
     Completed,
     /// `dropped_at` is set (mutually exclusive with `Completed`).
     Dropped,
+}
+
+impl TaskAvailability {
+    pub const fn is_available(self) -> bool {
+        matches!(self, Self::Available)
+    }
+
+    pub const fn is_blocked(self) -> bool {
+        matches!(self, Self::Blocked)
+    }
+
+    pub const fn is_closed(self) -> bool {
+        matches!(self, Self::Completed | Self::Dropped)
+    }
+
+    /// Returns `true` when the task is neither completed nor dropped (`Available` or `Blocked`).
+    pub const fn is_remaining(self) -> bool {
+        matches!(self, Self::Available | Self::Blocked)
+    }
+}
+
+/// Specific primary reason why a task's [`TaskAvailability`] is [`TaskAvailability::Blocked`].
+///
+/// Ordered from strongest structural reason to innermost container reason so UI badges
+/// always explain the root blocker clearly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockReason {
+    /// Owning project is `Completed` or `Dropped`.
+    ProjectClosed,
+    /// An ancestor task is `Completed` or `Dropped`.
+    AncestorClosed,
+    /// Owning project is `OnHold`.
+    ProjectOnHold,
+    /// Task (or an ancestor task) is linked to an `OnHold` tag.
+    TagOnHold,
+    /// Effective defer date-time (`effective_defer_at`) is strictly after `now_local`.
+    Deferred,
+    /// Preceded by an earlier unfinished (neither completed nor dropped) sibling
+    /// in a `Sequential` project or `Sequential` action group (or an ancestor is).
+    SequentialOrder,
+    /// Task is an action group containing at least one unfinished (uncompleted and undropped) subtask.
+    HasIncompleteSubtasks,
+}
+
+impl BlockReason {
+    /// Simplified Chinese label describing why the task is currently blocked.
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::ProjectClosed => "所属项目已结束",
+            Self::AncestorClosed => "父任务已结束",
+            Self::ProjectOnHold => "所属项目已搁置",
+            Self::TagOnHold => "关联标签已搁置",
+            Self::Deferred => "未到推迟日期",
+            Self::SequentialOrder => "等待前序任务完成",
+            Self::HasIncompleteSubtasks => "等待子任务完成",
+        }
+    }
+}
+
+/// View-level task status filter switch (`F-56`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskViewFilter {
+    /// Only executable tasks designated as a Next Action (`is_next_action == true`).
+    NextOnly,
+    /// Only currently executable tasks (`availability == TaskAvailability::Available`).
+    AvailableOnly,
+    /// All remaining (uncompleted, undropped, non-closed-ancestor, non-closed-project) tasks.
+    #[default]
+    Remaining,
+    /// All non-deleted tasks including `Completed` and `Dropped`.
+    All,
+}
+
+impl TaskViewFilter {
+    /// Converts a legacy `include_closed: bool` flag into the equivalent [`TaskViewFilter`].
+    pub const fn from_include_closed(include_closed: bool) -> Self {
+        if include_closed {
+            Self::All
+        } else {
+            Self::Remaining
+        }
+    }
+
+    /// Returns whether a task with the given computed orthogonal state passes this filter.
+    pub const fn matches(
+        self,
+        availability: TaskAvailability,
+        is_next_action: bool,
+        is_effectively_closed: bool,
+    ) -> bool {
+        match self {
+            Self::NextOnly => matches!(availability, TaskAvailability::Available) && is_next_action,
+            Self::AvailableOnly => matches!(availability, TaskAvailability::Available),
+            Self::Remaining => !is_effectively_closed,
+            Self::All => true,
+        }
+    }
 }
 
 /// Independent time urgency overlay derived from `effective_due_at`.
@@ -245,6 +347,8 @@ pub enum TaskUrgency {
 #[serde(rename_all = "camelCase")]
 pub struct ComputedTaskState {
     pub availability: TaskAvailability,
+    #[serde(default)]
+    pub block_reason: Option<BlockReason>,
     pub is_next: bool,
     pub urgency: TaskUrgency,
     pub effective: EffectiveTaskAttributes,
@@ -337,6 +441,331 @@ fn is_within_due_soon_window(
         .and_then(|delta| now_local.checked_add_signed(delta))
         .unwrap_or(NaiveDateTime::MAX);
     due_naive <= window_end
+}
+
+/// Project-level context supplied to [`evaluate_container_tasks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectEvalContext {
+    pub project_type: ProjectType,
+    pub status: ProjectStatus,
+    pub defer_at: Option<FloatingLocalDateTime>,
+    pub due_at: Option<FloatingLocalDateTime>,
+    pub flagged: bool,
+}
+
+/// Minimal per-task input supplied to [`evaluate_container_tasks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskEvalInput {
+    pub id: Uuid,
+    pub parent_task_id: Option<Uuid>,
+    pub order_mode: OrderMode,
+    pub sort_key: String,
+    pub created_at: UtcTimestamp,
+    pub defer_at: Option<FloatingLocalDateTime>,
+    pub due_at: Option<FloatingLocalDateTime>,
+    pub flagged: bool,
+    pub lifecycle_status: TaskLifecycleStatus,
+    /// `true` when this task carries at least one tag whose status (or an ancestor tag's status)
+    /// is [`TagStatus::OnHold`](crate::domain::models::TagStatus::OnHold).
+    pub has_on_hold_tag: bool,
+}
+
+/// Fully evaluated orthogonal state and hierarchy metadata for a single task inside its container.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluatedTaskNode {
+    pub availability: TaskAvailability,
+    pub block_reason: Option<BlockReason>,
+    pub is_next_action: bool,
+    pub has_closed_ancestor: bool,
+    pub effective: EffectiveTaskAttributes,
+    /// Number of non-deleted direct child subtasks.
+    pub subtask_count: u32,
+    /// Number of completed direct child subtasks.
+    pub completed_subtask_count: u32,
+    /// Zero-based nesting depth within the container (`0` for top-level tasks).
+    pub depth: u32,
+}
+
+/// Output of [`evaluate_container_tasks`]: per-task evaluated state plus deterministic DFS pre-order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ContainerEvalOutput {
+    pub by_id: HashMap<Uuid, EvaluatedTaskNode>,
+    /// All task IDs in deterministic DFS pre-order (`sort_key ASC, created_at ASC, id ASC` per sibling group).
+    pub dfs_order: Vec<Uuid>,
+}
+
+/// Evaluates orthogonal availability, [`BlockReason`], `is_next_action`, inherited attributes,
+/// subtask progress counts, and tree depth for all non-deleted tasks inside a single container
+/// (a project, or Inbox when `project` is `None`).
+///
+/// Uses an iterative DFS traversal so arbitrarily deep legacy task chains (> 256 levels) never
+/// overflow the call stack, and handles hypothetical corrupted cycles defensively without dropping nodes.
+pub fn evaluate_container_tasks(
+    project: Option<&ProjectEvalContext>,
+    tasks: &[TaskEvalInput],
+    now_local: NaiveDateTime,
+) -> ContainerEvalOutput {
+    if tasks.is_empty() {
+        return ContainerEvalOutput::default();
+    }
+
+    let task_by_id: HashMap<Uuid, &TaskEvalInput> = tasks.iter().map(|t| (t.id, t)).collect();
+    let mut children_map: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
+    let mut roots: Vec<Uuid> = Vec::new();
+
+    for task in tasks {
+        match task.parent_task_id {
+            Some(pid) if pid != task.id && task_by_id.contains_key(&pid) => {
+                children_map.entry(pid).or_default().push(task.id);
+            }
+            _ => roots.push(task.id),
+        }
+    }
+
+    let cmp_task_ids = |a: &Uuid, b: &Uuid| {
+        let ta = task_by_id[a];
+        let tb = task_by_id[b];
+        ta.sort_key
+            .cmp(&tb.sort_key)
+            .then_with(|| ta.created_at.cmp(&tb.created_at))
+            .then_with(|| ta.id.cmp(&tb.id))
+    };
+
+    roots.sort_by(cmp_task_ids);
+    for child_list in children_map.values_mut() {
+        child_list.sort_by(cmp_task_ids);
+    }
+
+    let project_closed = project.is_some_and(|p| p.status.is_closed());
+    let project_on_hold = project.is_some_and(|p| p.status == ProjectStatus::OnHold);
+    let project_is_sequential = matches!(
+        project.map(|p| p.project_type),
+        Some(ProjectType::Sequential)
+    );
+    let project_attrs = project.map(|p| InheritableAttributes {
+        defer_at: p.defer_at.as_ref(),
+        due_at: p.due_at.as_ref(),
+        flagged: p.flagged,
+    });
+
+    struct Frame {
+        id: Uuid,
+        depth: u32,
+        ancestor_closed: bool,
+        ancestor_tag_on_hold: bool,
+        seq_blocked: bool,
+        /// Closest-to-farthest ancestor task IDs for exact `EffectiveTaskAttributes::resolve_with_sources`.
+        ancestor_ids: Vec<Uuid>,
+    }
+
+    let mut by_id: HashMap<Uuid, EvaluatedTaskNode> = HashMap::with_capacity(tasks.len());
+    let mut dfs_order: Vec<Uuid> = Vec::with_capacity(tasks.len());
+    let mut visited: HashSet<Uuid> = HashSet::with_capacity(tasks.len());
+
+    let push_sibling_frames = |stack: &mut Vec<Frame>,
+                               sibling_ids: &[Uuid],
+                               container_is_sequential: bool,
+                               depth: u32,
+                               ancestor_closed: bool,
+                               ancestor_tag_on_hold: bool,
+                               ancestor_seq_blocked: bool,
+                               ancestor_ids: &[Uuid]| {
+        // Compute sequential blocking forward across siblings, then push in reverse so LIFO
+        // pops them in exact forward sibling order.
+        let mut seen_unfinished_sibling = false;
+        let mut frames = Vec::with_capacity(sibling_ids.len());
+        for &sid in sibling_ids {
+            let node = task_by_id[&sid];
+            let seq_blocked_here = container_is_sequential && seen_unfinished_sibling;
+            if !node.lifecycle_status.is_closed() {
+                seen_unfinished_sibling = true;
+            }
+            frames.push(Frame {
+                id: sid,
+                depth,
+                ancestor_closed,
+                ancestor_tag_on_hold,
+                seq_blocked: ancestor_seq_blocked || seq_blocked_here,
+                ancestor_ids: ancestor_ids.to_vec(),
+            });
+        }
+        for frame in frames.into_iter().rev() {
+            stack.push(frame);
+        }
+    };
+
+    let mut stack: Vec<Frame> = Vec::with_capacity(tasks.len());
+    push_sibling_frames(
+        &mut stack,
+        &roots,
+        project_is_sequential,
+        0,
+        false,
+        false,
+        false,
+        &[],
+    );
+
+    loop {
+        while let Some(frame) = stack.pop() {
+            if !visited.insert(frame.id) {
+                continue;
+            }
+            let node = task_by_id[&frame.id];
+
+            let ancestor_attrs: Vec<InheritableAttributes<'_>> = frame
+                .ancestor_ids
+                .iter()
+                .map(|aid| {
+                    let anc = task_by_id[aid];
+                    InheritableAttributes {
+                        defer_at: anc.defer_at.as_ref(),
+                        due_at: anc.due_at.as_ref(),
+                        flagged: anc.flagged,
+                    }
+                })
+                .collect();
+
+            let effective = EffectiveTaskAttributes::resolve_with_sources(
+                InheritableAttributes {
+                    defer_at: node.defer_at.as_ref(),
+                    due_at: node.due_at.as_ref(),
+                    flagged: node.flagged,
+                },
+                project_attrs.clone(),
+                ancestor_attrs,
+            );
+
+            let children = children_map
+                .get(&frame.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let subtask_count = children.len() as u32;
+            let mut completed_subtask_count = 0u32;
+            let mut has_incomplete_subtasks = false;
+            for cid in children {
+                match task_by_id[cid].lifecycle_status {
+                    TaskLifecycleStatus::Completed => completed_subtask_count += 1,
+                    TaskLifecycleStatus::Active => has_incomplete_subtasks = true,
+                    TaskLifecycleStatus::Dropped => {}
+                }
+            }
+
+            let effective_tag_on_hold = frame.ancestor_tag_on_hold || node.has_on_hold_tag;
+            let is_deferred = effective
+                .effective_defer_at
+                .as_ref()
+                .is_some_and(|defer| defer.to_naive() > now_local);
+
+            let (availability, block_reason) = match node.lifecycle_status {
+                TaskLifecycleStatus::Completed => (TaskAvailability::Completed, None),
+                TaskLifecycleStatus::Dropped => (TaskAvailability::Dropped, None),
+                TaskLifecycleStatus::Active => {
+                    if project_closed {
+                        (TaskAvailability::Blocked, Some(BlockReason::ProjectClosed))
+                    } else if frame.ancestor_closed {
+                        (TaskAvailability::Blocked, Some(BlockReason::AncestorClosed))
+                    } else if project_on_hold {
+                        (TaskAvailability::Blocked, Some(BlockReason::ProjectOnHold))
+                    } else if effective_tag_on_hold {
+                        (TaskAvailability::Blocked, Some(BlockReason::TagOnHold))
+                    } else if is_deferred {
+                        (TaskAvailability::Blocked, Some(BlockReason::Deferred))
+                    } else if frame.seq_blocked {
+                        (
+                            TaskAvailability::Blocked,
+                            Some(BlockReason::SequentialOrder),
+                        )
+                    } else if has_incomplete_subtasks {
+                        (
+                            TaskAvailability::Blocked,
+                            Some(BlockReason::HasIncompleteSubtasks),
+                        )
+                    } else {
+                        (TaskAvailability::Available, None)
+                    }
+                }
+            };
+
+            dfs_order.push(frame.id);
+            by_id.insert(
+                frame.id,
+                EvaluatedTaskNode {
+                    availability,
+                    block_reason,
+                    is_next_action: false,
+                    has_closed_ancestor: frame.ancestor_closed,
+                    effective,
+                    subtask_count,
+                    completed_subtask_count,
+                    depth: frame.depth,
+                },
+            );
+
+            if !children.is_empty() {
+                let mut child_ancestors = Vec::with_capacity(frame.ancestor_ids.len() + 1);
+                // Prepend `frame.id` so `ancestor_ids` remains ordered closest-to-farthest.
+                child_ancestors.push(frame.id);
+                child_ancestors.extend_from_slice(&frame.ancestor_ids);
+
+                push_sibling_frames(
+                    &mut stack,
+                    children,
+                    node.order_mode == OrderMode::Sequential,
+                    frame.depth.saturating_add(1),
+                    frame.ancestor_closed || node.lifecycle_status.is_closed(),
+                    effective_tag_on_hold,
+                    frame.seq_blocked,
+                    &child_ancestors,
+                );
+            }
+        }
+
+        // Defensive fallback for any disconnected cycle in corrupted legacy DBs.
+        if visited.len() >= tasks.len() {
+            break;
+        }
+        let mut remaining: Vec<Uuid> = tasks
+            .iter()
+            .filter(|t| !visited.contains(&t.id))
+            .map(|t| t.id)
+            .collect();
+        remaining.sort_by(cmp_task_ids);
+        push_sibling_frames(
+            &mut stack,
+            &remaining,
+            project_is_sequential,
+            0,
+            false,
+            false,
+            false,
+            &[],
+        );
+    }
+
+    // Assign `is_next_action` per requirements spec lines 125 & 131:
+    // - Inbox (`None`) and `SingleActions` projects: every `Available` task is a next action.
+    // - `Sequential` and `Parallel` projects: the first `Available` task in DFS pre-order is the next action.
+    let all_available_are_next = match project.map(|p| p.project_type) {
+        None | Some(ProjectType::SingleActions) => true,
+        Some(ProjectType::Sequential | ProjectType::Parallel) => false,
+    };
+
+    let mut assigned_first_next = false;
+    for tid in &dfs_order {
+        if let Some(eval) = by_id.get_mut(tid)
+            && eval.availability == TaskAvailability::Available
+        {
+            if all_available_are_next {
+                eval.is_next_action = true;
+            } else if !assigned_first_next {
+                eval.is_next_action = true;
+                assigned_first_next = true;
+            }
+        }
+    }
+
+    ContainerEvalOutput { by_id, dfs_order }
 }
 
 #[cfg(test)]
@@ -575,6 +1004,7 @@ mod tests {
 
         let state = ComputedTaskState {
             availability: TaskAvailability::Available,
+            block_reason: None,
             is_next: true,
             urgency: TaskUrgency::DueSoon,
             effective: EffectiveTaskAttributes {
@@ -840,5 +1270,223 @@ mod tests {
         );
         assert_eq!(equal_due.effective_due_at, Some(earlier));
         assert!(!equal_due.due_inherited);
+    }
+
+    #[test]
+    fn evaluate_container_tasks_covers_sequential_dropped_action_groups_and_next_actions() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let ts = UtcTimestamp::parse("2026-12-04T00:00:00.000Z").unwrap();
+
+        let t_dropped = Uuid::new_v4();
+        let t_group = Uuid::new_v4();
+        let t_child1 = Uuid::new_v4();
+        let t_child2 = Uuid::new_v4();
+        let t_after = Uuid::new_v4();
+        let t_after_child = Uuid::new_v4();
+
+        let proj = ProjectEvalContext {
+            project_type: ProjectType::Sequential,
+            status: ProjectStatus::Active,
+            defer_at: None,
+            due_at: None,
+            flagged: false,
+        };
+
+        let make = |id, parent, order_mode, sort_key: &str, status| TaskEvalInput {
+            id,
+            parent_task_id: parent,
+            order_mode,
+            sort_key: sort_key.to_string(),
+            created_at: ts.clone(),
+            defer_at: None,
+            due_at: None,
+            flagged: false,
+            lifecycle_status: status,
+            has_on_hold_tag: false,
+        };
+
+        let tasks = vec![
+            // Dropped first task must NOT block `t_group`!
+            make(
+                t_dropped,
+                None,
+                OrderMode::Parallel,
+                "a0",
+                TaskLifecycleStatus::Dropped,
+            ),
+            // Second task is a sequential action group with two subtasks
+            make(
+                t_group,
+                None,
+                OrderMode::Sequential,
+                "a1",
+                TaskLifecycleStatus::Active,
+            ),
+            make(
+                t_child1,
+                Some(t_group),
+                OrderMode::Parallel,
+                "a0",
+                TaskLifecycleStatus::Active,
+            ),
+            make(
+                t_child2,
+                Some(t_group),
+                OrderMode::Parallel,
+                "a1",
+                TaskLifecycleStatus::Active,
+            ),
+            // Third top-level task & its child are both blocked by `t_group`!
+            make(
+                t_after,
+                None,
+                OrderMode::Parallel,
+                "a2",
+                TaskLifecycleStatus::Active,
+            ),
+            make(
+                t_after_child,
+                Some(t_after),
+                OrderMode::Parallel,
+                "a0",
+                TaskLifecycleStatus::Active,
+            ),
+        ];
+
+        let out = evaluate_container_tasks(Some(&proj), &tasks, now);
+        assert_eq!(
+            out.dfs_order,
+            vec![
+                t_dropped,
+                t_group,
+                t_child1,
+                t_child2,
+                t_after,
+                t_after_child
+            ]
+        );
+
+        assert_eq!(
+            out.by_id[&t_dropped].availability,
+            TaskAvailability::Dropped
+        );
+        assert_eq!(out.by_id[&t_dropped].block_reason, None);
+        assert!(!out.by_id[&t_dropped].is_next_action);
+
+        assert_eq!(out.by_id[&t_group].availability, TaskAvailability::Blocked);
+        assert_eq!(
+            out.by_id[&t_group].block_reason,
+            Some(BlockReason::HasIncompleteSubtasks)
+        );
+        assert_eq!(out.by_id[&t_group].subtask_count, 2);
+        assert_eq!(out.by_id[&t_group].completed_subtask_count, 0);
+        assert_eq!(out.by_id[&t_group].depth, 0);
+
+        assert_eq!(
+            out.by_id[&t_child1].availability,
+            TaskAvailability::Available
+        );
+        assert!(out.by_id[&t_child1].is_next_action);
+        assert_eq!(out.by_id[&t_child1].depth, 1);
+
+        assert_eq!(out.by_id[&t_child2].availability, TaskAvailability::Blocked);
+        assert_eq!(
+            out.by_id[&t_child2].block_reason,
+            Some(BlockReason::SequentialOrder)
+        );
+        assert!(!out.by_id[&t_child2].is_next_action);
+
+        assert_eq!(out.by_id[&t_after].availability, TaskAvailability::Blocked);
+        assert_eq!(
+            out.by_id[&t_after].block_reason,
+            Some(BlockReason::SequentialOrder)
+        );
+        assert_eq!(
+            out.by_id[&t_after_child].availability,
+            TaskAvailability::Blocked
+        );
+        assert_eq!(
+            out.by_id[&t_after_child].block_reason,
+            Some(BlockReason::SequentialOrder)
+        );
+    }
+
+    #[test]
+    fn evaluate_container_tasks_distinguishes_parallel_vs_single_actions_next_actions() {
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let ts = UtcTimestamp::parse("2026-12-04T00:00:00.000Z").unwrap();
+        let a = Uuid::new_v4();
+        let b = Uuid::new_v4();
+        let c = Uuid::new_v4();
+
+        let tasks = vec![
+            TaskEvalInput {
+                id: a,
+                parent_task_id: None,
+                order_mode: OrderMode::Parallel,
+                sort_key: "a0".into(),
+                created_at: ts.clone(),
+                defer_at: Some(normalize_defer_at("2026-12-05").unwrap()),
+                due_at: None,
+                flagged: false,
+                lifecycle_status: TaskLifecycleStatus::Active,
+                has_on_hold_tag: false,
+            },
+            TaskEvalInput {
+                id: b,
+                parent_task_id: None,
+                order_mode: OrderMode::Parallel,
+                sort_key: "a1".into(),
+                created_at: ts.clone(),
+                defer_at: None,
+                due_at: None,
+                flagged: false,
+                lifecycle_status: TaskLifecycleStatus::Active,
+                has_on_hold_tag: false,
+            },
+            TaskEvalInput {
+                id: c,
+                parent_task_id: None,
+                order_mode: OrderMode::Parallel,
+                sort_key: "a2".into(),
+                created_at: ts,
+                defer_at: None,
+                due_at: None,
+                flagged: false,
+                lifecycle_status: TaskLifecycleStatus::Active,
+                has_on_hold_tag: false,
+            },
+        ];
+
+        // Parallel: `a` is deferred, both `b` and `c` are Available, only `b` (first) is Next Action.
+        let parallel = ProjectEvalContext {
+            project_type: ProjectType::Parallel,
+            status: ProjectStatus::Active,
+            defer_at: None,
+            due_at: None,
+            flagged: false,
+        };
+        let p_out = evaluate_container_tasks(Some(&parallel), &tasks, now);
+        assert_eq!(p_out.by_id[&a].block_reason, Some(BlockReason::Deferred));
+        assert_eq!(p_out.by_id[&b].availability, TaskAvailability::Available);
+        assert!(p_out.by_id[&b].is_next_action);
+        assert_eq!(p_out.by_id[&c].availability, TaskAvailability::Available);
+        assert!(!p_out.by_id[&c].is_next_action);
+
+        // SingleActions: `a` is deferred, BOTH `b` and `c` are Available AND Next Actions!
+        let single = ProjectEvalContext {
+            project_type: ProjectType::SingleActions,
+            ..parallel
+        };
+        let s_out = evaluate_container_tasks(Some(&single), &tasks, now);
+        assert_eq!(s_out.by_id[&a].block_reason, Some(BlockReason::Deferred));
+        assert!(s_out.by_id[&b].is_next_action);
+        assert!(s_out.by_id[&c].is_next_action);
     }
 }

@@ -4,9 +4,12 @@
 //! WAL-safe online backups via SQLite's Backup API, and workspace summary queries.
 
 pub mod folders;
+pub mod forecast;
 mod helpers;
 pub mod migrations;
+pub mod notifications;
 pub mod projects;
+pub mod search;
 pub mod tags;
 pub mod tasks;
 
@@ -14,16 +17,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use rusqlite::backup::Backup;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::{DEFAULT_DUE_SOON_DAYS, UtcTimestamp, WorkspaceCounts};
+use crate::domain::{DEFAULT_DUE_SOON_DAYS, ProjectStatus, UtcTimestamp, WorkspaceCounts};
 use crate::error::{CoreError, CoreResult};
 
 pub use folders::{CreateFolderInput, UpdateFolderInput};
 pub use helpers::MAX_HIERARCHY_DEPTH;
+pub use notifications::SETTING_NOTIFIED_DUE_FINGERPRINTS;
 pub use projects::{CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, UpdateProjectInput};
 pub use tags::{CreateTagInput, UpdateTagInput};
 pub use tasks::{CreateTaskInput, UpdateTaskInput};
@@ -237,7 +242,8 @@ impl Storage {
         Ok(days)
     }
 
-    /// Queries high-level sidebar navigation counts and the current schema version.
+    /// Queries high-level sidebar navigation counts and the current schema version at explicit
+    /// `now_local` (for Forecast overdue + due-today count) and `now_utc` (for due Review count).
     ///
     /// - `inbox_tasks`: active (non-deleted, uncompleted, undropped) tasks with `project_id IS NULL`.
     /// - `active_projects`: non-deleted projects with `status = 'active'`.
@@ -245,7 +251,15 @@ impl Storage {
     /// - `flagged_tasks`: active (non-deleted, uncompleted, undropped) tasks whose owning project
     ///   and ancestor tasks are not closed, and that are flagged directly or inherit a flag from a
     ///   non-deleted ancestor task or owning project.
-    pub fn get_workspace_counts(&self) -> CoreResult<WorkspaceCounts> {
+    /// - `forecast_due_tasks`: remaining tasks (in Inbox or active projects, excluding closed
+    ///   ancestors/projects and on-hold projects) whose `effective_due_at.date() <= now_local.date()`.
+    /// - `due_review_projects`: non-deleted `active` or `on_hold` projects currently due for
+    ///   periodic review (`next_review_at <= now_utc`).
+    pub fn get_workspace_counts_at(
+        &self,
+        now_local: NaiveDateTime,
+        now_utc: DateTime<Utc>,
+    ) -> CoreResult<WorkspaceCounts> {
         let inbox_tasks = query_count(
             &self.conn,
             "SELECT COUNT(*)
@@ -312,6 +326,26 @@ impl Storage {
                )",
         )?;
 
+        let today = now_local.date();
+        let all_views = tasks::evaluate_all_active_workspace_tasks(&self.conn, now_local)?;
+        let forecast_due_tasks = all_views
+            .iter()
+            .filter(|v| {
+                !v.is_effectively_closed()
+                    && !matches!(v.project_status, Some(ProjectStatus::OnHold))
+                    && v.effective
+                        .effective_due_at
+                        .as_ref()
+                        .is_some_and(|due| due.date() <= today)
+            })
+            .count() as u64;
+
+        let open_projects = projects::load_open_projects(&self.conn)?;
+        let due_review_projects = open_projects
+            .iter()
+            .filter(|p| p.is_due_for_review(now_utc))
+            .count() as u64;
+
         let schema_version = self.schema_version()?;
 
         Ok(WorkspaceCounts {
@@ -319,8 +353,16 @@ impl Storage {
             active_projects,
             active_tags,
             flagged_tasks,
+            forecast_due_tasks,
+            due_review_projects,
             schema_version,
         })
+    }
+
+    /// Queries high-level sidebar navigation counts and the current schema version using the
+    /// current system local and UTC clocks.
+    pub fn get_workspace_counts(&self) -> CoreResult<WorkspaceCounts> {
+        self.get_workspace_counts_at(Local::now().naive_local(), Utc::now())
     }
 }
 

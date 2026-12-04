@@ -322,6 +322,8 @@ fn workspace_counts_accurate_across_empty_populated_and_soft_deleted_states() {
             active_projects: 0,
             active_tags: 0,
             flagged_tasks: 0,
+            forecast_due_tasks: 0,
+            due_review_projects: 0,
             schema_version: SCHEMA_VERSION,
         }
     );
@@ -426,6 +428,8 @@ fn workspace_counts_accurate_across_empty_populated_and_soft_deleted_states() {
             active_projects: 2,
             active_tags: 2,
             flagged_tasks: 2,
+            forecast_due_tasks: 0,
+            due_review_projects: 0,
             schema_version: SCHEMA_VERSION,
         }
     );
@@ -456,6 +460,8 @@ fn workspace_counts_accurate_across_empty_populated_and_soft_deleted_states() {
             active_projects: 1,
             active_tags: 1,
             flagged_tasks: 1,
+            forecast_due_tasks: 0,
+            due_review_projects: 0,
             schema_version: SCHEMA_VERSION,
         }
     );
@@ -547,13 +553,24 @@ fn online_backup_from_wal_database_is_self_contained_and_complete() {
     // Open the backup file completely independently and verify all data survived intact.
     let restored = Storage::open(&backup_path).expect("open backup db independently");
     assert_eq!(restored.schema_version().unwrap(), SCHEMA_VERSION);
+    let restored_counts = restored
+        .get_workspace_counts_at(
+            chrono::NaiveDate::from_ymd_opt(2026, 12, 3)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap(),
+            now.to_datetime(),
+        )
+        .unwrap();
     assert_eq!(
-        restored.get_workspace_counts().unwrap(),
+        restored_counts,
         WorkspaceCounts {
             inbox_tasks: 0,
             active_projects: 1,
             active_tags: 1,
             flagged_tasks: 1,
+            forecast_due_tasks: 0,
+            due_review_projects: 0,
             schema_version: SCHEMA_VERSION,
         }
     );

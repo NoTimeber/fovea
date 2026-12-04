@@ -5,6 +5,7 @@
 //! and orthogonal task state / attribute inheritance types.
 
 pub mod models;
+pub mod repeat;
 pub mod sort_key;
 pub mod state;
 pub mod time;
@@ -12,17 +13,21 @@ pub mod time;
 use serde::{Deserialize, Serialize};
 
 pub use models::{
-    Folder, OrderMode, Perspective, Project, ProjectStatus, ProjectSummary, ProjectType, Setting,
-    SortOrder, Tag, TagStatus, TagSummary, Task, TaskItemView, TaskLifecycleStatus, TaskTag,
-    WorkspaceCounts,
+    DEFAULT_FORECAST_HORIZON_DAYS, DueNotification, DueNotificationKind, Folder, ForecastDayBucket,
+    ForecastEntryKind, ForecastItem, ForecastView, OrderMode, Perspective, Project,
+    ProjectSearchHit, ProjectStatus, ProjectSummary, ProjectType, ReviewProjectItem, Setting,
+    SortOrder, Tag, TagStatus, TagSummary, Task, TaskDetail, TaskItemView, TaskLifecycleStatus,
+    TaskStatusChangeResult, TaskTag, WorkspaceCounts, WorkspaceSearchResults,
 };
+pub use repeat::{NextRepeatSchedule, RepeatAnchor, RepeatRule, RepeatUnit, RepeatWeekday};
 pub use sort_key::{
     INITIAL_SORT_KEY, generate_n_sort_keys_between, is_valid_sort_key, sort_key_between,
 };
 pub use state::{
-    ComputedTaskState, DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, InheritableAttributes,
-    InheritanceSource, TaskAvailability, TaskUrgency, compute_project_urgency,
-    compute_task_urgency,
+    BlockReason, ComputedTaskState, ContainerEvalOutput, DEFAULT_DUE_SOON_DAYS,
+    EffectiveTaskAttributes, EvaluatedTaskNode, InheritableAttributes, InheritanceSource,
+    ProjectEvalContext, TaskAvailability, TaskEvalInput, TaskUrgency, TaskViewFilter,
+    compute_project_urgency, compute_task_urgency, evaluate_container_tasks,
 };
 pub use time::{
     FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, ScheduleQuickOffset, UtcTimestamp,

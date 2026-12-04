@@ -6,16 +6,20 @@
 use std::fmt;
 use std::str::FromStr;
 
-use chrono::NaiveDateTime;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::domain::repeat::RepeatRule;
 use crate::domain::state::{
-    DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, TaskUrgency, compute_project_urgency,
-    compute_task_urgency,
+    BlockReason, DEFAULT_DUE_SOON_DAYS, EffectiveTaskAttributes, TaskAvailability, TaskUrgency,
+    compute_project_urgency, compute_task_urgency,
 };
 use crate::domain::time::{FloatingLocalDateTime, UtcTimestamp};
 use crate::error::CoreError;
+
+/// Default number of consecutive daily buckets shown in the Forecast view (today + next 13 days).
+pub const DEFAULT_FORECAST_HORIZON_DAYS: u32 = 14;
 
 /// Execution ordering semantics for a project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -252,6 +256,10 @@ pub struct Project {
     pub defer_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
+    /// When `true` and `project_type != ProjectType::SingleActions`, completing the project's
+    /// last remaining unfinished task automatically completes the project (`F-24`).
+    #[serde(default)]
+    pub auto_complete: bool,
     pub review_interval_days: Option<u32>,
     pub last_reviewed_at: Option<UtcTimestamp>,
     pub completed_at: Option<UtcTimestamp>,
@@ -259,6 +267,38 @@ pub struct Project {
     pub created_at: UtcTimestamp,
     pub modified_at: UtcTimestamp,
     pub deleted_at: Option<UtcTimestamp>,
+}
+
+impl Project {
+    /// Computes the next scheduled UTC review timestamp (`last_reviewed_at + review_interval_days`).
+    ///
+    /// Returns `None` when the project is closed (`Completed` or `Dropped`) or has periodic review
+    /// disabled (`review_interval_days == None`). If `last_reviewed_at` is `None`, anchors at
+    /// `created_at` so unreviewed projects immediately surface in the review queue.
+    pub fn next_review_at(&self) -> Option<UtcTimestamp> {
+        if self.status.is_closed() {
+            return None;
+        }
+        let interval_days = self.review_interval_days?;
+        let Some(last_reviewed) = &self.last_reviewed_at else {
+            return Some(self.created_at.clone());
+        };
+        let delta = TimeDelta::try_days(i64::from(interval_days))?;
+        let next_dt = last_reviewed.to_datetime().checked_add_signed(delta)?;
+        UtcTimestamp::from_datetime(next_dt).ok()
+    }
+
+    /// Returns `true` when this project is `Active` or `OnHold`, has a review interval configured,
+    /// and its next review timestamp is at or before `now_utc`.
+    pub fn is_due_for_review(&self, now_utc: DateTime<Utc>) -> bool {
+        if self.status.is_closed() {
+            return false;
+        }
+        let Some(next) = self.next_review_at() else {
+            return false;
+        };
+        next.to_datetime() <= now_utc
+    }
 }
 
 /// Explicit task lifecycle status corresponding to the inspector's 3-way segmented control
@@ -326,7 +366,7 @@ pub struct Task {
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     pub estimated_minutes: Option<u32>,
-    pub repeat_rule: Option<String>,
+    pub repeat_rule: Option<RepeatRule>,
     pub completed_at: Option<UtcTimestamp>,
     pub dropped_at: Option<UtcTimestamp>,
     pub created_at: UtcTimestamp,
@@ -412,6 +452,13 @@ pub struct WorkspaceCounts {
     pub active_tags: u64,
     /// Active (uncompleted, undropped, undeleted) tasks flagged directly or via their project.
     pub flagged_tasks: u64,
+    /// Remaining active tasks (in Inbox or active projects) whose `effective_due_at` is overdue
+    /// or due today (`effective_due_at.date() <= today`).
+    #[serde(default)]
+    pub forecast_due_tasks: u64,
+    /// Non-closed (`active` or `on_hold`) projects currently due for periodic review (`F-52`).
+    #[serde(default)]
+    pub due_review_projects: u64,
     /// Current SQLite schema version (`PRAGMA user_version`).
     pub schema_version: u32,
 }
@@ -476,6 +523,9 @@ pub struct TaskItemView {
     pub task: Task,
     /// Title of the task's non-deleted project, or `None` when in Inbox.
     pub project_title: Option<String>,
+    /// Execution ordering type of the task's non-deleted project, or `None` when in Inbox.
+    #[serde(default)]
+    pub project_type: Option<ProjectType>,
     /// Lifecycle status of the task's non-deleted project, or `None` when in Inbox.
     #[serde(default)]
     pub project_status: Option<ProjectStatus>,
@@ -489,7 +539,28 @@ pub struct TaskItemView {
     /// Configured `settings.due_soon_days` threshold active when this view was hydrated.
     #[serde(default = "default_due_soon_days")]
     pub due_soon_days: u32,
+    /// Mutually exclusive orthogonal availability state computed at query time.
+    #[serde(default)]
+    pub availability: TaskAvailability,
+    /// Specific reason why `availability == TaskAvailability::Blocked` (`None` otherwise).
+    #[serde(default)]
+    pub block_reason: Option<BlockReason>,
+    /// Whether this task is a GTD Next Action (`true` only when `availability == Available`).
+    #[serde(default)]
+    pub is_next_action: bool,
+    /// Count of non-deleted direct child subtasks.
+    #[serde(default)]
+    pub subtask_count: u32,
+    /// Count of completed direct child subtasks.
+    #[serde(default)]
+    pub completed_subtask_count: u32,
+    /// Zero-based nesting depth within its container (`0` for top-level tasks).
+    #[serde(default)]
+    pub depth: u32,
 }
+
+/// Alias emphasizing full task detail semantics returned by detail queries.
+pub type TaskDetail = TaskItemView;
 
 impl TaskItemView {
     /// Returns `true` when the task itself, its owning project, or any ancestor task is in a
@@ -527,4 +598,132 @@ impl TaskItemView {
         };
         self.urgency_with_threshold(now_local, threshold)
     }
+}
+
+/// Transactional outcome returned when changing a task's status or skipping a repeating occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskStatusChangeResult {
+    /// The updated task record.
+    pub task: Task,
+    /// Newly created next occurrence (fresh UUID, inherited tags and attributes) when a repeating
+    /// task was completed or skipped.
+    pub spawned_next_task: Option<TaskDetail>,
+    /// Populated when completing this task automatically completed its owning project (`F-24`).
+    pub auto_completed_project: Option<Project>,
+}
+
+/// Classification of how a task appears inside a Forecast bucket (`F-51`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForecastEntryKind {
+    /// Task's `effective_due_at` falls in this bucket (or in `past_overdue`).
+    Due,
+    /// Task's `effective_defer_at` becomes available on this date.
+    DeferredAvailable,
+    /// Both `effective_defer_at` and `effective_due_at` fall on this same date.
+    DeferredAndDue,
+}
+
+/// Single task entry inside a Forecast bucket (`F-51`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastItem {
+    pub task: TaskItemView,
+    pub kind: ForecastEntryKind,
+    /// Primary schedule timestamp used to order entries within the bucket.
+    pub bucket_time: FloatingLocalDateTime,
+}
+
+/// Single calendar day bucket in the Forecast horizon (`today .. today + horizon_days`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastDayBucket {
+    pub date: NaiveDate,
+    pub is_today: bool,
+    pub due_count: usize,
+    pub deferred_count: usize,
+    pub items: Vec<ForecastItem>,
+}
+
+/// Complete Forecast view snapshot (`F-51`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForecastView {
+    pub today: NaiveDate,
+    pub horizon_days: u32,
+    pub past_overdue: Vec<ForecastItem>,
+    pub days: Vec<ForecastDayBucket>,
+    pub future: Vec<ForecastItem>,
+}
+
+/// Hydrated project entry in the periodic Review queue (`F-52`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewProjectItem {
+    pub project: Project,
+    /// Title of the project's non-deleted folder, if any.
+    pub folder_title: Option<String>,
+    /// Scheduled next UTC review timestamp (`last_reviewed_at + review_interval_days`).
+    pub next_review_at: Option<UtcTimestamp>,
+    /// `true` when `next_review_at <= now_utc` (and project is `Active` or `OnHold`).
+    pub is_due_for_review: bool,
+    /// Total remaining (non-closed) tasks inside the project.
+    pub remaining_task_count: u64,
+    /// Number of currently `Available` tasks inside the project.
+    pub available_task_count: u64,
+    /// Number of tasks designated as a Next Action (`is_next_action == true`).
+    pub next_action_count: u64,
+    /// GTD health signal: `true` when `next_action_count > 0`.
+    pub has_next_action: bool,
+}
+
+/// Project match returned by global workspace search (`F-54`), enriched with folder context.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSearchHit {
+    pub summary: ProjectSummary,
+    pub folder_title: Option<String>,
+}
+
+/// Cross-view global search results spanning tasks, projects, and tags (`F-54`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceSearchResults {
+    pub query: String,
+    pub tasks: Vec<TaskItemView>,
+    pub projects: Vec<ProjectSearchHit>,
+    pub tags: Vec<TagSummary>,
+}
+
+/// Urgency stage for a local due notification (`F-60`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DueNotificationKind {
+    /// Task's `effective_due_at` entered the configured `due_soon_days` window.
+    DueSoon,
+    /// Task reached or passed its `effective_due_at` (`effective_due_at <= now_local`).
+    DueOrOverdue,
+}
+
+impl DueNotificationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DueSoon => "due_soon",
+            Self::DueOrOverdue => "due_or_overdue",
+        }
+    }
+}
+
+/// Deduplicated local due notification payload emitted for desktop notification polling (`F-60`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DueNotification {
+    pub task_id: Uuid,
+    pub task_title: String,
+    pub project_title: Option<String>,
+    pub effective_due_at: FloatingLocalDateTime,
+    pub kind: DueNotificationKind,
+    /// Persistent deduplication fingerprint (`<task_id>|<effective_due_at>|<kind>`).
+    pub fingerprint: String,
 }

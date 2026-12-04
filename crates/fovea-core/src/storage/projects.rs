@@ -1,11 +1,15 @@
-//! Project repository operations (`projects` table).
+//! Project repository operations (`projects` table) and periodic review (`F-52`).
 
+use std::collections::HashMap;
+
+use chrono::{DateTime, Local, NaiveDateTime, Utc};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::{
-    FloatingLocalDateTime, Project, ProjectStatus, ProjectSummary, ProjectType, UtcTimestamp,
+    FloatingLocalDateTime, Project, ProjectStatus, ProjectSummary, ProjectType, ReviewProjectItem,
+    TaskAvailability, UtcTimestamp,
 };
 use crate::error::{CoreError, CoreResult};
 use crate::storage::helpers::{
@@ -13,6 +17,7 @@ use crate::storage::helpers::{
     extract_raw_project_row, load_single_parent_siblings, normalize_optional_note, normalize_title,
     parse_u64_col, parse_utc_col, parse_uuid_col, plan_sibling_reorder, query_active_entity_exists,
 };
+use crate::storage::tasks::evaluate_all_active_workspace_tasks;
 use crate::storage::{EntityId, InsertPosition, Storage};
 
 /// Default periodic review cadence (7 days) applied to new projects.
@@ -29,6 +34,10 @@ pub struct CreateProjectInput {
     pub defer_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
+    /// When `true` and `project_type != ProjectType::SingleActions`, completing the last
+    /// unfinished task in this project automatically marks the project `Completed` (`F-24`).
+    #[serde(default)]
+    pub auto_complete: bool,
     /// Review interval in days; defaults to `Some(7)` via [`Default`]. Pass `None` to disable.
     pub review_interval_days: Option<u32>,
     pub position: InsertPosition,
@@ -44,6 +53,7 @@ impl Default for CreateProjectInput {
             defer_at: None,
             due_at: None,
             flagged: false,
+            auto_complete: false,
             review_interval_days: Some(DEFAULT_REVIEW_INTERVAL_DAYS),
             position: InsertPosition::Back,
         }
@@ -66,6 +76,7 @@ pub struct UpdateProjectInput {
     /// `None` = unchanged, `Some(None)` = clear due date, `Some(Some(dt))` = set due date.
     pub due_at: Option<Option<FloatingLocalDateTime>>,
     pub flagged: Option<bool>,
+    pub auto_complete: Option<bool>,
     /// `None` = unchanged, `Some(None)` = disable review, `Some(Some(days))` = set positive interval.
     pub review_interval_days: Option<Option<u32>>,
     pub last_reviewed_at: Option<Option<UtcTimestamp>>,
@@ -103,14 +114,14 @@ impl Storage {
         tx.execute(
             "INSERT INTO projects (
                 id, title, note, folder_id, sort_key,
-                project_type, status, defer_at, due_at, flagged,
+                project_type, status, defer_at, due_at, flagged, auto_complete,
                 review_interval_days, last_reviewed_at, completed_at, dropped_at,
                 created_at, modified_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
-                ?6, 'active', ?7, ?8, ?9,
-                ?10, ?11, NULL, NULL,
-                ?12, ?13
+                ?6, 'active', ?7, ?8, ?9, ?10,
+                ?11, ?12, NULL, NULL,
+                ?13, ?14
              )",
             (
                 id.to_string(),
@@ -122,6 +133,7 @@ impl Storage {
                 input.defer_at.as_ref().map(FloatingLocalDateTime::as_str),
                 input.due_at.as_ref().map(FloatingLocalDateTime::as_str),
                 i64::from(input.flagged),
+                i64::from(input.auto_complete),
                 review_days_i64,
                 Some(now.as_str()),
                 now.as_str(),
@@ -142,6 +154,7 @@ impl Storage {
             defer_at: input.defer_at,
             due_at: input.due_at,
             flagged: input.flagged,
+            auto_complete: input.auto_complete,
             review_interval_days: input.review_interval_days,
             last_reviewed_at: Some(now.clone()),
             completed_at: None,
@@ -212,6 +225,7 @@ impl Storage {
         let new_defer_at = input.defer_at.unwrap_or_else(|| existing.defer_at.clone());
         let new_due_at = input.due_at.unwrap_or_else(|| existing.due_at.clone());
         let new_flagged = input.flagged.unwrap_or(existing.flagged);
+        let new_auto_complete = input.auto_complete.unwrap_or(existing.auto_complete);
         let new_last_reviewed_at = input
             .last_reviewed_at
             .unwrap_or_else(|| existing.last_reviewed_at.clone());
@@ -255,12 +269,13 @@ impl Storage {
                  defer_at = ?7,
                  due_at = ?8,
                  flagged = ?9,
-                 review_interval_days = ?10,
-                 last_reviewed_at = ?11,
-                 completed_at = ?12,
-                 dropped_at = ?13,
-                 modified_at = ?14
-             WHERE id = ?15",
+                 auto_complete = ?10,
+                 review_interval_days = ?11,
+                 last_reviewed_at = ?12,
+                 completed_at = ?13,
+                 dropped_at = ?14,
+                 modified_at = ?15
+             WHERE id = ?16",
             (
                 &new_title,
                 new_note.as_deref(),
@@ -271,6 +286,7 @@ impl Storage {
                 new_defer_at.as_ref().map(FloatingLocalDateTime::as_str),
                 new_due_at.as_ref().map(FloatingLocalDateTime::as_str),
                 i64::from(new_flagged),
+                i64::from(new_auto_complete),
                 review_days_i64,
                 new_last_reviewed_at.as_ref().map(UtcTimestamp::as_str),
                 new_completed_at.as_ref().map(UtcTimestamp::as_str),
@@ -293,6 +309,7 @@ impl Storage {
             defer_at: new_defer_at,
             due_at: new_due_at,
             flagged: new_flagged,
+            auto_complete: new_auto_complete,
             review_interval_days: new_review_interval_days,
             last_reviewed_at: new_last_reviewed_at,
             completed_at: new_completed_at,
@@ -419,7 +436,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT
                 p.id, p.title, p.note, p.folder_id, p.sort_key,
-                p.project_type, p.status, p.defer_at, p.due_at, p.flagged,
+                p.project_type, p.status, p.defer_at, p.due_at, p.flagged, p.auto_complete,
                 p.review_interval_days, p.last_reviewed_at, p.completed_at, p.dropped_at,
                 p.created_at, p.modified_at, p.deleted_at,
                 COUNT(t.id) AS remaining_task_count
@@ -438,7 +455,7 @@ impl Storage {
         let raw_rows = stmt
             .query_map([i64::from(include_closed)], |row| {
                 let raw_project = extract_raw_project_row(row)?;
-                let count: i64 = row.get(17)?;
+                let count: i64 = row.get(18)?;
                 Ok((raw_project, count))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -456,14 +473,156 @@ impl Storage {
             })
             .collect()
     }
+
+    /// Marks an active or on-hold project as reviewed at an explicit UTC timestamp,
+    /// updating `last_reviewed_at` and monotonically advancing `modified_at` (`F-52`).
+    pub fn mark_project_reviewed_at(
+        &mut self,
+        project_id: impl EntityId,
+        reviewed_at: UtcTimestamp,
+    ) -> CoreResult<Project> {
+        let uuid = project_id.parse_uuid()?;
+        let tx = self.conn.transaction()?;
+
+        let existing = load_active_project(&tx, uuid)?
+            .ok_or_else(|| CoreError::NotFound(format!("project '{uuid}'")))?;
+        if existing.status.is_closed() {
+            return Err(CoreError::Validation(
+                "completed or dropped projects do not participate in periodic review".to_string(),
+            ));
+        }
+
+        let next_modified = existing.modified_at.advance_monotonically();
+        tx.execute(
+            "UPDATE projects
+             SET last_reviewed_at = ?1, modified_at = ?2
+             WHERE id = ?3",
+            (
+                reviewed_at.as_str(),
+                next_modified.as_str(),
+                uuid.to_string(),
+            ),
+        )?;
+
+        tx.commit()?;
+
+        Ok(Project {
+            last_reviewed_at: Some(reviewed_at),
+            modified_at: next_modified,
+            ..existing
+        })
+    }
+
+    /// Marks an active or on-hold project as reviewed right now (`UtcTimestamp::now()`),
+    /// updating `last_reviewed_at` and monotonically advancing `modified_at` (`F-52`).
+    pub fn mark_project_reviewed(&mut self, project_id: impl EntityId) -> CoreResult<Project> {
+        let uuid = project_id.parse_uuid()?;
+        let existing = load_active_project(&self.conn, uuid)?
+            .ok_or_else(|| CoreError::NotFound(format!("project '{uuid}'")))?;
+        let review_ts = existing.modified_at.advance_monotonically();
+        self.mark_project_reviewed_at(uuid, review_ts)
+    }
+
+    /// Lists `Active` and `OnHold` projects for periodic GTD review (`F-52`) at deterministic
+    /// timestamps (`now_local` for task availability/next-action counts, `now_utc` for review due status).
+    ///
+    /// - `Completed` and `Dropped` projects never appear in the review queue.
+    /// - When `only_due` is `true`, only projects whose `next_review_at <= now_utc` are returned.
+    /// - Ordered by `next_review_at ASC` (projects without a review interval appear last),
+    ///   breaking ties deterministically by `sort_key ASC, created_at ASC, id ASC`.
+    pub fn list_review_projects_at(
+        &self,
+        only_due: bool,
+        now_local: NaiveDateTime,
+        now_utc: DateTime<Utc>,
+    ) -> CoreResult<Vec<ReviewProjectItem>> {
+        let open_projects = load_open_projects(&self.conn)?;
+        if open_projects.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let folder_titles = load_active_folder_titles(&self.conn)?;
+        let evaluated = evaluate_all_active_workspace_tasks(&self.conn, now_local)?;
+
+        // Aggregate per-project remaining / available / next-action task counts in O(N).
+        let mut counts_by_project: HashMap<Uuid, (u64, u64, u64)> = HashMap::new();
+        for view in &evaluated {
+            let Some(pid) = view.task.project_id else {
+                continue;
+            };
+            if view.is_effectively_closed() {
+                continue;
+            }
+            let entry = counts_by_project.entry(pid).or_insert((0, 0, 0));
+            entry.0 += 1; // remaining
+            if view.availability == TaskAvailability::Available {
+                entry.1 += 1; // available
+            }
+            if view.is_next_action {
+                entry.2 += 1; // next_action
+            }
+        }
+
+        let mut items: Vec<ReviewProjectItem> = Vec::with_capacity(open_projects.len());
+        for project in open_projects {
+            let next_review_at = project.next_review_at();
+            let is_due = project.is_due_for_review(now_utc);
+            if only_due && !is_due {
+                continue;
+            }
+            let folder_title = project
+                .folder_id
+                .and_then(|fid| folder_titles.get(&fid).cloned());
+            let (remaining, available, next_actions) = counts_by_project
+                .get(&project.id)
+                .copied()
+                .unwrap_or((0, 0, 0));
+
+            items.push(ReviewProjectItem {
+                project,
+                folder_title,
+                next_review_at,
+                is_due_for_review: is_due,
+                remaining_task_count: remaining,
+                available_task_count: available,
+                next_action_count: next_actions,
+                has_next_action: next_actions > 0,
+            });
+        }
+
+        items.sort_by(|a, b| {
+            let key_a = (
+                a.next_review_at.is_none(),
+                a.next_review_at.as_ref().map(UtcTimestamp::as_str),
+                a.project.sort_key.as_str(),
+                a.project.created_at.as_str(),
+                a.project.id,
+            );
+            let key_b = (
+                b.next_review_at.is_none(),
+                b.next_review_at.as_ref().map(UtcTimestamp::as_str),
+                b.project.sort_key.as_str(),
+                b.project.created_at.as_str(),
+                b.project.id,
+            );
+            key_a.cmp(&key_b)
+        });
+
+        Ok(items)
+    }
+
+    /// Convenience wrapper over [`Storage::list_review_projects_at`] using the current local and UTC clock.
+    pub fn list_review_projects(&self, only_due: bool) -> CoreResult<Vec<ReviewProjectItem>> {
+        self.list_review_projects_at(only_due, Local::now().naive_local(), Utc::now())
+    }
 }
 
-fn load_active_project(conn: &Connection, id: Uuid) -> CoreResult<Option<Project>> {
+pub(crate) fn load_active_project(conn: &Connection, id: Uuid) -> CoreResult<Option<Project>> {
     let raw = conn
         .query_row(
             "SELECT
                 id, title, note, folder_id, sort_key,
-                project_type, status, defer_at, due_at, flagged,
+                project_type, status, defer_at, due_at, flagged, auto_complete,
                 review_interval_days, last_reviewed_at, completed_at, dropped_at,
                 created_at, modified_at, deleted_at
              FROM projects
@@ -473,4 +632,34 @@ fn load_active_project(conn: &Connection, id: Uuid) -> CoreResult<Option<Project
         )
         .optional()?;
     raw.map(decode_project).transpose()
+}
+
+pub(crate) fn load_open_projects(conn: &Connection) -> CoreResult<Vec<Project>> {
+    let mut stmt = conn.prepare(
+        "SELECT
+            id, title, note, folder_id, sort_key,
+            project_type, status, defer_at, due_at, flagged, auto_complete,
+            review_interval_days, last_reviewed_at, completed_at, dropped_at,
+            created_at, modified_at, deleted_at
+         FROM projects
+         WHERE deleted_at IS NULL
+           AND status IN ('active', 'on_hold')
+         ORDER BY sort_key ASC, created_at ASC, id ASC",
+    )?;
+    let raw_rows = stmt
+        .query_map([], extract_raw_project_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    raw_rows.into_iter().map(decode_project).collect()
+}
+
+pub(crate) fn load_active_folder_titles(conn: &Connection) -> CoreResult<HashMap<Uuid, String>> {
+    let mut stmt = conn.prepare("SELECT id, title FROM folders WHERE deleted_at IS NULL")?;
+    let raw: Vec<(String, String)> = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut map = HashMap::with_capacity(raw.len());
+    for (id_str, title) in raw {
+        map.insert(parse_uuid_col(id_str, "folders.id")?, title);
+    }
+    Ok(map)
 }
