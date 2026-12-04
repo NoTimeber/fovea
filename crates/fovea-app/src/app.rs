@@ -7471,11 +7471,12 @@ impl FoveaApp {
     /// Replays the full chronological stream of unconsumed Win32 hook / queued key and click
     /// events that arrived since the last rendered UI pass before persisting on minimized window
     /// close (preserving both pre-click edits on the previously focused field and post-click edits
-    /// on any newly clicked text input).
-    fn drain_unconsumed_focused_input(&mut self) {
-        let items = self.text_edit.take_unconsumed_items_for_close();
+    /// on any newly clicked text input). Returns `true` iff the main window's pending input queue
+    /// was completely drained.
+    fn drain_unconsumed_focused_input(&mut self) -> bool {
+        let (items, drained_completely) = self.text_edit.take_unconsumed_items_for_close();
         if items.is_empty() {
-            return;
+            return drained_completely;
         }
         let mut active_field = self.text_edit.focused_field();
         let mut batch: Vec<TextEditEvent> = Vec::new();
@@ -7512,6 +7513,7 @@ impl FoveaApp {
         }
         self.text_edit
             .record_predrained_close_items(&items, active_field);
+        drained_completely
     }
 
     fn handle_close_requested(&mut self, window_minimized: bool) -> bool {
@@ -7527,72 +7529,26 @@ impl FoveaApp {
             self.pending_close_window = true;
             return false;
         }
-        if window_minimized {
+        let drained_completely = if window_minimized {
             // While minimized (`IsIconic`), CPUI skips `App::ui` (`src/app/view.rs:306, 566`).
             // Replay any unconsumed trailing key/IME/click input captured since the last rendered
             // pass into the affected fields' `ShadowEditor`s before flushing to SQLite.
-            self.drain_unconsumed_focused_input();
-        }
+            self.drain_unconsumed_focused_input()
+        } else {
+            true
+        };
         self.pending_close_window = false;
         let flushed = self.flush_pending_edits();
+        if !drained_completely {
+            // Never approve exiting while unconsumed user input remains in the main window's
+            // Win32 queue; keep `predrained_close` armed so subsequent retry/restore stays synced.
+            return false;
+        }
         if flushed {
             self.text_edit.clear_predrained_close();
         }
         flushed
     }
-}
-
-/// Checks whether the current UI thread owns a minimized (`IsIconic`) visible top-level Win32
-/// window. CPUI 0.1.3 (`src/app/view.rs:566, 306`) suppresses `App::ui` while minimized (`0×0`),
-/// so returning `true` here lets `close_requested` flush immediately and approve closing on the
-/// first `WM_CLOSE` instead of stalling until the window is restored.
-#[cfg(windows)]
-#[allow(unsafe_code)]
-fn is_current_thread_window_minimized() -> bool {
-    type Hwnd = *mut std::ffi::c_void;
-    type Bool = i32;
-    type Dword = u32;
-    type Lparam = isize;
-    type WndEnumProc = unsafe extern "system" fn(Hwnd, Lparam) -> Bool;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentThreadId() -> Dword;
-    }
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumThreadWindows(dw_thread_id: Dword, lpfn: WndEnumProc, lparam: Lparam) -> Bool;
-        fn IsIconic(hwnd: Hwnd) -> Bool;
-        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
-    }
-
-    unsafe extern "system" fn check_iconic(hwnd: Hwnd, lparam: Lparam) -> Bool {
-        // SAFETY: Win32 guarantees `hwnd` is a valid window handle during `EnumThreadWindows`
-        // and `lparam` points to our stack-local `found: bool` for the synchronous call.
-        if unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) != 0 } {
-            let found = lparam as *mut bool;
-            unsafe {
-                *found = true;
-            }
-            return 0;
-        }
-        1
-    }
-
-    let mut found = false;
-    // SAFETY: `GetCurrentThreadId` and `EnumThreadWindows` are standard Win32 APIs;
-    // `check_iconic` only writes to `found` while `EnumThreadWindows` is active on this stack.
-    unsafe {
-        let tid = GetCurrentThreadId();
-        let _ = EnumThreadWindows(tid, check_iconic, (&mut found as *mut bool) as Lparam);
-    }
-    found
-}
-
-#[cfg(not(windows))]
-fn is_current_thread_window_minimized() -> bool {
-    false
 }
 
 impl App for FoveaApp {
@@ -7669,7 +7625,7 @@ impl App for FoveaApp {
     }
 
     fn close_requested(&mut self, _window: Window) -> bool {
-        self.handle_close_requested(is_current_thread_window_minimized())
+        self.handle_close_requested(crate::text_edit::is_main_window_minimized())
     }
 }
 
@@ -15894,5 +15850,156 @@ mod tests {
                 "AlzBetaa"
             );
         }
+    }
+
+    /// Round-9 Items 1 & 4 (P2):
+    /// 1. When a SQLite write lock blocks a minimized close that replayed `'a' -> click Note -> 'b'`,
+    ///    unlocking and directly retrying minimized close (without restoring) must persist exact
+    ///    Title `"BASEa"` and Note `"b"` across repeated runs (never `"bb"`).
+    /// 2. When minimized close draining reports `drained_completely == false` (queue still has
+    ///    remaining input beyond safety cap), `handle_close_requested(true)` must flush the
+    ///    drained prefix yet return `false` (refusing exit) until a subsequent drain finishes.
+    #[test]
+    fn offscreen_round9_minimized_retry_close_and_incomplete_drain_refusal() {
+        let dir = std::env::temp_dir().join(format!("fovea-r9-min-close-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        // 1. Direct minimized retry close after SQLite write lock release (repeated 5x).
+        for run in 0..5 {
+            let task_id = {
+                let mut init = Storage::open(&db_path).expect("init storage");
+                init.create_task(CreateTaskInput {
+                    title: "BASE".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+            {
+                let mut app = FoveaApp::open(&db_path).expect("open app");
+                app.storage()
+                    .connection()
+                    .busy_timeout(Duration::from_millis(0))
+                    .unwrap();
+                let second_conn = Storage::open(&db_path).expect("second conn");
+                let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+                let mut ctx = headless_context(Theme::light());
+
+                app.selected_task_id = Some(task_id);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+                let note_box =
+                    find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
+                let note_center = (
+                    ((note_box.x0 + note_box.x1) / 2.0) as f32,
+                    ((note_box.y0 + note_box.y1) / 2.0) as f32,
+                );
+
+                click_bounds(&mut ctx, &mut target, &mut app, title_box);
+                ctx.input.pointer = None;
+                ctx.input.push_key(Key::End);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                second_conn
+                    .connection()
+                    .execute_batch("BEGIN IMMEDIATE;")
+                    .unwrap();
+                app.text_edit.set_unconsumed_close_items_for_test(vec![
+                    CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                    CloseInputItem::LeftClick {
+                        x: note_center.0,
+                        y: note_center.1,
+                        is_logical: true,
+                        shift: false,
+                    },
+                    CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+                ]);
+                assert!(
+                    !app.handle_close_requested(true),
+                    "run={run}: write lock must refuse 1st minimized close"
+                );
+                assert_eq!(app.inspector.task_drafts.title, "BASEa");
+                assert_eq!(app.inspector.task_drafts.note, "b");
+
+                // Unlock and retry minimized close directly without restoring!
+                second_conn.connection().execute_batch("ROLLBACK;").unwrap();
+                assert!(
+                    app.handle_close_requested(true),
+                    "run={run}: direct minimized retry close must succeed after unlock"
+                );
+                drop(app);
+                drop(second_conn);
+            }
+
+            let reopened = Storage::open(&db_path).expect("reopen storage");
+            let saved = reopened.get_task(task_id).unwrap().unwrap();
+            assert_eq!(saved.title, "BASEa", "run={run}: title must stay BASEa");
+            assert_eq!(
+                saved.note.as_deref(),
+                Some("b"),
+                "run={run}: note must persist single b (never bb)"
+            );
+        }
+
+        // 2. Incomplete drain refusal: 1st minimized close drains 100 `'a'`s with
+        //    `drained_completely == false` -> flushes 100 `'a'`s yet returns `false`; 2nd close
+        //    drains the remaining 50 `'a'`s with `drained_completely == true` -> returns `true`
+        //    and persists all 150 `'a'`s!
+        {
+            let task_id = {
+                let mut init = Storage::open(&db_path).expect("init storage backlog");
+                init.create_task(CreateTaskInput {
+                    title: "BASE".to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+            {
+                let mut app = FoveaApp::open(&db_path).expect("open app backlog");
+                let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+                let mut ctx = headless_context(Theme::light());
+
+                app.selected_task_id = Some(task_id);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
+                click_bounds(&mut ctx, &mut target, &mut app, title_box);
+                ctx.input.pointer = None;
+                ctx.input.push_key(Key::End);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+
+                let first_chunk: Vec<CloseInputItem> = (0..100)
+                    .map(|_| CloseInputItem::Edit(TextEditEvent::Text("a".to_string())))
+                    .collect();
+                app.text_edit
+                    .set_incomplete_unconsumed_close_items_for_test(first_chunk);
+                assert!(
+                    !app.handle_close_requested(true),
+                    "incomplete drain must refuse exit even when drained prefix flushed"
+                );
+                assert_eq!(
+                    app.storage().get_task(task_id).unwrap().unwrap().title,
+                    format!("BASE{}", "a".repeat(100))
+                );
+
+                let second_chunk: Vec<CloseInputItem> = (0..50)
+                    .map(|_| CloseInputItem::Edit(TextEditEvent::Text("a".to_string())))
+                    .collect();
+                app.text_edit
+                    .set_unconsumed_close_items_for_test(second_chunk);
+                assert!(
+                    app.handle_close_requested(true),
+                    "follow-up complete drain must approve exit"
+                );
+                drop(app);
+            }
+
+            let reopened = Storage::open(&db_path).expect("reopen storage backlog");
+            let saved = reopened.get_task(task_id).unwrap().unwrap();
+            assert_eq!(saved.title, format!("BASE{}", "a".repeat(150)));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -980,9 +980,10 @@ pub struct TextEditTracker {
     /// Test-only one-shot override for simulating Win32 ordering / mixed pre+post segments.
     #[cfg(test)]
     test_frame_override: Option<TestFrameOverride>,
-    /// Test-only one-shot unconsumed input stream for simulating minimized `WM_CLOSE` draining.
+    /// Test-only one-shot unconsumed input stream for simulating minimized `WM_CLOSE` draining,
+    /// paired with whether the Win32 queue drained completely.
     #[cfg(test)]
-    test_unconsumed_close_items: Option<Vec<CloseInputItem>>,
+    test_unconsumed_close_items: Option<(Vec<CloseInputItem>, bool)>,
     /// Reference-counted per-thread Win32 `WH_GETMESSAGE` hook guard.
     #[cfg(windows)]
     _win32_hook: Option<win32_hook::HookGuard>,
@@ -1111,32 +1112,39 @@ impl TextEditTracker {
     #[cfg(test)]
     pub fn set_unconsumed_close_events_for_test(&mut self, events: Vec<TextEditEvent>) {
         self.test_unconsumed_close_items =
-            Some(events.into_iter().map(CloseInputItem::Edit).collect());
+            Some((events.into_iter().map(CloseInputItem::Edit).collect(), true));
     }
 
     /// Injects a full ordered stream of unconsumed edit and left-click items that arrived before a
     /// minimized `WM_CLOSE` (used by `cpui::Offscreen` tests).
     #[cfg(test)]
     pub fn set_unconsumed_close_items_for_test(&mut self, items: Vec<CloseInputItem>) {
-        self.test_unconsumed_close_items = Some(items);
+        self.test_unconsumed_close_items = Some((items, true));
+    }
+
+    /// Injects a truncated minimized-close batch (`drained_completely = false`) to verify that
+    /// `close_requested` flushes the drained prefix yet refuses to exit while queued input remains.
+    #[cfg(test)]
+    pub fn set_incomplete_unconsumed_close_items_for_test(&mut self, items: Vec<CloseInputItem>) {
+        self.test_unconsumed_close_items = Some((items, false));
     }
 
     /// Drains the full ordered stream of unconsumed edit and click events captured since the last
     /// rendered UI pass (for use when the window is minimized and CPUI skips `App::ui` before
-    /// `close_requested`).
-    pub fn take_unconsumed_items_for_close(&mut self) -> Vec<CloseInputItem> {
+    /// `close_requested`), returning `(items, drained_completely)`.
+    pub fn take_unconsumed_items_for_close(&mut self) -> (Vec<CloseInputItem>, bool) {
         #[cfg(test)]
-        if let Some(items) = self.test_unconsumed_close_items.take() {
-            return items;
+        if let Some(pair) = self.test_unconsumed_close_items.take() {
+            return pair;
         }
         #[cfg(windows)]
         {
-            win32_hook::drain_pending_input_messages();
-            win32_hook::take_close_timeline()
+            let drained_completely = win32_hook::drain_pending_main_window_input_messages();
+            (win32_hook::take_close_timeline(), drained_completely)
         }
         #[cfg(not(windows))]
         {
-            Vec::new()
+            (Vec::new(), true)
         }
     }
 
@@ -1326,8 +1334,11 @@ impl TextEditTracker {
         let input = ui.input();
         let has_edit = has_text_edit_input(input);
 
-        // Always drain the Win32 hook snapshot on every pass so messages already delivered to
-        // CPUI can never leak into a later frame or a subsequent minimized `WM_CLOSE`.
+        // Always record Fovea's main Win32 HWND on rendered passes and drain the Win32 hook
+        // snapshot on every pass so messages already delivered to CPUI can never leak into a later
+        // frame or a subsequent minimized `WM_CLOSE`.
+        #[cfg(windows)]
+        win32_hook::observe_main_window();
         #[cfg(windows)]
         let native_segments = win32_hook::take_frame_segments();
         #[cfg(not(windows))]
@@ -2439,6 +2450,21 @@ pub fn has_text_edit_input(input: &Input) -> bool {
     !input.text.is_empty() || input.keys.iter().copied().any(is_text_edit_key)
 }
 
+/// Checks whether Fovea's main desktop window on the current UI thread is currently minimized
+/// (`IsIconic`). CPUI 0.1.3 (`src/app/view.rs:566, 306`) suppresses `App::ui` while minimized
+/// (`0×0`), so returning `true` here lets `close_requested` drain & flush immediately instead of
+/// stalling until the window is restored.
+pub fn is_main_window_minimized() -> bool {
+    #[cfg(windows)]
+    {
+        win32_hook::is_main_window_minimized()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Per-thread Win32 `WH_GETMESSAGE` hook for exact pre/post-click segmentation
 // and minimized-close unconsumed input draining
@@ -2457,13 +2483,15 @@ mod win32_hook {
 
     type Hhook = *mut c_void;
     type Hinstance = *mut c_void;
-    type Hwnd = *mut c_void;
+    pub(super) type Hwnd = *mut c_void;
     type Hkl = *mut c_void;
     type Himc = *mut c_void;
     type Handle = *mut c_void;
     type Dword = u32;
     type Bool = i32;
+    type Lparam = isize;
     type HookProc = unsafe extern "system" fn(code: i32, wparam: usize, lparam: isize) -> isize;
+    type WndEnumProc = unsafe extern "system" fn(hwnd: Hwnd, lparam: Lparam) -> Bool;
 
     const WH_GETMESSAGE: i32 = 3;
     const PM_NOREMOVE_U32: u32 = 0x0000;
@@ -2471,24 +2499,25 @@ mod win32_hook {
     const PM_REMOVE_U32: u32 = 0x0001;
     const MK_SHIFT: usize = 0x0004;
 
-    const WM_NULL: u32 = 0x0000;
+    const WM_DESTROY: u32 = 0x0002;
     const WM_PAINT: u32 = 0x000F;
-    const WM_CLOSE: u32 = 0x0010;
     const WM_QUIT: u32 = 0x0012;
+    const WM_NCDESTROY: u32 = 0x0082;
     const WM_KEYFIRST: u32 = 0x0100;
     const WM_KEYDOWN: u32 = 0x0100;
     const WM_CHAR: u32 = 0x0102;
     const WM_UNICHAR: u32 = 0x0109;
     const WM_KEYLAST: u32 = 0x0109;
     const WM_IME_STARTCOMPOSITION: u32 = 0x010D;
-    const WM_IME_ENDCOMPOSITION: u32 = 0x010E;
     const WM_IME_COMPOSITION: u32 = 0x010F;
     const WM_TIMER: u32 = 0x0113;
-    const WM_MOUSEMOVE: u32 = 0x0200;
     const WM_LBUTTONDOWN: u32 = 0x0201;
-    const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_IME_CHAR: u32 = 0x0286;
+
+    const MAX_DRAIN_MESSAGES: usize = 100_000;
+    const MAX_CONSECUTIVE_TIMERS: u32 = 16;
+    const MAX_DETACHED_FALLBACKS: usize = 256;
 
     const GCS_RESULTSTR: u32 = 0x0800;
     const UNICODE_NOCHAR: usize = 0xFFFF;
@@ -2525,6 +2554,19 @@ mod win32_hook {
         pt: Point,
     }
 
+    impl Msg {
+        const fn zeroed() -> Self {
+            Self {
+                hwnd: std::ptr::null_mut(),
+                message: 0,
+                wparam: 0,
+                lparam: 0,
+                time: 0,
+                pt: Point { x: 0, y: 0 },
+            }
+        }
+    }
+
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentThreadId() -> Dword;
@@ -2542,6 +2584,12 @@ mod win32_hook {
         ) -> Hhook;
         fn UnhookWindowsHookEx(hhk: Hhook) -> Bool;
         fn CallNextHookEx(hhk: Hhook, n_code: i32, wparam: usize, lparam: isize) -> isize;
+        fn EnumThreadWindows(dw_thread_id: Dword, lpfn: WndEnumProc, lparam: Lparam) -> Bool;
+        fn GetClassNameW(hwnd: Hwnd, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowTextW(hwnd: Hwnd, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindow(hwnd: Hwnd) -> Bool;
+        fn IsWindowVisible(hwnd: Hwnd) -> Bool;
+        fn IsIconic(hwnd: Hwnd) -> Bool;
         fn GetKeyState(n_virt_key: i32) -> i16;
         fn GetKeyboardState(lp_key_state: *mut u8) -> Bool;
         fn GetKeyboardLayout(id_thread: Dword) -> Hkl;
@@ -2583,18 +2631,39 @@ mod win32_hook {
     struct PendingKeydown {
         scancode: u8,
         fallback_text: String,
+        /// `true` when this `WM_KEYDOWN` was pumped by the external event loop (which invokes
+        /// `TranslateMessage` and therefore posts a delayed `WM_CHAR`), `false` when dequeued by
+        /// our non-translating minimized-close drain (where no delayed `WM_CHAR` will be synthesized).
+        expect_post_take_char: bool,
     }
 
-    /// Reference to a flushed `WM_KEYDOWN` fallback so a delayed `WM_CHAR` from `TranslateMessage`
-    /// updates it in place instead of duplicating the character.
+    /// Deduplication token for a flushed `WM_KEYDOWN` fallback so a delayed `WM_CHAR` from
+    /// `TranslateMessage` updates the slot in place (if still in `timeline`, `index = Some(i)`) or
+    /// is silently absorbed (if `take_timeline` already emitted the fallback, `index = None`).
     struct FlushedFallback {
         scancode: u8,
-        index: usize,
+        fallback_text: String,
+        index: Option<usize>,
+        expect_post_take_char: bool,
+    }
+
+    impl FlushedFallback {
+        fn matches(&self, scancode: u8, text: &str) -> bool {
+            if self.scancode != 0 && scancode != 0 {
+                self.scancode == scancode
+            } else if self.index.is_some() {
+                true
+            } else {
+                self.fallback_text.eq_ignore_ascii_case(text)
+            }
+        }
     }
 
     struct ThreadHookState {
         hook: Hhook,
         ref_count: usize,
+        main_hwnd: Hwnd,
+        draining_without_translate_depth: u32,
         timeline: Vec<CloseInputItem>,
         pending_keydown: Option<PendingKeydown>,
         flushed_fallbacks: VecDeque<FlushedFallback>,
@@ -2606,6 +2675,8 @@ mod win32_hook {
             Self {
                 hook: std::ptr::null_mut(),
                 ref_count: 0,
+                main_hwnd: std::ptr::null_mut(),
+                draining_without_translate_depth: 0,
                 timeline: Vec::new(),
                 pending_keydown: None,
                 flushed_fallbacks: VecDeque::new(),
@@ -2639,10 +2710,13 @@ mod win32_hook {
             if let Some(pending) = self.pending_keydown.take()
                 && !pending.fallback_text.is_empty()
             {
+                let fallback_text = pending.fallback_text.clone();
                 let index = self.push_event(TextEditEvent::Text(pending.fallback_text));
                 self.flushed_fallbacks.push_back(FlushedFallback {
                     scancode: pending.scancode,
-                    index,
+                    fallback_text,
+                    index: Some(index),
+                    expect_post_take_char: pending.expect_post_take_char,
                 });
             }
         }
@@ -2650,29 +2724,49 @@ mod win32_hook {
         fn record_char(&mut self, scancode: u8, text: String) {
             // Check older flushed keydown fallbacks first (FIFO) so a batch of
             // `PostMessage(WM_KEYDOWN)` followed by delayed `TranslateMessage` `WM_CHAR`s updates
-            // each earlier slot in order without disturbing a newer `pending_keydown`.
-            if let Some(front) = self.flushed_fallbacks.front()
-                && (front.scancode == scancode || front.scancode == 0 || scancode == 0)
-                && let Some(flushed) = self.flushed_fallbacks.pop_front()
+            // each earlier slot in place (or absorbs already-emitted tokens after a lock-rejected
+            // minimized close) without disturbing a newer `pending_keydown`.
+            if let Some(pos) = self
+                .flushed_fallbacks
+                .iter()
+                .position(|fallback| fallback.matches(scancode, &text))
+                && let Some(flushed) = self.flushed_fallbacks.remove(pos)
             {
-                if let Some(CloseInputItem::Edit(TextEditEvent::Text(slot))) =
-                    self.timeline.get_mut(flushed.index)
+                if let Some(index) = flushed.index
+                    && let Some(CloseInputItem::Edit(TextEditEvent::Text(slot))) =
+                        self.timeline.get_mut(index)
                 {
                     *slot = text;
                 }
                 return;
             }
-            if self.pending_keydown.take().is_some() {
+            if self.pending_keydown.as_ref().is_some_and(|pending| {
+                pending.scancode == scancode || pending.scancode == 0 || scancode == 0
+            }) {
+                self.pending_keydown = None;
                 self.push_event(TextEditEvent::Text(text));
                 return;
             }
+            self.flush_pending_keydown();
             self.push_event(TextEditEvent::Text(text));
         }
 
         fn take_timeline(&mut self) -> Vec<CloseInputItem> {
             self.flush_pending_keydown();
             let timeline = std::mem::take(&mut self.timeline);
-            self.flushed_fallbacks.clear();
+            // Retain detached deduplication tokens ONLY for `WM_KEYDOWN` messages pumped outside
+            // our non-translating close drain (where `TranslateMessage` posts a delayed `WM_CHAR`).
+            // That way, if a minimized close is rejected by a SQLite write lock and the delayed
+            // `WM_CHAR` arrives before a direct minimized retry close, it is absorbed cleanly
+            // instead of duplicating the final character.
+            self.flushed_fallbacks
+                .retain(|fallback| fallback.expect_post_take_char);
+            for fallback in &mut self.flushed_fallbacks {
+                fallback.index = None;
+            }
+            while self.flushed_fallbacks.len() > MAX_DETACHED_FALLBACKS {
+                self.flushed_fallbacks.pop_front();
+            }
             self.pending_high_surrogate = None;
             timeline
         }
@@ -2708,6 +2802,8 @@ mod win32_hook {
                         return false;
                     }
                     state.hook = hook;
+                    state.main_hwnd = std::ptr::null_mut();
+                    state.draining_without_translate_depth = 0;
                     state.reset_frame();
                 }
                 state.ref_count += 1;
@@ -2736,6 +2832,8 @@ mod win32_hook {
                 if state.ref_count == 0 && !state.hook.is_null() {
                     let hook = state.hook;
                     state.hook = std::ptr::null_mut();
+                    state.main_hwnd = std::ptr::null_mut();
+                    state.draining_without_translate_depth = 0;
                     state.reset_frame();
                     hook
                 } else {
@@ -2748,6 +2846,132 @@ mod win32_hook {
                 }
             }
         }
+    }
+
+    fn utf16_eq_ascii(slice: &[u16], ascii: &str) -> bool {
+        slice.len() == ascii.len()
+            && slice
+                .iter()
+                .zip(ascii.bytes())
+                .all(|(&u, b)| u == u16::from(b))
+    }
+
+    fn enumerate_fovea_main_window() -> Hwnd {
+        struct SearchCtx {
+            best_hwnd: Hwnd,
+            best_score: u8,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: Hwnd, lparam: Lparam) -> Bool {
+            // Check class name FIRST via `GetClassNameW` (pure kernel metadata read; sends no
+            // messages to arbitrary sibling/auxiliary windows on the same thread).
+            let mut class_buf = [0u16; 64];
+            let class_len =
+                unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+            if class_len <= 0 {
+                return 1;
+            }
+            let is_winit_class = utf16_eq_ascii(&class_buf[..class_len as usize], "Window Class");
+            if !is_winit_class {
+                return 1;
+            }
+
+            let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+            let iconic = unsafe { IsIconic(hwnd) != 0 };
+            let mut title_buf = [0u16; 64];
+            let title_len =
+                unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+            let is_fovea_title =
+                title_len > 0 && utf16_eq_ascii(&title_buf[..title_len as usize], "Fovea");
+
+            let score = match (is_fovea_title, visible, iconic) {
+                (true, true, _) => 4,
+                (true, false, _) => 3,
+                (false, true, _) => 2,
+                (false, false, true) => 1,
+                (false, false, false) => 0,
+            };
+            if score > 0 {
+                let ctx = unsafe { &mut *(lparam as *mut SearchCtx) };
+                if score > ctx.best_score {
+                    ctx.best_score = score;
+                    ctx.best_hwnd = hwnd;
+                    if score == 4 {
+                        return 0;
+                    }
+                }
+            }
+            1
+        }
+
+        let mut ctx = SearchCtx {
+            best_hwnd: std::ptr::null_mut(),
+            best_score: 0,
+        };
+        // SAFETY: Standard Win32 thread-window enumeration with stack-local `SearchCtx`.
+        unsafe {
+            let tid = GetCurrentThreadId();
+            let _ = EnumThreadWindows(tid, enum_proc, (&mut ctx as *mut SearchCtx) as Lparam);
+        }
+        ctx.best_hwnd
+    }
+
+    /// Resolves and caches Fovea's main Win32 `HWND` on the current UI thread, validating that any
+    /// cached handle is still a live window.
+    pub(super) fn resolve_main_window_hwnd() -> Option<Hwnd> {
+        let cached = STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .map_or(std::ptr::null_mut(), |state| state.main_hwnd)
+        });
+        if !cached.is_null() {
+            // SAFETY: `IsWindow` safely validates any HWND value.
+            if unsafe { IsWindow(cached) != 0 } {
+                return Some(cached);
+            }
+            STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut()
+                    && state.main_hwnd == cached
+                {
+                    state.main_hwnd = std::ptr::null_mut();
+                }
+            });
+        }
+        let found = enumerate_fovea_main_window();
+        if found.is_null() {
+            return None;
+        }
+        STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.main_hwnd = found;
+            }
+        });
+        Some(found)
+    }
+
+    /// Locks onto Fovea's main Win32 `HWND` during visible UI passes so later minimized-close
+    /// checks and queue draining stay pinned exclusively to Fovea's own window even if sibling
+    /// auxiliary windows are subsequently created on the same thread.
+    pub(super) fn observe_main_window() {
+        let _ = resolve_main_window_hwnd();
+    }
+
+    /// Returns whether Fovea's own main desktop window on this thread is currently minimized.
+    pub(super) fn is_main_window_minimized() -> bool {
+        let Some(hwnd) = resolve_main_window_hwnd() else {
+            return false;
+        };
+        // SAFETY: `hwnd` was just validated via `IsWindow` / `EnumThreadWindows`.
+        unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) != 0 }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_main_hwnd_for_test(hwnd: Hwnd) {
+        STATE.with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.main_hwnd = hwnd;
+            }
+        });
     }
 
     /// Consumes and resets the current frame's observed Win32 message timeline, split at the
@@ -2783,100 +3007,133 @@ mod win32_hook {
         })
     }
 
-    /// Non-blockingly drains any queued keyboard, IME commit, or left-click messages still
-    /// sitting in the current thread's Win32 message queue (e.g. posted keys and clicks queued
-    /// behind leading `WM_TIMER`/`WM_NULL` messages before a minimized `WM_CLOSE`), strictly in
-    /// unfiltered FIFO queue order even when all messages share the exact same millisecond
-    /// `MSG.time`, without touching `WM_SYSCOMMAND`, `WM_PAINT`, or `WM_QUIT`. Each dequeued
-    /// message passes through [`get_message_hook_proc`] automatically.
-    pub(super) fn drain_pending_input_messages() {
-        fn is_drainable_input_msg(m: u32) -> bool {
-            (WM_KEYFIRST..=WM_KEYLAST).contains(&m)
-                || matches!(
-                    m,
-                    WM_IME_STARTCOMPOSITION
-                        | WM_IME_ENDCOMPOSITION
-                        | WM_IME_COMPOSITION
-                        | WM_IME_CHAR
-                        | WM_MOUSEMOVE
-                        | WM_LBUTTONDOWN
-                        | WM_LBUTTONUP
-                        | WM_LBUTTONDBLCLK
-                )
+    struct DrainWithoutTranslateGuard;
+
+    impl DrainWithoutTranslateGuard {
+        fn enter() -> Self {
+            STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.draining_without_translate_depth =
+                        state.draining_without_translate_depth.saturating_add(1);
+                }
+            });
+            Self
         }
+    }
 
-        let mut peeked = Msg {
-            hwnd: std::ptr::null_mut(),
-            message: 0,
-            wparam: 0,
-            lparam: 0,
-            time: 0,
-            pt: Point { x: 0, y: 0 },
-        };
-        let mut msg = Msg {
-            hwnd: std::ptr::null_mut(),
-            message: 0,
-            wparam: 0,
-            lparam: 0,
-            time: 0,
-            pt: Point { x: 0, y: 0 },
-        };
+    impl Drop for DrainWithoutTranslateGuard {
+        fn drop(&mut self) {
+            STATE.with(|cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.draining_without_translate_depth =
+                        state.draining_without_translate_depth.saturating_sub(1);
+                }
+            });
+        }
+    }
 
-        // Always inspect and remove from the true unfiltered FIFO queue head (`0, 0`).
+    fn has_pending_input_for_hwnd(target_hwnd: Hwnd) -> bool {
+        const INPUT_RANGES: [(u32, u32); 4] = [
+            (WM_KEYFIRST, WM_KEYLAST),
+            (WM_IME_STARTCOMPOSITION, WM_IME_COMPOSITION),
+            (WM_IME_CHAR, WM_IME_CHAR),
+            (WM_LBUTTONDOWN, WM_LBUTTONDBLCLK),
+        ];
+        let mut probe = Msg::zeroed();
+        for (min_msg, max_msg) in INPUT_RANGES {
+            // SAFETY: Read-only `PM_NOREMOVE` probe scoped strictly to `target_hwnd`.
+            if unsafe { PeekMessageW(&mut probe, target_hwnd, min_msg, max_msg, PM_NOREMOVE_U32) }
+                != 0
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Non-blockingly drains all queued messages for Fovea's own main `HWND` in strict unfiltered
+    /// FIFO order before persisting on minimized `WM_CLOSE`, leaving sibling `HWND`s on the same
+    /// thread completely untouched. Returns `true` iff the main window's pending input queue was
+    /// completely drained.
+    pub(super) fn drain_pending_main_window_input_messages() -> bool {
+        let Some(main_hwnd) = resolve_main_window_hwnd() else {
+            // No Win32 main window exists on this thread (e.g. offscreen unit tests). Never pass
+            // `NULL` to `PeekMessageW` here so unrelated thread/sibling window messages are never
+            // disturbed.
+            return true;
+        };
+        drain_pending_input_messages_for_hwnd_with_limit(main_hwnd, MAX_DRAIN_MESSAGES)
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain_pending_input_messages() -> bool {
+        drain_pending_input_messages_for_hwnd_with_limit(std::ptr::null_mut(), MAX_DRAIN_MESSAGES)
+    }
+
+    #[cfg(test)]
+    pub(super) fn drain_pending_input_messages_for_hwnd(target_hwnd: Hwnd) -> bool {
+        drain_pending_input_messages_for_hwnd_with_limit(target_hwnd, MAX_DRAIN_MESSAGES)
+    }
+
+    /// Non-blockingly drains queued messages belonging exclusively to `target_hwnd` in strict
+    /// unfiltered FIFO order (stopping only on an empty queue, `WM_PAINT`, `WM_QUIT`,
+    /// `WM_DESTROY`/`WM_NCDESTROY`, >16 consecutive `WM_TIMER` ticks, or `max_messages`).
+    /// Returns `true` iff no pending input messages remain for `target_hwnd`.
+    pub(super) fn drain_pending_input_messages_for_hwnd_with_limit(
+        target_hwnd: Hwnd,
+        max_messages: usize,
+    ) -> bool {
+        let _drain_guard = DrainWithoutTranslateGuard::enter();
+        let mut peeked = Msg::zeroed();
+        let mut msg = Msg::zeroed();
+
+        // Always inspect and remove from `target_hwnd`'s true unfiltered FIFO queue head (`0, 0`).
         // Never fall back to range-filtered `PeekMessageW` + `MSG.time` comparison, because
-        // same-millisecond bursts (`[WM_TIMER/WM_NULL, Key('A'), Click(Note), Key('B')]`) have
-        // identical `MSG.time` and range filtering would pull `Key('B')` ahead of `Click(Note)`.
-        // Similarly, avoid calling `TranslateMessage` on regular `WM_KEYDOWN` here because it
-        // posts a synthesized `WM_CHAR` to the tail of the queue (behind later clicks); our
-        // `WH_GETMESSAGE` hook already records `WM_KEYDOWN` text via `ToUnicodeEx` in exact FIFO
-        // order (only `VK_PACKET` from `SendInput(KEYEVENTF_UNICODE)` needs `TranslateMessage`).
+        // same-millisecond bursts (`[WM_MOUSELEAVE/WM_TIMER, Key('A'), Click(Note), Key('B')]`)
+        // have identical `MSG.time` and range filtering would pull `Key('B')` ahead of
+        // `Click(Note)`. Similarly, avoid calling `TranslateMessage` on regular `WM_KEYDOWN` here
+        // because it posts a synthesized `WM_CHAR` to the tail of the queue (behind later clicks);
+        // our `WH_GETMESSAGE` hook already records `WM_KEYDOWN` text via `ToUnicodeEx` in exact
+        // FIFO order (only `VK_PACKET` from `SendInput(KEYEVENTF_UNICODE)` needs `TranslateMessage`).
         let mut consecutive_timers = 0u32;
-        for _ in 0..256 {
-            // SAFETY: `PeekMessageW` with `0, 0, PM_NOREMOVE` inspects the thread's queue head.
-            let has_head =
-                unsafe { PeekMessageW(&mut peeked, std::ptr::null_mut(), 0, 0, PM_NOREMOVE_U32) };
+        for _ in 0..max_messages {
+            // SAFETY: Unfiltered `PM_NOREMOVE` scoped strictly to `target_hwnd` inspects only
+            // `target_hwnd`'s FIFO head without touching sibling `HWND`s on this thread.
+            let has_head = unsafe { PeekMessageW(&mut peeked, target_hwnd, 0, 0, PM_NOREMOVE_U32) };
             if has_head == 0 {
-                break;
+                return true;
             }
             match peeked.message {
                 // `WM_QUIT` stops pumping; `WM_PAINT` is a low-priority synthesized Win32 message
-                // that only surfaces once all higher-priority posted & input messages are drained.
-                WM_QUIT | WM_PAINT => break,
+                // that only surfaces once all higher-priority posted & input messages for
+                // `target_hwnd` are completely drained.
+                WM_QUIT | WM_PAINT => return true,
+                // Leave window destruction messages untouched in the queue.
+                WM_DESTROY | WM_NCDESTROY => return !has_pending_input_for_hwnd(target_hwnd),
                 WM_TIMER => {
                     consecutive_timers += 1;
                     // Synthesized `SetTimer` ticks only surface after posted input is empty; stop
                     // after a small streak so periodic timers can never spin the loop.
-                    if consecutive_timers > 8 {
-                        break;
+                    if consecutive_timers > MAX_CONSECUTIVE_TIMERS {
+                        return !has_pending_input_for_hwnd(target_hwnd);
                     }
-                    // SAFETY: Unfiltered `PM_REMOVE` removes the head `WM_TIMER` in FIFO order.
-                    let got = unsafe {
-                        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE_U32)
-                    };
+                    // SAFETY: Unfiltered `PM_REMOVE` scoped to `target_hwnd` removes the FIFO head
+                    // `WM_TIMER` so any posted input behind a leading posted `WM_TIMER` is reached.
+                    let got = unsafe { PeekMessageW(&mut msg, target_hwnd, 0, 0, PM_REMOVE_U32) };
                     if got == 0 {
-                        break;
+                        return true;
                     }
                 }
-                WM_NULL | WM_CLOSE => {
-                    // Skip leading `WM_NULL` sentinels and duplicate queued `WM_CLOSE` requests
-                    // while already inside `close_requested`.
-                    // SAFETY: Unfiltered `PM_REMOVE` removes the head message in FIFO order.
-                    let got = unsafe {
-                        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE_U32)
-                    };
-                    if got == 0 {
-                        break;
-                    }
-                }
-                m if is_drainable_input_msg(m) => {
+                _ => {
                     consecutive_timers = 0;
-                    // SAFETY: Unfiltered `PM_REMOVE` dequeues the exact FIFO head input message
-                    // and invokes our `WH_GETMESSAGE` hook in true arrival order.
-                    let got = unsafe {
-                        PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE_U32)
-                    };
+                    // SAFETY: Unfiltered `PM_REMOVE` scoped strictly to `target_hwnd` dequeues the
+                    // exact FIFO head message (including `WM_MOUSELEAVE`, `WM_MOUSEWHEEL`,
+                    // `WM_MOUSEMOVE`, `WM_KEYUP`, `WM_KEYDOWN`, `WM_CHAR`, `WM_LBUTTONDOWN`,
+                    // `WM_NULL`, duplicate `WM_CLOSE` / `WM_SYSCOMMAND`, etc.) and invokes our
+                    // `WH_GETMESSAGE` hook in true arrival order without dispatching `WM_CLOSE`.
+                    let got = unsafe { PeekMessageW(&mut msg, target_hwnd, 0, 0, PM_REMOVE_U32) };
                     if got == 0 {
-                        break;
+                        return true;
                     }
                     if msg.message == WM_KEYDOWN && msg.wparam == VK_PACKET {
                         // SAFETY: Standard Win32 `TranslateMessage` for `SendInput` Unicode packets.
@@ -2885,9 +3142,13 @@ mod win32_hook {
                         }
                     }
                 }
-                _ => break,
             }
         }
+
+        // Exhausted `max_messages`: approve only if the queue is genuinely empty (or at `WM_PAINT`
+        // / `WM_QUIT`); otherwise refuse exit so unconsumed user input is never dropped.
+        let has_more = unsafe { PeekMessageW(&mut peeked, target_hwnd, 0, 0, PM_NOREMOVE_U32) };
+        has_more == 0 || matches!(peeked.message, WM_QUIT | WM_PAINT)
     }
 
     fn read_ime_result_string(hwnd: Hwnd) -> Option<String> {
@@ -3158,69 +3419,83 @@ mod win32_hook {
         if code >= 0 && (wparam & PM_REMOVE) != 0 && lparam != 0 {
             // SAFETY: Win32 guarantees `lparam` points to a valid `MSG` when `code >= 0`.
             let msg = unsafe { &*(lparam as *const Msg) };
-            // Decode all Win32 queries BEFORE borrowing thread-local `STATE` for re-entrancy safety.
-            let action = decode_message(msg);
-            match action {
-                DecodedHookAction::None => {}
-                DecodedHookAction::LeftPress { x, y, shift } => {
-                    STATE.with(|cell| {
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.flush_pending_keydown();
-                            state.pending_high_surrogate = None;
-                            state.push_click(x, y, shift);
-                        }
-                    });
-                }
-                DecodedHookAction::Event(ev) => {
-                    STATE.with(|cell| {
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.flush_pending_keydown();
-                            state.pending_high_surrogate = None;
-                            state.push_event(ev);
-                        }
-                    });
-                }
-                DecodedHookAction::PrintableKeydown { scancode, fallback } => {
-                    STATE.with(|cell| {
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.flush_pending_keydown();
-                            state.pending_high_surrogate = None;
-                            state.pending_keydown = Some(PendingKeydown {
-                                scancode,
-                                fallback_text: fallback,
-                            });
-                        }
-                    });
-                }
-                DecodedHookAction::CharCodeUnit { scancode, unit } => {
-                    STATE.with(|cell| {
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            if (0xD800..=0xDBFF).contains(&unit) {
-                                state.pending_keydown = None;
-                                state.pending_high_surrogate = Some(unit);
-                            } else if (0xDC00..=0xDFFF).contains(&unit) {
-                                if let Some(hi) = state.pending_high_surrogate.take()
-                                    && let Ok(text) = String::from_utf16(&[hi, unit])
-                                {
-                                    state.record_char(scancode, text);
-                                }
-                            } else {
+            let locked_main_hwnd = STATE.with(|cell| {
+                cell.try_borrow()
+                    .ok()
+                    .map_or(std::ptr::null_mut(), |state| state.main_hwnd)
+            });
+            let ignore_for_other_hwnd = !locked_main_hwnd.is_null()
+                && msg.hwnd != locked_main_hwnd
+                && unsafe { IsWindow(locked_main_hwnd) != 0 };
+            if !ignore_for_other_hwnd {
+                // Decode all Win32 queries BEFORE borrowing thread-local `STATE` for re-entrancy
+                // safety.
+                let action = decode_message(msg);
+                match action {
+                    DecodedHookAction::None => {}
+                    DecodedHookAction::LeftPress { x, y, shift } => {
+                        STATE.with(|cell| {
+                            if let Ok(mut state) = cell.try_borrow_mut() {
+                                state.flush_pending_keydown();
                                 state.pending_high_surrogate = None;
-                                if let Some(ch) = char::from_u32(u32::from(unit)) {
-                                    state.record_char(scancode, ch.to_string());
+                                state.push_click(x, y, shift);
+                            }
+                        });
+                    }
+                    DecodedHookAction::Event(ev) => {
+                        STATE.with(|cell| {
+                            if let Ok(mut state) = cell.try_borrow_mut() {
+                                state.flush_pending_keydown();
+                                state.pending_high_surrogate = None;
+                                state.push_event(ev);
+                            }
+                        });
+                    }
+                    DecodedHookAction::PrintableKeydown { scancode, fallback } => {
+                        STATE.with(|cell| {
+                            if let Ok(mut state) = cell.try_borrow_mut() {
+                                state.flush_pending_keydown();
+                                state.pending_high_surrogate = None;
+                                let expect_post_take_char =
+                                    state.draining_without_translate_depth == 0;
+                                state.pending_keydown = Some(PendingKeydown {
+                                    scancode,
+                                    fallback_text: fallback,
+                                    expect_post_take_char,
+                                });
+                            }
+                        });
+                    }
+                    DecodedHookAction::CharCodeUnit { scancode, unit } => {
+                        STATE.with(|cell| {
+                            if let Ok(mut state) = cell.try_borrow_mut() {
+                                if (0xD800..=0xDBFF).contains(&unit) {
+                                    state.pending_keydown = None;
+                                    state.pending_high_surrogate = Some(unit);
+                                } else if (0xDC00..=0xDFFF).contains(&unit) {
+                                    if let Some(hi) = state.pending_high_surrogate.take()
+                                        && let Ok(text) = String::from_utf16(&[hi, unit])
+                                    {
+                                        state.record_char(scancode, text);
+                                    }
+                                } else {
+                                    state.pending_high_surrogate = None;
+                                    if let Some(ch) = char::from_u32(u32::from(unit)) {
+                                        state.record_char(scancode, ch.to_string());
+                                    }
                                 }
                             }
-                        }
-                    });
-                }
-                DecodedHookAction::UniChar(ch) => {
-                    STATE.with(|cell| {
-                        if let Ok(mut state) = cell.try_borrow_mut() {
-                            state.pending_keydown = None;
-                            state.pending_high_surrogate = None;
-                            state.push_event(TextEditEvent::Text(ch.to_string()));
-                        }
-                    });
+                        });
+                    }
+                    DecodedHookAction::UniChar(ch) => {
+                        STATE.with(|cell| {
+                            if let Ok(mut state) = cell.try_borrow_mut() {
+                                state.pending_keydown = None;
+                                state.pending_high_surrogate = None;
+                                state.push_event(TextEditEvent::Text(ch.to_string()));
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3553,5 +3828,484 @@ mod tests {
                 ]
             );
         }
+    }
+
+    /// Round-9 Items 1-4 (Win32 real-HWND regression suite):
+    /// 1. Delayed `WM_CHAR` arriving after a lock-rejected minimized `take_close_timeline()` is
+    ///    absorbed cleanly instead of duplicating `'b'` on direct minimized retry close, while
+    ///    subsequent real keystrokes and non-translating drains remain unaffected.
+    /// 2. Leading `WM_MOUSELEAVE` / `WM_MOUSEWHEEL` / `WM_SETCURSOR` / `WM_KEYUP` messages on
+    ///    `main_hwnd` do NOT stop FIFO draining before `[A, Click, B]`.
+    /// 3. Sibling auxiliary `HWND` on the same Win32 thread retains 100% of its `SetTimer`
+    ///    `WM_TIMER` ticks and `WM_CLOSE` teardown notices (and its input never pollutes Fovea).
+    /// 4. Backlogs of 150×A (300 msgs) and 500×A (1,000 msgs) drain completely in one call; an
+    ///    exhausted cap returns `drained_completely == false` without discarding trailing input.
+    #[cfg(windows)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn win32_round9_minimized_close_drain_hwnd_isolation_delayed_char_and_backlog() {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        use super::win32_hook;
+
+        type Hwnd = *mut c_void;
+        type Hinstance = *mut c_void;
+        type Hicon = *mut c_void;
+        type Hcursor = *mut c_void;
+        type Hbrush = *mut c_void;
+        type Hmenu = *mut c_void;
+        type WndProc =
+            unsafe extern "system" fn(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+
+        const WM_CLOSE: u32 = 0x0010;
+        const WM_DESTROY: u32 = 0x0002;
+        const WM_SETCURSOR: u32 = 0x0020;
+        const WM_KEYDOWN: u32 = 0x0100;
+        const WM_KEYUP: u32 = 0x0101;
+        const WM_CHAR: u32 = 0x0102;
+        const WM_TIMER: u32 = 0x0113;
+        const WM_LBUTTONDOWN: u32 = 0x0201;
+        const WM_LBUTTONUP: u32 = 0x0202;
+        const WM_MOUSEWHEEL: u32 = 0x020A;
+        const WM_MOUSEHWHEEL: u32 = 0x020E;
+        const WM_MOUSELEAVE: u32 = 0x02A3;
+        const PM_REMOVE: u32 = 0x0001;
+
+        #[repr(C)]
+        struct WndClassExW {
+            cb_size: u32,
+            style: u32,
+            lpfn_wnd_proc: WndProc,
+            cb_cls_extra: i32,
+            cb_wnd_extra: i32,
+            h_instance: Hinstance,
+            h_icon: Hicon,
+            h_cursor: Hcursor,
+            hbr_background: Hbrush,
+            lpsz_menu_name: *const u16,
+            lpsz_class_name: *const u16,
+            h_icon_sm: Hicon,
+        }
+
+        #[repr(C)]
+        struct RawPoint {
+            x: i32,
+            y: i32,
+        }
+
+        #[repr(C)]
+        struct RawMsg {
+            hwnd: Hwnd,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+            time: u32,
+            pt: RawPoint,
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+        }
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+            fn CreateWindowExW(
+                dw_ex_style: u32,
+                lp_class_name: *const u16,
+                lp_window_name: *const u16,
+                dw_style: u32,
+                x: i32,
+                y: i32,
+                n_width: i32,
+                n_height: i32,
+                hwnd_parent: Hwnd,
+                h_menu: Hmenu,
+                h_instance: Hinstance,
+                lp_param: *mut c_void,
+            ) -> Hwnd;
+            fn DestroyWindow(hwnd: Hwnd) -> i32;
+            fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> isize;
+            fn PostMessageW(hwnd: Hwnd, msg: u32, wparam: usize, lparam: isize) -> i32;
+            fn PeekMessageW(
+                lp_msg: *mut RawMsg,
+                hwnd: Hwnd,
+                min: u32,
+                max: u32,
+                remove: u32,
+            ) -> i32;
+            fn TranslateMessage(lp_msg: *const RawMsg) -> i32;
+            fn DispatchMessageW(lp_msg: *const RawMsg) -> isize;
+            fn SetTimer(hwnd: Hwnd, id: usize, elapse_ms: u32, func: *const c_void) -> usize;
+            fn KillTimer(hwnd: Hwnd, id: usize) -> i32;
+            fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
+            fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
+            fn IsWindow(hwnd: Hwnd) -> i32;
+        }
+
+        const GWLP_USERDATA: i32 = -21;
+
+        struct AuxCounters {
+            timer_hits: AtomicUsize,
+            close_hits: AtomicUsize,
+            destroy_hits: AtomicUsize,
+        }
+
+        unsafe extern "system" fn aux_wnd_proc(
+            hwnd: Hwnd,
+            msg: u32,
+            wparam: usize,
+            lparam: isize,
+        ) -> isize {
+            let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const AuxCounters;
+            if !ptr.is_null() {
+                let counters = unsafe { &*ptr };
+                match msg {
+                    WM_TIMER => {
+                        counters.timer_hits.fetch_add(1, Ordering::SeqCst);
+                        return 0;
+                    }
+                    WM_CLOSE => {
+                        counters.close_hits.fetch_add(1, Ordering::SeqCst);
+                    }
+                    WM_DESTROY => {
+                        counters.destroy_hits.fetch_add(1, Ordering::SeqCst);
+                        return 0;
+                    }
+                    _ => {}
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        struct WindowCleanup {
+            main_hwnd: Hwnd,
+            aux_hwnd: Hwnd,
+        }
+        impl Drop for WindowCleanup {
+            fn drop(&mut self) {
+                win32_hook::set_main_hwnd_for_test(std::ptr::null_mut());
+                unsafe {
+                    if !self.aux_hwnd.is_null() && IsWindow(self.aux_hwnd) != 0 {
+                        let _ = KillTimer(self.aux_hwnd, 1);
+                        let _ = SetWindowLongPtrW(self.aux_hwnd, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(self.aux_hwnd);
+                    }
+                    if !self.main_hwnd.is_null() && IsWindow(self.main_hwnd) != 0 {
+                        let _ = DestroyWindow(self.main_hwnd);
+                    }
+                }
+            }
+        }
+
+        let _hook = win32_hook::HookGuard::install().expect("install win32 hook");
+        let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
+        let class_name: Vec<u16> = format!("FoveaR9TestWnd_{}\0", Uuid::new_v4().simple())
+            .encode_utf16()
+            .collect();
+        let wc = WndClassExW {
+            cb_size: std::mem::size_of::<WndClassExW>() as u32,
+            style: 0,
+            lpfn_wnd_proc: aux_wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: std::ptr::null_mut(),
+            h_cursor: std::ptr::null_mut(),
+            hbr_background: std::ptr::null_mut(),
+            lpsz_menu_name: std::ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+            h_icon_sm: std::ptr::null_mut(),
+        };
+        assert_ne!(unsafe { RegisterClassExW(&wc) }, 0, "register test class");
+
+        let main_title: Vec<u16> = "Main\0".encode_utf16().collect();
+        let aux_title: Vec<u16> = "Aux\0".encode_utf16().collect();
+        let main_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                main_title.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null_mut(),
+            )
+        };
+        let aux_hwnd = unsafe {
+            CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                aux_title.as_ptr(),
+                0,
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                hinst,
+                std::ptr::null_mut(),
+            )
+        };
+        assert!(!main_hwnd.is_null() && !aux_hwnd.is_null());
+        let cleanup = WindowCleanup {
+            main_hwnd,
+            aux_hwnd,
+        };
+        let counters = Box::new(AuxCounters {
+            timer_hits: AtomicUsize::new(0),
+            close_hits: AtomicUsize::new(0),
+            destroy_hits: AtomicUsize::new(0),
+        });
+        unsafe {
+            SetWindowLongPtrW(
+                aux_hwnd,
+                GWLP_USERDATA,
+                (&*counters as *const AuxCounters) as isize,
+            );
+        }
+        win32_hook::set_main_hwnd_for_test(main_hwnd);
+        let _ = win32_hook::take_close_timeline();
+        let click_lparam: isize = ((240isize & 0xFFFF) << 16) | (180isize & 0xFFFF);
+
+        // --- Item 1: Delayed WM_CHAR arriving AFTER 1st minimized close take_close_timeline() ---
+        // Simulate external event loop pumping `WM_KEYDOWN('A')`, `WM_LBUTTONDOWN`, `WM_KEYDOWN('B')`
+        // + `TranslateMessage` (which posts `WM_CHAR('b')`), with `WM_CHAR('b')` arriving only
+        // after the 1st lock-rejected `take_close_timeline()`.
+        let mut raw = RawMsg {
+            hwnd: std::ptr::null_mut(),
+            message: 0,
+            wparam: 0,
+            lparam: 0,
+            time: 0,
+            pt: RawPoint { x: 0, y: 0 },
+        };
+        unsafe {
+            assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'A' as usize, 0), 0);
+            assert_ne!(PostMessageW(main_hwnd, WM_LBUTTONDOWN, 1, click_lparam), 0);
+            assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'B' as usize, 0), 0);
+            // Pump through an external loop (calling `TranslateMessage`) until `WM_KEYDOWN('B')`
+            // has been dequeued and translated, leaving its synthesized `WM_CHAR('b')` sitting
+            // in the queue when the 1st lock-rejected minimized close calls `take_close_timeline()`.
+            let mut saw_keydown_b = false;
+            for _ in 0..16 {
+                assert_ne!(PeekMessageW(&mut raw, main_hwnd, 0, 0, PM_REMOVE), 0);
+                let _ = TranslateMessage(&raw);
+                if raw.message == WM_KEYDOWN && raw.wparam == b'B' as usize {
+                    saw_keydown_b = true;
+                    break;
+                }
+            }
+            assert!(saw_keydown_b, "must dequeue WM_KEYDOWN('B')");
+        }
+        // 1st minimized close calls `take_close_timeline()` BEFORE those delayed `WM_CHAR`s are pumped.
+        let first_close = win32_hook::take_close_timeline();
+        assert_eq!(first_close.len(), 3);
+        // Now (while still minimized and before 2nd close) the delayed WM_CHAR('a') & WM_CHAR('b')
+        // are dequeued by the message loop / drain.
+        assert!(win32_hook::drain_pending_main_window_input_messages());
+        let second_close = win32_hook::take_close_timeline();
+        assert!(
+            second_close.is_empty(),
+            "delayed WM_CHARs from 1st close must be absorbed, not duplicated on 2nd minimized close (got {second_close:?})"
+        );
+        // Subsequent real typing ('z', and even another 'b') must still be captured normally!
+        unsafe {
+            assert_ne!(PostMessageW(main_hwnd, WM_CHAR, 'z' as usize, 0), 0);
+            assert_ne!(PostMessageW(main_hwnd, WM_CHAR, 'b' as usize, 0), 0);
+        }
+        assert!(win32_hook::drain_pending_main_window_input_messages());
+        assert_eq!(
+            win32_hook::take_close_timeline(),
+            vec![
+                super::CloseInputItem::Edit(TextEditEvent::Text("z".to_string())),
+                super::CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+            ]
+        );
+
+        // Also verify non-translating drain does NOT leave ghost dedup tokens behind.
+        unsafe {
+            assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'B' as usize, 0), 0);
+        }
+        assert!(win32_hook::drain_pending_main_window_input_messages());
+        assert_eq!(win32_hook::take_close_timeline().len(), 1);
+        unsafe {
+            assert_ne!(PostMessageW(main_hwnd, WM_CHAR, 'b' as usize, 0), 0);
+        }
+        assert!(win32_hook::drain_pending_main_window_input_messages());
+        assert_eq!(
+            win32_hook::take_close_timeline(),
+            vec![super::CloseInputItem::Edit(TextEditEvent::Text(
+                "b".to_string()
+            ))]
+        );
+
+        // --- Item 2: Leading WM_MOUSELEAVE / WM_MOUSEWHEEL / WM_SETCURSOR ahead of [A, Click, B] ---
+        for leading_msg in [WM_MOUSELEAVE, WM_MOUSEWHEEL, WM_MOUSEHWHEEL, WM_SETCURSOR] {
+            unsafe {
+                assert_ne!(PostMessageW(main_hwnd, leading_msg, 0, 0), 0);
+                assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'A' as usize, 0), 0);
+                assert_ne!(PostMessageW(main_hwnd, WM_KEYUP, b'A' as usize, 0), 0);
+                assert_ne!(PostMessageW(main_hwnd, WM_LBUTTONDOWN, 1, click_lparam), 0);
+                assert_ne!(PostMessageW(main_hwnd, WM_LBUTTONUP, 0, click_lparam), 0);
+                assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'B' as usize, 0), 0);
+                assert_ne!(PostMessageW(main_hwnd, WM_KEYUP, b'B' as usize, 0), 0);
+            }
+            assert!(
+                win32_hook::drain_pending_main_window_input_messages(),
+                "leading msg 0x{leading_msg:X} must drain completely"
+            );
+            let items = win32_hook::take_close_timeline();
+            assert_eq!(
+                items.len(),
+                3,
+                "leading msg 0x{leading_msg:X} must not truncate [A, Click, B] (got {items:?})"
+            );
+            match (&items[0], &items[1], &items[2]) {
+                (
+                    super::CloseInputItem::Edit(TextEditEvent::Text(a)),
+                    super::CloseInputItem::LeftClick { x, y, .. },
+                    super::CloseInputItem::Edit(TextEditEvent::Text(b)),
+                ) => {
+                    assert_eq!(a.to_ascii_lowercase(), "a");
+                    assert_eq!((*x, *y), (180.0, 240.0));
+                    assert_eq!(b.to_ascii_lowercase(), "b");
+                }
+                other => panic!("unexpected timeline after 0x{leading_msg:X}: {other:?}"),
+            }
+        }
+
+        // --- Item 3: Sibling aux_hwnd SetTimer WM_TIMER & WM_CLOSE untouched by main_hwnd drain ---
+        unsafe {
+            assert_ne!(SetTimer(aux_hwnd, 1, 10, std::ptr::null()), 0);
+        }
+        std::thread::sleep(Duration::from_millis(35));
+        unsafe {
+            assert_ne!(PostMessageW(aux_hwnd, WM_CHAR, 'x' as usize, 0), 0);
+            assert_ne!(PostMessageW(aux_hwnd, WM_CLOSE, 0, 0), 0);
+            assert_ne!(PostMessageW(main_hwnd, WM_MOUSELEAVE, 0, 0), 0);
+            assert_ne!(PostMessageW(main_hwnd, WM_CHAR, 'a' as usize, 0), 0);
+            assert_ne!(PostMessageW(main_hwnd, WM_LBUTTONDOWN, 1, click_lparam), 0);
+            assert_ne!(PostMessageW(main_hwnd, WM_CHAR, 'b' as usize, 0), 0);
+        }
+        assert!(win32_hook::drain_pending_main_window_input_messages());
+        let main_only = win32_hook::take_close_timeline();
+        assert_eq!(
+            main_only,
+            vec![
+                super::CloseInputItem::Edit(TextEditEvent::Text("a".to_string())),
+                super::CloseInputItem::LeftClick {
+                    x: 180.0,
+                    y: 240.0,
+                    is_logical: false,
+                    shift: false,
+                },
+                super::CloseInputItem::Edit(TextEditEvent::Text("b".to_string())),
+            ],
+            "main_hwnd drain must capture main_hwnd only and ignore sibling aux_hwnd input"
+        );
+        // Now pump aux_hwnd's own queue: its WM_TIMER must fire before WM_CLOSE destroys it!
+        // First dispatch WM_TIMER specifically if needed, or pump all aux_hwnd messages (note:
+        // posted WM_CLOSE has higher priority than synthesized WM_TIMER in Win32, so verify
+        // WM_TIMER first before WM_CLOSE destroys aux_hwnd, just like separate timer & close probes!).
+        unsafe {
+            let mut timer_msg = RawMsg {
+                hwnd: std::ptr::null_mut(),
+                message: 0,
+                wparam: 0,
+                lparam: 0,
+                time: 0,
+                pt: RawPoint { x: 0, y: 0 },
+            };
+            assert_ne!(
+                PeekMessageW(&mut timer_msg, aux_hwnd, WM_TIMER, WM_TIMER, PM_REMOVE),
+                0,
+                "sibling aux_hwnd SetTimer WM_TIMER must remain untouched after main_hwnd drain"
+            );
+            let _ = DispatchMessageW(&timer_msg);
+            let _ = KillTimer(aux_hwnd, 1);
+
+            for _ in 0..32 {
+                if PeekMessageW(&mut raw, aux_hwnd, 0, 0, PM_REMOVE) == 0 {
+                    break;
+                }
+                let _ = DispatchMessageW(&raw);
+            }
+        }
+        assert!(
+            counters.timer_hits.load(Ordering::SeqCst) >= 1,
+            "aux_hwnd must receive its SetTimer WM_TIMER callback"
+        );
+        assert_eq!(
+            counters.close_hits.load(Ordering::SeqCst),
+            1,
+            "aux_hwnd must receive its posted WM_CLOSE"
+        );
+        assert_eq!(
+            counters.destroy_hits.load(Ordering::SeqCst),
+            1,
+            "aux_hwnd must be destroyed by DefWindowProcW on WM_CLOSE"
+        );
+        assert_eq!(unsafe { IsWindow(aux_hwnd) }, 0);
+
+        // --- Item 4: >256 message backlog (150xA = 300 msgs, 500xA = 1000 msgs) & cap safety ---
+        for key_count in [150usize, 500usize] {
+            unsafe {
+                for _ in 0..key_count {
+                    assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'A' as usize, 0), 0);
+                    assert_ne!(PostMessageW(main_hwnd, WM_KEYUP, b'A' as usize, 0), 0);
+                }
+            }
+            assert!(
+                win32_hook::drain_pending_main_window_input_messages(),
+                "{key_count} keystrokes ({} msgs) must drain completely",
+                key_count * 2
+            );
+            let drained = win32_hook::take_close_timeline();
+            let collected: String = drained
+                .into_iter()
+                .filter_map(|item| match item {
+                    super::CloseInputItem::Edit(TextEditEvent::Text(s)) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                collected.len(),
+                key_count,
+                "all {key_count} keystrokes must be preserved with zero truncation"
+            );
+            assert!(collected.chars().all(|c| c.eq_ignore_ascii_case(&'a')));
+        }
+
+        // Verify incomplete drain cap returns `false` and preserves remaining queued messages.
+        unsafe {
+            for _ in 0..20 {
+                assert_ne!(PostMessageW(main_hwnd, WM_KEYDOWN, b'A' as usize, 0), 0);
+                assert_ne!(PostMessageW(main_hwnd, WM_KEYUP, b'A' as usize, 0), 0);
+            }
+        }
+        assert!(
+            !win32_hook::drain_pending_input_messages_for_hwnd_with_limit(main_hwnd, 10),
+            "hitting drain cap while messages remain must return drained_completely == false"
+        );
+        let first_half = win32_hook::take_close_timeline();
+        assert_eq!(first_half.len(), 5);
+        assert!(
+            win32_hook::drain_pending_input_messages_for_hwnd(main_hwnd),
+            "follow-up drain must empty remaining 30 messages and return true"
+        );
+        let second_half = win32_hook::take_close_timeline();
+        assert_eq!(second_half.len(), 15);
+
+        drop(cleanup);
     }
 }
