@@ -757,14 +757,23 @@ impl PerspectiveEditorState {
 
     /// Opens a fresh editor in Create mode pre-populated from a built-in [`PerspectivePreset`].
     pub fn open_from_preset(preset: PerspectivePreset) -> Self {
-        let spec = preset.to_spec();
+        Self::open_from_spec(preset.default_title(), None, preset.to_spec())
+    }
+
+    /// Opens a fresh editor in Create mode pre-populated from an explicit title, optional icon,
+    /// and validated [`PerspectiveSpec`] (for example from a quick-starter preset card).
+    pub fn open_from_spec(
+        title: impl Into<String>,
+        icon: Option<String>,
+        spec: PerspectiveSpec,
+    ) -> Self {
         let mut next_id = 1;
         let root = rule_to_draft(&spec.rule, &mut next_id);
         Self {
             is_open: true,
             mode: PerspectiveEditorMode::Create,
-            title: preset.default_title().to_string(),
-            icon: None,
+            title: title.into(),
+            icon,
             root,
             group_by: spec.group_by,
             sort_by: spec.sort_by,

@@ -3,11 +3,12 @@
 use cpui::{Color, IconName, Keymap};
 use fovea_core::{TaskViewFilter, WorkspaceCounts};
 
+use crate::perspective_ui::{COLOR_PERSPECTIVE, COLOR_PERSPECTIVE_DARK};
 use crate::theme::{
     COLOR_FLAGGED, COLOR_FORECAST, COLOR_INBOX, COLOR_PROJECTS, COLOR_REVIEW, COLOR_TAGS,
 };
 
-/// Built-in v0.2 navigation views specified by requirements `F-50`, `F-51`, and `F-52`.
+/// Built-in navigation views specified by requirements `F-50`, `F-51`, `F-52`, and `F-53`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum BuiltInView {
     /// Unassigned tasks (`project_id IS NULL`).
@@ -23,17 +24,20 @@ pub enum BuiltInView {
     Flagged,
     /// Periodic GTD project review workbench (`F-52`).
     Review,
+    /// Built-in「今天可做」and user-defined Custom Perspectives (`F-53`).
+    Perspectives,
 }
 
 impl BuiltInView {
     /// All built-in views in sidebar rail display order (matching the OmniFocus 4 reference).
-    pub const ALL: [BuiltInView; 6] = [
+    pub const ALL: [BuiltInView; 7] = [
         BuiltInView::Inbox,
         BuiltInView::Projects,
         BuiltInView::Tags,
         BuiltInView::Forecast,
         BuiltInView::Flagged,
         BuiltInView::Review,
+        BuiltInView::Perspectives,
     ];
 
     /// Returns all built-in views in display order.
@@ -50,6 +54,7 @@ impl BuiltInView {
             Self::Forecast => "预测",
             Self::Flagged => "已标注",
             Self::Review => "检查",
+            Self::Perspectives => "透视",
         }
     }
 
@@ -63,6 +68,7 @@ impl BuiltInView {
                 Self::Forecast => Color::hex(0xF97066),
                 Self::Flagged => Color::hex(0xFB9E28),
                 Self::Review => Color::hex(0x8098F9),
+                Self::Perspectives => COLOR_PERSPECTIVE_DARK,
             }
         } else {
             match self {
@@ -72,6 +78,7 @@ impl BuiltInView {
                 Self::Forecast => COLOR_FORECAST,
                 Self::Flagged => COLOR_FLAGGED,
                 Self::Review => COLOR_REVIEW,
+                Self::Perspectives => COLOR_PERSPECTIVE,
             }
         }
     }
@@ -90,6 +97,7 @@ impl BuiltInView {
             Self::Forecast => format!("{count} 个排期项"),
             Self::Flagged => format!("{count} 个已标注项"),
             Self::Review => format!("{count} 个待检查项目"),
+            Self::Perspectives => format!("{count} 项匹配任务"),
         };
         match filter {
             TaskViewFilter::NextOnly => format!("{base} · 仅下一步"),
@@ -108,6 +116,7 @@ impl BuiltInView {
             Self::Forecast => "近期暂无排期任务",
             Self::Flagged => "暂无已标注任务",
             Self::Review => "所有项目均已按期检查完毕 ☕",
+            Self::Perspectives => "当前透视暂无匹配任务",
         }
     }
 
@@ -126,6 +135,9 @@ impl BuiltInView {
             }
             Self::Flagged => "点击任意任务右侧的旗标按钮即可将其标为重点行动并汇总至此视图。",
             Self::Review => "定期回顾活跃与搁置项目，确保每个进行中的项目都有清晰的下一步行动。",
+            Self::Perspectives => {
+                "内置「今天可做」与自定义透视按规则组合、分组与排序聚焦重点行动。"
+            }
         }
     }
 
@@ -138,10 +150,14 @@ impl BuiltInView {
             Self::Forecast => IconName::Calendar,
             Self::Flagged => IconName::Flag,
             Self::Review => IconName::Coffee,
+            Self::Perspectives => IconName::Layers,
         }
     }
 
     /// Extracts the matching live counter from [`WorkspaceCounts`].
+    ///
+    /// For [`Self::Perspectives`], the desktop shell supplies the cached in-memory match count of
+    /// the built-in「今天可做」perspective directly, so this fallback returns `0`.
     pub const fn count(self, counts: &WorkspaceCounts) -> u64 {
         match self {
             Self::Inbox => counts.inbox_tasks,
@@ -150,6 +166,7 @@ impl BuiltInView {
             Self::Forecast => counts.forecast_due_tasks,
             Self::Flagged => counts.flagged_tasks,
             Self::Review => counts.due_review_projects,
+            Self::Perspectives => 0,
         }
     }
 
@@ -162,6 +179,7 @@ impl BuiltInView {
             Self::Forecast => 3,
             Self::Flagged => 4,
             Self::Review => 5,
+            Self::Perspectives => 6,
         }
     }
 
@@ -184,6 +202,7 @@ impl BuiltInView {
             Self::Forecast => AppCommand::ViewForecast,
             Self::Flagged => AppCommand::ViewFlagged,
             Self::Review => AppCommand::ViewReview,
+            Self::Perspectives => AppCommand::ViewPerspectives,
         }
     }
 }
@@ -203,6 +222,8 @@ cpui::actions! {
         ViewForecast = "view-forecast",
         /// Switch to the Review view (`Ctrl+6` / `⌘6`).
         ViewReview = "view-review",
+        /// Switch to the Custom Perspectives view (`Ctrl+7` / `⌘7`).
+        ViewPerspectives = "view-perspectives",
         /// Switch to the previous built-in view (`Alt+Up` / `⌥↑`).
         PrevView = "prev-view",
         /// Switch to the next built-in view (`Alt+Down` / `⌥↓`).
@@ -256,6 +277,8 @@ cpui::actions! {
         NewFolder = "new-folder",
         /// Open the outline editor for a new root tag (`Ctrl+Shift+T` / `⇧⌘T`).
         NewTag = "new-tag",
+        /// Open the visual custom perspective rule editor (`Ctrl+Shift+O` / `⇧⌘O`).
+        NewPerspective = "new-perspective",
         /// Mark the project shown in the Review view as reviewed (`Ctrl+Shift+R` / `⇧⌘R`).
         MarkReviewed = "mark-reviewed",
         /// Ask where to save a JSON export of all data (`Ctrl+Shift+E` / `⇧⌘E`).
@@ -304,7 +327,7 @@ impl ShortcutGroup {
             Self::Navigation => "视图与导航",
             Self::Create => "新建与收集",
             Self::Task => "选中的任务",
-            Self::Outline => "项目、标签与检查",
+            Self::Outline => "项目、标签、检查与透视",
             Self::Window => "面板与显示",
             Self::Data => "数据",
             Self::General => "通用按键",
@@ -431,6 +454,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ),
     ShortcutSpec::command(
         ShortcutGroup::Navigation,
+        AppCommand::ViewPerspectives,
+        &["mod-7"],
+        "切换到透视",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
         AppCommand::PrevView,
         &["alt-up"],
         "切换到上一个视图",
@@ -507,6 +536,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         &["mod-shift-t"],
         "新建根标签（转到标签视图）",
     ),
+    ShortcutSpec::command(
+        ShortcutGroup::Create,
+        AppCommand::NewPerspective,
+        &["mod-shift-o"],
+        "新建自定义透视（打开规则编辑器）",
+    ),
     // 选中的任务
     ShortcutSpec::fixed(
         ShortcutGroup::Task,
@@ -556,18 +591,18 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         "提升一个层级",
     ),
     ShortcutSpec::fixed(ShortcutGroup::Task, &["delete"], "删除选中任务"),
-    // 项目、标签与检查
+    // 项目、标签、检查与透视
     ShortcutSpec::command(
         ShortcutGroup::Outline,
         AppCommand::PrevOutlineItem,
         &["mod-up"],
-        "选择大纲中的上一项（项目、标签、检查视图）",
+        "选择大纲中的上一项（项目、标签、检查、透视视图）",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Outline,
         AppCommand::NextOutlineItem,
         &["mod-down"],
-        "选择大纲中的下一项（项目、标签、检查视图）",
+        "选择大纲中的下一项（项目、标签、检查、透视视图）",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Outline,
@@ -721,6 +756,7 @@ mod tests {
             ('4', AppCommand::ViewFlagged),
             ('5', AppCommand::ViewForecast),
             ('6', AppCommand::ViewReview),
+            ('7', AppCommand::ViewPerspectives),
         ] {
             let keys: Vec<Shortcut> = keymap.keys(cmd).collect();
             assert_eq!(keys, vec![Shortcut::command(digit)]);
@@ -757,8 +793,10 @@ mod tests {
             vec![Shortcut::command('b')]
         );
 
-        assert_eq!(BuiltInView::Inbox.prev(), BuiltInView::Review);
-        assert_eq!(BuiltInView::Review.next(), BuiltInView::Inbox);
+        assert_eq!(BuiltInView::Inbox.prev(), BuiltInView::Perspectives);
+        assert_eq!(BuiltInView::Perspectives.next(), BuiltInView::Inbox);
+        assert_eq!(BuiltInView::Review.next(), BuiltInView::Perspectives);
+        assert_eq!(BuiltInView::Perspectives.prev(), BuiltInView::Review);
         assert_eq!(BuiltInView::Inbox.next(), BuiltInView::Projects);
         assert_eq!(BuiltInView::Projects.prev(), BuiltInView::Inbox);
         assert_eq!(BuiltInView::Tags.next(), BuiltInView::Forecast);
@@ -767,6 +805,7 @@ mod tests {
         assert_eq!(BuiltInView::Forecast.label(), "预测");
         assert_eq!(BuiltInView::Flagged.label(), "已标注");
         assert_eq!(BuiltInView::Review.label(), "检查");
+        assert_eq!(BuiltInView::Perspectives.label(), "透视");
     }
 
     /// The documented Windows/Linux bindings of every command, in binding order.
@@ -781,6 +820,7 @@ mod tests {
             (AppCommand::ViewFlagged, vec![Shortcut::command('4')]),
             (AppCommand::ViewForecast, vec![Shortcut::command('5')]),
             (AppCommand::ViewReview, vec![Shortcut::command('6')]),
+            (AppCommand::ViewPerspectives, vec![Shortcut::command('7')]),
             (AppCommand::PrevView, vec![Shortcut::new(Key::Up).alt()]),
             (AppCommand::NextView, vec![Shortcut::new(Key::Down).alt()]),
             (AppCommand::NavBack, vec![Shortcut::new(Key::Left).alt()]),
@@ -833,6 +873,10 @@ mod tests {
             (AppCommand::NewProject, vec![Shortcut::command('p').shift()]),
             (AppCommand::NewFolder, vec![Shortcut::command('d').shift()]),
             (AppCommand::NewTag, vec![Shortcut::command('t').shift()]),
+            (
+                AppCommand::NewPerspective,
+                vec![Shortcut::command('o').shift()],
+            ),
             (
                 AppCommand::MarkReviewed,
                 vec![Shortcut::command('r').shift()],

@@ -343,115 +343,107 @@ pub fn rail_nav_item(
         count.to_string()
     };
 
-    let resp = focusable_button_canvas(
-        ui,
-        ITEM_W,
-        ITEM_H,
-        &[
-            Key::Space,
-            Key::Enter,
-            Key::Up,
-            Key::Down,
-            Key::Home,
-            Key::End,
-        ],
-    )
-    .aria_role(Role::Link)
-    .aria_label(label)
-    .aria_value(&count_text)
-    .rounded(8)
-    .paint(|p| {
-        let hovered = p.response().hovered();
-        let pressed = p.response().pressed();
+    // Only claim Space/Enter on the rail item itself; bare Up/Down/Home/End navigation is
+    // handled directly in `render_icon_rail` with an explicit modifier check so chords such as
+    // `Ctrl+Up/Down` (outline navigation) and `Ctrl+Shift+Up/Down` (task reordering) pass
+    // straight through CPUI's keymap even while a rail icon holds focus.
+    let resp = focusable_button_canvas(ui, ITEM_W, ITEM_H, &[Key::Space, Key::Enter])
+        .aria_role(Role::Link)
+        .aria_label(label)
+        .aria_value(&count_text)
+        .rounded(8)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
 
-        if selected {
-            p.rounded(
-                Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
-                8.0,
-                palette.rail_active_bg,
-            );
-            // Signature OmniFocus right-edge vertical indicator bar on active perspective.
-            p.rounded(
-                Rect::new(ITEM_W - 4.5, 9.0, 3.5, ITEM_H - 18.0),
-                1.75,
+            if selected {
+                p.rounded(
+                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                    8.0,
+                    palette.rail_active_bg,
+                );
+                // Signature OmniFocus right-edge vertical indicator bar on active perspective.
+                p.rounded(
+                    Rect::new(ITEM_W - 4.5, 9.0, 3.5, ITEM_H - 18.0),
+                    1.75,
+                    accent,
+                );
+            } else if pressed {
+                p.rounded(
+                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                    8.0,
+                    palette.rail_active_bg,
+                );
+            } else if hovered {
+                p.rounded(
+                    Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
+                    8.0,
+                    palette.rail_hover,
+                );
+            }
+
+            let icon_size = 22.0;
+            let icon_x = ((ITEM_W - icon_size) / 2.0).round();
+            let icon_y = 10.0;
+            p.icon(
+                view.icon(),
+                Rect::new(icon_x, icon_y, icon_size, icon_size),
                 accent,
             );
-        } else if pressed {
-            p.rounded(
-                Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
-                8.0,
-                palette.rail_active_bg,
-            );
-        } else if hovered {
-            p.rounded(
-                Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
-                8.0,
-                palette.rail_hover,
-            );
-        }
 
-        let icon_size = 22.0;
-        let icon_x = ((ITEM_W - icon_size) / 2.0).round();
-        let icon_y = 10.0;
-        p.icon(
-            view.icon(),
-            Rect::new(icon_x, icon_y, icon_size, icon_size),
-            accent,
-        );
+            // Top-right overlapping capsule count bubble whenever count > 0.
+            if count > 0 {
+                let badge_font = Font::ui(10.0).bold();
+                let num_w = p.measure(badge_font, &count_text);
+                let pill_h = 16.0;
+                let pill_w = (num_w + 9.0).max(pill_h);
+                let pill_x = (icon_x + 14.0).min(ITEM_W - pill_w - 7.0);
+                let pill_y = 4.0;
 
-        // Top-right overlapping capsule count bubble whenever count > 0.
-        if count > 0 {
-            let badge_font = Font::ui(10.0).bold();
-            let num_w = p.measure(badge_font, &count_text);
-            let pill_h = 16.0;
-            let pill_w = (num_w + 9.0).max(pill_h);
-            let pill_x = (icon_x + 14.0).min(ITEM_W - pill_w - 7.0);
-            let pill_y = 4.0;
+                // Subtle halo separates the capsule cleanly from the underlying icon stroke.
+                let halo = if selected {
+                    palette.rail_active_bg
+                } else {
+                    palette.rail_bg
+                };
+                p.rounded(
+                    Rect::new(pill_x - 1.5, pill_y - 1.5, pill_w + 3.0, pill_h + 3.0),
+                    (pill_h + 3.0) / 2.0,
+                    halo,
+                );
+                let pill_color = if selected {
+                    accent.mix(palette.rail_badge_bg, 0.35)
+                } else {
+                    palette.rail_badge_bg
+                };
+                p.rounded(
+                    Rect::new(pill_x, pill_y, pill_w, pill_h),
+                    pill_h / 2.0,
+                    pill_color,
+                );
+                let tx = pill_x + (pill_w - num_w) / 2.0;
+                p.text(
+                    badge_font,
+                    (tx, pill_y + 2.8),
+                    &count_text,
+                    palette.rail_badge_fg,
+                );
+            }
 
-            // Subtle halo separates the capsule cleanly from the underlying icon stroke.
-            let halo = if selected {
-                palette.rail_active_bg
+            let label_font = if selected {
+                Font::ui(11.0).weight(FontWeight::SEMIBOLD)
             } else {
-                palette.rail_bg
+                Font::ui(11.0)
             };
-            p.rounded(
-                Rect::new(pill_x - 1.5, pill_y - 1.5, pill_w + 3.0, pill_h + 3.0),
-                (pill_h + 3.0) / 2.0,
-                halo,
-            );
-            let pill_color = if selected {
-                accent.mix(palette.rail_badge_bg, 0.35)
+            let label_color = if selected {
+                palette.rail_label_active
             } else {
-                palette.rail_badge_bg
+                palette.rail_label
             };
-            p.rounded(
-                Rect::new(pill_x, pill_y, pill_w, pill_h),
-                pill_h / 2.0,
-                pill_color,
-            );
-            let tx = pill_x + (pill_w - num_w) / 2.0;
-            p.text(
-                badge_font,
-                (tx, pill_y + 2.8),
-                &count_text,
-                palette.rail_badge_fg,
-            );
-        }
-
-        let label_font = if selected {
-            Font::ui(11.0).weight(FontWeight::SEMIBOLD)
-        } else {
-            Font::ui(11.0)
-        };
-        let label_color = if selected {
-            palette.rail_label_active
-        } else {
-            palette.rail_label
-        };
-        let label_w = p.measure(label_font, label);
-        let label_x = ((ITEM_W - label_w) / 2.0).max(2.0);
-        p.text(label_font, (label_x, 38.0), label, label_color);
-    });
+            let label_w = p.measure(label_font, label);
+            let label_x = ((ITEM_W - label_w) / 2.0).max(2.0);
+            p.text(label_font, (label_x, 38.0), label, label_color);
+        });
 
     if resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);

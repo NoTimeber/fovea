@@ -1432,6 +1432,9 @@ mod win32 {
                     unsafe {
                         let _ = SendMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
+                    // Clear any leftover marker if `SendMessageW` failed so a subsequent real
+                    // `WM_CLOSE` is never swallowed as a background tick.
+                    let _ = state.signals.take_background_tick();
                 }
             }
             WakeAction::Nothing => {}

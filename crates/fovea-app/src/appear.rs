@@ -29,6 +29,7 @@ pub enum AppearEntity {
     Project(Uuid),
     Folder(Uuid),
     Tag(Uuid),
+    Perspective(Uuid),
 }
 
 /// Geometry profile describing how a newly created row expands and glides into place.

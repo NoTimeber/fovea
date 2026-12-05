@@ -16,12 +16,14 @@ use cpui::{
 };
 use fovea_core::{
     BlockReason, CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput,
-    CreateTaskInput, DAILY_BACKUP_RETENTION, DueNotification, DueNotificationKind, ExportSummary,
-    FloatingLocalDateTime, Folder, ForecastEntryKind as CoreForecastEntryKind, ImportReport,
-    MAX_HIERARCHY_DEPTH, OrderMode, ProjectStatus, ProjectSummary, ProjectType, RepeatRule,
-    Storage, TagStatus, TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus,
-    TaskUrgency, TaskViewFilter, UpdateFolderInput, UpdateProjectInput, UpdateTagInput,
-    UpdateTaskInput, UtcTimestamp, WorkspaceCounts, normalize_due_at,
+    CreateTaskInput, DAILY_BACKUP_RETENTION, DOABLE_TODAY_TITLE, DueNotification,
+    DueNotificationKind, ExportSummary, FloatingLocalDateTime, Folder,
+    ForecastEntryKind as CoreForecastEntryKind, ImportReport, InsertPosition, MAX_HIERARCHY_DEPTH,
+    OrderMode, Perspective, PerspectiveContext, PerspectiveSpec, ProjectStatus, ProjectSummary,
+    ProjectType, RepeatRule, Storage, TagStatus, TagSummary, TaskAvailability, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency, TaskViewFilter, UpdateFolderInput, UpdateProjectInput,
+    UpdateTagInput, UpdateTaskInput, UtcTimestamp, WorkspaceCounts, evaluate_perspective,
+    normalize_due_at,
 };
 use uuid::Uuid;
 
@@ -54,6 +56,15 @@ use crate::outline::{
     ProjectOutlineRowKind, flatten_project_outline, flatten_tag_outline, folder_breadcrumb_path,
     folder_sibling_neighbors, format_core_error, project_sibling_neighbors,
     tag_ancestor_breadcrumb_path, tag_sibling_neighbors,
+};
+use crate::perspective_editor::{
+    PerspectiveEditorAction, PerspectiveEditorContext, PerspectiveEditorState,
+    ValidatedPerspectivePayload, render_perspective_editor_modal,
+};
+use crate::perspective_ui::{
+    PerspectivePresetKind, PerspectiveSelection, PerspectiveUiAction, PerspectiveUiModel,
+    PerspectiveUiState, format_rule_summary_zh, format_spec_layout_summary_zh,
+    render_perspective_outline_with_appear_hook, render_perspective_stage_with_appear,
 };
 use crate::repeat_ui::{RepeatRuleSpec, render_repeat_chip_with_palette};
 use crate::review_ui::{
@@ -100,6 +111,10 @@ const INSPECTOR_DEFAULT_WIDTH: f32 = 300.0;
 
 /// Minimum logical width of the right-hand inspector panel (matches [`STAGE_MIN_WIDTH`]).
 const INSPECTOR_MIN_WIDTH: f32 = 260.0;
+
+/// [`Ui::open_dialog`] key for the two-step delete confirmation dialog triggered from the
+/// Perspectives secondary outline.
+const PERSPECTIVE_DELETE_DIALOG_KEY: &str = "fovea-confirm-delete-perspective";
 
 /// Default title assigned when creating a task via `+ 新建动作` with an empty quick-capture draft.
 const DEFAULT_NEW_ACTION_TITLE: &str = "新建动作";
@@ -243,6 +258,7 @@ enum DeferredShellAction {
     SetSearchScope(SearchScope),
     Forecast(ForecastUiAction),
     Review(ReviewUiAction),
+    Perspective(PerspectiveUiAction),
     Search(SearchUiAction),
     Notification(NotificationUiAction),
     InspectProject,
@@ -343,6 +359,18 @@ pub struct FoveaApp {
     review_ui_state: ReviewUiState,
     review_outline_mode: ReviewOutlineMode,
     selected_review_project_id: Option<Uuid>,
+    // Cached v0.3 Custom Perspectives (`F-53`) state & visual rule editor.
+    perspectives: Vec<Perspective>,
+    workspace_tasks_cache: Vec<TaskItemView>,
+    active_perspective_selection: PerspectiveSelection,
+    perspective_model: PerspectiveUiModel,
+    perspective_ui_state: PerspectiveUiState,
+    perspective_today_count: usize,
+    perspective_editor: PerspectiveEditorState,
+    perspective_editor_preview_count: usize,
+    perspective_editor_projects: Vec<(Uuid, String)>,
+    perspective_editor_tags: Vec<(Uuid, String)>,
+    perspective_delete_confirm_id: Option<Uuid>,
     due_scheduler: DueNotificationScheduler,
     desktop_notifier: SafeDesktopNotifier,
     /// Local calendar date at the most recent view/data load (for zero-SQL midnight rollover checks).
@@ -406,6 +434,7 @@ pub struct FoveaApp {
     focus_quick_capture_requested: bool,
     focus_search_requested: bool,
     sync_rail_focus_requested: bool,
+    rail_handled_plain_nav_key: bool,
     /// Highlighted row of the open shortcut reference, moved with the arrow and page keys
     /// (`None` until the keyboard is used in it).
     shortcut_reference_cursor: Option<usize>,
@@ -526,6 +555,35 @@ impl FoveaApp {
             review_ui_state: ReviewUiState::default(),
             review_outline_mode: ReviewOutlineMode::DueOnly,
             selected_review_project_id: None,
+            perspectives: Vec::new(),
+            workspace_tasks_cache: Vec::new(),
+            active_perspective_selection: PerspectiveSelection::BuiltInTodayDoable,
+            perspective_model: {
+                let spec = PerspectiveSpec::doable_today();
+                let empty_projects = HashMap::new();
+                let empty_tags = HashMap::new();
+                PerspectiveUiModel {
+                    now_local,
+                    active_selection: PerspectiveSelection::BuiltInTodayDoable,
+                    active_title: DOABLE_TODAY_TITLE.to_string(),
+                    active_icon: None,
+                    rule_summary: format_rule_summary_zh(&spec.rule, &empty_projects, &empty_tags),
+                    layout_summary: format_spec_layout_summary_zh(&spec),
+                    active_spec: spec,
+                    built_in_today_count: 0,
+                    custom_perspectives: Vec::new(),
+                    total_matched_tasks: 0,
+                    groups: Vec::new(),
+                    selected_task_id: None,
+                }
+            },
+            perspective_ui_state: PerspectiveUiState::default(),
+            perspective_today_count: 0,
+            perspective_editor: PerspectiveEditorState::default(),
+            perspective_editor_preview_count: 0,
+            perspective_editor_projects: Vec::new(),
+            perspective_editor_tags: Vec::new(),
+            perspective_delete_confirm_id: None,
             due_scheduler: DueNotificationScheduler::new(),
             desktop_notifier: SafeDesktopNotifier::new(true),
             last_loaded_local_date: None,
@@ -572,6 +630,7 @@ impl FoveaApp {
             focus_quick_capture_requested: false,
             focus_search_requested: false,
             sync_rail_focus_requested: false,
+            rail_handled_plain_nav_key: false,
             shortcut_reference_cursor: None,
             text_edit: TextEditTracker::default(),
             deferred_shell_actions: Vec::new(),
@@ -903,6 +962,42 @@ impl FoveaApp {
     /// Returns the currently selected project ID in the Review view, if any.
     pub const fn selected_review_project_id(&self) -> Option<Uuid> {
         self.selected_review_project_id
+    }
+
+    /// Returns the cached Custom Perspectives view model (`F-53`).
+    pub fn perspective_model(&self) -> &PerspectiveUiModel {
+        &self.perspective_model
+    }
+
+    /// Returns all cached active custom perspectives in sidebar `sort_key` order (`F-53`).
+    pub fn perspectives(&self) -> &[Perspective] {
+        &self.perspectives
+    }
+
+    /// Returns the currently active perspective selection (built-in「今天可做」or custom UUID).
+    pub const fn active_perspective_selection(&self) -> PerspectiveSelection {
+        self.active_perspective_selection
+    }
+
+    /// Returns the cached live match count for the pinned built-in「今天可做」perspective shown
+    /// on the left navigation rail badge.
+    pub const fn perspective_today_count(&self) -> usize {
+        self.perspective_today_count
+    }
+
+    /// Returns a read-only view of the visual custom perspective rule editor state.
+    pub fn perspective_editor(&self) -> &PerspectiveEditorState {
+        &self.perspective_editor
+    }
+
+    /// Returns a mutable reference to the visual custom perspective rule editor state.
+    pub fn perspective_editor_mut(&mut self) -> &mut PerspectiveEditorState {
+        &mut self.perspective_editor
+    }
+
+    /// Returns the latest live match-count preview computed for the open perspective editor.
+    pub const fn perspective_editor_preview_count(&self) -> usize {
+        self.perspective_editor_preview_count
     }
 
     /// Returns the currently active in-app due notification toasts (`F-60`).
@@ -1950,6 +2045,36 @@ impl FoveaApp {
                 .collect()
         };
         self.tags = self.storage.list_tags(true)?;
+        self.perspectives = self.storage.list_perspectives()?;
+        self.workspace_tasks_cache = self.storage.list_workspace_tasks_at(now_local)?;
+        self.perspective_editor_projects = self
+            .all_projects
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.project.status,
+                    ProjectStatus::Active | ProjectStatus::OnHold
+                )
+            })
+            .map(|s| (s.project.id, s.project.title.clone()))
+            .collect();
+        self.perspective_editor_tags = self
+            .tags
+            .iter()
+            .filter(|s| s.tag.status == TagStatus::Active)
+            .map(|s| (s.tag.id, s.tag.title.clone()))
+            .collect();
+
+        if let Some(editing_id) = self.perspective_editor.editing_perspective_id()
+            && !self.perspectives.iter().any(|p| p.id == editing_id)
+        {
+            self.perspective_editor.close();
+        }
+        if let Some(confirm_id) = self.perspective_delete_confirm_id
+            && !self.perspectives.iter().any(|p| p.id == confirm_id)
+        {
+            self.perspective_delete_confirm_id = None;
+        }
 
         // Clean up any dangling drafts bound to entities that have been soft-deleted in SQLite
         // (preserving drafts for projects/tasks that still exist in `all_projects` / DB even when
@@ -1993,21 +2118,52 @@ impl FoveaApp {
         self.last_loaded_local_date = Some(today);
         self.next_temporal_boundary_at = self.compute_next_temporal_boundary_at(now_local, now_utc);
 
+        let project_paths: HashMap<Uuid, String> = self
+            .all_projects
+            .iter()
+            .map(|summary| {
+                let mut crumbs = folder_breadcrumb_path(&self.folders, summary.project.folder_id);
+                crumbs.push(summary.project.title.clone());
+                (summary.project.id, crumbs.join(" / "))
+            })
+            .collect();
+        let tag_names: HashMap<Uuid, String> = self
+            .tags
+            .iter()
+            .map(|summary| (summary.tag.id, summary.tag.title.clone()))
+            .collect();
+        let perspective_ctx =
+            PerspectiveContext::new(now_local, Local).with_due_soon_days(self.due_soon_days);
+
+        if self.active_view == BuiltInView::Perspectives {
+            let model = PerspectiveUiModel::evaluate_workspace(
+                &self.perspectives,
+                self.active_perspective_selection,
+                &self.workspace_tasks_cache,
+                &perspective_ctx,
+                &project_paths,
+                &tag_names,
+                self.selected_task_id,
+            )?;
+            self.active_perspective_selection = model.active_selection;
+            self.perspective_today_count = model.built_in_today_count;
+            self.perspective_model = model;
+        } else {
+            let today_spec = PerspectiveSpec::doable_today();
+            let today_res =
+                evaluate_perspective(&today_spec, &self.workspace_tasks_cache, &perspective_ctx)?;
+            self.perspective_today_count = today_res.len();
+        }
+        if self.perspective_editor.is_open {
+            self.perspective_editor_preview_count =
+                self.compute_editor_preview_match_count_at(now_local);
+        }
+
         let search = self.search_query.trim().to_string();
         if !search.is_empty() && self.search_scope == SearchScope::Everywhere {
             let res = self
                 .storage
                 .search_workspace(&search, self.view_filter, now_local)?;
-            let project_paths: HashMap<Uuid, String> = self
-                .all_projects
-                .iter()
-                .map(|summary| {
-                    let mut crumbs =
-                        folder_breadcrumb_path(&self.folders, summary.project.folder_id);
-                    crumbs.push(summary.project.title.clone());
-                    (summary.project.id, crumbs.join(" / "))
-                })
-                .collect();
 
             let matched_projects: Vec<SearchProjectHit> = res
                 .projects
@@ -2319,6 +2475,35 @@ impl FoveaApp {
                 };
                 return Ok(());
             }
+            BuiltInView::Perspectives => {
+                let task_index: HashMap<Uuid, usize> = self
+                    .workspace_tasks_cache
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, item)| (item.task.id, idx))
+                    .collect();
+                let mut seen = HashSet::new();
+                let mut matched_tasks =
+                    Vec::with_capacity(self.perspective_model.total_matched_tasks);
+                for group in &self.perspective_model.groups {
+                    for row in &group.tasks {
+                        if seen.insert(row.task_id)
+                            && let Some(&idx) = task_index.get(&row.task_id)
+                        {
+                            matched_tasks.push(self.workspace_tasks_cache[idx].clone());
+                        }
+                    }
+                }
+                self.tasks = matched_tasks;
+                if !search.is_empty() {
+                    self.tasks = self
+                        .storage
+                        .filter_tasks_by_query(std::mem::take(&mut self.tasks), &search)?;
+                }
+                self.reconcile_selected_task();
+                self.perspective_model.selected_task_id = self.selected_task_id;
+                return Ok(());
+            }
         }
 
         if !search.is_empty() {
@@ -2345,6 +2530,227 @@ impl FoveaApp {
             let exists_in_db = self.storage.get_task(tid).ok().flatten().is_some();
             if !exists_in_db || !self.inspector.task_drafts.has_dirty_edits() {
                 self.inspector.task_drafts.clear();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Custom Perspectives (`F-53`) selection, CRUD, reorder, and rule editor
+    // -----------------------------------------------------------------------
+
+    fn compute_editor_preview_match_count(&self) -> usize {
+        self.compute_editor_preview_match_count_at(self.now_local())
+    }
+
+    fn compute_editor_preview_match_count_at(&self, now_local: NaiveDateTime) -> usize {
+        if !self.perspective_editor.is_open {
+            return 0;
+        }
+        let Ok(spec) = self.perspective_editor.try_build_spec() else {
+            return 0;
+        };
+        let ctx = PerspectiveContext::new(now_local, Local).with_due_soon_days(self.due_soon_days);
+        evaluate_perspective(&spec, &self.workspace_tasks_cache, &ctx)
+            .map(|res| res.len())
+            .unwrap_or(0)
+    }
+
+    /// Selects a perspective in the Perspectives view (either built-in「今天可做」or a custom
+    /// perspective UUID) and refreshes the cached evaluation model.
+    pub fn select_perspective(&mut self, selection: PerspectiveSelection) {
+        if !self.flush_pending_edits() {
+            return;
+        }
+        self.clear_search_buffers();
+        self.inbox_quick_entry_mode = false;
+        self.active_perspective_selection = selection;
+        self.selected_task_id = None;
+        self.inspector.inspect_project_override = false;
+        self.perspective_ui_state.reset_scroll();
+        self.appear.clear_tasks();
+        self.reload_current_view_recording_error();
+    }
+
+    /// Flushes pending edits and opens the visual rule editor modal in Create mode.
+    pub fn open_new_perspective_editor(&mut self) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.perspective_delete_confirm_id = None;
+        self.perspective_editor = PerspectiveEditorState::open_create();
+        self.perspective_editor_preview_count = self.compute_editor_preview_match_count();
+        true
+    }
+
+    /// Flushes pending edits and opens the visual rule editor modal pre-filled from `preset`.
+    pub fn open_preset_perspective_editor(&mut self, preset: PerspectivePresetKind) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.perspective_delete_confirm_id = None;
+        self.perspective_editor = PerspectiveEditorState::open_from_spec(
+            preset.title(),
+            Some(preset.icon().to_string()),
+            preset.spec(),
+        );
+        self.perspective_editor_preview_count = self.compute_editor_preview_match_count();
+        true
+    }
+
+    /// Flushes pending edits and opens the visual rule editor modal in Edit mode for `id`.
+    pub fn open_edit_perspective_editor(&mut self, perspective_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let target = self
+            .perspectives
+            .iter()
+            .find(|p| p.id == perspective_id)
+            .cloned()
+            .or_else(|| self.storage.get_perspective(perspective_id).ok().flatten());
+        let Some(perspective) = target else {
+            self.last_error = Some("未找到要编辑的自定义透视，可能已被删除。".to_string());
+            self.reload_all_recording_error();
+            return false;
+        };
+        match PerspectiveEditorState::open_edit(&perspective) {
+            Ok(editor) => {
+                self.perspective_delete_confirm_id = None;
+                self.perspective_editor = editor;
+                self.perspective_editor_preview_count = self.compute_editor_preview_match_count();
+                self.last_error = None;
+                true
+            }
+            Err(msg) => {
+                self.last_error = Some(msg);
+                false
+            }
+        }
+    }
+
+    /// Persists a validated payload emitted by the custom perspective visual rule editor,
+    /// switches to the Perspectives view, selects the saved perspective, and triggers the 220 ms
+    /// entrance animation when newly created.
+    pub fn save_perspective_payload(
+        &mut self,
+        payload: ValidatedPerspectivePayload,
+    ) -> Option<Uuid> {
+        if let Some(editing_id) = payload.editing_id {
+            match self
+                .storage
+                .update_perspective(editing_id, payload.to_update_input())
+            {
+                Ok(updated) => {
+                    self.perspective_editor.close();
+                    self.perspective_delete_confirm_id = None;
+                    self.active_perspective_selection = PerspectiveSelection::Custom(updated.id);
+                    self.selected_task_id = None;
+                    self.inspector.inspect_project_override = false;
+                    self.inbox_quick_entry_mode = false;
+                    self.clear_search_buffers();
+                    self.push_view_history(BuiltInView::Perspectives);
+                    self.perspective_ui_state.reset_scroll();
+                    self.reload_all_recording_error();
+                    Some(updated.id)
+                }
+                Err(err) => {
+                    self.perspective_editor.validation_error = Some(format_core_error(&err));
+                    self.handle_mutation_error(err);
+                    None
+                }
+            }
+        } else {
+            match self
+                .storage
+                .create_perspective(payload.to_create_input(InsertPosition::Back))
+            {
+                Ok(created) => {
+                    self.perspective_editor.close();
+                    self.perspective_delete_confirm_id = None;
+                    self.active_perspective_selection = PerspectiveSelection::Custom(created.id);
+                    self.selected_task_id = None;
+                    self.inspector.inspect_project_override = false;
+                    self.inbox_quick_entry_mode = false;
+                    self.clear_search_buffers();
+                    self.push_view_history(BuiltInView::Perspectives);
+                    self.perspective_ui_state.reset_scroll();
+                    self.reload_all_recording_error();
+                    self.appear.mark_new(AppearEntity::Perspective(created.id));
+                    Some(created.id)
+                }
+                Err(err) => {
+                    self.perspective_editor.validation_error = Some(format_core_error(&err));
+                    self.handle_mutation_error(err);
+                    None
+                }
+            }
+        }
+    }
+
+    /// Moves a custom perspective one slot upward in sidebar `sort_key` order and reloads.
+    pub fn move_perspective_up(&mut self, perspective_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        match self.storage.move_perspective_up(perspective_id) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Moves a custom perspective one slot downward in sidebar `sort_key` order and reloads.
+    pub fn move_perspective_down(&mut self, perspective_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        match self.storage.move_perspective_down(perspective_id) {
+            Ok(_) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Soft-deletes a custom perspective; if currently selected, falls back cleanly to the
+    /// pinned built-in「今天可做」perspective.
+    pub fn soft_delete_perspective(&mut self, perspective_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        match self.storage.soft_delete_perspective(perspective_id) {
+            Ok(_) => {
+                self.appear
+                    .remove(AppearEntity::Perspective(perspective_id));
+                self.perspective_ui_state
+                    .remove_appearing_perspective(perspective_id);
+                if self.active_perspective_selection == PerspectiveSelection::Custom(perspective_id)
+                {
+                    self.active_perspective_selection = PerspectiveSelection::BuiltInTodayDoable;
+                    self.selected_task_id = None;
+                    self.perspective_ui_state.reset_scroll();
+                }
+                if self.perspective_editor.editing_perspective_id() == Some(perspective_id) {
+                    self.perspective_editor.close();
+                }
+                if self.perspective_delete_confirm_id == Some(perspective_id) {
+                    self.perspective_delete_confirm_id = None;
+                }
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
             }
         }
     }
@@ -3356,6 +3762,9 @@ impl FoveaApp {
                         self.push_view_history(BuiltInView::Inbox);
                     }
                 }
+                BuiltInView::Perspectives => {
+                    self.push_view_history(BuiltInView::Inbox);
+                }
             }
         }
 
@@ -3449,6 +3858,13 @@ impl FoveaApp {
             }
         } else if self.active_view == BuiltInView::Review {
             self.review_model.selected_task_id = self.selected_task_id;
+        } else if self.active_view == BuiltInView::Perspectives {
+            if let Some(tid) = reveal_task_id
+                && self.tasks.iter().any(|item| item.task.id == tid)
+            {
+                self.selected_task_id = Some(tid);
+            }
+            self.perspective_model.selected_task_id = self.selected_task_id;
         }
     }
 
@@ -5445,6 +5861,7 @@ impl FoveaApp {
         self.selected_task_id = Some(next_id);
         self.forecast_model.selected_task_id = Some(next_id);
         self.review_model.selected_task_id = Some(next_id);
+        self.perspective_model.selected_task_id = Some(next_id);
         self.pending_scroll_to_task = Some(next_id);
         self.inspector.inspect_project_override = false;
     }
@@ -5469,6 +5886,8 @@ impl FoveaApp {
             view_switched = self.navigate_to_view(BuiltInView::Forecast);
         } else if ui.action(AppCommand::ViewReview) {
             view_switched = self.navigate_to_view(BuiltInView::Review);
+        } else if ui.action(AppCommand::ViewPerspectives) {
+            view_switched = self.navigate_to_view(BuiltInView::Perspectives);
         } else if ui.action(AppCommand::PrevView) {
             view_switched = self.navigate_to_view(self.active_view.prev());
         } else if ui.action(AppCommand::NextView) {
@@ -5591,6 +6010,10 @@ impl FoveaApp {
             });
             ui.request_repaint();
         }
+        if ui.action(AppCommand::NewPerspective) {
+            let _ = self.open_new_perspective_editor();
+            ui.request_repaint();
+        }
         if ui.action(AppCommand::MarkReviewed)
             && !self.is_searching()
             && self.active_view == BuiltInView::Review
@@ -5609,18 +6032,24 @@ impl FoveaApp {
         }
 
         // Plain keys the shell reads directly. A focused text input or rail item claims them, so
-        // they never act while typing; the open reference dialog does not claim them, so they
-        // are skipped explicitly while it shows.
-        if reference_open {
+        // they never act while typing; open modal dialogs do not claim them, so they are skipped
+        // explicitly while any dialog is open.
+        if reference_open || ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY) {
             return;
         }
         if plain_key_pressed(ui, Key::Delete) {
             let _ = self.soft_delete_selected_task();
             ui.request_repaint();
-        } else if plain_key_pressed(ui, Key::Down) && !self.tasks.is_empty() {
+        } else if !self.rail_handled_plain_nav_key
+            && plain_key_pressed(ui, Key::Down)
+            && !self.tasks.is_empty()
+        {
             self.select_adjacent_task(1);
             ui.request_repaint();
-        } else if plain_key_pressed(ui, Key::Up) && !self.tasks.is_empty() {
+        } else if !self.rail_handled_plain_nav_key
+            && plain_key_pressed(ui, Key::Up)
+            && !self.tasks.is_empty()
+        {
             self.select_adjacent_task(-1);
             ui.request_repaint();
         } else if ui.key_pressed(Key::Escape) {
@@ -5723,7 +6152,8 @@ impl FoveaApp {
             BuiltInView::Inbox
             | BuiltInView::Forecast
             | BuiltInView::Flagged
-            | BuiltInView::Review => None,
+            | BuiltInView::Review
+            | BuiltInView::Perspectives => None,
         };
         let Some(mode) = rename else {
             return false;
@@ -5821,6 +6251,25 @@ impl FoveaApp {
                 };
                 self.select_review_project(ids[target]);
                 self.selected_review_project_id == Some(ids[target])
+            }
+            BuiltInView::Perspectives => {
+                let mut selections =
+                    Vec::with_capacity(1 + self.perspective_model.custom_perspectives.len());
+                selections.push(PerspectiveSelection::BuiltInTodayDoable);
+                selections.extend(
+                    self.perspective_model
+                        .custom_perspectives
+                        .iter()
+                        .map(|item| PerspectiveSelection::Custom(item.id)),
+                );
+                let current = selections
+                    .iter()
+                    .position(|&sel| sel == self.active_perspective_selection);
+                let Some(target) = adjacent_index(current, delta, selections.len()) else {
+                    return false;
+                };
+                self.select_perspective(selections[target]);
+                self.active_perspective_selection == selections[target]
             }
             BuiltInView::Inbox | BuiltInView::Forecast | BuiltInView::Flagged => false,
         }
@@ -6090,6 +6539,7 @@ impl FoveaApp {
             || ui.action(AppCommand::ViewForecast)
             || ui.action(AppCommand::ViewFlagged)
             || ui.action(AppCommand::ViewReview)
+            || ui.action(AppCommand::ViewPerspectives)
             || ui.action(AppCommand::PrevView)
             || ui.action(AppCommand::NextView)
             || ui.action(AppCommand::NavBack)
@@ -6109,7 +6559,11 @@ impl FoveaApp {
                 let mut item_responses: Vec<Response> = Vec::with_capacity(BuiltInView::ALL.len());
 
                 for (idx, &view) in BuiltInView::all().iter().enumerate() {
-                    let count = view.count(&self.counts);
+                    let count = if view == BuiltInView::Perspectives {
+                        self.perspective_today_count as u64
+                    } else {
+                        view.count(&self.counts)
+                    };
                     let selected = !searching && self.active_view == view;
                     let tooltip = match ui.key_for(view.command()) {
                         Some(key) => format!("{} ({key})", view.label()),
@@ -6131,8 +6585,9 @@ impl FoveaApp {
                         .push(DeferredShellAction::NavigateView(view));
                 }
 
-                // Preserve focused-rail Up/Down/Home/End keyboard navigation while preventing
-                // double-stepping when Alt+Up/Alt+Down switches views in `handle_commands`.
+                // Preserve focused-rail bare Up/Down/Home/End keyboard navigation while preventing
+                // double-stepping or hijacking Ctrl/Alt/Shift+Arrow shortcuts (e.g. Ctrl+Up/Down
+                // outline navigation or Ctrl+Shift+Up/Down task reordering).
                 let sync_focus = std::mem::take(&mut self.sync_rail_focus_requested);
                 if let Some(idx) = focused_idx {
                     if sync_focus {
@@ -6141,21 +6596,23 @@ impl FoveaApp {
                             ui.focus(&item_responses[active_idx]);
                         }
                     } else if !nav_command_active {
-                        let target_idx = if ui.key_pressed_on(&item_responses[idx], Key::Down) {
-                            Some((idx + 1) % BuiltInView::ALL.len())
-                        } else if ui.key_pressed_on(&item_responses[idx], Key::Up) {
-                            Some((idx + BuiltInView::ALL.len() - 1) % BuiltInView::ALL.len())
-                        } else if ui.key_pressed_on(&item_responses[idx], Key::Home) {
-                            Some(0)
-                        } else if ui.key_pressed_on(&item_responses[idx], Key::End) {
-                            Some(BuiltInView::ALL.len() - 1)
-                        } else {
-                            None
-                        };
-                        if let Some(target_idx) = target_idx
-                            && self.navigate_to_view(BuiltInView::ALL[target_idx])
-                        {
-                            ui.focus(&item_responses[target_idx]);
+                        let target_idx =
+                            if plain_key_pressed_on(ui, &item_responses[idx], Key::Down) {
+                                Some((idx + 1) % BuiltInView::ALL.len())
+                            } else if plain_key_pressed_on(ui, &item_responses[idx], Key::Up) {
+                                Some((idx + BuiltInView::ALL.len() - 1) % BuiltInView::ALL.len())
+                            } else if plain_key_pressed_on(ui, &item_responses[idx], Key::Home) {
+                                Some(0)
+                            } else if plain_key_pressed_on(ui, &item_responses[idx], Key::End) {
+                                Some(BuiltInView::ALL.len() - 1)
+                            } else {
+                                None
+                            };
+                        if let Some(target_idx) = target_idx {
+                            self.rail_handled_plain_nav_key = true;
+                            if self.navigate_to_view(BuiltInView::ALL[target_idx]) {
+                                ui.focus(&item_responses[target_idx]);
+                            }
                         }
                     }
                 }
@@ -6184,7 +6641,10 @@ impl FoveaApp {
     fn active_outline_width(&self, window_w: f32) -> Option<f32> {
         if !matches!(
             self.active_view,
-            BuiltInView::Projects | BuiltInView::Tags | BuiltInView::Review
+            BuiltInView::Projects
+                | BuiltInView::Tags
+                | BuiltInView::Review
+                | BuiltInView::Perspectives
         ) {
             return None;
         }
@@ -6199,6 +6659,19 @@ impl FoveaApp {
                 for action in render_review_outline(ui, &self.review_model, width) {
                     self.deferred_shell_actions
                         .push(DeferredShellAction::Review(action));
+                }
+            }
+            BuiltInView::Perspectives => {
+                let actions = render_perspective_outline_with_appear_hook(
+                    ui,
+                    &self.perspective_model,
+                    &mut self.perspective_ui_state,
+                    width,
+                    |ui, id| self.appear.progress(ui, AppearEntity::Perspective(id)),
+                );
+                for action in actions {
+                    self.deferred_shell_actions
+                        .push(DeferredShellAction::Perspective(action));
                 }
             }
             BuiltInView::Inbox | BuiltInView::Forecast | BuiltInView::Flagged => {}
@@ -7396,11 +7869,13 @@ impl FoveaApp {
         let searching = self.is_searching();
         let view = self.active_view;
 
-        // Specialized v0.2 full stages: Global Search (`Everywhere`), Forecast (`F-51`), Review (`F-52`).
+        // Specialized full stages: Global Search (`Everywhere`), Forecast (`F-51`), Review (`F-52`),
+        // and Custom Perspectives (`F-53`).
         let is_global_search = searching && self.search_scope == SearchScope::Everywhere;
         let is_forecast = !searching && view == BuiltInView::Forecast;
         let is_review = !searching && view == BuiltInView::Review;
-        if is_global_search || is_forecast || is_review {
+        let is_perspective = !searching && view == BuiltInView::Perspectives;
+        if is_global_search || is_forecast || is_review || is_perspective {
             let mut dismiss_error = false;
             let mut quick_submitted = false;
             let mut exit_inbox_quick_entry = false;
@@ -7538,6 +8013,16 @@ impl FoveaApp {
                     ) {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::Review(act));
+                    }
+                } else if is_perspective {
+                    for act in render_perspective_stage_with_appear(
+                        ui,
+                        &self.perspective_model,
+                        &mut self.perspective_ui_state,
+                        Some(&mut self.appear),
+                    ) {
+                        self.deferred_shell_actions
+                            .push(DeferredShellAction::Perspective(act));
                     }
                 }
             });
@@ -8114,23 +8599,31 @@ impl FoveaApp {
                 };
                 let subtitle = if searching {
                     let trimmed = self.search_query.trim();
-                    match self.view_filter {
-                        TaskViewFilter::All => format!(
-                            "找到 {} 个匹配任务（关键词：「{trimmed}」· 含已完成/已放弃）",
+                    if view == BuiltInView::Perspectives {
+                        format!(
+                            "在透视「{}」中找到 {} 个匹配任务（关键词：「{trimmed}」）",
+                            self.perspective_model.active_title,
                             self.tasks.len()
-                        ),
-                        TaskViewFilter::AvailableOnly => format!(
-                            "找到 {} 个匹配任务（关键词：「{trimmed}」· 仅可执行）",
-                            self.tasks.len()
-                        ),
-                        TaskViewFilter::NextOnly => format!(
-                            "找到 {} 个匹配任务（关键词：「{trimmed}」· 仅下一步）",
-                            self.tasks.len()
-                        ),
-                        TaskViewFilter::Remaining => format!(
-                            "找到 {} 个匹配任务（关键词：「{trimmed}」）",
-                            self.tasks.len()
-                        ),
+                        )
+                    } else {
+                        match self.view_filter {
+                            TaskViewFilter::All => format!(
+                                "找到 {} 个匹配任务（关键词：「{trimmed}」· 含已完成/已放弃）",
+                                self.tasks.len()
+                            ),
+                            TaskViewFilter::AvailableOnly => format!(
+                                "找到 {} 个匹配任务（关键词：「{trimmed}」· 仅可执行）",
+                                self.tasks.len()
+                            ),
+                            TaskViewFilter::NextOnly => format!(
+                                "找到 {} 个匹配任务（关键词：「{trimmed}」· 仅下一步）",
+                                self.tasks.len()
+                            ),
+                            TaskViewFilter::Remaining => format!(
+                                "找到 {} 个匹配任务（关键词：「{trimmed}」）",
+                                self.tasks.len()
+                            ),
+                        }
                     }
                 } else if let Some(folder) = &selected_folder {
                     let path = folder_breadcrumb_path(&self.folders, Some(folder.id));
@@ -8147,7 +8640,8 @@ impl FoveaApp {
                         BuiltInView::Inbox
                         | BuiltInView::Forecast
                         | BuiltInView::Flagged
-                        | BuiltInView::Review => self.tasks.len(),
+                        | BuiltInView::Review
+                        | BuiltInView::Perspectives => self.tasks.len(),
                     };
                     view.count_subtitle_for_filter(display_count, self.view_filter)
                 };
@@ -8262,7 +8756,8 @@ impl FoveaApp {
                         BuiltInView::Projects
                         | BuiltInView::Tags
                         | BuiltInView::Forecast
-                        | BuiltInView::Review => {
+                        | BuiltInView::Review
+                        | BuiltInView::Perspectives => {
                             "快速收集新任务到收件箱… 按 Enter 立即创建".to_string()
                         }
                     }
@@ -9215,6 +9710,58 @@ impl FoveaApp {
                         let _ = self.toggle_task_flagged(task_id);
                     }
                 },
+                DeferredShellAction::Perspective(perspective_action) => match perspective_action {
+                    PerspectiveUiAction::SelectBuiltInTodayDoable => {
+                        self.select_perspective(PerspectiveSelection::BuiltInTodayDoable);
+                    }
+                    PerspectiveUiAction::SelectPerspective(id) => {
+                        self.select_perspective(PerspectiveSelection::Custom(id));
+                    }
+                    PerspectiveUiAction::OpenCreateEditor => {
+                        let _ = self.open_new_perspective_editor();
+                    }
+                    PerspectiveUiAction::CreateFromPreset(preset) => {
+                        let _ = self.open_preset_perspective_editor(preset);
+                    }
+                    PerspectiveUiAction::OpenEditEditor(id) => {
+                        let _ = self.open_edit_perspective_editor(id);
+                    }
+                    PerspectiveUiAction::MovePerspectiveUp(id) => {
+                        let _ = self.move_perspective_up(id);
+                    }
+                    PerspectiveUiAction::MovePerspectiveDown(id) => {
+                        let _ = self.move_perspective_down(id);
+                    }
+                    PerspectiveUiAction::DeletePerspective(id) => {
+                        if self.flush_pending_edits() {
+                            self.perspective_delete_confirm_id = Some(id);
+                            ui.open_dialog(PERSPECTIVE_DELETE_DIALOG_KEY);
+                        }
+                    }
+                    PerspectiveUiAction::ToggleGroupCollapsed(_)
+                    | PerspectiveUiAction::ExpandAllGroups
+                    | PerspectiveUiAction::CollapseAllGroups => {
+                        // `render_perspective_stage` already updated `self.perspective_ui_state`
+                        // in place; repainting is sufficient with zero SQLite I/O.
+                    }
+                    PerspectiveUiAction::SelectTask(task_id) => {
+                        if self.selected_task_id != Some(task_id) {
+                            if self.flush_pending_edits() {
+                                self.selected_task_id = Some(task_id);
+                                self.perspective_model.selected_task_id = Some(task_id);
+                                self.inspector.inspect_project_override = false;
+                            }
+                        } else {
+                            self.inspector.inspect_project_override = false;
+                        }
+                    }
+                    PerspectiveUiAction::ToggleTaskComplete(task_id) => {
+                        let _ = self.toggle_task_completion(task_id);
+                    }
+                    PerspectiveUiAction::ToggleTaskFlag(task_id) => {
+                        let _ = self.toggle_task_flagged(task_id);
+                    }
+                },
                 DeferredShellAction::Search(search_action) => match search_action {
                     SearchUiAction::SetScope(scope) => {
                         self.set_search_scope(scope);
@@ -9339,6 +9886,19 @@ fn plain_key_pressed(ui: &Ui<'_>, key: Key) -> bool {
     ui.key_pressed(key)
         && !ui
             .input()
+            .shortcuts
+            .iter()
+            .any(|shortcut| shortcut.key == KeyCode::Named(key) && shortcut.mods != Mods::default())
+}
+
+/// Whether `key` was pressed on `response` as a bare unmodified key (no `Ctrl`, `Alt`, `Shift`,
+/// or `Cmd`), preventing focused rail items from intercepting chords such as `Ctrl+Up/Down` or
+/// `Ctrl+Shift+Up/Down`.
+fn plain_key_pressed_on(ui: &Ui<'_>, response: &Response, key: Key) -> bool {
+    let input = ui.input();
+    ui.key_pressed_on(response, key)
+        && !input.shift
+        && !input
             .shortcuts
             .iter()
             .any(|shortcut| shortcut.key == KeyCode::Named(key) && shortcut.mods != Mods::default())
@@ -10356,10 +10916,15 @@ impl FoveaApp {
     fn handle_tray_close_requested(&mut self, window_minimized: bool) -> bool {
         use crate::tray::CloseIntent;
 
-        let intent = self
+        let mut intent = self
             .tray
             .as_ref()
             .map_or(CloseIntent::Close, crate::tray::TrayLink::take_close_intent);
+        // Never downgrade a pending deferred `Exit` to `HideToTray` if a duplicate `WM_CLOSE`
+        // arrives before the deferred redraw frame finishes flushing drafts.
+        if self.pending_close_window && self.pending_close_intent == CloseIntent::Exit {
+            intent = CloseIntent::Exit;
+        }
         self.pending_close_intent = intent;
         match intent {
             CloseIntent::Close => self.handle_close_requested(window_minimized),
@@ -10434,6 +10999,95 @@ impl FoveaApp {
             cvar.notify_one();
         }
     }
+
+    /// Declares the two-step delete confirmation dialog for custom perspectives triggered from
+    /// the Perspectives secondary outline.
+    fn render_perspective_delete_confirm_dialog(&mut self, ui: &mut Ui<'_>, palette: &Palette) {
+        let target_id = self.perspective_delete_confirm_id;
+        let target_title = target_id
+            .and_then(|id| self.perspectives.iter().find(|p| p.id == id))
+            .map(|p| p.title.clone())
+            .unwrap_or_else(|| "自定义透视".to_string());
+        let mut confirmed_id: Option<Uuid> = None;
+        let mut cancelled = false;
+
+        ui.dialog(PERSPECTIVE_DELETE_DIALOG_KEY)
+            .title("删除自定义透视")
+            .children(|ui| {
+                ui.text(format!(
+                    "确定要删除自定义透视「{target_title}」吗？删除后不会影响任何任务、项目或标签。"
+                ))
+                .text_size(13)
+                .text_color(palette.text_primary);
+
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    ui.spacer();
+                    if ui
+                        .button("取消")
+                        .outline()
+                        .small()
+                        .aria_label("取消删除自定义透视")
+                        .clicked()
+                    {
+                        cancelled = true;
+                        ui.close_dialog(PERSPECTIVE_DELETE_DIALOG_KEY);
+                    }
+                    if ui
+                        .button("确认删除")
+                        .danger()
+                        .small()
+                        .aria_label("确认删除自定义透视")
+                        .clicked()
+                    {
+                        confirmed_id = target_id;
+                        ui.close_dialog(PERSPECTIVE_DELETE_DIALOG_KEY);
+                    }
+                });
+            });
+
+        if cancelled || !ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY) {
+            self.perspective_delete_confirm_id = None;
+        }
+        if let Some(id) = confirmed_id {
+            let _ = self.soft_delete_perspective(id);
+            ui.request_repaint();
+        }
+    }
+
+    /// Renders the custom perspective visual rule editor modal overlay and executes its emitted
+    /// actions (`DraftChanged`, `Save`, `Delete`, `Cancel`).
+    fn render_and_handle_perspective_editor_modal(&mut self, ui: &mut Ui<'_>) {
+        if !self.perspective_editor.is_open {
+            return;
+        }
+        let ctx = PerspectiveEditorContext {
+            available_tags: &self.perspective_editor_tags,
+            available_projects: &self.perspective_editor_projects,
+            preview_match_count: self.perspective_editor_preview_count,
+        };
+        let actions = render_perspective_editor_modal(ui, &mut self.perspective_editor, &ctx);
+        if actions.is_empty() {
+            return;
+        }
+        for action in actions {
+            match action {
+                PerspectiveEditorAction::DraftChanged => {
+                    self.perspective_editor_preview_count =
+                        self.compute_editor_preview_match_count();
+                }
+                PerspectiveEditorAction::Save(payload) => {
+                    let _ = self.save_perspective_payload(payload);
+                }
+                PerspectiveEditorAction::Delete(id) => {
+                    let _ = self.soft_delete_perspective(id);
+                }
+                PerspectiveEditorAction::Cancel => {
+                    self.perspective_editor.close();
+                }
+            }
+        }
+        ui.request_repaint();
+    }
 }
 
 impl App for FoveaApp {
@@ -10441,6 +11095,7 @@ impl App for FoveaApp {
         self.appear.begin_pass(ui.elapsed());
         self.text_edit.begin_pass(ui);
         self.deferred_shell_actions.clear();
+        self.rail_handled_plain_nav_key = false;
         let (window_w, _) = ui.window_size();
         self.last_window_w = window_w;
         let theme = ui.theme();
@@ -10453,13 +11108,15 @@ impl App for FoveaApp {
             temporal_changed = true;
         }
 
+        let editor_was_open = self.perspective_editor.is_open;
+
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
             // 1. Unified OmniFocus 4 top toolbar
             self.render_toolbar(ui, &palette, window_w);
             ui.container(Style::default().w_fill().h(1).bg(palette.toolbar_divider));
 
             // 2. Main horizontal shell: optional narrow icon rail + optional secondary outline
-            //    sidebar (Projects/Tags) + stage (+ optional inspector)
+            //    sidebar (Projects/Tags/Review/Perspectives) + stage (+ optional inspector)
             ui.row().fill().children(|ui| {
                 let rail_used = if self.show_sidebar {
                     self.render_icon_rail(ui, &palette);
@@ -10487,11 +11144,26 @@ impl App for FoveaApp {
             });
         });
 
-        // Execute deferred mouse/click shell actions and global commands AFTER all UI inputs
-        // (toolbar, outline, stage, and inspector) have consumed same-frame text/IME/paste events
-        // into their draft buffers, so `flush_pending_edits()` never drops trailing text.
-        self.execute_deferred_shell_actions(ui);
-        self.handle_commands(ui);
+        // While the visual custom perspective rule editor modal is open, isolate keyboard and
+        // pointer input inside the modal overlay so background shortcuts/actions stay inert.
+        if editor_was_open {
+            self.deferred_shell_actions.clear();
+            render_shortcut_reference_dialog(ui, &palette, &mut self.shortcut_reference_cursor);
+            self.render_perspective_delete_confirm_dialog(ui, &palette);
+            self.render_and_handle_perspective_editor_modal(ui);
+        } else {
+            self.render_perspective_delete_confirm_dialog(ui, &palette);
+            // Execute deferred mouse/click shell actions and global commands AFTER all UI inputs
+            // (toolbar, outline, stage, and inspector) have consumed same-frame text/IME/paste
+            // events into their draft buffers, so `flush_pending_edits()` never drops trailing
+            // text.
+            self.execute_deferred_shell_actions(ui);
+            self.handle_commands(ui);
+            if self.perspective_editor.is_open {
+                self.render_and_handle_perspective_editor_modal(ui);
+                ui.request_repaint();
+            }
+        }
         self.handle_data_transfer_dialog_results(ui);
         self.handle_global_quick_entry_request(ui);
 
@@ -11292,7 +11964,7 @@ mod tests {
 
         ctx.input.shortcuts.push(Shortcut::new(Key::Up).alt());
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        assert_eq!(app.active_view(), BuiltInView::Review);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
 
         // 3. Removed Alt+R must NOT refresh, while standard Mod+R refreshes counts.
         app.storage_mut()
@@ -11321,7 +11993,7 @@ mod tests {
 
         ctx.input.push_key(Key::End);
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        assert_eq!(app.active_view(), BuiltInView::Review);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
 
         ctx.input.push_key(Key::Home);
         assert!(ctx.frame(&mut target, &mut app).drawn);
@@ -11329,9 +12001,9 @@ mod tests {
 
         ctx.input.push_key(Key::Up);
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        assert_eq!(app.active_view(), BuiltInView::Review);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
 
-        // Alt+Down with simultaneous Key::Down must step once (Review -> Inbox).
+        // Alt+Down with simultaneous Key::Down must step once (Perspectives -> Inbox).
         ctx.input.shortcuts.push(Shortcut::new(Key::Down).alt());
         ctx.input.push_key(Key::Down);
         assert!(ctx.frame(&mut target, &mut app).drawn);
@@ -23581,5 +24253,1249 @@ mod tests {
             resident.request_exit();
             assert!(close_requested(&mut resident));
         }
+
+        #[test]
+        fn duplicate_close_request_during_deferred_exit_never_downgrades_to_hide_to_tray() {
+            let mut app = FoveaApp::with_storage(Storage::open_in_memory().expect("storage"))
+                .expect("FoveaApp should initialize");
+            let (_signals, window) = enable_recording_tray(&mut app);
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+
+            let task_id =
+                type_unsaved_title(&mut ctx, &mut target, &mut app, "原标题", "未提交退出草稿");
+
+            // 1. User clicks tray「退出」while an inspector text input holds focus -> deferred Exit.
+            app.request_exit();
+            assert!(
+                !close_requested(&mut app),
+                "focused input defers Exit for one redraw frame to drain trailing text"
+            );
+            assert!(app.pending_close_window);
+            assert_eq!(app.pending_close_intent, crate::tray::CloseIntent::Exit);
+
+            // 2. Before that redraw frame runs, a duplicate WM_CLOSE arrives without `exit_requested`.
+            //    It must keep `CloseIntent::Exit` instead of downgrading to `HideToTray`.
+            assert!(!close_requested(&mut app));
+            assert!(app.pending_close_window);
+            assert_eq!(app.pending_close_intent, crate::tray::CloseIntent::Exit);
+            assert_eq!(window.hides(), 0);
+
+            // 3. The redraw frame drains & flushes the draft, then closes the window (not hides it).
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(
+                out.close_window,
+                "deferred Exit must still close the window"
+            );
+            assert_eq!(window.hides(), 0, "must not hide to tray after Exit");
+            assert!(
+                !app.pending_close_window,
+                "pending_close_window resets after completing close"
+            );
+            let saved = app
+                .storage()
+                .get_task(task_id)
+                .expect("query task")
+                .expect("task exists");
+            assert_eq!(saved.title, "未提交退出草稿");
+        }
+    }
+
+    // =======================================================================
+    // v0.3 Custom Perspectives (`F-53`) End-to-End `cpui::Offscreen` Test Suite
+    // =======================================================================
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_builtin_doable_today_ctrl7_and_rail_click() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let base_date = NaiveDate::from_ymd_opt(2026, 12, 10).expect("date");
+        let now_local = base_date.and_hms_opt(10, 0, 0).expect("now_local");
+        let now_utc = local_naive_to_utc(now_local, None);
+        app.set_test_clock(Some(now_utc));
+
+        let overdue_due =
+            FloatingLocalDateTime::from_date_and_time(base_date - TimeDelta::days(1), 18, 0)
+                .expect("overdue");
+        let today_due = FloatingLocalDateTime::from_date_and_time(base_date, 23, 59).expect("due");
+        let today_defer =
+            FloatingLocalDateTime::from_date_and_time(base_date, 8, 0).expect("defer today");
+        let future_defer =
+            FloatingLocalDateTime::from_date_and_time(base_date + TimeDelta::days(3), 9, 0)
+                .expect("future defer");
+
+        // 4 tasks that MUST match built-in「今天可做」:
+        let t_overdue = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "逾期紧急处理".to_string(),
+                due_at: Some(overdue_due),
+                ..CreateTaskInput::default()
+            })
+            .expect("overdue task");
+        let t_due_today = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "今日截止报告".to_string(),
+                due_at: Some(today_due),
+                ..CreateTaskInput::default()
+            })
+            .expect("due today task");
+        let t_defer_today = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "今日推迟解锁动作".to_string(),
+                defer_at: Some(today_defer),
+                ..CreateTaskInput::default()
+            })
+            .expect("defer today task");
+        let t_flagged = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "重点标旗事项".to_string(),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("flagged task");
+
+        // 3 tasks that MUST be excluded from built-in「今天可做」:
+        let _t_future = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "未来推迟隐藏项".to_string(),
+                defer_at: Some(future_defer),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("future deferred task");
+        let seq_proj = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "顺序阻塞项目".to_string(),
+                project_type: ProjectType::Sequential,
+                ..CreateProjectInput::default()
+            })
+            .expect("seq project");
+        let _t_seq_first = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "顺序步骤一（未截止无旗标）".to_string(),
+                project_id: Some(seq_proj.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("seq step 1");
+        let _t_seq_blocked = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "顺序步骤二（受阻标旗）".to_string(),
+                project_id: Some(seq_proj.id),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("seq step 2");
+        let t_done = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "已完成标旗任务".to_string(),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("completed task");
+        app.storage_mut()
+            .set_task_status_at(t_done.id, TaskLifecycleStatus::Completed, now_local)
+            .expect("complete task");
+
+        app.refresh().expect("refresh");
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Rail badge on the 7th nav item ("透视") already reflects built-in「今天可做」count (4)
+        // even while still on Inbox!
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert_eq!(app.perspective_today_count(), 4);
+        assert_eq!(
+            find_node_value(&ctx, Role::Link, "透视").as_deref(),
+            Some("4")
+        );
+
+        // 1. Switch to Perspectives via Ctrl+7.
+        ctx.input.shortcuts.push(Shortcut::command('7'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
+        assert_eq!(
+            app.active_perspective_selection(),
+            crate::perspective_ui::PerspectiveSelection::BuiltInTodayDoable
+        );
+        assert_eq!(app.perspective_model().total_matched_tasks, 4);
+        let matched_ids: HashSet<Uuid> = app.tasks().iter().map(|t| t.task.id).collect();
+        assert_eq!(
+            matched_ids,
+            HashSet::from([t_overdue.id, t_due_today.id, t_defer_today.id, t_flagged.id])
+        );
+        assert!(find_text_bounds(&ctx, "逾期紧急处理").is_some());
+        assert!(find_text_bounds(&ctx, "今日截止报告").is_some());
+        assert!(find_text_bounds(&ctx, "今日推迟解锁动作").is_some());
+        assert!(find_text_bounds(&ctx, "重点标旗事项").is_some());
+        assert!(find_text_bounds(&ctx, "未来推迟隐藏项").is_none());
+        assert!(find_text_bounds(&ctx, "顺序步骤二（受阻标旗）").is_none());
+        assert!(find_text_bounds(&ctx, "已完成标旗任务").is_none());
+
+        // 2. Switch back to Inbox, then click the 7th colored rail icon "透视".
+        app.set_active_view(BuiltInView::Inbox);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let persp_rail =
+            find_node_bounds(&ctx, Role::Link, "透视").expect("Perspectives rail icon");
+        click_bounds(&mut ctx, &mut target, &mut app, persp_rail);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_editor_create_custom_rule_preview_save_and_reopen_sqlite() {
+        let dir = std::env::temp_dir().join(format!("fovea-v03-persp-create-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+
+        let created_id: Uuid;
+        let expected_ids: HashSet<Uuid>;
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open file-backed app");
+            let base_date = NaiveDate::from_ymd_opt(2026, 12, 12).expect("date");
+            let now_local = base_date.and_hms_opt(9, 30, 0).expect("now");
+            app.set_test_clock(Some(local_naive_to_utc(now_local, None)));
+
+            let tag_focus = app
+                .storage_mut()
+                .create_tag(CreateTagInput {
+                    title: "深度专注".to_string(),
+                    ..CreateTagInput::default()
+                })
+                .expect("create tag");
+            let tag_other = app
+                .storage_mut()
+                .create_tag(CreateTagInput {
+                    title: "例行杂务".to_string(),
+                    ..CreateTagInput::default()
+                })
+                .expect("create other tag");
+
+            // Matches via estimate <= 15m
+            let t_quick = app
+                .storage_mut()
+                .create_task(CreateTaskInput {
+                    title: "十分钟速办".to_string(),
+                    estimated_minutes: Some(10),
+                    tag_ids: vec![tag_other.id],
+                    due_at: Some(
+                        FloatingLocalDateTime::from_date_and_time(
+                            base_date + TimeDelta::days(2),
+                            18,
+                            0,
+                        )
+                        .expect("due"),
+                    ),
+                    ..CreateTaskInput::default()
+                })
+                .expect("t_quick");
+            // Matches via tag "深度专注" (even though 60m)
+            let t_tagged = app
+                .storage_mut()
+                .create_task(CreateTaskInput {
+                    title: "架构重构评审".to_string(),
+                    estimated_minutes: Some(60),
+                    tag_ids: vec![tag_focus.id],
+                    due_at: Some(
+                        FloatingLocalDateTime::from_date_and_time(
+                            base_date + TimeDelta::days(1),
+                            18,
+                            0,
+                        )
+                        .expect("due"),
+                    ),
+                    ..CreateTaskInput::default()
+                })
+                .expect("t_tagged");
+            // Excluded: 45m and wrong tag
+            let _t_excluded = app
+                .storage_mut()
+                .create_task(CreateTaskInput {
+                    title: "长耗时杂务".to_string(),
+                    estimated_minutes: Some(45),
+                    tag_ids: vec![tag_other.id],
+                    ..CreateTaskInput::default()
+                })
+                .expect("t_excluded");
+            // Excluded: completed despite <= 15m
+            let t_completed = app
+                .storage_mut()
+                .create_task(CreateTaskInput {
+                    title: "已完结快办".to_string(),
+                    estimated_minutes: Some(5),
+                    ..CreateTaskInput::default()
+                })
+                .expect("t_completed");
+            app.storage_mut()
+                .set_task_status_at(t_completed.id, TaskLifecycleStatus::Completed, now_local)
+                .expect("complete");
+
+            expected_ids = HashSet::from([t_quick.id, t_tagged.id]);
+            app.refresh().expect("refresh");
+
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Open visual rule editor via shortcut Ctrl+Shift+O.
+            ctx.input.shortcuts.push(Shortcut::command('o').shift());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(app.perspective_editor().is_open);
+            // Default blank rule is Status(Available) -> matches 3 active tasks.
+            assert_eq!(app.perspective_editor_preview_count(), 3);
+
+            // Configure composite rule: Available AND (Estimate <= 15m OR Tag == 深度专注),
+            // grouped by Tag, sorted by Due Asc.
+            let io_before_edit = app.sqlite_io_count();
+            {
+                let editor = app.perspective_editor_mut();
+                editor.title = "极速或深度专注".to_string();
+                let root_id = editor.root.id;
+                let any_id = editor
+                    .add_nested_group(root_id, crate::perspective_editor::GroupCombinator::Any)
+                    .expect("add nested Any group");
+                // Replace the default child inside `Any` with Estimate(<=15m) + Tags(tag_focus).
+                let default_child_id = match &editor.root.kind {
+                    crate::perspective_editor::RuleDraftKind::All(children) => children
+                        .iter()
+                        .find(|n| n.id == any_id)
+                        .and_then(|n| match &n.kind {
+                            crate::perspective_editor::RuleDraftKind::Any(sub) => {
+                                sub.first().map(|c| c.id)
+                            }
+                            _ => None,
+                        }),
+                    _ => None,
+                };
+                if let Some(cid) = default_child_id {
+                    assert!(
+                        editor.set_leaf_kind(cid, crate::perspective_editor::LeafKind::Estimate)
+                    );
+                }
+                let tag_leaf_id = editor
+                    .add_leaf_to_group(any_id, crate::perspective_editor::LeafKind::Tags)
+                    .expect("add tag leaf");
+                // Attach `tag_focus.id` to the new tag leaf inside the nested Any group.
+                if let crate::perspective_editor::RuleDraftKind::All(root_children) =
+                    &mut editor.root.kind
+                    && let Some(any_node) = root_children.iter_mut().find(|n| n.id == any_id)
+                    && let crate::perspective_editor::RuleDraftKind::Any(any_children) =
+                        &mut any_node.kind
+                    && let Some(tag_node) = any_children.iter_mut().find(|n| n.id == tag_leaf_id)
+                    && let crate::perspective_editor::RuleDraftKind::Tags { tag_ids, .. } =
+                        &mut tag_node.kind
+                {
+                    tag_ids.push(tag_focus.id);
+                }
+                editor.group_by = fovea_core::PerspectiveGroupBy::Tag;
+                editor.sort_by = fovea_core::PerspectiveSortBy::Due;
+                editor.sort_order = fovea_core::SortOrder::Asc;
+            }
+            app.perspective_editor_preview_count = app.compute_editor_preview_match_count();
+            assert_eq!(
+                app.sqlite_io_count(),
+                io_before_edit,
+                "live preview evaluation must execute strictly in-memory (0 SQL)"
+            );
+            assert_eq!(app.perspective_editor_preview_count(), 2);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(
+                find_text_bounds(&ctx, "当前匹配 2 项动作").is_some(),
+                "modal header must display live preview count"
+            );
+
+            // Click「保存透视」button in modal footer.
+            let save_btn =
+                find_node_bounds(&ctx, Role::Button, "保存透视").expect("save perspective button");
+            click_bounds(&mut ctx, &mut target, &mut app, save_btn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            assert!(!app.perspective_editor().is_open, "editor closes on save");
+            assert_eq!(app.active_view(), BuiltInView::Perspectives);
+            assert_eq!(app.perspectives().len(), 1);
+            created_id = app.perspectives()[0].id;
+            assert_eq!(
+                app.active_perspective_selection(),
+                crate::perspective_ui::PerspectiveSelection::Custom(created_id)
+            );
+            assert_eq!(app.perspective_model().total_matched_tasks, 2);
+            assert_eq!(
+                app.tasks()
+                    .iter()
+                    .map(|t| t.task.id)
+                    .collect::<HashSet<_>>(),
+                expected_ids
+            );
+            // Verify AppearTracker registered the newly created perspective.
+            assert!(
+                app.appear
+                    .current_progress(AppearEntity::Perspective(created_id))
+                    .is_some(),
+                "newly created perspective must trigger AppearTracker entrance animation"
+            );
+            // Verify Tag grouping produced 2 distinct tag sections.
+            assert_eq!(app.perspective_model().groups.len(), 2);
+        }
+
+        // Reopen the exact same SQLite database and verify full persistence recovery.
+        {
+            let mut reopened = FoveaApp::open(&db_path).expect("reopen file-backed app");
+            let base_date = NaiveDate::from_ymd_opt(2026, 12, 12).expect("date");
+            let now_local = base_date.and_hms_opt(9, 30, 0).expect("now");
+            reopened.set_test_clock(Some(local_naive_to_utc(now_local, None)));
+            reopened.set_active_view(BuiltInView::Perspectives);
+            assert_eq!(reopened.perspectives().len(), 1);
+            assert_eq!(reopened.perspectives()[0].id, created_id);
+            assert_eq!(reopened.perspectives()[0].title, "极速或深度专注");
+
+            reopened.select_perspective(crate::perspective_ui::PerspectiveSelection::Custom(
+                created_id,
+            ));
+            assert_eq!(reopened.perspective_model().total_matched_tasks, 2);
+            assert_eq!(
+                reopened
+                    .tasks()
+                    .iter()
+                    .map(|t| t.task.id)
+                    .collect::<HashSet<_>>(),
+                expected_ids
+            );
+            assert_eq!(
+                reopened.perspective_model().active_spec.group_by,
+                fovea_core::PerspectiveGroupBy::Tag
+            );
+            assert_eq!(
+                reopened.perspective_model().active_spec.sort_by,
+                fovea_core::PerspectiveSortBy::Due
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_edit_reorder_and_two_step_delete_fallback_to_today() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+
+        let _t_flagged = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "旗标待办".to_string(),
+                flagged: true,
+                estimated_minutes: Some(10),
+                ..CreateTaskInput::default()
+            })
+            .expect("flagged");
+        let _t_plain = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "普通待办".to_string(),
+                estimated_minutes: Some(30),
+                ..CreateTaskInput::default()
+            })
+            .expect("plain");
+
+        let p1 = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::QuickActions15m
+                    .to_create_input()
+                    .expect("preset 1"),
+            )
+            .expect("create p1");
+        let p2 = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::HighPriorityFlagged
+                    .to_create_input()
+                    .expect("preset 2"),
+            )
+            .expect("create p2");
+
+        app.set_active_view(BuiltInView::Perspectives);
+        app.select_perspective(crate::perspective_ui::PerspectiveSelection::Custom(p1.id));
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Edit rules via stage header「编辑规则」button.
+        let edit_btn = find_node_bounds(&ctx, Role::Button, "编辑当前透视规则")
+            .expect("stage edit rules button");
+        click_bounds(&mut ctx, &mut target, &mut app, edit_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.perspective_editor().is_open);
+        assert_eq!(
+            app.perspective_editor().editing_perspective_id(),
+            Some(p1.id)
+        );
+
+        {
+            let editor = app.perspective_editor_mut();
+            editor.title = "全部可执行（已改名）".to_string();
+            editor.apply_preset(crate::perspective_editor::PerspectivePreset::BlankAvailable);
+            editor.group_by = fovea_core::PerspectiveGroupBy::Flagged;
+        }
+        let save_btn =
+            find_node_bounds(&ctx, Role::Button, "保存透视").expect("save edited perspective");
+        click_bounds(&mut ctx, &mut target, &mut app, save_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.perspective_model().active_title, "全部可执行（已改名）");
+        assert_eq!(app.perspective_model().total_matched_tasks, 2);
+        assert_eq!(
+            app.perspective_model().active_spec.group_by,
+            fovea_core::PerspectiveGroupBy::Flagged
+        );
+
+        // 2. Reorder custom perspectives in outline (MovePerspectiveDown / MovePerspectiveUp).
+        assert_eq!(
+            app.perspectives().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![p1.id, p2.id]
+        );
+        let down_btn = find_node_bounds(&ctx, Role::Button, "下移透视：全部可执行（已改名）")
+            .expect("move down button");
+        click_bounds(&mut ctx, &mut target, &mut app, down_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.perspectives().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![p2.id, p1.id]
+        );
+
+        let up_btn = find_node_bounds(&ctx, Role::Button, "上移透视：全部可执行（已改名）")
+            .expect("move up button");
+        click_bounds(&mut ctx, &mut target, &mut app, up_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.perspectives().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![p1.id, p2.id]
+        );
+
+        // 3. Two-step delete from outline trash button: cancel preserves, confirm deletes & falls
+        //    back to built-in「今天可做」.
+        let del_btn = find_node_bounds(&ctx, Role::Button, "删除透视：全部可执行（已改名）")
+            .expect("outline delete button");
+        click_bounds(&mut ctx, &mut target, &mut app, del_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.perspectives().len(),
+            2,
+            "first click only opens confirmation"
+        );
+
+        let cancel_btn = find_node_bounds(&ctx, Role::Button, "取消删除自定义透视")
+            .expect("cancel delete dialog button");
+        click_bounds(&mut ctx, &mut target, &mut app, cancel_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.perspectives().len(),
+            2,
+            "cancel must preserve perspective"
+        );
+
+        let del_btn2 = find_node_bounds(&ctx, Role::Button, "删除透视：全部可执行（已改名）")
+            .expect("outline delete button second click");
+        click_bounds(&mut ctx, &mut target, &mut app, del_btn2);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let confirm_btn = find_node_bounds(&ctx, Role::Button, "确认删除自定义透视")
+            .expect("confirm delete dialog button");
+        click_bounds(&mut ctx, &mut target, &mut app, confirm_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(
+            app.perspectives().iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![p2.id]
+        );
+        assert_eq!(
+            app.active_perspective_selection(),
+            crate::perspective_ui::PerspectiveSelection::BuiltInTodayDoable,
+            "deleting the active custom perspective must fall back to built-in「今天可做」"
+        );
+
+        // 4. Two-step delete from inside editor modal deletes p2 as well.
+        app.select_perspective(crate::perspective_ui::PerspectiveSelection::Custom(p2.id));
+        assert!(app.open_edit_perspective_editor(p2.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let modal_del =
+            find_node_bounds(&ctx, Role::Button, "删除透视").expect("modal delete button");
+        click_bounds(&mut ctx, &mut target, &mut app, modal_del);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.perspective_editor().confirming_delete);
+        assert_eq!(app.perspectives().len(), 1);
+        let modal_confirm = find_node_bounds(&ctx, Role::Button, "确认删除透视")
+            .expect("modal confirm delete button");
+        click_bounds(&mut ctx, &mut target, &mut app, modal_confirm);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.perspective_editor().is_open);
+        assert!(app.perspectives().is_empty());
+        assert_eq!(
+            app.active_perspective_selection(),
+            crate::perspective_ui::PerspectiveSelection::BuiltInTodayDoable
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_stage_complete_repeat_flag_and_inspector_sync() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let base_date = NaiveDate::from_ymd_opt(2026, 12, 14).expect("date");
+        let now_local = base_date.and_hms_opt(10, 0, 0).expect("now");
+        app.set_test_clock(Some(local_naive_to_utc(now_local, None)));
+
+        let today_due = FloatingLocalDateTime::from_date_and_time(base_date, 18, 0).expect("due");
+        let t_repeat = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "每日站会复盘".to_string(),
+                due_at: Some(today_due),
+                flagged: false,
+                repeat_rule: Some(
+                    RepeatRule::new(
+                        fovea_core::RepeatAnchor::FixedSchedule,
+                        fovea_core::RepeatUnit::Days,
+                        1,
+                    )
+                    .expect("daily repeat rule"),
+                ),
+                ..CreateTaskInput::default()
+            })
+            .expect("repeating task");
+        let t_flagged = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "重要方案定稿".to_string(),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("flagged task");
+
+        app.set_active_view(BuiltInView::Perspectives);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.perspective_today_count(), 2);
+
+        // 1. Click task row in perspective stage -> syncs selected_task_id & right-hand inspector.
+        let row_bounds = find_text_bounds(&ctx, "重要方案定稿").expect("task row bounds");
+        click_bounds(&mut ctx, &mut target, &mut app, row_bounds);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(t_flagged.id));
+        assert_eq!(app.perspective_model().selected_task_id, Some(t_flagged.id));
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input must appear when selecting perspective task");
+
+        // 2. Edit task title in inspector and toggle flag -> flushes draft & updates perspective
+        //    list and left rail badge immediately.
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.text.push_str("（终版）");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        // Unflagging t_flagged via its perspective row flag button flushes title draft first and
+        // removes it from「今天可做」(since it has no due/defer date).
+        let flag_btn =
+            find_node_bounds(&ctx, Role::Button, "切换旗标：重要方案定稿").expect("flag button");
+        click_bounds(&mut ctx, &mut target, &mut app, flag_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let updated = app
+            .storage()
+            .get_task(t_flagged.id)
+            .expect("get task")
+            .expect("exists");
+        assert_eq!(updated.title, "重要方案定稿（终版）");
+        assert!(!updated.flagged);
+        assert_eq!(app.perspective_today_count(), 1);
+        assert_eq!(
+            find_node_value(&ctx, Role::Link, "透视").as_deref(),
+            Some("1")
+        );
+
+        // 3. Click completion circle on the repeating task -> completes current occurrence and
+        //    spawns tomorrow's next occurrence automatically; today count drops to 0.
+        let complete_btn = find_node_bounds(&ctx, Role::CheckBox, "完成状态：每日站会复盘")
+            .or_else(|| find_node_bounds(&ctx, Role::Button, "完成状态：每日站会复盘"))
+            .expect("completion checkbox");
+        click_bounds(&mut ctx, &mut target, &mut app, complete_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.perspective_today_count(), 0);
+        let all_ws = app
+            .storage()
+            .list_workspace_tasks_at(now_local)
+            .expect("list workspace tasks");
+        let spawned = all_ws
+            .iter()
+            .find(|item| {
+                item.task.id != t_repeat.id
+                    && item.task.title == "每日站会复盘"
+                    && item.task.lifecycle_status() == TaskLifecycleStatus::Active
+            })
+            .expect("repeating task must spawn next occurrence");
+        assert_eq!(
+            spawned.task.due_at.as_ref().map(|d| d.date()),
+            Some(base_date + TimeDelta::days(1))
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_current_view_search_strictly_scoped_multi_token() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let base_date = NaiveDate::from_ymd_opt(2026, 12, 15).expect("date");
+        let now_local = base_date.and_hms_opt(10, 0, 0).expect("now");
+        app.set_test_clock(Some(local_naive_to_utc(now_local, None)));
+
+        let folder = app
+            .storage_mut()
+            .create_folder(CreateFolderInput {
+                title: "前端架构".to_string(),
+                ..CreateFolderInput::default()
+            })
+            .expect("folder");
+        let project = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "渲染管线".to_string(),
+                folder_id: Some(folder.id),
+                ..CreateProjectInput::default()
+            })
+            .expect("project");
+        let tag = app
+            .storage_mut()
+            .create_tag(CreateTagInput {
+                title: "性能评审".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("tag");
+
+        // Inside「今天可做」(flagged) AND matches multi-token "前端 性能 基准" (folder + tag + note).
+        let in_today_match = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "软渲染帧率优化".to_string(),
+                note: Some("整理基准测试曲线".to_string()),
+                project_id: Some(project.id),
+                tag_ids: vec![tag.id],
+                flagged: true,
+                estimated_minutes: Some(15),
+                ..CreateTaskInput::default()
+            })
+            .expect("in_today_match");
+        // Inside「今天可做」but does NOT match "基准".
+        let _in_today_other = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "按钮配色微调".to_string(),
+                project_id: Some(project.id),
+                tag_ids: vec![tag.id],
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("in_today_other");
+        // OUTSIDE「今天可做」(not flagged, no due/defer) YET has exact same keywords!
+        let _outside_today_same_words = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "前端性能基准远期规划".to_string(),
+                note: Some("基准对比脚本".to_string()),
+                project_id: Some(project.id),
+                tag_ids: vec![tag.id],
+                flagged: false,
+                estimated_minutes: Some(60),
+                ..CreateTaskInput::default()
+            })
+            .expect("outside_today_same_words");
+
+        let quick_persp = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::QuickActions15m
+                    .to_create_input()
+                    .expect("preset"),
+            )
+            .expect("quick persp");
+
+        app.set_active_view(BuiltInView::Perspectives);
+        assert_eq!(app.search_scope(), SearchScope::CurrentView);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Focus search with Ctrl+F and type multi-word query across folder + tag + note.
+        ctx.input.shortcuts.push(Shortcut::command('f'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("前端 性能 基准");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(
+            app.tasks().iter().map(|t| t.task.id).collect::<Vec<_>>(),
+            vec![in_today_match.id],
+            "CurrentView search in built-in「今天可做」must never leak outside tasks"
+        );
+        assert!(find_text_bounds(&ctx, "软渲染帧率优化").is_some());
+        assert!(find_text_bounds(&ctx, "前端性能基准远期规划").is_none());
+
+        // Switch to custom perspective (estimate <= 15m) and repeat multi-word search.
+        app.select_perspective(crate::perspective_ui::PerspectiveSelection::Custom(
+            quick_persp.id,
+        ));
+        app.set_search_query("前端 基准");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.tasks().iter().map(|t| t.task.id).collect::<Vec<_>>(),
+            vec![in_today_match.id],
+            "CurrentView search in custom perspective must stay strictly within its matched set"
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_json_export_and_import_merge_refreshes_outline() {
+        let dir = std::env::temp_dir().join(format!("fovea-v03-persp-json-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let export_path = dir.join("workspace-with-perspectives.json");
+
+        // Workspace A creates a custom perspective and matching task, then exports JSON.
+        let exported_persp_id: Uuid;
+        {
+            let mut app_a = FoveaApp::with_storage(Storage::open_in_memory().expect("storage a"))
+                .expect("app a");
+            let _ = app_a
+                .storage_mut()
+                .create_task(CreateTaskInput {
+                    title: "导入后的短时任务".to_string(),
+                    estimated_minutes: Some(10),
+                    flagged: true,
+                    ..CreateTaskInput::default()
+                })
+                .expect("task");
+            let spec = fovea_core::PerspectiveSpec {
+                rule: fovea_core::PerspectiveRule::all([
+                    fovea_core::PerspectiveRule::Status(fovea_core::StatusCondition::Available),
+                    fovea_core::PerspectiveRule::Estimate(fovea_core::EstimateCondition::AtMost(
+                        15,
+                    )),
+                ]),
+                group_by: fovea_core::PerspectiveGroupBy::Project,
+                sort_by: fovea_core::PerspectiveSortBy::Estimate,
+                sort_order: fovea_core::SortOrder::Asc,
+            };
+            let persp = app_a
+                .storage_mut()
+                .create_perspective(fovea_core::CreatePerspectiveInput {
+                    title: "导入同步透视".to_string(),
+                    icon: Some("🚀".to_string()),
+                    filter_rules_json: spec.filter_rules_json().expect("json"),
+                    group_by: spec.group_by.to_column().map(str::to_string),
+                    sort_by: spec.sort_by.to_column().map(str::to_string),
+                    sort_order: spec.sort_order,
+                    position: fovea_core::InsertPosition::Back,
+                })
+                .expect("persp");
+            exported_persp_id = persp.id;
+            assert!(app_a.export_data_to(&export_path).is_some());
+        }
+
+        // Workspace B starts empty on Perspectives view, imports JSON, and verifies immediate UI sync.
+        let mut app_b =
+            FoveaApp::with_storage(Storage::open_in_memory().expect("storage b")).expect("app b");
+        app_b.set_active_view(BuiltInView::Perspectives);
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app_b).drawn);
+        assert!(app_b.perspectives().is_empty());
+
+        let report = app_b
+            .import_data_from(&export_path)
+            .expect("import should succeed");
+        assert_eq!(report.perspectives.inserted, 1);
+        assert_eq!(report.tasks.inserted, 1);
+        assert!(ctx.frame(&mut target, &mut app_b).drawn);
+
+        assert_eq!(app_b.perspectives().len(), 1);
+        assert_eq!(app_b.perspectives()[0].id, exported_persp_id);
+        assert_eq!(app_b.perspective_today_count(), 1);
+        assert!(
+            find_text_bounds(&ctx, "导入同步透视").is_some(),
+            "imported custom perspective must immediately appear in the outline"
+        );
+        assert_eq!(
+            app_b.perspective_model().custom_perspectives[0].matched_count,
+            1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_temporal_boundary_and_midnight_rollover_auto_refresh() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let day1 = NaiveDate::from_ymd_opt(2026, 12, 16).expect("day1");
+        let t1_local = day1.and_hms_opt(10, 0, 0).expect("10:00");
+        app.set_test_clock(Some(local_naive_to_utc(t1_local, None)));
+
+        let defer_afternoon =
+            FloatingLocalDateTime::from_date_and_time(day1, 14, 0).expect("14:00");
+        let due_day2 = FloatingLocalDateTime::from_date_and_time(day1 + TimeDelta::days(1), 18, 0)
+            .expect("day2 due");
+        let t_afternoon = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "下午两点解锁动作".to_string(),
+                defer_at: Some(defer_afternoon),
+                ..CreateTaskInput::default()
+            })
+            .expect("afternoon task");
+        let t_tomorrow = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "次日截止动作".to_string(),
+                due_at: Some(due_day2),
+                ..CreateTaskInput::default()
+            })
+            .expect("tomorrow task");
+
+        app.set_active_view(BuiltInView::Perspectives);
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.perspective_today_count(), 0);
+        assert!(app.tasks().is_empty());
+
+        // 1. Cross intra-day defer boundary (14:01) -> auto-refreshes without F5!
+        let t2_local = day1.and_hms_opt(14, 1, 0).expect("14:01");
+        app.set_test_clock(Some(local_naive_to_utc(t2_local, None)));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.perspective_today_count(), 1);
+        assert_eq!(
+            app.tasks().iter().map(|t| t.task.id).collect::<Vec<_>>(),
+            vec![t_afternoon.id]
+        );
+
+        // 2. Cross local midnight to day2 (00:05) -> tomorrow's due task enters「今天可做」!
+        let t3_local = (day1 + TimeDelta::days(1))
+            .and_hms_opt(0, 5, 0)
+            .expect("day2 00:05");
+        app.set_test_clock(Some(local_naive_to_utc(t3_local, None)));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.perspective_today_count(), 1);
+        assert_eq!(
+            app.tasks().iter().map(|t| t.task.id).collect::<Vec<_>>(),
+            vec![t_tomorrow.id]
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_steady_state_30_frames_zero_sql_zero_repaint() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let base_date = NaiveDate::from_ymd_opt(2026, 12, 18).expect("date");
+        let now_local = base_date.and_hms_opt(11, 0, 0).expect("now");
+        app.set_test_clock(Some(local_naive_to_utc(now_local, None)));
+
+        let proj_a = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "核心引擎".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("proj_a");
+        let proj_b = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "桌面交互".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("proj_b");
+        for i in 1..=6 {
+            let _ = app
+                .storage_mut()
+                .create_task(CreateTaskInput {
+                    title: format!("稳态分组任务 #{i}"),
+                    project_id: Some(if i % 2 == 0 { proj_a.id } else { proj_b.id }),
+                    estimated_minutes: Some(10),
+                    flagged: i <= 2,
+                    ..CreateTaskInput::default()
+                })
+                .expect("task");
+        }
+        let persp = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::QuickActions15m
+                    .to_create_input()
+                    .expect("preset"),
+            )
+            .expect("persp");
+
+        app.set_active_view(BuiltInView::Perspectives);
+        app.select_perspective(crate::perspective_ui::PerspectiveSelection::Custom(
+            persp.id,
+        ));
+        assert!(app.perspective_model().groups.len() >= 2);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        // Settle initial layout frames (first frame measures widths).
+        for _ in 0..3 {
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+
+        let io_before = app.sqlite_io_count();
+        for frame_idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                app.sqlite_io_count(),
+                io_before,
+                "steady frame #{frame_idx} must execute strictly 0 SQL queries"
+            );
+            assert!(
+                !out.repaint,
+                "steady frame #{frame_idx} must keep repaint == false"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_presets_duplicate_template_and_modal_isolation() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let task = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "背景保护任务".to_string(),
+                flagged: true,
+                estimated_minutes: Some(10),
+                ..CreateTaskInput::default()
+            })
+            .expect("task");
+
+        app.set_active_view(BuiltInView::Perspectives);
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Select the background task first so we can verify Delete does not delete it while modal is open.
+        let task_bounds = find_text_bounds(&ctx, "背景保护任务").expect("task bounds");
+        click_bounds(&mut ctx, &mut target, &mut app, task_bounds);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(task.id));
+
+        // 1. Click「以此为模板新建透视」on built-in「今天可做」stage header.
+        let dup_btn = find_node_bounds(&ctx, Role::Button, "以今天可做为模板新建透视")
+            .expect("duplicate built-in button");
+        click_bounds(&mut ctx, &mut target, &mut app, dup_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.perspective_editor().is_open);
+        assert_eq!(app.perspective_editor().title, "今天可做（自定义）");
+        assert_eq!(app.perspective_editor_preview_count(), 1);
+
+        // 2. While modal is open, Delete and Ctrl+1 must NOT delete background task or switch view!
+        ctx.input.push_key(Key::Delete);
+        ctx.input.shortcuts.push(Shortcut::command('1'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
+        assert!(
+            app.storage().get_task(task.id).expect("get").is_some(),
+            "background task must not be deleted while editor modal is open"
+        );
+
+        // 3. Pressing Escape closes the modal without leaving Perspectives view.
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.perspective_editor().is_open);
+
+        // 4. Clicking an outline quick-starter preset card opens editor pre-populated with that preset.
+        let preset_card = find_text_bounds(&ctx, "快速行动 ≤15m").expect("quick preset card");
+        click_bounds(&mut ctx, &mut target, &mut app, preset_card);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.perspective_editor().is_open);
+        assert_eq!(app.perspective_editor().title, "快速行动 ≤15m");
+        assert_eq!(app.perspective_editor_preview_count(), 1);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_hardening_focused_rail_does_not_hijack_ctrl_arrow_shortcuts() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let p1 = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::QuickActions15m
+                    .to_create_input()
+                    .expect("p1"),
+            )
+            .expect("create p1");
+        app.set_active_view(BuiltInView::Perspectives);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Focus the 7th rail item ("透视").
+        let rail_item = find_node_bounds(&ctx, Role::Link, "透视").expect("Perspectives rail");
+        click_bounds(&mut ctx, &mut target, &mut app, rail_item);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
+        assert_eq!(
+            app.active_perspective_selection(),
+            crate::perspective_ui::PerspectiveSelection::BuiltInTodayDoable
+        );
+
+        // Send Ctrl+Down with simultaneous bare Key::Down (as winit delivers).
+        // The focused rail item MUST NOT switch BuiltInView away from Perspectives; instead,
+        // Ctrl+Down steps the Perspectives secondary outline to custom perspective p1!
+        ctx.input.shortcuts.push(Shortcut::command(Key::Down));
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.active_view(),
+            BuiltInView::Perspectives,
+            "focused rail must not intercept Ctrl+Down"
+        );
+        assert_eq!(
+            app.active_perspective_selection(),
+            crate::perspective_ui::PerspectiveSelection::Custom(p1.id),
+            "Ctrl+Down must advance the secondary outline selection"
+        );
+
+        // Similarly Ctrl+Up steps back to built-in「今天可做」without switching BuiltInView.
+        ctx.input.shortcuts.push(Shortcut::command(Key::Up));
+        ctx.input.push_key(Key::Up);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Perspectives);
+        assert_eq!(
+            app.active_perspective_selection(),
+            crate::perspective_ui::PerspectiveSelection::BuiltInTodayDoable
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_editor_flushes_pending_inspector_draft_before_opening() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let task = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "草稿原始标题".to_string(),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("task");
+
+        app.set_active_view(BuiltInView::Perspectives);
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let task_bounds = find_text_bounds(&ctx, "草稿原始标题").expect("task bounds");
+        click_bounds(&mut ctx, &mut target, &mut app, task_bounds);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let title_input =
+            find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").expect("title input");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.text.push_str("（已编辑）");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Without blurring the inspector input, press Ctrl+Shift+O to open perspective editor.
+        ctx.input.shortcuts.push(Shortcut::command('o').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.perspective_editor().is_open);
+
+        let saved = app
+            .storage()
+            .get_task(task.id)
+            .expect("query task")
+            .expect("task exists");
+        assert_eq!(
+            saved.title, "草稿原始标题（已编辑）",
+            "opening perspective editor must flush pending inspector drafts first"
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_perspective_group_collapse_expand_and_dark_theme_render() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let proj = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "深色分组项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("project");
+        let _ = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "项目内快办".to_string(),
+                project_id: Some(proj.id),
+                estimated_minutes: Some(10),
+                ..CreateTaskInput::default()
+            })
+            .expect("proj task");
+        let _ = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "收件箱快办".to_string(),
+                estimated_minutes: Some(5),
+                ..CreateTaskInput::default()
+            })
+            .expect("inbox task");
+        let persp = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::QuickActions15m
+                    .to_create_input()
+                    .expect("preset"),
+            )
+            .expect("persp");
+
+        app.set_active_view(BuiltInView::Perspectives);
+        app.select_perspective(crate::perspective_ui::PerspectiveSelection::Custom(
+            persp.id,
+        ));
+        assert_eq!(app.perspective_model().groups.len(), 2);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::dark());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(find_text_bounds(&ctx, "项目内快办").is_some());
+        assert!(find_text_bounds(&ctx, "收件箱快办").is_some());
+
+        // Collapsing all groups executes with strictly 0 SQLite I/O and hides task rows.
+        let io_before = app.sqlite_io_count();
+        let collapse_btn = find_node_bounds(&ctx, Role::Button, "折叠全部透视分组")
+            .expect("collapse all groups button");
+        click_bounds(&mut ctx, &mut target, &mut app, collapse_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.sqlite_io_count(), io_before);
+        assert!(find_text_bounds(&ctx, "项目内快办").is_none());
+        assert!(find_text_bounds(&ctx, "收件箱快办").is_none());
+
+        // Expanding all groups restores task rows with strictly 0 SQLite I/O.
+        let expand_btn = find_node_bounds(&ctx, Role::Button, "展开全部透视分组")
+            .expect("expand all groups button");
+        click_bounds(&mut ctx, &mut target, &mut app, expand_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.sqlite_io_count(), io_before);
+        assert!(find_text_bounds(&ctx, "项目内快办").is_some());
+        assert!(find_text_bounds(&ctx, "收件箱快办").is_some());
     }
 }
