@@ -17,6 +17,7 @@ mod inspector;
 pub mod notifier;
 mod outline;
 pub mod paths;
+pub mod perspective_editor;
 pub mod repeat_ui;
 pub mod review_ui;
 pub mod search_ui;
