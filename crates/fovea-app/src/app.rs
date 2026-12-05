@@ -454,6 +454,9 @@ pub struct FoveaApp {
     /// System tray residency (`F-05`); `None` until [`FoveaApp::enable_tray_mode`], so closing
     /// the window ends the process exactly as before.
     tray: Option<crate::tray::TrayLink>,
+    /// Runtime `WM_SETICON` (`ICON_SMALL` / `ICON_BIG`) owner for the native desktop window;
+    /// disabled until [`FoveaApp::enable_window_icon`] so headless tests never touch real HWNDs.
+    window_icon: crate::app_icon::MainWindowIconState,
     last_error: Option<String>,
     /// Outcome of the most recent successful JSON export or import in this session.
     last_data_transfer_notice: Option<DataTransferNotice>,
@@ -637,6 +640,7 @@ impl FoveaApp {
             pending_close_window: false,
             pending_close_intent: crate::tray::CloseIntent::Close,
             tray: None,
+            window_icon: crate::app_icon::MainWindowIconState::default(),
             last_error: None,
             last_data_transfer_notice: None,
             daily_backup: None,
@@ -10887,6 +10891,12 @@ impl FoveaApp {
         flushed
     }
 
+    /// Enables runtime attachment of the Focal Check `ICON_SMALL` / `ICON_BIG` handles to the
+    /// native desktop main window once it exists. Opt-in from [`crate::run`] only.
+    pub(crate) fn enable_window_icon(&mut self) {
+        self.window_icon.enable();
+    }
+
     /// Turns on system tray residency (`F-05`): from now on closing the main window flushes
     /// drafts exactly as closing did and then hides the window instead of ending the process,
     /// and the tray menu's `退出` flushes and really exits. Only `crate::run` enables it, so
@@ -11065,7 +11075,10 @@ impl FoveaApp {
             available_projects: &self.perspective_editor_projects,
             preview_match_count: self.perspective_editor_preview_count,
         };
-        let actions = render_perspective_editor_modal(ui, &mut self.perspective_editor, &ctx);
+        let actions = ui.key(
+            crate::perspective_editor::PERSPECTIVE_EDITOR_DIALOG_KEY,
+            |ui| render_perspective_editor_modal(ui, &mut self.perspective_editor, &ctx),
+        );
         if actions.is_empty() {
             return;
         }
@@ -11092,6 +11105,7 @@ impl FoveaApp {
 
 impl App for FoveaApp {
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        self.window_icon.ensure_applied();
         self.appear.begin_pass(ui.elapsed());
         self.text_edit.begin_pass(ui);
         self.deferred_shell_actions.clear();

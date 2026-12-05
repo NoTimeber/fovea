@@ -310,90 +310,19 @@ pub(crate) fn menu_command(id: u32) -> Option<MenuCommand> {
     }
 }
 
-/// Accent of the light theme (`0x2E90FA`, see [`crate::window_options`]) as `(r, g, b)`.
-const ICON_ACCENT: (u8, u8, u8) = (0x2E, 0x90, 0xFA);
-
-/// Renders the tray icon: an accent disc with a white ring around a centre dot, a focus point
-/// ("fovea"), anti-aliased with 4×4 supersampling. Returns `size × size` straight-alpha BGRA
-/// pixels, top row first. Drawn at the exact small-icon size of the display so it stays crisp at
-/// any scale (`size` is clamped to `8..=256`).
+/// Renders the Fovea "Focal Check" tray icon via [`crate::app_icon::render_fovea_icon_bgra`].
+/// Returns `size × size` straight-alpha BGRA pixels, top row first (`size` is clamped to
+/// `8..=512`).
+#[cfg(test)]
 pub(crate) fn render_tray_icon_bgra(size: u32) -> Vec<u8> {
-    const SUB: u32 = 4;
-    let size = size.clamp(8, 256);
-    let side = size as usize;
-    let mut pixels = vec![0u8; side * side * 4];
-    let extent = size as f32;
-    let centre = extent / 2.0;
-    let outer = extent * 0.47;
-    let ring_outer = extent * 0.31;
-    let ring_inner = extent * 0.19;
-    for y in 0..side {
-        for x in 0..side {
-            let mut inside = 0u32;
-            let mut white = 0u32;
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let fx = x as f32 + (sx as f32 + 0.5) / SUB as f32 - centre;
-                    let fy = y as f32 + (sy as f32 + 0.5) / SUB as f32 - centre;
-                    let distance = (fx * fx + fy * fy).sqrt();
-                    if distance <= outer {
-                        inside += 1;
-                        if (ring_inner..=ring_outer).contains(&distance) {
-                            white += 1;
-                        }
-                    }
-                }
-            }
-            if inside == 0 {
-                continue;
-            }
-            let mix = |accent: u8| -> u8 {
-                ((u32::from(accent) * (inside - white) + 255 * white) / inside) as u8
-            };
-            let offset = (y * side + x) * 4;
-            pixels[offset] = mix(ICON_ACCENT.2);
-            pixels[offset + 1] = mix(ICON_ACCENT.1);
-            pixels[offset + 2] = mix(ICON_ACCENT.0);
-            pixels[offset + 3] = ((inside * 255 + SUB * SUB / 2) / (SUB * SUB)) as u8;
-        }
-    }
-    pixels
+    crate::app_icon::render_fovea_icon_bgra(size)
 }
 
-/// Packs `size × size` BGRA pixels into the in-memory icon resource format that
-/// `CreateIconFromResourceEx` reads: a `BITMAPINFOHEADER` of double height, the 32-bit colour
-/// rows bottom-up, then the 1-bit AND mask bottom-up (set where fully transparent, for paths that
-/// ignore alpha). `None` if `bgra` does not hold `size × size` pixels.
+/// Packs `size × size` BGRA pixels into a standard 32-bit DIB icon frame via
+/// [`crate::app_icon::encode_ico_dib_frame`].
+#[cfg(test)]
 pub(crate) fn icon_resource_bytes(size: u32, bgra: &[u8]) -> Option<Vec<u8>> {
-    let side = size as usize;
-    if side == 0 || bgra.len() != side * side * 4 {
-        return None;
-    }
-    let row_bytes = side * 4;
-    let mask_stride = side.div_ceil(32) * 4;
-    let image_bytes = bgra.len() + mask_stride * side;
-    let mut out = Vec::with_capacity(40 + image_bytes);
-    out.extend_from_slice(&40u32.to_le_bytes()); // biSize
-    out.extend_from_slice(&i32::try_from(size).ok()?.to_le_bytes()); // biWidth
-    out.extend_from_slice(&i32::try_from(size.checked_mul(2)?).ok()?.to_le_bytes()); // biHeight: colour + mask
-    out.extend_from_slice(&1u16.to_le_bytes()); // biPlanes
-    out.extend_from_slice(&32u16.to_le_bytes()); // biBitCount
-    out.extend_from_slice(&0u32.to_le_bytes()); // biCompression = BI_RGB
-    out.extend_from_slice(&u32::try_from(image_bytes).ok()?.to_le_bytes()); // biSizeImage
-    out.extend_from_slice(&[0u8; 16]); // resolution and palette: unused
-    for row in bgra.chunks_exact(row_bytes).rev() {
-        out.extend_from_slice(row);
-    }
-    for row in bgra.chunks_exact(row_bytes).rev() {
-        let mut bits = vec![0u8; mask_stride];
-        for (x, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
-            if pixel[3] == 0 {
-                bits[x / 8] |= 0x80 >> (x % 8);
-            }
-        }
-        out.extend_from_slice(&bits);
-    }
-    Some(out)
+    crate::app_icon::encode_ico_dib_frame(size, bgra)
 }
 
 /// Shows, restores (if minimized) and foregrounds Fovea's main window. Callable from any thread:
@@ -490,7 +419,7 @@ fn withdraw_shared_icon(target: SharedIconTarget) {
 }
 
 #[cfg(windows)]
-pub(crate) use win32::{TrayHost, show_balloon};
+pub(crate) use win32::{TrayHost, find_main_window as find_main_window_hwnd, show_balloon};
 
 /// Tray host stand-in for platforms without a tray yet: never starts, so tray mode stays off.
 #[cfg(not(windows))]
@@ -529,8 +458,8 @@ mod win32 {
         MENU_EXIT_LABEL, MENU_ID_EXIT, MENU_ID_SHOW, MENU_SHOW_LABEL, MainWindowState, MenuCommand,
         NativeMainWindow, SharedIconTarget, TRAY_TOOLTIP, TrayEvent, TrayLink, TraySignals,
         WM_FOVEA_ACTIVATE, WM_FOVEA_WAKE, WM_TRAY_CALLBACK, WakeAction, decide_wake_action,
-        decode_tray_callback, host_window_class, icon_resource_bytes, menu_command,
-        publish_shared_icon, render_tray_icon_bgra, withdraw_shared_icon,
+        decode_tray_callback, host_window_class, menu_command, publish_shared_icon,
+        withdraw_shared_icon,
     };
     use crate::app::WakeScheduleState;
     use crate::notifier::{DesktopNotification, DueAlertKind, encode_utf16_fixed};
@@ -575,7 +504,6 @@ mod win32 {
     const TPM_NONOTIFY: Uint = 0x0080;
     const TPM_RETURNCMD: Uint = 0x0100;
     const SM_MENUDROPALIGNMENT: i32 = 40;
-    const SM_CXSMICON: i32 = 49;
 
     const NIM_ADD: Dword = 0x0000_0000;
     const NIM_MODIFY: Dword = 0x0000_0001;
@@ -592,7 +520,6 @@ mod win32 {
 
     const ERROR_CLASS_ALREADY_EXISTS: Dword = 1410;
     const IDI_APPLICATION_ID: usize = 32512;
-    const ICON_RESOURCE_VERSION: Dword = 0x0003_0000;
 
     /// `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` and `..._SYSTEM_AWARE`.
     const DPI_CONTEXT_PER_MONITOR_V2: isize = -4;
@@ -746,15 +673,6 @@ mod win32 {
         fn DestroyMenu(h_menu: Hmenu) -> Bool;
         fn GetCursorPos(lp_point: *mut Point) -> Bool;
         fn GetSystemMetrics(n_index: i32) -> i32;
-        fn CreateIconFromResourceEx(
-            presbits: *const u8,
-            dw_res_size: Dword,
-            f_icon: Bool,
-            dw_ver: Dword,
-            cx_desired: i32,
-            cy_desired: i32,
-            flags: Uint,
-        ) -> Hicon;
         fn DestroyIcon(h_icon: Hicon) -> Bool;
         fn LoadIconW(h_instance: Hinstance, lp_icon_name: *const u16) -> Hicon;
         fn SetTimer(
@@ -917,7 +835,7 @@ mod win32 {
 
     /// Finds Fovea's main (winit) window among this process's top-level windows, hidden ones
     /// included.
-    pub(super) fn find_main_window() -> Option<Hwnd> {
+    pub(crate) fn find_main_window() -> Option<Hwnd> {
         struct Search {
             pid: Dword,
             best: Hwnd,
@@ -1325,37 +1243,12 @@ mod win32 {
         }
     }
 
-    /// Small-icon size at the system DPI (16 px at 100 %, 24 px at 150 %); needs the
-    /// [`ThreadDpiScope`] to report more than 96 DPI.
-    fn small_icon_size() -> u32 {
-        // SAFETY: plain metric query.
-        let size = unsafe { GetSystemMetrics(SM_CXSMICON) };
-        u32::try_from(size)
-            .ok()
-            .filter(|&size| size > 0)
-            .unwrap_or(16)
-    }
-
-    /// The Fovea tray icon at the current small-icon size, or the stock application icon if it
-    /// cannot be created. Returns the icon and whether it must be destroyed.
+    /// The Fovea "Focal Check" tray icon at the current small-icon size (`SM_CXSMICON`), or the
+    /// stock application icon if it cannot be created. Returns the icon and whether it must be
+    /// destroyed. Needs the [`ThreadDpiScope`] to report more than 96 DPI.
     fn create_tray_icon() -> (Hicon, bool) {
-        let size = small_icon_size();
-        if let Some(bytes) = icon_resource_bytes(size, &render_tray_icon_bgra(size)) {
-            // SAFETY: `bytes` is a complete icon resource of the given length and size.
-            let icon = unsafe {
-                CreateIconFromResourceEx(
-                    bytes.as_ptr(),
-                    bytes.len() as Dword,
-                    1,
-                    ICON_RESOURCE_VERSION,
-                    size as i32,
-                    size as i32,
-                    0,
-                )
-            };
-            if !icon.is_null() {
-                return (icon, true);
-            }
+        if let Some(owned) = crate::app_icon::create_fovea_small_hicon() {
+            return (owned.into_raw(), true);
         }
         // SAFETY: a stock system icon; shared, never destroyed.
         let icon = unsafe { LoadIconW(null_mut(), without_provenance(IDI_APPLICATION_ID)) };
@@ -1870,7 +1763,7 @@ mod tests {
     }
 
     #[test]
-    fn tray_icon_is_an_antialiased_accent_disc_with_a_white_ring() {
+    fn tray_icon_is_an_antialiased_focal_check_with_transparent_corners() {
         for size in [16u32, 20, 24, 32, 48] {
             let pixels = render_tray_icon_bgra(size);
             let side = size as usize;
@@ -1888,17 +1781,24 @@ mod tests {
             for (x, y) in [(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)] {
                 assert_eq!(at(x, y).3, 0, "size {size} corner ({x}, {y})");
             }
-            // The centre is opaque accent blue (BGRA).
-            let centre = at(side / 2, side / 2);
-            assert_eq!(centre, (0xFA, 0x90, 0x2E, 0xFF), "size {size} centre");
-            // The ring, a quarter of the way out, is opaque white.
-            let ring = at(side / 2 + side / 4, side / 2);
-            assert_eq!(ring.3, 0xFF, "size {size} ring alpha");
+            // The indigo-violet squircle base is opaque with blue > red/green (BGRA order).
+            let base = at((side * 24) / 100, (side * 24) / 100);
+            assert_eq!(base.3, 0xFF, "size {size} base alpha");
             assert!(
-                ring.0 > 0xE0 && ring.1 > 0xE0 && ring.2 > 0xE0,
-                "size {size} ring should be white, got {ring:?}"
+                base.0 > base.2 && base.0 > base.1 && base.0 >= 180,
+                "size {size} base should be indigo-violet (BGRA), got {base:?}"
             );
-            // The rim is anti-aliased: some partially transparent pixels exist.
+            // The central focus checkmark renders crisp opaque pure-white pixels.
+            let has_white_check = pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[0] >= 250 && px[1] >= 250 && px[2] >= 250 && px[3] == 0xFF);
+            assert!(
+                has_white_check,
+                "size {size} should contain opaque white checkmark pixels"
+            );
+            // Rounded corners are anti-aliased: partially transparent edge pixels exist.
             assert!(
                 pixels
                     .as_chunks::<4>()
@@ -1907,7 +1807,7 @@ mod tests {
                     .any(|px| px[3] > 0 && px[3] < 0xFF),
                 "size {size} rim should be anti-aliased"
             );
-            // Symmetric left to right.
+            // Outer rounded-square alpha silhouette is symmetric left to right.
             for y in 0..side {
                 for x in 0..side / 2 {
                     assert_eq!(at(x, y).3, at(side - 1 - x, y).3, "size {size} ({x}, {y})");

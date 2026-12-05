@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Fovea">
+  <defs>
+    <linearGradient id="fovea-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7C6CFF"/>
+      <stop offset="52%" stop-color="#5850EC"/>
+      <stop offset="100%" stop-color="#312E81"/>
+    </linearGradient>
+    <radialGradient id="fovea-glow" cx="32%" cy="22%" r="70%">
+      <stop offset="0%" stop-color="#C4B5FD" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#C4B5FD" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#fovea-bg)"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#fovea-glow)"/>
+  <rect x="7" y="7" width="114" height="114" rx="27" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2"/>
+  <circle cx="64" cy="64" r="41" fill="none" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="5"/>
+  <path d="M 64 34 A 30 30 0 1 1 36.5 76" fill="none" stroke="#E0E7FF" stroke-opacity="0.68" stroke-width="6" stroke-linecap="round"/>
+  <polyline points="46,65.5 58.5,78 85,49.5" fill="none" stroke="#FFFFFF" stroke-width="10.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

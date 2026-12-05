@@ -519,6 +519,7 @@ mod win32_notifier {
     struct Win32ShellSession {
         hwnd: Hwnd,
         h_icon: Hicon,
+        owned_icon: Option<crate::app_icon::OwnedHicon>,
         icon_id: u32,
         icon_added: bool,
     }
@@ -601,13 +602,19 @@ mod win32_notifier {
                 return None;
             }
 
-            // SAFETY: Loading a predefined shared system icon (`IDI_INFORMATION`) with null
-            // `hInstance` returns a shared handle that does not require `DestroyIcon`.
-            let h_icon = unsafe { LoadIconW(null_mut(), idi_information()) };
+            let (h_icon, owned_icon) = match crate::app_icon::create_fovea_small_hicon() {
+                Some(owned) => (owned.raw(), Some(owned)),
+                None => {
+                    // SAFETY: Loading a predefined shared system icon (`IDI_INFORMATION`) with null
+                    // `hInstance` returns a shared handle that does not require `DestroyIcon`.
+                    (unsafe { LoadIconW(null_mut(), idi_information()) }, None)
+                }
+            };
 
             Some(Self {
                 hwnd,
                 h_icon,
+                owned_icon,
                 icon_id,
                 icon_added: false,
             })
@@ -660,6 +667,8 @@ mod win32_notifier {
                 }
                 self.hwnd = null_mut();
             }
+            self.h_icon = null_mut();
+            self.owned_icon = None;
         }
     }
 

@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/icon.svg" width="64" height="64" alt="Fovea Icon" />
+</p>
+
 # Fovea
 
 Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈采用 **纯 Rust（Edition 2024）+ `winit` + `CPUI 0.1.3` + SQLite WAL** 原生无 WebView 架构，当前已完成 **`v0.2` 完整 GTD 桌面引擎与界面闭环**（优先支持 Windows 桌面版，随后扩展至 macOS 与 iOS）。
@@ -15,6 +19,7 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
 ```text
 .
 ├── .cargo/config.toml                   # Windows MSVC 静态 CRT (+crt-static) 配置
+├── assets/                              # 程序图标资产（icon.svg / icon-small.svg / 多分辨率 icon.ico）
 ├── Cargo.toml                           # Cargo Workspace 根配置与软渲染优化 Profile
 ├── Cargo.lock                           # 桌面二进制锁文件
 ├── LICENSE                              # 本项目 MIT 开源许可证正文
@@ -23,12 +28,14 @@ Fovea 是一款开源、本地优先、轻量的 GTD 任务管理软件，全栈
 └── crates/
     ├── fovea/                           # 极薄可执行入口（fovea / fovea.exe）
     │   ├── Cargo.toml
+    │   ├── build.rs                     # 编译期零依赖生成 Win32 .res 并将 icon.ico 嵌入 fovea.exe
     │   └── src/main.rs
     ├── fovea-app/                       # CPUI 0.1.3 简体中文桌面界面层
     │   ├── Cargo.toml
     │   └── src/
     │       ├── lib.rs                   # 窗口配置（Options）、旧库自动迁移与 run() 入口
     │       ├── app.rs                   # FoveaApp 主壳、内存缓存同步与 Offscreen 集成测试
+    │       ├── app_icon.rs              # 8×8 超采样「焦点之环」程序图标渲染、ICO 编码与窗口 HICON 管理
     │       ├── views.rs                 # 七大内置视图（收件箱/项目/标签/预测/已标注/检查/透视）与 Keymap
     │       ├── perspective_ui.rs        # 自定义透视侧栏大纲与虚拟化分组主舞台（含内置「今天可做」，F-53）
     │       ├── perspective_editor.rs    # 可视化自定义透视嵌套规则树、分组与排序编辑器模态框（F-53）

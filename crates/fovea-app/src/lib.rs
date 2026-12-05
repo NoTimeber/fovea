@@ -7,6 +7,7 @@
 //! `fovea-core` with zero IPC overhead.
 
 pub mod app;
+pub mod app_icon;
 mod appear;
 pub mod data_transfer;
 pub mod display_popover;
@@ -365,6 +366,7 @@ pub fn run() -> AppResult<()> {
         app.enable_tray_mode(host.link());
         host.install_background_waker(&wake_slot);
     }
+    app.enable_window_icon();
     let _wake_guard = DesktopWakeGuard::start(wake_slot);
     cpui::run(window_options(), app)?;
     Ok(())
