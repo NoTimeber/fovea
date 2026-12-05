@@ -1,0 +1,653 @@
+use std::fs;
+use std::path::PathBuf;
+use std::str::FromStr;
+
+use fovea_core::{
+    CoreError, CreateFolderInput, CreateProjectInput, DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY,
+    DEFAULT_REVIEW_INTERVAL_DAYS, MAX_GLOBAL_HOTKEY_CHARS, MAX_REVIEW_INTERVAL_DAYS,
+    MIN_REVIEW_INTERVAL_DAYS, ProjectType, SETTING_DEFAULT_REVIEW_INTERVAL_DAYS,
+    SETTING_GLOBAL_QUICK_ENTRY_HOTKEY, SETTING_THEME_PREFERENCE, Storage, ThemePreference,
+    UtcTimestamp,
+};
+use uuid::Uuid;
+
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new(prefix: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("fovea-{prefix}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("temp dir should be created");
+        Self { path }
+    }
+
+    fn path(&self) -> &PathBuf {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn read_setting_modified_at(storage: &Storage, key: &str) -> UtcTimestamp {
+    let raw: String = storage
+        .connection()
+        .query_row(
+            "SELECT modified_at FROM settings WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .expect("setting row should exist");
+    UtcTimestamp::parse(&raw).expect("valid UTC timestamp")
+}
+
+#[test]
+fn default_review_interval_defaults_to_seven_and_persists_across_reopen() {
+    let dir = TempDirGuard::new("prefs-review-reopen");
+    let db_path = dir.path().join("fovea.db");
+
+    {
+        let mut storage = Storage::open(&db_path).expect("open db");
+        assert_eq!(
+            storage.get_default_review_interval_days().unwrap(),
+            Some(DEFAULT_REVIEW_INTERVAL_DAYS)
+        );
+        assert_eq!(
+            storage.resolve_default_review_interval_days().unwrap(),
+            Some(7)
+        );
+
+        storage
+            .set_default_review_interval_days(Some(MIN_REVIEW_INTERVAL_DAYS))
+            .unwrap();
+        assert_eq!(storage.get_default_review_interval_days().unwrap(), Some(1));
+
+        storage
+            .set_default_review_interval_days(Some(MAX_REVIEW_INTERVAL_DAYS))
+            .unwrap();
+        assert_eq!(
+            storage.get_default_review_interval_days().unwrap(),
+            Some(365)
+        );
+
+        storage.set_default_review_interval_days(Some(14)).unwrap();
+    }
+
+    let reopened = Storage::open(&db_path).expect("reopen db");
+    assert_eq!(
+        reopened.get_default_review_interval_days().unwrap(),
+        Some(14)
+    );
+}
+
+#[test]
+fn default_review_interval_validation_rejects_out_of_range_values() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+    storage.set_default_review_interval_days(Some(10)).unwrap();
+
+    for invalid in [0, MAX_REVIEW_INTERVAL_DAYS + 1, u32::MAX] {
+        let err = storage
+            .set_default_review_interval_days(Some(invalid))
+            .expect_err("out-of-range review interval must fail");
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "expected Validation error for {invalid}, got {err:?}"
+        );
+    }
+
+    // Rejected updates must not disturb the persisted valid value.
+    assert_eq!(
+        storage.get_default_review_interval_days().unwrap(),
+        Some(10)
+    );
+}
+
+#[test]
+fn default_review_interval_handles_disable_legacy_formats_and_dirty_fallback() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+
+    storage.set_default_review_interval_days(None).unwrap();
+    assert_eq!(storage.get_default_review_interval_days().unwrap(), None);
+
+    // Re-enable from disabled state.
+    storage.set_default_review_interval_days(Some(30)).unwrap();
+    assert_eq!(
+        storage.get_default_review_interval_days().unwrap(),
+        Some(30)
+    );
+
+    let now = UtcTimestamp::now();
+    // Explicit disabled raw/JSON encodings.
+    for raw_disabled in [
+        "\"none\"", "none", "NONE", "\"off\"", "off", "\"0\"", "0", "null",
+    ] {
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO settings (key, value_json, modified_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (
+                    SETTING_DEFAULT_REVIEW_INTERVAL_DAYS,
+                    raw_disabled,
+                    now.as_str(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            storage.get_default_review_interval_days().unwrap(),
+            None,
+            "raw '{raw_disabled}' should decode as None"
+        );
+    }
+
+    // Quoted or unquoted valid numbers.
+    for (raw_valid, expected) in [("\"21\"", 21), (" 45 ", 45)] {
+        storage
+            .connection()
+            .execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+                (raw_valid, SETTING_DEFAULT_REVIEW_INTERVAL_DAYS),
+            )
+            .unwrap();
+        assert_eq!(
+            storage.get_default_review_interval_days().unwrap(),
+            Some(expected)
+        );
+    }
+
+    // Dirty or out-of-range legacy values must safely fall back to Some(7).
+    for dirty in ["-5", "366", "\"garbage\"", "\"\"", "true", "{}", "[]"] {
+        storage
+            .connection()
+            .execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+                (dirty, SETTING_DEFAULT_REVIEW_INTERVAL_DAYS),
+            )
+            .unwrap();
+        assert_eq!(
+            storage.get_default_review_interval_days().unwrap(),
+            Some(DEFAULT_REVIEW_INTERVAL_DAYS),
+            "dirty value '{dirty}' should fall back to Some(7)"
+        );
+    }
+}
+
+#[test]
+fn create_project_using_default_review_inherits_global_setting_including_disabled() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+    let folder = storage
+        .create_folder(CreateFolderInput {
+            title: "工作".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Unset global setting -> inherits 7 days.
+    let p_default = storage
+        .create_project_using_default_review("默认周期项目", Some(folder.id), ProjectType::Parallel)
+        .unwrap();
+    assert_eq!(p_default.review_interval_days, Some(7));
+    assert_eq!(p_default.folder_id, Some(folder.id));
+    assert_eq!(p_default.project_type, ProjectType::Parallel);
+
+    // Custom global default -> inherits 21 days.
+    storage.set_default_review_interval_days(Some(21)).unwrap();
+    let p_custom = storage
+        .create_project_using_default_review(
+            String::from("三周回顾项目"),
+            None,
+            ProjectType::Sequential,
+        )
+        .unwrap();
+    assert_eq!(p_custom.review_interval_days, Some(21));
+    assert_eq!(p_custom.folder_id, None);
+    assert_eq!(p_custom.project_type, ProjectType::Sequential);
+
+    // Globally disabled -> newly created projects inherit None (review disabled).
+    storage.set_default_review_interval_days(None).unwrap();
+    let p_disabled = storage
+        .create_project_using_default_review(
+            "免回顾项目",
+            Some(folder.id),
+            ProjectType::SingleActions,
+        )
+        .unwrap();
+    assert_eq!(p_disabled.review_interval_days, None);
+    assert_eq!(p_disabled.project_type, ProjectType::SingleActions);
+}
+
+#[test]
+fn create_project_input_helpers_preserve_explicit_none_backward_compatibility() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+    storage.set_default_review_interval_days(Some(14)).unwrap();
+
+    // Helper populates global default automatically.
+    let input = CreateProjectInput::for_storage_defaults(&storage, "自动继承").unwrap();
+    assert_eq!(input.review_interval_days, Some(14));
+    let inherited = storage.create_project(input).unwrap();
+    assert_eq!(inherited.review_interval_days, Some(14));
+
+    // Explicit helper with resolved Option<u32>.
+    let disabled_input = CreateProjectInput::with_global_default_review("显式关闭", None);
+    assert_eq!(disabled_input.review_interval_days, None);
+    let disabled = storage.create_project(disabled_input).unwrap();
+    assert_eq!(disabled.review_interval_days, None);
+
+    // Legacy struct literal passing review_interval_days: None still explicitly disables review.
+    let legacy_none = storage
+        .create_project(CreateProjectInput {
+            title: "历史调用显式无回顾".to_string(),
+            review_interval_days: None,
+            ..CreateProjectInput::default()
+        })
+        .unwrap();
+    assert_eq!(legacy_none.review_interval_days, None);
+}
+
+#[test]
+fn theme_preference_enum_conversions_serde_and_lossy_parsing() {
+    assert_eq!(ThemePreference::default(), ThemePreference::System);
+    assert_eq!(ThemePreference::System.as_str(), "system");
+    assert_eq!(ThemePreference::Light.as_str(), "light");
+    assert_eq!(ThemePreference::Dark.as_str(), "dark");
+    assert_eq!(ThemePreference::Dark.to_string(), "dark");
+
+    assert_eq!(
+        ThemePreference::from_str("system").unwrap(),
+        ThemePreference::System
+    );
+    assert_eq!(
+        ThemePreference::from_str("light").unwrap(),
+        ThemePreference::Light
+    );
+    assert_eq!(
+        ThemePreference::from_str("dark").unwrap(),
+        ThemePreference::Dark
+    );
+    assert!(matches!(
+        ThemePreference::from_str("sepia"),
+        Err(CoreError::Validation(_))
+    ));
+
+    // Serde snake_case round-trip.
+    let serialized = serde_json::to_string(&ThemePreference::Dark).unwrap();
+    assert_eq!(serialized, "\"dark\"");
+    let deserialized: ThemePreference = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(deserialized, ThemePreference::Dark);
+
+    // Lossy parsing handles whitespace, case, JSON quotes, and unknown fallbacks.
+    assert_eq!(
+        ThemePreference::from_persisted_lossy("  DARK "),
+        ThemePreference::Dark
+    );
+    assert_eq!(
+        ThemePreference::from_persisted_lossy("\"Light\""),
+        ThemePreference::Light
+    );
+    assert_eq!(
+        ThemePreference::from_persisted_lossy("system"),
+        ThemePreference::System
+    );
+    assert_eq!(
+        ThemePreference::from_persisted_lossy("unknown"),
+        ThemePreference::System
+    );
+    assert_eq!(
+        ThemePreference::from_persisted_lossy(""),
+        ThemePreference::System
+    );
+}
+
+#[test]
+fn theme_preference_persists_across_reopen_and_falls_back_on_dirty_values() {
+    let dir = TempDirGuard::new("prefs-theme-reopen");
+    let db_path = dir.path().join("fovea.db");
+
+    {
+        let mut storage = Storage::open(&db_path).expect("open db");
+        assert_eq!(
+            storage.get_theme_preference().unwrap(),
+            ThemePreference::System
+        );
+
+        storage
+            .set_theme_preference(ThemePreference::Light)
+            .unwrap();
+        assert_eq!(
+            storage.get_theme_preference().unwrap(),
+            ThemePreference::Light
+        );
+
+        storage.set_theme_preference(ThemePreference::Dark).unwrap();
+    }
+
+    let reopened = Storage::open(&db_path).expect("reopen db");
+    assert_eq!(
+        reopened.get_theme_preference().unwrap(),
+        ThemePreference::Dark
+    );
+
+    // Corrupt / unknown values safely fall back to System.
+    for dirty in ["\"solarized\"", "high_contrast", "123", "null", "{}"] {
+        reopened
+            .connection()
+            .execute(
+                "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+                (dirty, SETTING_THEME_PREFERENCE),
+            )
+            .unwrap();
+        assert_eq!(
+            reopened.get_theme_preference().unwrap(),
+            ThemePreference::System,
+            "dirty value '{dirty}' should fall back to System"
+        );
+    }
+}
+
+#[test]
+fn global_quick_entry_hotkey_defaults_persists_and_disables_across_reopen() {
+    let dir = TempDirGuard::new("prefs-hotkey-reopen");
+    let db_path = dir.path().join("fovea.db");
+
+    {
+        let mut storage = Storage::open(&db_path).expect("open db");
+        assert_eq!(
+            storage.get_global_quick_entry_hotkey().unwrap(),
+            Some(DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY.to_string())
+        );
+
+        storage
+            .set_global_quick_entry_hotkey(Some("  Ctrl + Shift + N  "))
+            .unwrap();
+        assert_eq!(
+            storage.get_global_quick_entry_hotkey().unwrap(),
+            Some("Ctrl+Shift+N".to_string())
+        );
+
+        storage
+            .set_global_quick_entry_hotkey(Some("Win+Alt+F12"))
+            .unwrap();
+        assert_eq!(
+            storage.get_global_quick_entry_hotkey().unwrap(),
+            Some("Win+Alt+F12".to_string())
+        );
+
+        storage
+            .set_global_quick_entry_hotkey(Some("Cmd+Shift+Space"))
+            .unwrap();
+    }
+
+    {
+        let mut reopened = Storage::open(&db_path).expect("reopen db");
+        assert_eq!(
+            reopened.get_global_quick_entry_hotkey().unwrap(),
+            Some("Cmd+Shift+Space".to_string())
+        );
+
+        // Disable hotkey explicitly via None.
+        reopened.set_global_quick_entry_hotkey(None).unwrap();
+        assert_eq!(reopened.get_global_quick_entry_hotkey().unwrap(), None);
+    }
+
+    let reopened_disabled = Storage::open(&db_path).expect("reopen db again");
+    assert_eq!(
+        reopened_disabled.get_global_quick_entry_hotkey().unwrap(),
+        None
+    );
+}
+
+#[test]
+fn global_quick_entry_hotkey_validation_rejects_invalid_specs() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+    storage
+        .set_global_quick_entry_hotkey(Some("Ctrl+Alt+K"))
+        .unwrap();
+
+    let too_long = format!("Ctrl+Alt+{}", "A".repeat(MAX_GLOBAL_HOTKEY_CHARS));
+    let invalid_cases = [
+        "",
+        "   ",
+        "disabled",
+        "Space",
+        "F12",
+        "Ctrl",
+        "Ctrl+Alt",
+        "Ctrl+",
+        "+Space",
+        "Ctrl++Space",
+        "Foo+Space",
+        "Space+Ctrl",
+        "Ctrl+A+B",
+        "Ctrl+Ctrl+Space",
+        "Win+Cmd+K",
+        "Ctrl+Alt+My Space",
+        "Ctrl+\nK",
+        too_long.as_str(),
+    ];
+
+    for bad in invalid_cases {
+        let err = storage
+            .set_global_quick_entry_hotkey(Some(bad))
+            .expect_err("invalid hotkey must be rejected");
+        assert!(
+            matches!(err, CoreError::Validation(_)),
+            "expected Validation error for '{bad}', got {err:?}"
+        );
+    }
+
+    // Previously valid setting remains untouched.
+    assert_eq!(
+        storage.get_global_quick_entry_hotkey().unwrap(),
+        Some("Ctrl+Alt+K".to_string())
+    );
+}
+
+#[test]
+fn global_quick_entry_hotkey_handles_legacy_disabled_and_dirty_db_rows() {
+    let storage = Storage::open_in_memory().expect("in-memory storage");
+    let now = UtcTimestamp::now();
+
+    for disabled_raw in ["\"disabled\"", "disabled", "DISABLED", "\"\"", "", "null"] {
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO settings (key, value_json, modified_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (
+                    SETTING_GLOBAL_QUICK_ENTRY_HOTKEY,
+                    disabled_raw,
+                    now.as_str(),
+                ),
+            )
+            .unwrap();
+        assert_eq!(
+            storage.get_global_quick_entry_hotkey().unwrap(),
+            None,
+            "raw '{disabled_raw}' should decode as disabled (None)"
+        );
+    }
+
+    // Trims surrounding whitespace on persisted hotkey specs.
+    storage
+        .connection()
+        .execute(
+            "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+            ("\"  Alt+Shift+Q  \"", SETTING_GLOBAL_QUICK_ENTRY_HOTKEY),
+        )
+        .unwrap();
+    assert_eq!(
+        storage.get_global_quick_entry_hotkey().unwrap(),
+        Some("Alt+Shift+Q".to_string())
+    );
+
+    // Dirty non-string JSON falls back to default hotkey.
+    storage
+        .connection()
+        .execute(
+            "UPDATE settings SET value_json = ?1 WHERE key = ?2",
+            ("42", SETTING_GLOBAL_QUICK_ENTRY_HOTKEY),
+        )
+        .unwrap();
+    assert_eq!(
+        storage.get_global_quick_entry_hotkey().unwrap(),
+        Some(DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY.to_string())
+    );
+}
+
+#[test]
+fn setting_updates_monotonically_advance_modified_at() {
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+
+    storage.set_default_review_interval_days(Some(7)).unwrap();
+    let r1 = read_setting_modified_at(&storage, SETTING_DEFAULT_REVIEW_INTERVAL_DAYS);
+    storage.set_default_review_interval_days(Some(14)).unwrap();
+    let r2 = read_setting_modified_at(&storage, SETTING_DEFAULT_REVIEW_INTERVAL_DAYS);
+    assert!(
+        r2 > r1,
+        "review interval modified_at must advance monotonically"
+    );
+
+    storage
+        .set_theme_preference(ThemePreference::Light)
+        .unwrap();
+    let t1 = read_setting_modified_at(&storage, SETTING_THEME_PREFERENCE);
+    storage.set_theme_preference(ThemePreference::Dark).unwrap();
+    let t2 = read_setting_modified_at(&storage, SETTING_THEME_PREFERENCE);
+    assert!(t2 > t1, "theme modified_at must advance monotonically");
+
+    storage
+        .set_global_quick_entry_hotkey(Some("Ctrl+Alt+Space"))
+        .unwrap();
+    let h1 = read_setting_modified_at(&storage, SETTING_GLOBAL_QUICK_ENTRY_HOTKEY);
+    storage.set_global_quick_entry_hotkey(None).unwrap();
+    let h2 = read_setting_modified_at(&storage, SETTING_GLOBAL_QUICK_ENTRY_HOTKEY);
+    assert!(h2 > h1, "hotkey modified_at must advance monotonically");
+}
+
+#[test]
+fn json_export_and_import_transfers_all_three_preferences_to_fresh_storage() {
+    let mut source = Storage::open_in_memory().expect("source storage");
+    source.set_default_review_interval_days(Some(28)).unwrap();
+    source.set_theme_preference(ThemePreference::Dark).unwrap();
+    source
+        .set_global_quick_entry_hotkey(Some("Ctrl+Shift+Space"))
+        .unwrap();
+
+    let json = source.export_json().expect("export json");
+
+    let mut target = Storage::open_in_memory().expect("target storage");
+    let report = target.import_json(&json).expect("import json");
+    assert_eq!(report.settings.inserted, 3);
+    assert_eq!(report.settings.updated, 0);
+    assert_eq!(report.settings.unchanged, 0);
+
+    assert_eq!(target.get_default_review_interval_days().unwrap(), Some(28));
+    assert_eq!(
+        target.get_theme_preference().unwrap(),
+        ThemePreference::Dark
+    );
+    assert_eq!(
+        target.get_global_quick_entry_hotkey().unwrap(),
+        Some("Ctrl+Shift+Space".to_string())
+    );
+
+    // Also verify disabled (None) states export and import cleanly.
+    source.set_default_review_interval_days(None).unwrap();
+    source.set_global_quick_entry_hotkey(None).unwrap();
+    let json_disabled = source.export_json().expect("export disabled json");
+
+    let report2 = target
+        .import_json(&json_disabled)
+        .expect("import disabled json");
+    assert_eq!(report2.settings.updated, 2);
+    assert_eq!(report2.settings.unchanged, 1); // theme unchanged
+    assert_eq!(target.get_default_review_interval_days().unwrap(), None);
+    assert_eq!(target.get_global_quick_entry_hotkey().unwrap(), None);
+    assert_eq!(
+        target.get_theme_preference().unwrap(),
+        ThemePreference::Dark
+    );
+}
+
+#[test]
+fn json_import_merge_lww_resolves_preference_conflicts_by_modified_at() {
+    let mut local = Storage::open_in_memory().expect("local storage");
+    let mut remote = Storage::open_in_memory().expect("remote storage");
+
+    local.set_default_review_interval_days(Some(10)).unwrap();
+    local.set_theme_preference(ThemePreference::Light).unwrap();
+    local
+        .set_global_quick_entry_hotkey(Some("Ctrl+Alt+L"))
+        .unwrap();
+
+    remote.set_default_review_interval_days(Some(30)).unwrap();
+    remote.set_theme_preference(ThemePreference::Dark).unwrap();
+    remote
+        .set_global_quick_entry_hotkey(Some("Ctrl+Shift+R"))
+        .unwrap();
+
+    // Craft deterministic LWW timestamps:
+    // - default_review_interval_days: remote (T+2) > local (T+1) -> remote wins (Some(30))
+    // - theme_preference:             remote (T+1) < local (T+2) -> local wins (Light)
+    // - global_quick_entry_hotkey:    remote (T+2) == local (T+2) -> tie keeps local ("Ctrl+Alt+L")
+    let t1 = "2026-12-06T01:00:00.000Z";
+    let t2 = "2026-12-06T02:00:00.000Z";
+
+    for (key, ts) in [
+        (SETTING_DEFAULT_REVIEW_INTERVAL_DAYS, t1),
+        (SETTING_THEME_PREFERENCE, t2),
+        (SETTING_GLOBAL_QUICK_ENTRY_HOTKEY, t2),
+    ] {
+        local
+            .connection()
+            .execute(
+                "UPDATE settings SET modified_at = ?1 WHERE key = ?2",
+                (ts, key),
+            )
+            .unwrap();
+    }
+    for (key, ts) in [
+        (SETTING_DEFAULT_REVIEW_INTERVAL_DAYS, t2),
+        (SETTING_THEME_PREFERENCE, t1),
+        (SETTING_GLOBAL_QUICK_ENTRY_HOTKEY, t2),
+    ] {
+        remote
+            .connection()
+            .execute(
+                "UPDATE settings SET modified_at = ?1 WHERE key = ?2",
+                (ts, key),
+            )
+            .unwrap();
+    }
+
+    let remote_doc = remote.export_document().expect("export remote doc");
+    let report = local
+        .import_document(&remote_doc)
+        .expect("import remote into local");
+
+    assert_eq!(report.settings.inserted, 0);
+    assert_eq!(report.settings.updated, 1);
+    assert_eq!(report.settings.unchanged, 2);
+
+    assert_eq!(
+        local.get_default_review_interval_days().unwrap(),
+        Some(30),
+        "newer remote default_review_interval_days must win"
+    );
+    assert_eq!(
+        local.get_theme_preference().unwrap(),
+        ThemePreference::Light,
+        "newer local theme_preference must win"
+    );
+    assert_eq!(
+        local.get_global_quick_entry_hotkey().unwrap(),
+        Some("Ctrl+Alt+L".to_string()),
+        "equal modified_at tie must keep local global_quick_entry_hotkey"
+    );
+}

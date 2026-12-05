@@ -229,6 +229,67 @@ impl FromStr for SortOrder {
     }
 }
 
+/// Persisted application appearance theme preference (`F-82`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    /// Follow the operating system's light/dark appearance (default).
+    #[default]
+    System,
+    /// Always render the light theme.
+    Light,
+    /// Always render the dark theme.
+    Dark,
+}
+
+impl ThemePreference {
+    /// Returns the canonical persisted lowercase string identifier (`"system"`, `"light"`, `"dark"`).
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    /// Lossily parses a persisted theme preference value (accepting raw strings or JSON-quoted
+    /// strings, case-insensitively), falling back to [`ThemePreference::System`] for any unknown
+    /// or malformed value.
+    pub fn from_persisted_lossy(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        let unquoted = serde_json::from_str::<String>(trimmed).ok();
+        let candidate = unquoted.as_deref().unwrap_or(trimmed).trim();
+        if candidate.eq_ignore_ascii_case("light") {
+            Self::Light
+        } else if candidate.eq_ignore_ascii_case("dark") {
+            Self::Dark
+        } else {
+            Self::System
+        }
+    }
+}
+
+impl fmt::Display for ThemePreference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ThemePreference {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "system" => Ok(Self::System),
+            "light" => Ok(Self::Light),
+            "dark" => Ok(Self::Dark),
+            other => Err(CoreError::Validation(format!(
+                "invalid theme_preference '{other}'"
+            ))),
+        }
+    }
+}
+
 /// Nestable container for organizing projects (`folders` table).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -18,8 +18,8 @@ pub use models::{
     Folder, ForecastDayBucket, ForecastEntryKind, ForecastItem, ForecastView, OrderMode,
     Perspective, Project, ProjectSearchHit, ProjectStatus, ProjectSummary, ProjectType,
     ReviewProjectItem, Setting, SortOrder, Tag, TagStatus, TagSummary, Task, TaskDetail,
-    TaskItemView, TaskLifecycleStatus, TaskStatusChangeResult, TaskTag, WorkspaceCounts,
-    WorkspaceSearchResults,
+    TaskItemView, TaskLifecycleStatus, TaskStatusChangeResult, TaskTag, ThemePreference,
+    WorkspaceCounts, WorkspaceSearchResults,
 };
 pub use perspective::{
     DOABLE_TODAY_TITLE, DateBucket, DateCondition, EstimateCondition,

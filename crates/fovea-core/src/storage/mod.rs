@@ -27,7 +27,9 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::{DEFAULT_DUE_SOON_DAYS, TaskViewFilter, UtcTimestamp, WorkspaceCounts};
+use crate::domain::{
+    DEFAULT_DUE_SOON_DAYS, TaskViewFilter, ThemePreference, UtcTimestamp, WorkspaceCounts,
+};
 use crate::error::{CoreError, CoreResult};
 
 pub use backup::{
@@ -38,7 +40,10 @@ pub use folders::{CreateFolderInput, UpdateFolderInput};
 pub use helpers::MAX_HIERARCHY_DEPTH;
 pub use notifications::{SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_NOTIFICATIONS};
 pub use perspectives::{CreatePerspectiveInput, MAX_PERSPECTIVE_KEY_CHARS, UpdatePerspectiveInput};
-pub use projects::{CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, UpdateProjectInput};
+pub use projects::{
+    CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, MAX_REVIEW_INTERVAL_DAYS,
+    MIN_REVIEW_INTERVAL_DAYS, UpdateProjectInput,
+};
 pub use tags::{CreateTagInput, UpdateTagInput};
 pub use tasks::{CreateTaskInput, UpdateTaskInput};
 pub use transfer::{
@@ -51,6 +56,22 @@ pub const SCHEMA_VERSION: u32 = migrations::CURRENT_SCHEMA_VERSION;
 
 /// Setting key storing the configurable "Due Soon" threshold in days (`settings.key`).
 pub const SETTING_DUE_SOON_DAYS: &str = "due_soon_days";
+
+/// Setting key storing the global default periodic review interval in days for newly created
+/// projects (`settings.key`, `F-81`).
+pub const SETTING_DEFAULT_REVIEW_INTERVAL_DAYS: &str = "default_review_interval_days";
+
+/// Setting key storing the persisted appearance theme preference (`settings.key`, `F-82`).
+pub const SETTING_THEME_PREFERENCE: &str = "theme_preference";
+
+/// Setting key storing the global quick-entry shortcut specification (`settings.key`, `F-03`).
+pub const SETTING_GLOBAL_QUICK_ENTRY_HOTKEY: &str = "global_quick_entry_hotkey";
+
+/// Default global quick-entry shortcut when `settings.global_quick_entry_hotkey` is unset (`F-03`).
+pub const DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY: &str = "Ctrl+Alt+Space";
+
+/// Maximum allowed character length for a global quick-entry hotkey string (`F-03`).
+pub const MAX_GLOBAL_HOTKEY_CHARS: usize = 64;
 
 /// Placement choice when auto-generating a fractional `sort_key` for newly inserted items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -242,17 +263,98 @@ impl Storage {
                 "due_soon_days must be a positive integer".to_string(),
             ));
         }
-        let now = UtcTimestamp::now();
         let value_json = days.to_string();
-        self.conn.execute(
-            "INSERT INTO settings (key, value_json, modified_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(key) DO UPDATE SET
-                value_json = excluded.value_json,
-                modified_at = excluded.modified_at",
-            (SETTING_DUE_SOON_DAYS, &value_json, now.as_str()),
-        )?;
+        upsert_setting(&self.conn, SETTING_DUE_SOON_DAYS, &value_json)?;
         Ok(days)
+    }
+
+    /// Reads the configured global default review interval in days for newly created projects from
+    /// `settings.default_review_interval_days` (`F-81`).
+    ///
+    /// - Returns `Ok(Some(DEFAULT_REVIEW_INTERVAL_DAYS))` (`Some(7)`) when unset or malformed.
+    /// - Returns `Ok(None)` when explicitly disabled (`"none"`, `"off"`, `"0"`, `0`, or `null`).
+    /// - Returns `Ok(Some(days))` for valid values in `MIN_REVIEW_INTERVAL_DAYS..=MAX_REVIEW_INTERVAL_DAYS`.
+    pub fn get_default_review_interval_days(&self) -> CoreResult<Option<u32>> {
+        let raw = load_raw_setting(&self.conn, SETTING_DEFAULT_REVIEW_INTERVAL_DAYS)?;
+        let Some(raw) = raw else {
+            return Ok(Some(DEFAULT_REVIEW_INTERVAL_DAYS));
+        };
+        Ok(parse_default_review_interval_days_json(&raw)
+            .unwrap_or(Some(DEFAULT_REVIEW_INTERVAL_DAYS)))
+    }
+
+    /// Persists the global default periodic review interval for newly created projects to
+    /// `settings.default_review_interval_days` (`F-81`).
+    ///
+    /// - `Some(d)` validates `MIN_REVIEW_INTERVAL_DAYS <= d <= MAX_REVIEW_INTERVAL_DAYS` (`1..=365`),
+    ///   returning [`CoreError::Validation`] if out of range.
+    /// - `None` persists `"\"none\""` so new projects inherit periodic review disabled by default.
+    pub fn set_default_review_interval_days(&mut self, days: Option<u32>) -> CoreResult<()> {
+        let value_json = match days {
+            Some(d) if (MIN_REVIEW_INTERVAL_DAYS..=MAX_REVIEW_INTERVAL_DAYS).contains(&d) => {
+                d.to_string()
+            }
+            Some(d) => {
+                return Err(CoreError::Validation(format!(
+                    "default_review_interval_days must be between {MIN_REVIEW_INTERVAL_DAYS} and \
+                     {MAX_REVIEW_INTERVAL_DAYS}, got {d}"
+                )));
+            }
+            None => serde_json::to_string("none")?,
+        };
+        upsert_setting(
+            &self.conn,
+            SETTING_DEFAULT_REVIEW_INTERVAL_DAYS,
+            &value_json,
+        )
+    }
+
+    /// Reads the persisted application appearance theme preference from `settings.theme_preference`
+    /// (`F-82`), falling back to [`ThemePreference::System`] when absent or unrecognized.
+    pub fn get_theme_preference(&self) -> CoreResult<ThemePreference> {
+        let raw = load_raw_setting(&self.conn, SETTING_THEME_PREFERENCE)?;
+        let Some(raw) = raw else {
+            return Ok(ThemePreference::System);
+        };
+        Ok(parse_theme_preference_json(&raw))
+    }
+
+    /// Persists the application appearance theme preference to `settings.theme_preference` (`F-82`).
+    pub fn set_theme_preference(&mut self, pref: ThemePreference) -> CoreResult<()> {
+        let value_json = serde_json::to_string(&pref)?;
+        upsert_setting(&self.conn, SETTING_THEME_PREFERENCE, &value_json)
+    }
+
+    /// Reads the persisted global quick-entry shortcut from `settings.global_quick_entry_hotkey`
+    /// (`F-03`).
+    ///
+    /// - Returns `Ok(Some(DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY.to_string()))` when unset.
+    /// - Returns `Ok(None)` when explicitly disabled (`"disabled"`, `""`, or `null`).
+    /// - Otherwise returns the trimmed shortcut specification `Ok(Some(spec))`.
+    pub fn get_global_quick_entry_hotkey(&self) -> CoreResult<Option<String>> {
+        let raw = load_raw_setting(&self.conn, SETTING_GLOBAL_QUICK_ENTRY_HOTKEY)?;
+        let Some(raw) = raw else {
+            return Ok(Some(DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY.to_string()));
+        };
+        Ok(parse_global_quick_entry_hotkey_json(&raw)
+            .unwrap_or_else(|| Some(DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY.to_string())))
+    }
+
+    /// Persists the global quick-entry shortcut to `settings.global_quick_entry_hotkey` (`F-03`).
+    ///
+    /// - `Some(spec)` validates that the hotkey is non-empty, at most [`MAX_GLOBAL_HOTKEY_CHARS`]
+    ///   characters, and consists of at least one unique modifier (`Ctrl`/`Alt`/`Shift`/`Win`/`Cmd`)
+    ///   plus a single non-modifier primary key; invalid specs fail with [`CoreError::Validation`].
+    /// - `None` persists `"\"disabled\""` to disable the global hotkey.
+    pub fn set_global_quick_entry_hotkey(&mut self, hotkey: Option<&str>) -> CoreResult<()> {
+        let value_json = match hotkey {
+            Some(raw) => {
+                let normalized = validate_and_normalize_global_hotkey(raw)?;
+                serde_json::to_string(&normalized)?
+            }
+            None => serde_json::to_string("disabled")?,
+        };
+        upsert_setting(&self.conn, SETTING_GLOBAL_QUICK_ENTRY_HOTKEY, &value_json)
     }
 
     /// Queries high-level sidebar navigation counts and the current schema version at explicit
@@ -405,17 +507,45 @@ impl Storage {
 }
 
 pub(crate) fn load_due_soon_days(conn: &Connection) -> CoreResult<u32> {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value_json FROM settings WHERE key = ?1",
-            [SETTING_DUE_SOON_DAYS],
-            |row| row.get(0),
-        )
-        .optional()?;
-    let Some(raw) = raw else {
+    let Some(raw) = load_raw_setting(conn, SETTING_DUE_SOON_DAYS)? else {
         return Ok(DEFAULT_DUE_SOON_DAYS);
     };
     Ok(parse_due_soon_days_json(&raw).unwrap_or(DEFAULT_DUE_SOON_DAYS))
+}
+
+fn load_raw_setting(conn: &Connection, key: &str) -> CoreResult<Option<String>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(raw)
+}
+
+fn upsert_setting(conn: &Connection, key: &str, value_json: &str) -> CoreResult<()> {
+    let existing_modified: Option<String> = conn
+        .query_row(
+            "SELECT modified_at FROM settings WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let next_modified = existing_modified
+        .as_deref()
+        .and_then(|raw| UtcTimestamp::parse(raw).ok())
+        .map(|ts| ts.advance_monotonically())
+        .unwrap_or_else(UtcTimestamp::now);
+    conn.execute(
+        "INSERT INTO settings (key, value_json, modified_at)
+         VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET
+            value_json = excluded.value_json,
+            modified_at = excluded.modified_at",
+        (key, value_json, next_modified.as_str()),
+    )?;
+    Ok(())
 }
 
 fn parse_due_soon_days_json(raw: &str) -> Option<u32> {
@@ -429,6 +559,163 @@ fn parse_due_soon_days_json(raw: &str) -> Option<u32> {
         return None;
     }
     u32::try_from(value).ok()
+}
+
+fn parse_default_review_interval_days_str(text: &str) -> Option<Option<u32>> {
+    let trimmed = text.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("off") || trimmed == "0"
+    {
+        return Some(None);
+    }
+    let value = trimmed.parse::<u64>().ok()?;
+    let days = u32::try_from(value).ok()?;
+    if (MIN_REVIEW_INTERVAL_DAYS..=MAX_REVIEW_INTERVAL_DAYS).contains(&days) {
+        Some(Some(days))
+    } else {
+        None
+    }
+}
+
+fn parse_default_review_interval_days_json(raw: &str) -> Option<Option<u32>> {
+    let trimmed = raw.trim();
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Null) => Some(None),
+        Ok(serde_json::Value::Number(num)) => {
+            let value = num.as_u64()?;
+            if value == 0 {
+                return Some(None);
+            }
+            let days = u32::try_from(value).ok()?;
+            if (MIN_REVIEW_INTERVAL_DAYS..=MAX_REVIEW_INTERVAL_DAYS).contains(&days) {
+                Some(Some(days))
+            } else {
+                None
+            }
+        }
+        Ok(serde_json::Value::String(text)) => parse_default_review_interval_days_str(&text),
+        Ok(_) => None,
+        Err(_) => parse_default_review_interval_days_str(trimmed),
+    }
+}
+
+fn parse_theme_preference_json(raw: &str) -> ThemePreference {
+    let trimmed = raw.trim();
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::String(text)) => ThemePreference::from_persisted_lossy(&text),
+        Ok(_) => ThemePreference::System,
+        Err(_) => ThemePreference::from_persisted_lossy(trimmed),
+    }
+}
+
+fn parse_global_quick_entry_hotkey_json(raw: &str) -> Option<Option<String>> {
+    let trimmed = raw.trim();
+    match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(serde_json::Value::Null) => Some(None),
+        Ok(serde_json::Value::String(text)) => {
+            let spec = text.trim();
+            if spec.is_empty() || spec.eq_ignore_ascii_case("disabled") {
+                Some(None)
+            } else {
+                Some(Some(spec.to_string()))
+            }
+        }
+        Ok(_) => None,
+        Err(_) => {
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("disabled") {
+                Some(None)
+            } else {
+                Some(Some(trimmed.to_string()))
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyModifier {
+    Ctrl,
+    Alt,
+    Shift,
+    Super,
+}
+
+fn classify_hotkey_modifier(token: &str) -> Option<HotkeyModifier> {
+    if token.eq_ignore_ascii_case("ctrl") || token.eq_ignore_ascii_case("control") {
+        Some(HotkeyModifier::Ctrl)
+    } else if token.eq_ignore_ascii_case("alt") || token.eq_ignore_ascii_case("option") {
+        Some(HotkeyModifier::Alt)
+    } else if token.eq_ignore_ascii_case("shift") {
+        Some(HotkeyModifier::Shift)
+    } else if token.eq_ignore_ascii_case("win")
+        || token.eq_ignore_ascii_case("cmd")
+        || token.eq_ignore_ascii_case("command")
+        || token.eq_ignore_ascii_case("super")
+        || token.eq_ignore_ascii_case("meta")
+    {
+        Some(HotkeyModifier::Super)
+    } else {
+        None
+    }
+}
+
+fn validate_and_normalize_global_hotkey(raw: &str) -> CoreResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::Validation(
+            "global_quick_entry_hotkey must not be empty; pass None to disable".to_string(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_GLOBAL_HOTKEY_CHARS {
+        return Err(CoreError::Validation(format!(
+            "global_quick_entry_hotkey must be at most {MAX_GLOBAL_HOTKEY_CHARS} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(CoreError::Validation(
+            "global_quick_entry_hotkey must not contain control characters".to_string(),
+        ));
+    }
+
+    let mut parts = Vec::new();
+    for segment in trimmed.split('+') {
+        let token = segment.trim();
+        if token.is_empty() || token.chars().any(char::is_whitespace) {
+            return Err(CoreError::Validation(format!(
+                "invalid global_quick_entry_hotkey '{trimmed}': malformed key token"
+            )));
+        }
+        parts.push(token);
+    }
+
+    if parts.len() < 2 {
+        return Err(CoreError::Validation(format!(
+            "invalid global_quick_entry_hotkey '{trimmed}': must include at least one modifier \
+             (Ctrl/Alt/Shift/Win/Cmd) and a primary key"
+        )));
+    }
+
+    let (modifiers, primary_key) = (&parts[..parts.len() - 1], parts[parts.len() - 1]);
+    let mut seen_modifiers = Vec::with_capacity(modifiers.len());
+    for modifier in modifiers {
+        let Some(kind) = classify_hotkey_modifier(modifier) else {
+            return Err(CoreError::Validation(format!(
+                "invalid global_quick_entry_hotkey '{trimmed}': unknown modifier '{modifier}'"
+            )));
+        };
+        if seen_modifiers.contains(&kind) {
+            return Err(CoreError::Validation(format!(
+                "invalid global_quick_entry_hotkey '{trimmed}': duplicate modifier '{modifier}'"
+            )));
+        }
+        seen_modifiers.push(kind);
+    }
+
+    if classify_hotkey_modifier(primary_key).is_some() {
+        return Err(CoreError::Validation(format!(
+            "invalid global_quick_entry_hotkey '{trimmed}': missing non-modifier primary key"
+        )));
+    }
+
+    Ok(parts.join("+"))
 }
 
 fn query_count(conn: &Connection, sql: &str) -> CoreResult<u64> {

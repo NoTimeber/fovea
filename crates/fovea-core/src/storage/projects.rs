@@ -24,6 +24,12 @@ use crate::storage::{EntityId, InsertPosition, Storage};
 /// Default periodic review cadence (7 days) applied to new projects.
 pub const DEFAULT_REVIEW_INTERVAL_DAYS: u32 = 7;
 
+/// Minimum allowed configurable global default review interval in days (`F-81`).
+pub const MIN_REVIEW_INTERVAL_DAYS: u32 = 1;
+
+/// Maximum allowed configurable global default review interval in days (`F-81`).
+pub const MAX_REVIEW_INTERVAL_DAYS: u32 = 365;
+
 /// Input payload for creating a new project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -42,6 +48,29 @@ pub struct CreateProjectInput {
     /// Review interval in days; defaults to `Some(7)` via [`Default`]. Pass `None` to disable.
     pub review_interval_days: Option<u32>,
     pub position: InsertPosition,
+}
+
+impl CreateProjectInput {
+    /// Constructs a [`CreateProjectInput`] pre-populated with a resolved global default review
+    /// interval (`Some(days)` or `None` when periodic review is globally disabled for new
+    /// projects).
+    pub fn with_global_default_review(
+        title: impl Into<String>,
+        default_review_interval_days: Option<u32>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            review_interval_days: default_review_interval_days,
+            ..Self::default()
+        }
+    }
+
+    /// Constructs a [`CreateProjectInput`] whose `review_interval_days` is automatically loaded
+    /// from `storage`'s persisted `default_review_interval_days` preference (`F-81`).
+    pub fn for_storage_defaults(storage: &Storage, title: impl Into<String>) -> CoreResult<Self> {
+        let default_review = storage.get_default_review_interval_days()?;
+        Ok(Self::with_global_default_review(title, default_review))
+    }
 }
 
 impl Default for CreateProjectInput {
@@ -84,6 +113,34 @@ pub struct UpdateProjectInput {
 }
 
 impl Storage {
+    /// Resolves the global default review interval (`settings.default_review_interval_days`)
+    /// to apply when creating a new project (`F-81`).
+    ///
+    /// Returns `Ok(Some(days))` (default `Some(7)`) or `Ok(None)` when the user has globally
+    /// disabled periodic review for newly created projects.
+    pub fn resolve_default_review_interval_days(&self) -> CoreResult<Option<u32>> {
+        self.get_default_review_interval_days()
+    }
+
+    /// Creates a new active project inheriting the persisted global default review interval from
+    /// `settings.default_review_interval_days` (`F-81`), without altering [`Storage::create_project`]
+    /// semantics for callers that pass an explicit `review_interval_days` (including `None`).
+    pub fn create_project_using_default_review(
+        &mut self,
+        name: impl AsRef<str>,
+        folder_id: Option<Uuid>,
+        project_type: ProjectType,
+    ) -> CoreResult<Project> {
+        let default_review_interval_days = self.resolve_default_review_interval_days()?;
+        self.create_project(CreateProjectInput {
+            title: name.as_ref().to_string(),
+            folder_id,
+            project_type,
+            review_interval_days: default_review_interval_days,
+            ..CreateProjectInput::default()
+        })
+    }
+
     /// Creates a new active project with UUID v4 primary key, fractional `sort_key`,
     /// default 7-day review interval (configurable via `input.review_interval_days`),
     /// and `last_reviewed_at = created_at`.
