@@ -215,7 +215,7 @@ flowchart TD
 | F-21 | 文件夹，支持嵌套 | P0 |
 | F-22 | 项目类型：顺序、并行、单项行动列表 | P1 |
 | F-23 | 项目状态：进行中、搁置、已完成、已放弃 | P1 |
-| F-24 | 最后一个任务完成时自动完成项目（可开关；单项行动列表永不自动完成） | P2 |
+| F-24 | 最后一个任务完成时自动完成项目（可开关；单项行动列表永不自动完成；已在 `v0.2` 提前完成） | P2 |
 
 ### 标签
 
@@ -223,7 +223,7 @@ flowchart TD
 | --- | --- | --- |
 | F-30 | 新建、重命名、删除标签；一个任务可挂多个标签 | P0 |
 | F-31 | 按标签查看任务 | P0 |
-| F-32 | 标签嵌套；标签可搁置 | P2 |
+| F-32 | 标签嵌套；标签可搁置（已在 `v0.2` 提前完成） | P2 |
 
 ### 日期与重复
 
@@ -316,7 +316,7 @@ flowchart TD
 | --- | --- | --- |
 | 编程语言与工具链 | 纯 Rust（Edition 2024） | 全栈单一语言，无需任何前端构建工具链与跨语言 IPC 序列化层，产出的原生二进制零外部运行时依赖 |
 | 界面与窗口层 | `CPUI 0.1.3`（[`DEEIX-AI/cpui`](https://github.com/DEEIX-AI/cpui)，`Apache-2.0`） | 底层基于 `winit` 原生窗口/事件循环 + `cpui-render` 纯 CPU 软渲染 + `swash` 字体排版 + `softbuffer` + `AccessKit` 无障碍；主窗口常驻约 27 MB、空闲 0 重绘 0 CPU、冷启动 `< 100 ms`；针对中文排版与系统输入法（CJK / IME）打磨，内置 40+ 组件（`Resizable`、`SidebarItem`、`Tree`、`List` 虚拟列表、`DatePicker`/`Calendar`、`Keymap`、`Offscreen` 无头测试）；已验证支持 Windows 10+ / macOS 13+ / Linux（iOS 16+ 实验支持） |
-| 图标与系统能力 | `cpui-icons`、`cpui-notify` 及纯 Rust 原生系统 crate | 图标与桌面通知原生集成；`v0.3` 起接入系统托盘 / 菜单栏常驻、全局快捷键与桌面端单实例锁，全程纯 Rust 实现 |
+| 图标与系统能力 | `cpui` 内置组件与 Windows 原生 `Shell_NotifyIconW` 通知后端（纯 Rust 原生系统 API） | 图标与桌面通知原生集成；`v0.3` 起接入系统托盘 / 菜单栏常驻、全局快捷键与桌面端单实例锁，全程纯 Rust 实现 |
 | 核心领域逻辑 | 纯 Rust（`crates/fovea-core`） | 属性继承、正交状态推导、重复规则、透视筛选、5,000 任务规模中文内存搜索与导入合并修复均集中于此，零 UI 依赖，由 `fovea-app` 进程内直接调用 |
 | 本地存储 | SQLite（`rusqlite (bundled)`，WAL 模式） | 内嵌编译 SQLite，单文件零部署、跨平台行为一致；通过 `VACUUM INTO` / Backup API 实现原子在线备份，并随 `v0.3` 桌面端单实例锁一并防多开并发写库 |
 | 构建发布 | Cargo Workspace + GitHub Actions | 自动编译并发布各平台轻量单可执行文件 / 安装包（Release 典型约 2~6 MB） |
@@ -350,7 +350,7 @@ flowchart LR
   （确保 `cpui-render`、`swash` 等渲染与排版依赖在开发模式下默认以 `opt-level = 2` 编译；必要时可对 `cpui-render` 单独指定 `opt-level = 3`。）
 - **WAL 原子在线备份与单实例锁**：SQLite 启用 WAL 模式提升读写稳定性，但直接复制主库文件容易遗漏 `-wal` 日志导致快照损坏，因此自动备份统一采用 `VACUUM INTO` 或 SQLite Backup API；桌面端单实例锁随 `v0.3` 系统托盘与全局热键阶段一并交付，避免多进程并发写库。
 - **中文搜索实现**：面向个人任务规模（≤ 5,000 条），`F-54` 优先由 `fovea-core` 在内存中对任务/项目标题、备注与标签做大小写不敏感子串匹配，天然支持任意中文片段检索，避免默认不含中文分词器的 SQLite FTS5 带来的漏检与维护成本。
-- **开源许可证合规边界**：Fovea 仅以独立 UI 框架库形式依赖 `Apache-2.0` 授权的 `cpui` 生态（含 `cpui`、`cpui-icons`、`cpui-notify`），与本项目 `MIT` 协议 100% 兼容；明确**不复制**采用 `GPL-3.0` 授权的 `Winc` 编辑器业务源码，保证项目整体维持纯 `MIT` 开源合规。
+- **开源许可证合规边界**：Fovea 仅以独立 UI 框架库形式依赖 `Apache-2.0` 授权的 `cpui` 生态（使用 `cpui` 内置组件与 `cpui-render`，桌面通知采用 Windows 原生 `Shell_NotifyIconW` 后端），与本项目 `MIT` 协议 100% 兼容；明确**不复制**采用 `GPL-3.0` 授权的 `Winc` 编辑器业务源码，保证项目整体维持纯 `MIT` 开源合规。
 
 ### 考虑过的其他方案
 
@@ -409,7 +409,7 @@ flowchart TD
 
 ### 开源事项
 
-- **许可证与合规边界**：MIT。最宽松，别人可以自由使用和修改，只需保留版权声明。本项目界面层仅以依赖库形式使用 `Apache-2.0` 授权的独立 UI 框架库 `cpui`（含 `cpui-icons` / `cpui-notify`），与 `MIT` 协议 100% 兼容；**不复制 `GPL-3.0` 授权的 `Winc` 编辑器业务源码**，确保 Fovea 整体保持纯 `MIT` 开源发布。
+- **许可证与合规边界**：MIT。最宽松，别人可以自由使用和修改，只需保留版权声明。本项目界面层仅以依赖库形式使用 `Apache-2.0` 授权的独立 UI 框架库 `cpui`（使用 `cpui` 内置组件，桌面通知采用 Windows 原生 `Shell_NotifyIconW` 后端），与 `MIT` 协议 100% 兼容；**不复制 `GPL-3.0` 授权的 `Winc` 编辑器业务源码**，确保 Fovea 整体保持纯 `MIT` 开源发布。
 - **托管与发布**：代码放 GitHub，安装包 / 单可执行文件通过 GitHub Releases 发布。
 - **命名**：项目名为 Fovea。不使用 OmniFocus 的图标和界面素材。
 - **文档**：README、构建指南、数据格式说明。
