@@ -11,19 +11,18 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
 use cpui::{
-    Align, App, Color, CursorIcon, IconName, Key, KeyCode, Mods, Rect, Response, Shortcut, Style,
-    Ui, Waker, Window,
+    Align, App, Appearance, Color, CursorIcon, IconName, Key, KeyCode, Mods, Place, Rect, Response,
+    Shortcut, Side, Style, Ui, Waker, Window,
 };
 use fovea_core::{
-    BlockReason, CoreError, CoreResult, CreateFolderInput, CreateProjectInput, CreateTagInput,
-    CreateTaskInput, DAILY_BACKUP_RETENTION, DOABLE_TODAY_TITLE, DueNotification,
-    DueNotificationKind, ExportSummary, FloatingLocalDateTime, Folder,
-    ForecastEntryKind as CoreForecastEntryKind, ImportReport, InsertPosition, MAX_HIERARCHY_DEPTH,
-    OrderMode, Perspective, PerspectiveContext, PerspectiveSpec, ProjectStatus, ProjectSummary,
-    ProjectType, RepeatRule, Storage, TagStatus, TagSummary, TaskAvailability, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, TaskViewFilter, UpdateFolderInput, UpdateProjectInput,
-    UpdateTagInput, UpdateTaskInput, UtcTimestamp, WorkspaceCounts, evaluate_perspective,
-    normalize_due_at,
+    BlockReason, CoreError, CoreResult, CreateFolderInput, CreateTagInput, CreateTaskInput,
+    DAILY_BACKUP_RETENTION, DOABLE_TODAY_TITLE, DueNotification, DueNotificationKind,
+    ExportSummary, FloatingLocalDateTime, Folder, ForecastEntryKind as CoreForecastEntryKind,
+    ImportReport, InsertPosition, MAX_HIERARCHY_DEPTH, OrderMode, Perspective, PerspectiveContext,
+    PerspectiveSpec, ProjectStatus, ProjectSummary, ProjectType, RepeatRule, Storage, TagStatus,
+    TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter,
+    ThemePreference, UpdateFolderInput, UpdateProjectInput, UpdateTagInput, UpdateTaskInput,
+    UtcTimestamp, WorkspaceCounts, evaluate_perspective, normalize_due_at,
 };
 use uuid::Uuid;
 
@@ -38,11 +37,20 @@ use crate::display_popover::{
     AvailabilityBadgeKind, DisplayOptionsState, DisplayPanelAction, ViewAvailabilityFilter,
     render_availability_badge_with_palette, render_display_options_panel_with_palette,
 };
+use crate::drag_drop::{
+    ContainerTargetId, DragDropState, DragPayload, DropCommand, DropZoneKind,
+    drop_container_highlight_style, folder_would_create_cycle, render_drag_ghost_overlay,
+    render_drop_insertion_line,
+};
 use crate::error::AppResult;
 use crate::forecast_ui::{
     DEFAULT_FORECAST_HORIZON_DAYS, ForecastEntryKind, ForecastFilterSelection,
     ForecastInspectorField, ForecastTaskRow, ForecastUiAction, ForecastUiModel, ForecastUiState,
     render_forecast_stage_with_appear,
+};
+use crate::global_hotkey::{
+    DEFAULT_QUICK_ENTRY_HOTKEY, GlobalHotkeyController, GlobalHotkeyControllerGuard, HotkeyCombo,
+    HotkeyRegisterError,
 };
 use crate::inspector::{
     InspectorAction, InspectorDirtySkip, InspectorFocusRequest, InspectorRenderContext,
@@ -64,7 +72,11 @@ use crate::perspective_editor::{
 use crate::perspective_ui::{
     PerspectivePresetKind, PerspectiveSelection, PerspectiveUiAction, PerspectiveUiModel,
     PerspectiveUiState, format_rule_summary_zh, format_spec_layout_summary_zh,
-    render_perspective_outline_with_appear_hook, render_perspective_stage_with_appear,
+    render_perspective_outline_with_drag_drop, render_perspective_stage_with_appear,
+};
+use crate::preferences_ui::{
+    AppearanceModeUi, GlobalHotkeyStatusUi, PREFERENCES_PANEL_WIDTH, PreferencesAction,
+    PreferencesPanelState, parse_global_hotkey_input, render_preferences_panel_with_palette,
 };
 use crate::repeat_ui::{RepeatRuleSpec, render_repeat_chip_with_palette};
 use crate::review_ui::{
@@ -79,15 +91,17 @@ use crate::shortcuts_ui::{SHORTCUT_DIALOG_KEY, render_shortcut_reference_dialog}
 use crate::text_edit::{CloseInputItem, TextEditEvent, TextEditTracker, TextFieldKey};
 use crate::theme::{
     COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
-    project_status_icon, project_status_label, project_urgency, tag_status_label, task_urgency,
+    fovea_dark_theme, fovea_light_theme, project_status_icon, project_status_label,
+    project_urgency, tag_status_label, task_urgency,
 };
 use crate::views::{AppCommand, BuiltInView};
 use crate::widgets::{
-    ICON_RAIL_WIDTH, TOP_TOOLBAR_HEIGHT, canvas_activated, chevron_toggle_button,
-    clickable_meta_inline_item, completion_circle_button, due_soon_schedule_chip, flag_button,
-    inherited_flag_chip, meta_inline_item, mini_solid_flag_indicator, note_indicator_icon,
-    outline_icon_button, project_flag_button, rail_nav_item, stage_action_icon_button,
-    toolbar_button, toolbar_button_response, toolbar_history_control, toolbar_quick_entry_button,
+    ICON_RAIL_WIDTH, TOP_TOOLBAR_HEIGHT, canvas_activated, chevron_toggle_button_with_response,
+    clickable_meta_inline_item, completion_circle_button_with_response, due_soon_schedule_chip,
+    flag_button_with_response, inherited_flag_chip, meta_inline_item, mini_solid_flag_indicator,
+    note_indicator_icon, outline_icon_button, project_flag_button,
+    rail_nav_item_with_drop_highlight, stage_action_icon_button, toolbar_button,
+    toolbar_button_response, toolbar_history_control, toolbar_quick_entry_button,
 };
 
 /// Logical pixel width of CPUI's resizable divider handle (`HANDLE` in `cpui::ui::resizable`).
@@ -230,6 +244,10 @@ enum DeferredShellAction {
     RequestDataExport,
     /// Ask which JSON export to import and merge (`F-71`).
     RequestDataImport,
+    /// Toggle the topbar "偏好" Preferences overlay (`Ctrl+,`).
+    TogglePreferences,
+    /// Apply and persist a setting change emitted by the Preferences panel (`F-82`, `F-81`, `F-03`).
+    Preferences(PreferencesAction),
     CreateNewAction,
     RequestFocusQuickEntry,
     ToggleInspector,
@@ -308,6 +326,39 @@ pub(crate) struct WakeScheduleState {
     pub stopped: bool,
 }
 
+const fn theme_pref_to_ui(pref: ThemePreference) -> AppearanceModeUi {
+    match pref {
+        ThemePreference::System => AppearanceModeUi::System,
+        ThemePreference::Light => AppearanceModeUi::Light,
+        ThemePreference::Dark => AppearanceModeUi::Dark,
+    }
+}
+
+const fn ui_to_theme_pref(mode: AppearanceModeUi) -> ThemePreference {
+    match mode {
+        AppearanceModeUi::System => ThemePreference::System,
+        AppearanceModeUi::Light => ThemePreference::Light,
+        AppearanceModeUi::Dark => ThemePreference::Dark,
+    }
+}
+
+fn apply_drop_container_highlight<'u, 'a>(
+    mut container: cpui::Container<'u, 'a>,
+    is_dark: bool,
+) -> cpui::Container<'u, 'a> {
+    let hl = drop_container_highlight_style(Style::default(), is_dark);
+    if let Some(bg) = hl.background {
+        container = container.bg(bg);
+    }
+    if let Some((w, color)) = hl.border {
+        container = container.border(w, color);
+    }
+    if let Some((w, color)) = hl.ring {
+        container = container.ring(w, color);
+    }
+    container
+}
+
 fn local_naive_to_utc(
     local: NaiveDateTime,
     fallback_ref: Option<(NaiveDateTime, DateTime<Utc>)>,
@@ -381,9 +432,32 @@ pub struct FoveaApp {
     /// Optional shared wake schedule slot connected to the desktop wake timer thread in `lib.rs`.
     wake_slot: Option<Arc<(Mutex<WakeScheduleState>, Condvar)>>,
     /// Hand-off with the system-wide quick-entry hotkey thread (`F-03`); `None` until
-    /// [`FoveaApp::enable_global_quick_entry_hotkey`] or [`FoveaApp::global_quick_entry_signal`]
-    /// attaches one, so `open`/`with_storage` never register anything.
+    /// [`FoveaApp::enable_global_quick_entry_hotkey`], [`FoveaApp::enable_persisted_global_quick_entry_hotkey`],
+    /// or [`FoveaApp::global_quick_entry_signal`] attaches one, so `open`/`with_storage` never
+    /// register anything.
     global_quick_entry: Option<crate::global_hotkey::QuickEntrySignal>,
+    /// Runtime-rebindable global hotkey controller attached in real desktop mode (or tests).
+    global_hotkey_controller: Option<GlobalHotkeyController>,
+    /// Persisted desktop appearance theme preference (`F-82`).
+    theme_preference: ThemePreference,
+    /// Set whenever `theme_preference` needs to be pushed into CPUI (`ui.set_themes` +
+    /// `ui.set_appearance`) on the next UI pass.
+    appearance_sync_pending: bool,
+    /// Persisted global default periodic review interval (in days) for newly created projects (`F-81`).
+    default_review_interval_days: Option<u32>,
+    /// Persisted global quick-entry hotkey chord (`None` = disabled, `F-03`).
+    configured_global_hotkey: Option<String>,
+    /// In-memory UI state for the topbar "偏好" Preferences panel.
+    preferences: PreferencesPanelState,
+    /// Whether the topbar "偏好" Preferences overlay is currently open.
+    preferences_open: bool,
+    /// Anchor rectangle of the topbar "偏好" button from the most recent pass.
+    preferences_button_rect: Rect,
+    /// Immediate-mode drag-and-drop controller for task rows & sidebar outlines (`F-13`).
+    drag_drop: DragDropState,
+    /// Temporarily reveals the Projects outline drawer while dragging a task over the left rail
+    /// "项目" icon from another view (e.g. Inbox) so the task can be dropped directly onto a project.
+    drag_reveal_projects_outline: bool,
     /// Deterministic UTC wall-clock override for headless tests (`None` in production).
     test_clock_utc: Option<DateTime<Utc>>,
 
@@ -520,6 +594,19 @@ impl FoveaApp {
         )?;
         let journal_mode = storage.journal_mode()?.to_ascii_uppercase();
         let due_soon_days = storage.get_due_soon_days()?;
+        let theme_preference = storage.get_theme_preference()?;
+        let default_review_interval_days = storage.get_default_review_interval_days()?;
+        let configured_global_hotkey = storage.get_global_quick_entry_hotkey()?;
+        let initial_hotkey_status = GlobalHotkeyStatusUi::from_registration_result(
+            configured_global_hotkey.as_deref(),
+            None,
+        );
+        let preferences = PreferencesPanelState::new(
+            theme_pref_to_ui(theme_preference),
+            default_review_interval_days,
+            configured_global_hotkey.clone(),
+            initial_hotkey_status,
+        );
         let mut app = Self {
             storage,
             active_view: BuiltInView::Inbox,
@@ -593,6 +680,16 @@ impl FoveaApp {
             next_temporal_boundary_at: None,
             wake_slot: None,
             global_quick_entry: None,
+            global_hotkey_controller: None,
+            theme_preference,
+            appearance_sync_pending: theme_preference != ThemePreference::System,
+            default_review_interval_days,
+            configured_global_hotkey,
+            preferences,
+            preferences_open: false,
+            preferences_button_rect: Rect::default(),
+            drag_drop: DragDropState::new(),
+            drag_reveal_projects_outline: false,
             test_clock_utc: None,
             show_sidebar: true,
             show_inspector: true,
@@ -744,6 +841,261 @@ impl FoveaApp {
             state.next_wakeup_at = Some(target);
             cvar.notify_one();
         }
+    }
+
+    /// Registers the persisted system-wide quick-entry hotkey from SQLite (`F-03`) and attaches a
+    /// runtime-rebindable [`GlobalHotkeyController`] so changes in the Preferences panel take
+    /// effect immediately without restarting.
+    ///
+    /// When `settings.global_quick_entry_hotkey` is `None` (disabled), registers nothing and keeps
+    /// the controller ready for future re-enabling. Keep the returned guard alive until the
+    /// desktop window exits.
+    pub fn enable_persisted_global_quick_entry_hotkey(&mut self) -> GlobalHotkeyControllerGuard {
+        let controller = GlobalHotkeyController::new(self.global_quick_entry_signal());
+        self.attach_global_hotkey_controller(controller)
+    }
+
+    /// Attaches a [`GlobalHotkeyController`] (production or test-injected registrar) and applies
+    /// the persisted `global_quick_entry_hotkey` setting immediately.
+    pub fn attach_global_hotkey_controller(
+        &mut self,
+        controller: GlobalHotkeyController,
+    ) -> GlobalHotkeyControllerGuard {
+        self.global_hotkey_controller = Some(controller.clone());
+        self.apply_hotkey_to_controller(self.configured_global_hotkey.clone(), true);
+        GlobalHotkeyControllerGuard::new(controller)
+    }
+
+    /// Returns the persisted appearance preference (`F-82`).
+    pub const fn theme_preference(&self) -> ThemePreference {
+        self.theme_preference
+    }
+
+    /// Returns the CPUI [`Appearance`] matching the persisted appearance preference.
+    pub const fn initial_appearance(&self) -> Appearance {
+        theme_pref_to_ui(self.theme_preference).to_cpui_appearance()
+    }
+
+    /// Resolves whether Fovea's custom [`Palette`] should render dark colors right now.
+    pub fn effective_is_dark(&self, theme: &cpui::Theme) -> bool {
+        match self.theme_preference {
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+            ThemePreference::System => theme.is_dark(),
+        }
+    }
+
+    /// Returns the persisted global default periodic review interval in days (`F-81`).
+    pub const fn default_review_interval_days(&self) -> Option<u32> {
+        self.default_review_interval_days
+    }
+
+    /// Returns the persisted global quick-entry hotkey chord (`None` = disabled, `F-03`).
+    pub fn configured_global_hotkey(&self) -> Option<&str> {
+        self.configured_global_hotkey.as_deref()
+    }
+
+    /// Borrows the live in-memory Preferences panel UI state.
+    pub fn preferences_state(&self) -> &PreferencesPanelState {
+        &self.preferences
+    }
+
+    /// Whether the topbar "偏好" Preferences panel is currently open.
+    pub const fn is_preferences_open(&self) -> bool {
+        self.preferences_open
+    }
+
+    /// Borrows the live in-memory drag-and-drop controller (`F-13`).
+    pub fn drag_drop_state(&self) -> &DragDropState {
+        &self.drag_drop
+    }
+
+    /// Toggles the topbar "偏好" Preferences panel (`Ctrl+,`), flushing pending edits before opening.
+    pub fn toggle_preferences_panel(&mut self) {
+        if self.preferences_open {
+            self.close_preferences_panel();
+        } else if self.flush_pending_edits() {
+            self.drag_drop.cancel();
+            self.drag_reveal_projects_outline = false;
+            self.preferences_open = true;
+        }
+    }
+
+    /// Closes the topbar "偏好" Preferences panel and resets its transient focus flags.
+    pub fn close_preferences_panel(&mut self) {
+        self.preferences_open = false;
+        self.preferences.clear_focus_flags();
+    }
+
+    /// Persists a new appearance theme preference (`F-82`) and schedules immediate CPUI + Palette sync.
+    pub fn set_theme_preference(&mut self, pref: ThemePreference) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.sqlite_io_count += 1;
+        match self.storage.set_theme_preference(pref) {
+            Ok(()) => {
+                self.theme_preference = pref;
+                self.appearance_sync_pending = true;
+                self.preferences.appearance = theme_pref_to_ui(pref);
+                self.last_error = None;
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Persists a new global default periodic review interval (`F-81`) applied to newly created projects.
+    pub fn set_default_review_interval_days(&mut self, days: Option<u32>) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.sqlite_io_count += 1;
+        match self.storage.set_default_review_interval_days(days) {
+            Ok(()) => {
+                self.default_review_interval_days = days;
+                self.preferences.sync_from(
+                    theme_pref_to_ui(self.theme_preference),
+                    self.default_review_interval_days,
+                    self.configured_global_hotkey.clone(),
+                    self.preferences.hotkey_status.clone(),
+                );
+                self.last_error = None;
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Validates, persists, and (when attached) dynamically rebinds the global quick-entry hotkey (`F-03`).
+    pub fn set_global_quick_entry_hotkey(&mut self, hotkey: Option<String>) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let canonical = match hotkey {
+            Some(raw) => match parse_global_hotkey_input(&raw) {
+                Ok(combo) => Some(combo.to_string()),
+                Err(msg) => {
+                    self.preferences.hotkey_error = Some(msg.clone());
+                    self.last_error = Some(msg);
+                    return false;
+                }
+            },
+            None => None,
+        };
+        self.sqlite_io_count += 1;
+        match self
+            .storage
+            .set_global_quick_entry_hotkey(canonical.as_deref())
+        {
+            Ok(()) => {
+                self.configured_global_hotkey = canonical.clone();
+                self.preferences.hotkey_error = None;
+                self.apply_hotkey_to_controller(canonical, false);
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    fn apply_hotkey_to_controller(&mut self, configured: Option<String>, is_startup: bool) {
+        let parsed = match configured.as_deref() {
+            Some(raw) => match raw.parse::<HotkeyCombo>() {
+                Ok(combo) => Some(combo),
+                Err(err) => {
+                    let msg = format!("全局快捷键「{raw}」无效：{err}");
+                    self.preferences.sync_hotkey_status(
+                        configured,
+                        GlobalHotkeyStatusUi::Conflict(msg.clone()),
+                    );
+                    self.last_error = Some(msg);
+                    return;
+                }
+            },
+            None => None,
+        };
+
+        let Some(controller) = self.global_hotkey_controller.clone() else {
+            let status = GlobalHotkeyStatusUi::from_registration_result(
+                parsed.map(|c| c.to_string()).as_deref(),
+                None,
+            );
+            self.preferences
+                .sync_hotkey_status(parsed.map(|c| c.to_string()), status);
+            if !is_startup {
+                self.last_error = None;
+            }
+            return;
+        };
+
+        match controller.rebind(parsed) {
+            Ok(Some(combo)) => {
+                let canonical = combo.to_string();
+                self.preferences.sync_hotkey_status(
+                    Some(canonical.clone()),
+                    GlobalHotkeyStatusUi::Active(canonical),
+                );
+                if !is_startup {
+                    self.last_error = None;
+                }
+            }
+            Ok(None) => {
+                self.preferences
+                    .sync_hotkey_status(None, GlobalHotkeyStatusUi::Disabled);
+                if !is_startup {
+                    self.last_error = None;
+                }
+            }
+            Err(HotkeyRegisterError::Unsupported(_)) => {
+                let canonical = parsed.map(|c| c.to_string());
+                let status = GlobalHotkeyStatusUi::from_registration_result(
+                    canonical.as_deref(),
+                    (!is_startup).then_some("当前平台暂不支持系统级全局快捷键"),
+                );
+                self.preferences.sync_hotkey_status(canonical, status);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.preferences.sync_hotkey_status(
+                    parsed.map(|c| c.to_string()),
+                    GlobalHotkeyStatusUi::Conflict(msg.clone()),
+                );
+                self.last_error = Some(msg);
+            }
+        }
+    }
+
+    fn sync_preferences_from_storage(&mut self) {
+        if let Ok(pref) = self.storage.get_theme_preference()
+            && pref != self.theme_preference
+        {
+            self.theme_preference = pref;
+            self.appearance_sync_pending = true;
+        }
+        if let Ok(review_days) = self.storage.get_default_review_interval_days() {
+            self.default_review_interval_days = review_days;
+        }
+        if let Ok(hotkey) = self.storage.get_global_quick_entry_hotkey()
+            && hotkey != self.configured_global_hotkey
+        {
+            self.configured_global_hotkey = hotkey.clone();
+            self.apply_hotkey_to_controller(hotkey, false);
+        }
+        self.preferences.sync_from(
+            theme_pref_to_ui(self.theme_preference),
+            self.default_review_interval_days,
+            self.configured_global_hotkey.clone(),
+            self.preferences.hotkey_status.clone(),
+        );
     }
 
     /// Registers the system-wide hotkey that summons Inbox quick entry from anywhere (`F-03`).
@@ -1185,6 +1537,7 @@ impl FoveaApp {
         self.appear.clear();
         match self.reload_all() {
             Ok(()) => {
+                self.sync_preferences_from_storage();
                 self.last_error = None;
                 Ok(())
             }
@@ -1239,6 +1592,7 @@ impl FoveaApp {
                 self.cancel_all_inline_editors();
                 self.appear.clear();
                 self.reload_all_recording_error();
+                self.sync_preferences_from_storage();
                 self.last_data_transfer_notice = Some(import_notice(&report));
                 Some(report)
             }
@@ -2032,6 +2386,7 @@ impl FoveaApp {
             self.due_soon_days,
         );
         self.folders = self.storage.list_active_folders()?;
+        self.drag_drop.sync_folder_parents(&self.folders);
         self.all_projects = self.storage.list_projects(true)?;
         let include_closed = self.include_closed();
         self.projects = if include_closed {
@@ -3046,17 +3401,18 @@ impl FoveaApp {
         }
     }
 
-    /// Creates a new project in SQLite (root or inside `folder_id`), expands its ancestors,
-    /// selects the newly created project, and refreshes cached view data.
+    /// Creates a new project in SQLite (root or inside `folder_id`) inheriting the persisted
+    /// global default review interval (`F-81`), expands its ancestors, selects the newly created
+    /// project, and refreshes cached view data.
     pub fn create_project(&mut self, title: String, folder_id: Option<Uuid>) -> Option<Uuid> {
         if !self.flush_pending_edits() {
             return None;
         }
-        match self.storage.create_project(CreateProjectInput {
+        match self.storage.create_project_using_default_review(
             title,
             folder_id,
-            ..CreateProjectInput::default()
-        }) {
+            ProjectType::Parallel,
+        ) {
             Ok(project) => {
                 self.expand_folder_ancestors(folder_id);
                 self.cancel_project_inline_editors();
@@ -5870,10 +6226,10 @@ impl FoveaApp {
         self.inspector.inspect_project_override = false;
     }
 
-    fn handle_commands(&mut self, ui: &mut Ui<'_>) {
+    fn handle_commands(&mut self, ui: &mut Ui<'_>, drag_cancelled_by_escape: bool) {
         // Declared before any command is read: while the reference is open CPUI keeps the
         // keyboard inside it, so every command below stays inert until it closes.
-        let palette = Palette::from_theme(&ui.theme());
+        let palette = Palette::for_dark_mode(self.effective_is_dark(&ui.theme()));
         render_shortcut_reference_dialog(ui, &palette, &mut self.shortcut_reference_cursor);
         let reference_open = ui.is_dialog_open(SHORTCUT_DIALOG_KEY);
 
@@ -5967,8 +6323,13 @@ impl FoveaApp {
         // Every command below calls the same method as its mouse equivalent, so pending inspector
         // or outline drafts are flushed (or block the command) exactly as they would for a click.
         if ui.action(AppCommand::ShowShortcuts) {
+            self.close_preferences_panel();
             self.shortcut_reference_cursor = None;
             ui.open_dialog(SHORTCUT_DIALOG_KEY);
+            ui.request_repaint();
+        }
+        if ui.action(AppCommand::OpenPreferences) {
+            self.toggle_preferences_panel();
             ui.request_repaint();
         }
         if ui.action(AppCommand::ToggleTaskComplete)
@@ -6057,7 +6418,12 @@ impl FoveaApp {
             self.select_adjacent_task(-1);
             ui.request_repaint();
         } else if ui.key_pressed(Key::Escape) {
-            if self.inbox_quick_entry_mode {
+            if drag_cancelled_by_escape {
+                ui.request_repaint();
+            } else if self.preferences_open {
+                self.close_preferences_panel();
+                ui.request_repaint();
+            } else if self.inbox_quick_entry_mode {
                 self.inbox_quick_entry_mode = false;
                 ui.request_repaint();
             } else if self.outline_editor.is_some()
@@ -6427,6 +6793,26 @@ impl FoveaApp {
                                 ui.close_popover();
                             }
                         });
+
+                    let prefs_tip = format!(
+                        "偏好设置：外观主题、新建项目默认回顾周期与全局快捷键{}",
+                        shortcut_hint(ui, AppCommand::OpenPreferences)
+                    );
+                    let prefs_resp = toolbar_button_response(
+                        ui,
+                        palette,
+                        IconName::Settings,
+                        "偏好",
+                        44.0,
+                        self.preferences_open,
+                        false,
+                        &prefs_tip,
+                    );
+                    self.preferences_button_rect = prefs_resp.rect();
+                    if canvas_activated(ui, &prefs_resp, false) {
+                        self.deferred_shell_actions
+                            .push(DeferredShellAction::TogglePreferences);
+                    }
                 });
 
                 ui.spacer();
@@ -6562,6 +6948,12 @@ impl FoveaApp {
                 let mut clicked_view: Option<BuiltInView> = None;
                 let mut item_responses: Vec<Response> = Vec::with_capacity(BuiltInView::ALL.len());
 
+                let dragging_task = matches!(
+                    self.drag_drop.dragged_payload(),
+                    Some(DragPayload::Task { .. })
+                );
+                let pointer_pos = ui.input().pointer;
+
                 for (idx, &view) in BuiltInView::all().iter().enumerate() {
                     let count = if view == BuiltInView::Perspectives {
                         self.perspective_today_count as u64
@@ -6573,9 +6965,38 @@ impl FoveaApp {
                         Some(key) => format!("{} ({key})", view.label()),
                         None => view.label().to_string(),
                     };
+                    let drop_highlighted = (view == BuiltInView::Inbox
+                        && self
+                            .drag_drop
+                            .is_container_highlighted(ContainerTargetId::Inbox))
+                        || (view == BuiltInView::Projects
+                            && dragging_task
+                            && self.active_view != BuiltInView::Projects
+                            && self.drag_reveal_projects_outline);
 
-                    let resp = rail_nav_item(ui, palette, view, count, selected, &tooltip);
-                    if canvas_activated(ui, &resp, false) {
+                    let resp = rail_nav_item_with_drop_highlight(
+                        ui,
+                        palette,
+                        view,
+                        count,
+                        selected,
+                        drop_highlighted,
+                        &tooltip,
+                    );
+                    if !self.drag_drop.is_idle() && view == BuiltInView::Inbox {
+                        self.drag_drop
+                            .register_drop_zone(resp.rect(), DropZoneKind::InboxContainer);
+                    }
+                    if dragging_task
+                        && view == BuiltInView::Projects
+                        && self.active_view != BuiltInView::Projects
+                        && pointer_pos.is_some_and(|(px, py)| resp.rect().contains(px, py))
+                        && !self.drag_reveal_projects_outline
+                    {
+                        self.drag_reveal_projects_outline = true;
+                        ui.request_repaint();
+                    }
+                    if !self.drag_drop.is_dragging() && canvas_activated(ui, &resp, false) {
                         clicked_view = Some(view);
                     }
                     if resp.focused() {
@@ -6643,19 +7064,38 @@ impl FoveaApp {
     }
 
     fn active_outline_width(&self, window_w: f32) -> Option<f32> {
-        if !matches!(
-            self.active_view,
-            BuiltInView::Projects
-                | BuiltInView::Tags
-                | BuiltInView::Review
-                | BuiltInView::Perspectives
-        ) {
+        let spring_projects_drawer = self.drag_reveal_projects_outline
+            && self.drag_drop.is_dragging()
+            && matches!(
+                self.drag_drop.dragged_payload(),
+                Some(DragPayload::Task { .. })
+            );
+        if !spring_projects_drawer
+            && !matches!(
+                self.active_view,
+                BuiltInView::Projects
+                    | BuiltInView::Tags
+                    | BuiltInView::Review
+                    | BuiltInView::Perspectives
+            )
+        {
             return None;
         }
         compute_outline_width(window_w, self.show_sidebar, self.show_inspector)
     }
 
     fn render_secondary_outline(&mut self, ui: &mut Ui<'_>, palette: &Palette, width: f32) {
+        if self.drag_reveal_projects_outline
+            && self.drag_drop.is_dragging()
+            && matches!(
+                self.drag_drop.dragged_payload(),
+                Some(DragPayload::Task { .. })
+            )
+            && self.active_view != BuiltInView::Projects
+        {
+            self.render_projects_outline(ui, palette, width);
+            return;
+        }
         match self.active_view {
             BuiltInView::Projects => self.render_projects_outline(ui, palette, width),
             BuiltInView::Tags => self.render_tags_outline(ui, palette, width),
@@ -6666,11 +7106,12 @@ impl FoveaApp {
                 }
             }
             BuiltInView::Perspectives => {
-                let actions = render_perspective_outline_with_appear_hook(
+                let actions = render_perspective_outline_with_drag_drop(
                     ui,
                     &self.perspective_model,
                     &mut self.perspective_ui_state,
                     width,
+                    (!self.preferences_open).then_some(&mut self.drag_drop),
                     |ui, id| self.appear.progress(ui, AppearEntity::Perspective(id)),
                 );
                 for action in actions {
@@ -6705,14 +7146,21 @@ impl FoveaApp {
             .overflow_hidden()
             .children(|ui| {
                 // Outline header: title + "+ 新建项目" & "+ 新建文件夹"
-                ui.row()
+                let root_drop_hl = self
+                    .drag_drop
+                    .is_container_highlighted(ContainerTargetId::OutlineRoot);
+                let (_, header_resp) = ui
+                    .row()
                     .w_fill()
                     .px(12)
                     .py(10)
                     .gap(4)
                     .items_center()
                     .bg(palette.outline_header_bg)
-                    .children(|ui| {
+                    .when(root_drop_hl, |s| {
+                        apply_drop_container_highlight(s, palette.is_dark)
+                    })
+                    .children_with_response(|ui| {
                         ui.text("项目大纲")
                             .text_size(12)
                             .font_semibold()
@@ -6759,6 +7207,10 @@ impl FoveaApp {
                             open_new_folder = true;
                         }
                     });
+                if !self.drag_drop.is_idle() {
+                    self.drag_drop
+                        .register_drop_zone(header_resp.rect(), DropZoneKind::OutlineRootContainer);
+                }
                 ui.container(Style::default().w_fill().h(1).bg(palette.outline_divider));
 
                 // Optional inline create/rename form for folders & projects
@@ -6801,6 +7253,10 @@ impl FoveaApp {
                     }
 
                     ui.column().w_fill().px(6).py(6).gap(2).children(|ui| {
+                        let mut folder_sibling_counts: HashMap<Option<Uuid>, usize> =
+                            HashMap::new();
+                        let mut project_sibling_counts: HashMap<Option<Uuid>, usize> =
+                            HashMap::new();
                         for row in &rows {
                             let indent = (row.depth.min(5) as f32) * 14.0;
                             match row.kind {
@@ -6815,8 +7271,24 @@ impl FoveaApp {
                                     else {
                                         continue;
                                     };
+                                    let folder_parent_id =
+                                        self.folders[folder_idx].parent_folder_id;
+                                    let folder_title = self.folders[folder_idx].title.clone();
+                                    let sibling_idx = {
+                                        let entry = folder_sibling_counts
+                                            .entry(folder_parent_id)
+                                            .or_insert(0);
+                                        let current = *entry;
+                                        *entry += 1;
+                                        current
+                                    };
                                     let selected = self.selected_folder_id == Some(folder_id);
+                                    let is_being_dragged = self.drag_drop.is_dragging_id(folder_id);
+                                    let is_drop_target = self.drag_drop.is_container_highlighted(
+                                        ContainerTargetId::Folder(folder_id),
+                                    );
                                     let mut chevron_clicked = false;
+                                    let mut chevron_resp: Option<Response> = None;
                                     let resp = ui.key(("folder", folder_id), |ui| {
                                         let progress = self
                                             .appear
@@ -6836,13 +7308,20 @@ impl FoveaApp {
                                                     .gap(4)
                                                     .items_center()
                                                     .rounded(6)
+                                                    .when(is_being_dragged, |s| s.opacity(0.45))
                                                     .when(anim.animating, |s| {
                                                         s.offset(0.0, anim.offset_y)
                                                     })
-                                                    .when(selected, |s| {
+                                                    .when(is_drop_target, |s| {
+                                                        apply_drop_container_highlight(
+                                                            s,
+                                                            palette.is_dark,
+                                                        )
+                                                    })
+                                                    .when(!is_drop_target && selected, |s| {
                                                         s.bg(palette.outline_selected_bg)
                                                     })
-                                                    .when(!selected, |s| {
+                                                    .when(!is_drop_target && !selected, |s| {
                                                         s.hover(|h| h.bg(palette.outline_hover))
                                                     })
                                                     .children_with_response(|ui| {
@@ -6858,12 +7337,15 @@ impl FoveaApp {
                                                                     folder.title
                                                                 )
                                                             };
-                                                            if chevron_toggle_button(
-                                                                ui,
-                                                                palette,
-                                                                collapsed,
-                                                                &toggle_label,
-                                                            ) {
+                                                            let (clicked, c_resp) =
+                                                                chevron_toggle_button_with_response(
+                                                                    ui,
+                                                                    palette,
+                                                                    collapsed,
+                                                                    &toggle_label,
+                                                                );
+                                                            chevron_resp = Some(c_resp);
+                                                            if clicked {
                                                                 chevron_clicked = true;
                                                             }
                                                         } else {
@@ -6912,7 +7394,40 @@ impl FoveaApp {
                                             },
                                         )
                                     });
-                                    if resp.hovered() {
+                                    if !self.drag_drop.is_idle() {
+                                        self.drag_drop.register_drop_zone(
+                                            resp.rect(),
+                                            DropZoneKind::FolderOutlineRow {
+                                                folder_id,
+                                                title: folder_title.clone(),
+                                                parent_folder_id: folder_parent_id,
+                                                list_index: sibling_idx,
+                                            },
+                                        );
+                                    }
+                                    if !self.preferences_open {
+                                        if let Some(ref c_resp) = chevron_resp {
+                                            self.drag_drop.track_draggable_excluding(
+                                                ui,
+                                                &resp,
+                                                &[c_resp],
+                                                || DragPayload::Folder {
+                                                    id: folder_id,
+                                                    title: folder_title,
+                                                    current_parent_folder_id: folder_parent_id,
+                                                },
+                                            );
+                                        } else {
+                                            self.drag_drop.track_draggable(ui, &resp, || {
+                                                DragPayload::Folder {
+                                                    id: folder_id,
+                                                    title: folder_title,
+                                                    current_parent_folder_id: folder_parent_id,
+                                                }
+                                            });
+                                        }
+                                    }
+                                    if resp.hovered() && !self.drag_drop.is_dragging() {
                                         ui.set_cursor(CursorIcon::Pointer);
                                     }
                                     if self.pending_scroll_to_project_outline
@@ -6932,7 +7447,7 @@ impl FoveaApp {
                                         row_action = Some(
                                             ProjectOutlineAction::ToggleFolderCollapsed(folder_id),
                                         );
-                                    } else if resp.clicked() {
+                                    } else if !self.drag_drop.is_dragging() && resp.clicked() {
                                         row_action =
                                             Some(ProjectOutlineAction::SelectFolder(folder_id));
                                     }
@@ -6945,7 +7460,24 @@ impl FoveaApp {
                                     else {
                                         continue;
                                     };
+                                    let project_folder_id =
+                                        self.projects[project_idx].project.folder_id;
+                                    let project_title =
+                                        self.projects[project_idx].project.title.clone();
+                                    let sibling_idx = {
+                                        let entry = project_sibling_counts
+                                            .entry(project_folder_id)
+                                            .or_insert(0);
+                                        let current = *entry;
+                                        *entry += 1;
+                                        current
+                                    };
                                     let selected = self.selected_project_id == Some(project_id);
+                                    let is_being_dragged =
+                                        self.drag_drop.is_dragging_id(project_id);
+                                    let is_drop_target = self.drag_drop.is_container_highlighted(
+                                        ContainerTargetId::Project(project_id),
+                                    );
                                     let mut flag_icon_clicked = false;
                                     let resp = ui.key(("project", project_id), |ui| {
                                         let progress = self
@@ -6975,13 +7507,20 @@ impl FoveaApp {
                                                     .gap(6)
                                                     .items_center()
                                                     .rounded(6)
+                                                    .when(is_being_dragged, |s| s.opacity(0.45))
                                                     .when(anim.animating, |s| {
                                                         s.offset(0.0, anim.offset_y)
                                                     })
-                                                    .when(selected, |s| {
+                                                    .when(is_drop_target, |s| {
+                                                        apply_drop_container_highlight(
+                                                            s,
+                                                            palette.is_dark,
+                                                        )
+                                                    })
+                                                    .when(!is_drop_target && selected, |s| {
                                                         s.bg(palette.outline_selected_bg)
                                                     })
-                                                    .when(!selected, |s| {
+                                                    .when(!is_drop_target && !selected, |s| {
                                                         s.hover(|h| h.bg(palette.outline_hover))
                                                     })
                                                     .children_with_response(|ui| {
@@ -7031,7 +7570,27 @@ impl FoveaApp {
                                             },
                                         )
                                     });
-                                    if resp.hovered() {
+                                    if !self.drag_drop.is_idle() {
+                                        self.drag_drop.register_drop_zone(
+                                            resp.rect(),
+                                            DropZoneKind::ProjectOutlineRow {
+                                                project_id,
+                                                title: project_title.clone(),
+                                                folder_id: project_folder_id,
+                                                list_index: sibling_idx,
+                                            },
+                                        );
+                                    }
+                                    if !self.preferences_open {
+                                        self.drag_drop.track_draggable(ui, &resp, || {
+                                            DragPayload::Project {
+                                                id: project_id,
+                                                title: project_title,
+                                                current_folder_id: project_folder_id,
+                                            }
+                                        });
+                                    }
+                                    if resp.hovered() && !self.drag_drop.is_dragging() {
                                         ui.set_cursor(CursorIcon::Pointer);
                                     }
                                     if self.pending_scroll_to_project_outline
@@ -7047,7 +7606,9 @@ impl FoveaApp {
                                             self.pending_scroll_to_project_outline = None;
                                         }
                                     }
-                                    if resp.clicked() || flag_icon_clicked {
+                                    if !self.drag_drop.is_dragging()
+                                        && (resp.clicked() || flag_icon_clicked)
+                                    {
                                         row_action =
                                             Some(ProjectOutlineAction::SelectProject(project_id));
                                     }
@@ -7380,15 +7941,26 @@ impl FoveaApp {
                     }
 
                     ui.column().w_fill().px(6).py(6).gap(2).children(|ui| {
+                        let mut tag_sibling_counts: HashMap<Option<Uuid>, usize> = HashMap::new();
                         for row in &rows {
                             let tag_id = row.tag_id;
                             let Some(tag_idx) = self.tags.iter().position(|s| s.tag.id == tag_id)
                             else {
                                 continue;
                             };
+                            let parent_tag_id = self.tags[tag_idx].tag.parent_tag_id;
+                            let tag_title = self.tags[tag_idx].tag.title.clone();
+                            let sibling_idx = {
+                                let entry = tag_sibling_counts.entry(parent_tag_id).or_insert(0);
+                                let current = *entry;
+                                *entry += 1;
+                                current
+                            };
                             let selected = self.selected_tag_id == Some(tag_id);
+                            let is_being_dragged = self.drag_drop.is_dragging_id(tag_id);
                             let indent = (row.depth.min(5) as f32) * 14.0;
                             let mut chevron_clicked = false;
+                            let mut chevron_resp: Option<Response> = None;
 
                             let resp = ui.key(("tag", tag_id), |ui| {
                                 let progress = self.appear.progress(ui, AppearEntity::Tag(tag_id));
@@ -7405,6 +7977,7 @@ impl FoveaApp {
                                         .gap(4)
                                         .items_center()
                                         .rounded(6)
+                                        .when(is_being_dragged, |s| s.opacity(0.45))
                                         .when(anim.animating, |s| s.offset(0.0, anim.offset_y))
                                         .when(selected, |s| s.bg(palette.outline_selected_tags_bg))
                                         .when(!selected, |s| {
@@ -7417,12 +7990,15 @@ impl FoveaApp {
                                                 } else {
                                                     format!("折叠标签：{}", tag.title)
                                                 };
-                                                if chevron_toggle_button(
-                                                    ui,
-                                                    palette,
-                                                    row.collapsed,
-                                                    &toggle_label,
-                                                ) {
+                                                let (clicked, c_resp) =
+                                                    chevron_toggle_button_with_response(
+                                                        ui,
+                                                        palette,
+                                                        row.collapsed,
+                                                        &toggle_label,
+                                                    );
+                                                chevron_resp = Some(c_resp);
+                                                if clicked {
                                                     chevron_clicked = true;
                                                 }
                                             } else {
@@ -7478,7 +8054,40 @@ impl FoveaApp {
                                     (resp, row_h)
                                 })
                             });
-                            if resp.hovered() {
+                            if !self.drag_drop.is_idle() {
+                                self.drag_drop.register_drop_zone(
+                                    resp.rect(),
+                                    DropZoneKind::TagOutlineRow {
+                                        tag_id,
+                                        title: tag_title.clone(),
+                                        parent_tag_id,
+                                        list_index: sibling_idx,
+                                    },
+                                );
+                            }
+                            if !self.preferences_open {
+                                if let Some(ref c_resp) = chevron_resp {
+                                    self.drag_drop.track_draggable_excluding(
+                                        ui,
+                                        &resp,
+                                        &[c_resp],
+                                        || DragPayload::Tag {
+                                            id: tag_id,
+                                            title: tag_title,
+                                            current_parent_tag_id: parent_tag_id,
+                                        },
+                                    );
+                                } else {
+                                    self.drag_drop.track_draggable(ui, &resp, || {
+                                        DragPayload::Tag {
+                                            id: tag_id,
+                                            title: tag_title,
+                                            current_parent_tag_id: parent_tag_id,
+                                        }
+                                    });
+                                }
+                            }
+                            if resp.hovered() && !self.drag_drop.is_dragging() {
                                 ui.set_cursor(CursorIcon::Pointer);
                             }
                             if self.pending_scroll_to_tag_outline == Some(tag_id) {
@@ -7494,7 +8103,7 @@ impl FoveaApp {
                             }
                             if chevron_clicked {
                                 row_action = Some(TagOutlineAction::ToggleTagCollapsed(tag_id));
-                            } else if resp.clicked() {
+                            } else if !self.drag_drop.is_dragging() && resp.clicked() {
                                 row_action = Some(TagOutlineAction::SelectTag(tag_id));
                             }
                         }
@@ -9107,6 +9716,28 @@ impl FoveaApp {
                                         );
                                     }
 
+                                    let task_drag_allowed = !self.preferences_open
+                                        && !self.is_searching()
+                                        && matches!(
+                                            self.active_view,
+                                            BuiltInView::Inbox
+                                                | BuiltInView::Projects
+                                                | BuiltInView::Tags
+                                                | BuiltInView::Flagged
+                                        );
+                                    let mut task_sibling_indices: Vec<usize> = Vec::new();
+                                    if task_drag_allowed {
+                                        let mut counts: HashMap<(Option<Uuid>, Option<Uuid>), usize> =
+                                            HashMap::new();
+                                        task_sibling_indices.reserve(total);
+                                        for t in &self.tasks {
+                                            let key = (t.task.project_id, t.task.parent_task_id);
+                                            let entry = counts.entry(key).or_insert(0);
+                                            task_sibling_indices.push(*entry);
+                                            *entry += 1;
+                                        }
+                                    }
+
                                     for idx in virtual_window.start_idx..virtual_window.end_idx {
                                         let task_id = self.tasks[idx].task.id;
                                         let selected = self.selected_task_id == Some(task_id);
@@ -9114,6 +9745,10 @@ impl FoveaApp {
                                             (idx + 1 < total).then(|| self.tasks[idx + 1].task.id);
                                         let next_selected = next_task_id.is_some()
                                             && self.selected_task_id == next_task_id;
+                                        let drag_sibling_idx = task_sibling_indices
+                                            .get(idx)
+                                            .copied()
+                                            .unwrap_or(idx);
 
                                         let (action, progress, slot_resp) = ui.key(task_id, |ui| {
                                             let progress = self
@@ -9130,6 +9765,9 @@ impl FoveaApp {
                                                         now_local,
                                                         self.due_soon_days,
                                                         progress,
+                                                        task_drag_allowed
+                                                            .then_some(&mut self.drag_drop),
+                                                        drag_sibling_idx,
                                                     );
                                                     if !selected
                                                         && !next_selected
@@ -9461,6 +10099,30 @@ impl FoveaApp {
                 DeferredShellAction::RequestDataImport => {
                     self.request_data_import(ui);
                 }
+                DeferredShellAction::TogglePreferences => {
+                    self.toggle_preferences_panel();
+                }
+                DeferredShellAction::Preferences(action) => match action {
+                    PreferencesAction::SetAppearance(mode) => {
+                        let pref = ui_to_theme_pref(mode);
+                        if self.set_theme_preference(pref) {
+                            self.appearance_sync_pending = false;
+                            ui.set_themes(fovea_light_theme(), fovea_dark_theme());
+                            ui.set_appearance(mode.to_cpui_appearance());
+                        }
+                    }
+                    PreferencesAction::SetDefaultReviewDays(days) => {
+                        let _ = self.set_default_review_interval_days(days);
+                    }
+                    PreferencesAction::SetGlobalHotkey(hotkey) => {
+                        let _ = self.set_global_quick_entry_hotkey(hotkey);
+                    }
+                    PreferencesAction::ResetGlobalHotkeyDefault => {
+                        let _ = self.set_global_quick_entry_hotkey(Some(
+                            DEFAULT_QUICK_ENTRY_HOTKEY.to_string(),
+                        ));
+                    }
+                },
                 DeferredShellAction::CreateNewAction => {
                     let _ = self.create_new_action();
                 }
@@ -9956,6 +10618,7 @@ fn task_availability_badge(item: &TaskItemView) -> Option<AvailabilityBadgeKind>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_task_row(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -9964,6 +10627,8 @@ fn render_task_row(
     now_local: NaiveDateTime,
     due_soon_days: u32,
     appear_progress: f32,
+    drag_drop: Option<&mut DragDropState>,
+    drag_sibling_index: usize,
 ) -> Option<TaskRowAction> {
     let task = &item.task;
     let status = task.lifecycle_status();
@@ -9977,6 +10642,10 @@ fn render_task_row(
         .repeat_rule
         .as_ref()
         .map(RepeatRuleSpec::from_core_rule);
+    let is_being_dragged = drag_drop
+        .as_deref()
+        .is_some_and(|dd| dd.is_dragging_id(task.id));
+    let any_drag_active = drag_drop.as_deref().is_some_and(DragDropState::is_dragging);
 
     let spec = if selected {
         AppearSpec::TASK_SELECTED
@@ -9988,7 +10657,7 @@ fn render_task_row(
         let mut action: Option<TaskRowAction> = None;
 
         if selected {
-            let (bubble_clicked, card_resp) = ui
+            let ((bubble_clicked, circle_resp, flag_resp, meta_resp, note_resp), card_resp) = ui
                 .column()
                 .w_fill()
                 .pl(14.0 + indent_px)
@@ -9997,76 +10666,85 @@ fn render_task_row(
                 .gap(anim.gap)
                 .bg(palette.selected_card_bg)
                 .rounded(8)
+                .when(is_being_dragged, |s| s.opacity(0.45))
                 .when(anim.animating, |s| s.offset(0.0, anim.offset_y))
                 .children_with_response(|ui| {
                     let mut bubble = false;
 
                     // Row 1: completion circle + bold title + availability badge + note indicator + flag button
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        if completion_circle_button(
-                            ui,
-                            palette,
-                            task,
-                            item.effective.effective_flagged,
-                            urgency,
-                        ) {
-                            action = Some(TaskRowAction::ToggleComplete(task.id));
-                        }
+                    let (circle_resp, flag_resp) =
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            let (circle_clicked, circle_resp) =
+                                completion_circle_button_with_response(
+                                    ui,
+                                    palette,
+                                    task,
+                                    item.effective.effective_flagged,
+                                    urgency,
+                                );
+                            if circle_clicked {
+                                action = Some(TaskRowAction::ToggleComplete(task.id));
+                            }
 
-                        let title_color = if is_closed {
-                            palette.selected_placeholder_fg
-                        } else if is_blocked {
-                            palette.selected_meta_fg
-                        } else {
-                            palette.selected_card_fg
-                        };
-                        ui.text(&task.title)
-                            .text_size(14)
-                            .font_bold()
-                            .text_color(title_color)
-                            .w_fill()
-                            .truncate();
-
-                        if is_closed {
-                            let status_chip = match status {
-                                TaskLifecycleStatus::Completed => "已完成",
-                                TaskLifecycleStatus::Dropped => "已放弃",
-                                TaskLifecycleStatus::Active => "",
+                            let title_color = if is_closed {
+                                palette.selected_placeholder_fg
+                            } else if is_blocked {
+                                palette.selected_meta_fg
+                            } else {
+                                palette.selected_card_fg
                             };
-                            ui.text(status_chip)
-                                .text_size(11)
-                                .text_color(palette.selected_placeholder_fg);
-                        } else if let Some(badge) = &availability_badge {
-                            bubble |=
-                                render_availability_badge_with_palette(ui, palette, badge, true);
-                        }
+                            ui.text(&task.title)
+                                .text_size(14)
+                                .font_bold()
+                                .text_color(title_color)
+                                .w_fill()
+                                .truncate();
 
-                        if !task.flagged && item.effective.inherited_flagged {
-                            bubble |= inherited_flag_chip(
-                                ui,
-                                palette,
-                                true,
-                                item.effective.flag_inheritance_source,
-                            );
-                        }
+                            if is_closed {
+                                let status_chip = match status {
+                                    TaskLifecycleStatus::Completed => "已完成",
+                                    TaskLifecycleStatus::Dropped => "已放弃",
+                                    TaskLifecycleStatus::Active => "",
+                                };
+                                ui.text(status_chip)
+                                    .text_size(11)
+                                    .text_color(palette.selected_placeholder_fg);
+                            } else if let Some(badge) = &availability_badge {
+                                bubble |= render_availability_badge_with_palette(
+                                    ui, palette, badge, true,
+                                );
+                            }
 
-                        if note_indicator_icon(ui, palette, has_note, true) {
-                            bubble = true;
-                        }
+                            if !task.flagged && item.effective.inherited_flagged {
+                                bubble |= inherited_flag_chip(
+                                    ui,
+                                    palette,
+                                    true,
+                                    item.effective.flag_inheritance_source,
+                                );
+                            }
 
-                        if flag_button(ui, palette, task, &item.effective) {
-                            action = Some(TaskRowAction::ToggleFlag(task.id));
-                        }
-                    });
+                            if note_indicator_icon(ui, palette, has_note, true) {
+                                bubble = true;
+                            }
+
+                            let (flag_clicked, flag_resp) =
+                                flag_button_with_response(ui, palette, task, &item.effective);
+                            if flag_clicked {
+                                action = Some(TaskRowAction::ToggleFlag(task.id));
+                            }
+                            (circle_resp, flag_resp)
+                        });
 
                     // Row 2: inline compact metadata (project, tags, estimate, repeat, due/defer dates)
-                    ui.flow()
+                    let (_, meta_resp) = ui
+                        .flow()
                         .w_fill()
                         .pl(32)
                         .gap_x(10)
                         .gap_y(3)
                         .items_center()
-                        .children(|ui| {
+                        .children_with_response(|ui| {
                             let (proj_label, proj_color) = match item.project_title.as_deref() {
                                 Some(title) => (title, palette.selected_meta_fg),
                                 None => ("项目", palette.selected_placeholder_fg),
@@ -10204,123 +10882,179 @@ fn render_task_row(
                                     .truncate();
                             }
                         });
-                    if note_row_resp.hovered() {
+                    if note_row_resp.hovered() && !any_drag_active {
                         ui.set_cursor(CursorIcon::Pointer);
                     }
                     ui.tooltip(&note_row_resp, "点击在右侧检查器中编辑备注");
-                    if note_row_resp.clicked() && action.is_none() {
+                    if note_row_resp.clicked() && action.is_none() && !any_drag_active {
                         action = Some(TaskRowAction::OpenInspectorField(
                             task.id,
                             InspectorFocusRequest::Note,
                         ));
                     }
 
-                    bubble
+                    (bubble, circle_resp, flag_resp, meta_resp, note_row_resp)
                 });
 
-            if action.is_none() && (card_resp.clicked() || bubble_clicked) {
+            if let Some(dd) = drag_drop {
+                if !dd.is_idle() {
+                    dd.register_drop_zone(
+                        card_resp.rect(),
+                        DropZoneKind::TaskRow {
+                            task_id: task.id,
+                            project_id: task.project_id,
+                            parent_task_id: task.parent_task_id,
+                            list_index: drag_sibling_index,
+                        },
+                    );
+                }
+                dd.track_draggable_excluding(
+                    ui,
+                    &card_resp,
+                    &[&circle_resp, &flag_resp, &meta_resp, &note_resp],
+                    || DragPayload::Task {
+                        id: task.id,
+                        title: task.title.clone(),
+                        current_project_id: task.project_id,
+                        parent_task_id: task.parent_task_id,
+                    },
+                );
+            }
+
+            if !any_drag_active && action.is_none() && (card_resp.clicked() || bubble_clicked) {
                 action = Some(TaskRowAction::Select(task.id));
             }
             let row_h = card_resp.rect().h;
             (action, row_h)
         } else {
-            let (bubble_clicked, row_resp) = ui
+            let ((bubble_clicked, circle_resp, flag_resp), row_resp) = ui
                 .column()
                 .w_fill()
                 .pl(14.0 + indent_px)
                 .pr(14)
                 .py(anim.py)
                 .rounded(8)
+                .when(is_being_dragged, |s| s.opacity(0.45))
                 .when(anim.animating, |s| s.offset(0.0, anim.offset_y))
                 .hover(|s| s.bg(palette.row_hover))
                 .children_with_response(|ui| {
                     let mut bubble = false;
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        if completion_circle_button(
-                            ui,
-                            palette,
-                            task,
-                            item.effective.effective_flagged,
-                            urgency,
-                        ) {
-                            action = Some(TaskRowAction::ToggleComplete(task.id));
-                        }
+                    let (circle_resp, flag_resp) =
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            let (circle_clicked, circle_resp) =
+                                completion_circle_button_with_response(
+                                    ui,
+                                    palette,
+                                    task,
+                                    item.effective.effective_flagged,
+                                    urgency,
+                                );
+                            if circle_clicked {
+                                action = Some(TaskRowAction::ToggleComplete(task.id));
+                            }
 
-                        let title_color = if is_closed || is_blocked {
-                            palette.text_muted
-                        } else {
-                            palette.text_primary
-                        };
-                        ui.text(&task.title)
-                            .text_size(14)
-                            .text_color(title_color)
-                            .w_fill()
-                            .truncate();
-
-                        if !is_closed && let Some(badge) = &availability_badge {
-                            bubble |=
-                                render_availability_badge_with_palette(ui, palette, badge, false);
-                        }
-
-                        if !is_closed && let Some(spec) = &repeat_spec {
-                            bubble |= render_repeat_chip_with_palette(ui, palette, spec, false);
-                        }
-
-                        if is_closed {
-                            let status_chip = match status {
-                                TaskLifecycleStatus::Completed => "已完成",
-                                TaskLifecycleStatus::Dropped => "已放弃",
-                                TaskLifecycleStatus::Active => "",
+                            let title_color = if is_closed || is_blocked {
+                                palette.text_muted
+                            } else {
+                                palette.text_primary
                             };
-                            ui.text(status_chip)
-                                .text_size(11)
-                                .text_color(palette.text_muted);
-                        } else if let Some(due) = &item.effective.effective_due_at {
-                            let formatted = format_compact_schedule(due, "23:59", now_local.year());
-                            match urgency {
-                                TaskUrgency::Overdue => {
-                                    ui.text(&formatted)
-                                        .text_size(12)
-                                        .font_semibold()
-                                        .text_color(palette.overdue);
-                                }
-                                TaskUrgency::DueSoon => {
-                                    bubble |= due_soon_schedule_chip(
-                                        ui, palette, &formatted, false, false,
-                                    );
-                                }
-                                TaskUrgency::None => {
-                                    ui.text(&formatted)
-                                        .text_size(12)
-                                        .text_color(palette.text_muted);
+                            ui.text(&task.title)
+                                .text_size(14)
+                                .text_color(title_color)
+                                .w_fill()
+                                .truncate();
+
+                            if !is_closed && let Some(badge) = &availability_badge {
+                                bubble |= render_availability_badge_with_palette(
+                                    ui, palette, badge, false,
+                                );
+                            }
+
+                            if !is_closed && let Some(spec) = &repeat_spec {
+                                bubble |= render_repeat_chip_with_palette(ui, palette, spec, false);
+                            }
+
+                            if is_closed {
+                                let status_chip = match status {
+                                    TaskLifecycleStatus::Completed => "已完成",
+                                    TaskLifecycleStatus::Dropped => "已放弃",
+                                    TaskLifecycleStatus::Active => "",
+                                };
+                                ui.text(status_chip)
+                                    .text_size(11)
+                                    .text_color(palette.text_muted);
+                            } else if let Some(due) = &item.effective.effective_due_at {
+                                let formatted =
+                                    format_compact_schedule(due, "23:59", now_local.year());
+                                match urgency {
+                                    TaskUrgency::Overdue => {
+                                        ui.text(&formatted)
+                                            .text_size(12)
+                                            .font_semibold()
+                                            .text_color(palette.overdue);
+                                    }
+                                    TaskUrgency::DueSoon => {
+                                        bubble |= due_soon_schedule_chip(
+                                            ui, palette, &formatted, false, false,
+                                        );
+                                    }
+                                    TaskUrgency::None => {
+                                        ui.text(&formatted)
+                                            .text_size(12)
+                                            .text_color(palette.text_muted);
+                                    }
                                 }
                             }
-                        }
 
-                        if !task.flagged && item.effective.inherited_flagged {
-                            bubble |= inherited_flag_chip(
-                                ui,
-                                palette,
-                                false,
-                                item.effective.flag_inheritance_source,
-                            );
-                        }
+                            if !task.flagged && item.effective.inherited_flagged {
+                                bubble |= inherited_flag_chip(
+                                    ui,
+                                    palette,
+                                    false,
+                                    item.effective.flag_inheritance_source,
+                                );
+                            }
 
-                        if has_note && note_indicator_icon(ui, palette, true, false) {
-                            bubble = true;
-                        }
+                            if has_note && note_indicator_icon(ui, palette, true, false) {
+                                bubble = true;
+                            }
 
-                        if flag_button(ui, palette, task, &item.effective) {
-                            action = Some(TaskRowAction::ToggleFlag(task.id));
-                        }
-                    });
-                    bubble
+                            let (flag_clicked, flag_resp) =
+                                flag_button_with_response(ui, palette, task, &item.effective);
+                            if flag_clicked {
+                                action = Some(TaskRowAction::ToggleFlag(task.id));
+                            }
+                            (circle_resp, flag_resp)
+                        });
+                    (bubble, circle_resp, flag_resp)
                 });
 
-            if row_resp.hovered() {
+            if let Some(dd) = drag_drop {
+                if !dd.is_idle() {
+                    dd.register_drop_zone(
+                        row_resp.rect(),
+                        DropZoneKind::TaskRow {
+                            task_id: task.id,
+                            project_id: task.project_id,
+                            parent_task_id: task.parent_task_id,
+                            list_index: drag_sibling_index,
+                        },
+                    );
+                }
+                dd.track_draggable_excluding(ui, &row_resp, &[&circle_resp, &flag_resp], || {
+                    DragPayload::Task {
+                        id: task.id,
+                        title: task.title.clone(),
+                        current_project_id: task.project_id,
+                        parent_task_id: task.parent_task_id,
+                    }
+                });
+            }
+
+            if row_resp.hovered() && !any_drag_active {
                 ui.set_cursor(CursorIcon::Pointer);
             }
-            if action.is_none() && (row_resp.clicked() || bubble_clicked) {
+            if !any_drag_active && action.is_none() && (row_resp.clicked() || bubble_clicked) {
                 action = Some(TaskRowAction::Select(task.id));
             }
             let row_h = row_resp.rect().h;
@@ -11101,6 +11835,173 @@ impl FoveaApp {
         }
         ui.request_repaint();
     }
+
+    fn render_preferences_overlay(&mut self, ui: &mut Ui<'_>, palette: &Palette, window_h: f32) {
+        let shadow_color = Color::hex(0x000000).alpha(if palette.is_dark { 0.45 } else { 0.16 });
+        let max_panel_h = (window_h - TOP_TOOLBAR_HEIGHT - 20.0).max(200.0);
+        let anchor = if self.preferences_button_rect.w > 0.0 && self.preferences_button_rect.h > 0.0
+        {
+            self.preferences_button_rect
+        } else {
+            Rect::new(16.0, TOP_TOOLBAR_HEIGHT - 4.0, 44.0, 44.0)
+        };
+
+        let (actions, panel_resp) = ui.key("fovea-preferences-overlay", |ui| {
+            ui.overlay(Place::Anchored {
+                anchor,
+                side: Side::Bottom,
+                align: Align::Start,
+            })
+            .w(PREFERENCES_PANEL_WIDTH)
+            .bg(palette.inspector_card_bg)
+            .border(1, palette.inspector_border)
+            .rounded(10)
+            .shadow(16, 6, shadow_color)
+            .children_with_response(|ui| {
+                ui.scroll().w_fill().max_h(max_panel_h).children(|ui| {
+                    render_preferences_panel_with_palette(ui, palette, &mut self.preferences)
+                })
+            })
+        });
+
+        for action in actions {
+            self.deferred_shell_actions
+                .push(DeferredShellAction::Preferences(action));
+        }
+
+        // Dismiss when clicking cleanly outside both the Preferences overlay and its toolbar trigger.
+        let input = ui.input();
+        if input.pressed
+            && panel_resp.rect().w > 0.0
+            && let Some((px, py)) = input.pointer
+            && !panel_resp.rect().contains(px, py)
+            && !self.preferences_button_rect.contains(px, py)
+        {
+            self.close_preferences_panel();
+            ui.request_repaint();
+        }
+    }
+
+    /// Executes a semantic [`DropCommand`] emitted on drag release (`F-13`), flushing any pending
+    /// text edits before mutating SQLite so unsaved drafts are never lost.
+    pub fn execute_drop_command(&mut self, command: DropCommand) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let result: CoreResult<()> = match command {
+            DropCommand::ReorderTask { dragged_id, .. } => {
+                let (prev, next) = command.reorder_neighbors().unwrap_or((None, None));
+                self.sqlite_io_count += 1;
+                self.storage
+                    .reorder_task(dragged_id, prev, next)
+                    .map(|_| ())
+            }
+            DropCommand::MoveTaskToProject {
+                task_id,
+                project_id,
+            } => {
+                self.sqlite_io_count += 1;
+                self.storage
+                    .update_task(
+                        task_id,
+                        UpdateTaskInput {
+                            project_id: Some(project_id),
+                            ..UpdateTaskInput::default()
+                        },
+                    )
+                    .map(|_| ())
+            }
+            DropCommand::ReorderProject { dragged_id, .. } => {
+                let (prev, next) = command.reorder_neighbors().unwrap_or((None, None));
+                self.sqlite_io_count += 1;
+                self.storage
+                    .reorder_project(dragged_id, prev, next)
+                    .map(|_| ())
+            }
+            DropCommand::ReorderFolder { dragged_id, .. } => {
+                let (prev, next) = command.reorder_neighbors().unwrap_or((None, None));
+                self.sqlite_io_count += 1;
+                self.storage
+                    .reorder_folder(dragged_id, prev, next)
+                    .map(|_| ())
+            }
+            DropCommand::ReorderTag { dragged_id, .. } => {
+                let (prev, next) = command.reorder_neighbors().unwrap_or((None, None));
+                self.sqlite_io_count += 1;
+                self.storage.reorder_tag(dragged_id, prev, next).map(|_| ())
+            }
+            DropCommand::ReorderPerspective { dragged_id, .. } => {
+                let (prev, next) = command.reorder_neighbors().unwrap_or((None, None));
+                self.sqlite_io_count += 1;
+                self.storage
+                    .reorder_perspective(dragged_id, prev, next)
+                    .map(|_| ())
+            }
+            DropCommand::MoveProjectToFolder {
+                project_id,
+                folder_id,
+            } => {
+                self.sqlite_io_count += 1;
+                match self.storage.update_project(
+                    project_id,
+                    UpdateProjectInput {
+                        folder_id: Some(folder_id),
+                        ..UpdateProjectInput::default()
+                    },
+                ) {
+                    Ok(_) => {
+                        self.expand_folder_ancestors(folder_id);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            DropCommand::MoveFolderToParent {
+                folder_id,
+                parent_folder_id,
+            } => {
+                if let Some(target_parent) = parent_folder_id {
+                    let parent_map: HashMap<Uuid, Option<Uuid>> = self
+                        .folders
+                        .iter()
+                        .map(|f| (f.id, f.parent_folder_id))
+                        .collect();
+                    if folder_would_create_cycle(folder_id, target_parent, &parent_map) {
+                        self.last_error = Some(
+                            "层级关系无效：不能将文件夹移动到自身或其子文件夹下。".to_string(),
+                        );
+                        return false;
+                    }
+                }
+                self.sqlite_io_count += 1;
+                match self.storage.update_folder(
+                    folder_id,
+                    UpdateFolderInput {
+                        parent_folder_id: Some(parent_folder_id),
+                        ..UpdateFolderInput::default()
+                    },
+                ) {
+                    Ok(_) => {
+                        self.expand_folder_ancestors(parent_folder_id);
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+
+        match result {
+            Ok(()) => {
+                self.appear.clear();
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
 }
 
 impl App for FoveaApp {
@@ -11108,12 +12009,25 @@ impl App for FoveaApp {
         self.window_icon.ensure_applied();
         self.appear.begin_pass(ui.elapsed());
         self.text_edit.begin_pass(ui);
+        let drag_was_active_or_pending = !self.drag_drop.is_idle();
+        self.drag_drop.begin_frame(ui);
+        let drag_cancelled_by_escape = drag_was_active_or_pending
+            && self.drag_drop.is_idle()
+            && ui.input().keys.contains(&Key::Escape);
+        if !self.drag_drop.is_dragging() {
+            self.drag_reveal_projects_outline = false;
+        }
+        if self.appearance_sync_pending {
+            self.appearance_sync_pending = false;
+            ui.set_themes(fovea_light_theme(), fovea_dark_theme());
+            ui.set_appearance(self.initial_appearance());
+        }
         self.deferred_shell_actions.clear();
         self.rail_handled_plain_nav_key = false;
-        let (window_w, _) = ui.window_size();
+        let (window_w, window_h) = ui.window_size();
         self.last_window_w = window_w;
         let theme = ui.theme();
-        let palette = Palette::from_theme(&theme);
+        let palette = Palette::for_dark_mode(self.effective_is_dark(&theme));
         let now_utc = self.now_utc();
         let now_local = now_utc.with_timezone(&Local).naive_local();
         let mut temporal_changed = self.maybe_refresh_temporal_and_due_on_frame(now_local, now_utc);
@@ -11123,6 +12037,11 @@ impl App for FoveaApp {
         }
 
         let editor_was_open = self.perspective_editor.is_open;
+        if editor_was_open {
+            self.close_preferences_panel();
+            self.drag_drop.cancel();
+            self.drag_reveal_projects_outline = false;
+        }
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
             // 1. Unified OmniFocus 4 top toolbar
@@ -11166,17 +12085,33 @@ impl App for FoveaApp {
             self.render_perspective_delete_confirm_dialog(ui, &palette);
             self.render_and_handle_perspective_editor_modal(ui);
         } else {
+            if self.preferences_open {
+                self.render_preferences_overlay(ui, &palette, window_h);
+            }
             self.render_perspective_delete_confirm_dialog(ui, &palette);
             // Execute deferred mouse/click shell actions and global commands AFTER all UI inputs
             // (toolbar, outline, stage, and inspector) have consumed same-frame text/IME/paste
             // events into their draft buffers, so `flush_pending_edits()` never drops trailing
             // text.
             self.execute_deferred_shell_actions(ui);
-            self.handle_commands(ui);
+            self.handle_commands(ui, drag_cancelled_by_escape);
             if self.perspective_editor.is_open {
+                self.close_preferences_panel();
                 self.render_and_handle_perspective_editor_modal(ui);
                 ui.request_repaint();
             }
+        }
+        let drop_command = self.drag_drop.end_frame(ui);
+        if self.drag_drop.is_dragging() && !editor_was_open && !self.preferences_open {
+            render_drop_insertion_line(ui, &self.drag_drop, palette.is_dark);
+            render_drag_ghost_overlay(ui, &self.drag_drop, palette.is_dark);
+        }
+        if let Some(cmd) = drop_command {
+            self.drag_reveal_projects_outline = false;
+            let _ = self.execute_drop_command(cmd);
+            ui.request_repaint();
+        } else if self.drag_drop.is_idle() {
+            self.drag_reveal_projects_outline = false;
         }
         self.handle_data_transfer_dialog_results(ui);
         self.handle_global_quick_entry_request(ui);
@@ -25511,5 +26446,1092 @@ mod tests {
         assert_eq!(app.sqlite_io_count(), io_before);
         assert!(find_text_bounds(&ctx, "项目内快办").is_some());
         assert!(find_text_bounds(&ctx, "收件箱快办").is_some());
+    }
+
+    fn simulate_drag(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut FoveaApp,
+        from: (f32, f32),
+        to: (f32, f32),
+    ) {
+        // Frame 1: primary button press at origin.
+        ctx.input.pointer = Some(from);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(target, app).drawn);
+
+        // Frame 2: move halfway to guarantee crossing DRAG_THRESHOLD_PX and populating drop zones.
+        let mid = ((from.0 + to.0) * 0.5, (from.1 + to.1) * 0.5);
+        ctx.input.pointer = Some(mid);
+        ctx.input.down = true;
+        assert!(ctx.frame(target, app).drawn);
+
+        // Frame 3: hover final drop target.
+        ctx.input.pointer = Some(to);
+        ctx.input.down = true;
+        assert!(ctx.frame(target, app).drawn);
+
+        // Frame 4: release over target.
+        ctx.input.pointer = Some(to);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(target, app).drawn);
+
+        // Settle frame after mutation.
+        ctx.input.pointer = Some(to);
+        assert!(ctx.frame(target, app).drawn);
+    }
+
+    fn advance_theme_fade(ctx: &mut Context, target: &mut Offscreen, app: &mut FoveaApp) {
+        let base = Instant::now();
+        for step in 1..=8 {
+            ctx.input.time = Some(base + Duration::from_millis(step * 120));
+            let out = ctx.frame(target, app);
+            assert!(out.drawn);
+            if !out.repaint {
+                break;
+            }
+        }
+        ctx.input.time = None;
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_preferences_theme_live_switch_and_reopen_persistence() {
+        let dir = std::env::temp_dir().join(format!("fovea-e2e-theme-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("fovea.db");
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(!app.is_preferences_open());
+
+            // 1. Open via topbar "偏好" button.
+            let prefs_btn = find_node_bounds(&ctx, Role::Button, "偏好").expect("prefs button");
+            click_bounds(&mut ctx, &mut target, &mut app, prefs_btn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(app.is_preferences_open());
+
+            // 2. Toggle closed and re-open via Ctrl+, shortcut.
+            ctx.input.shortcuts.push(Shortcut::command(','));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(!app.is_preferences_open());
+
+            ctx.input.shortcuts.push(Shortcut::command(','));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(app.is_preferences_open());
+
+            // 3. Click "深色" -> live switch + SQLite persistence.
+            let dark_btn =
+                find_node_bounds(&ctx, Role::Button, "外观主题：深色").expect("dark mode button");
+            click_bounds(&mut ctx, &mut target, &mut app, dark_btn);
+            advance_theme_fade(&mut ctx, &mut target, &mut app);
+            assert_eq!(app.theme_preference(), fovea_core::ThemePreference::Dark);
+            assert!(
+                ctx.theme().is_dark(),
+                "CPUI native theme must switch live to dark"
+            );
+            assert!(app.effective_is_dark(ctx.theme()));
+            assert_eq!(
+                app.storage().get_theme_preference().expect("read pref"),
+                fovea_core::ThemePreference::Dark
+            );
+        }
+
+        // 4. Reopen same SQLite DB and confirm dark preference persists and applies on frame 1.
+        {
+            let mut app = FoveaApp::open(&db_path).expect("reopen app");
+            assert_eq!(app.theme_preference(), fovea_core::ThemePreference::Dark);
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(
+                ctx.theme().is_dark(),
+                "reopened app must immediately restore dark CPUI theme"
+            );
+
+            // Switch to "浅色" -> then "跟随系统".
+            ctx.input.shortcuts.push(Shortcut::command(','));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let light_btn =
+                find_node_bounds(&ctx, Role::Button, "外观主题：浅色").expect("light mode button");
+            click_bounds(&mut ctx, &mut target, &mut app, light_btn);
+            advance_theme_fade(&mut ctx, &mut target, &mut app);
+            assert_eq!(app.theme_preference(), fovea_core::ThemePreference::Light);
+            assert!(
+                !ctx.theme().is_dark(),
+                "CPUI native theme must switch live to light"
+            );
+            assert_eq!(
+                app.storage().get_theme_preference().expect("read pref"),
+                fovea_core::ThemePreference::Light
+            );
+
+            let sys_btn = find_node_bounds(&ctx, Role::Button, "外观主题：跟随系统")
+                .expect("system mode button");
+            click_bounds(&mut ctx, &mut target, &mut app, sys_btn);
+            advance_theme_fade(&mut ctx, &mut target, &mut app);
+            assert_eq!(app.theme_preference(), fovea_core::ThemePreference::System);
+            assert_eq!(
+                app.storage().get_theme_preference().expect("read pref"),
+                fovea_core::ThemePreference::System
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_preferences_default_review_interval_inherited_by_new_projects() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_active_view(BuiltInView::Projects);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Open Preferences via Ctrl+, and choose "每 14 天".
+        ctx.input.shortcuts.push(Shortcut::command(','));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let btn_14 = find_node_bounds(&ctx, Role::Button, "默认回顾周期：每 14 天")
+            .expect("14-day preset button");
+        click_bounds(&mut ctx, &mut target, &mut app, btn_14);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.default_review_interval_days(), Some(14));
+        assert_eq!(
+            app.storage()
+                .get_default_review_interval_days()
+                .expect("read setting"),
+            Some(14)
+        );
+
+        // Close Preferences with Escape, then create a project via UI ("+ 新建项目").
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_preferences_open());
+
+        let new_proj_btn = find_node_bounds(&ctx, Role::Button, "新建项目").expect("new project");
+        click_bounds(&mut ctx, &mut target, &mut app, new_proj_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("十四天周期项目");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let projects = app.storage().list_projects(false).expect("projects");
+        let p14 = projects
+            .iter()
+            .find(|p| p.project.title == "十四天周期项目")
+            .expect("created project");
+        assert_eq!(p14.project.review_interval_days, Some(14));
+
+        // 2. Reopen Preferences, choose "默认关闭", and create another project via Ctrl+Shift+P.
+        ctx.input.shortcuts.push(Shortcut::command(','));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let btn_off = find_node_bounds(&ctx, Role::Button, "默认回顾周期：默认关闭")
+            .expect("disable review preset");
+        click_bounds(&mut ctx, &mut target, &mut app, btn_off);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.default_review_interval_days(), None);
+
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.shortcuts.push(Shortcut::command('p').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("无回顾周期项目");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let projects = app.storage().list_projects(false).expect("projects");
+        let p_none = projects
+            .iter()
+            .find(|p| p.project.title == "无回顾周期项目")
+            .expect("second created project");
+        assert_eq!(p_none.project.review_interval_days, None);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_preferences_global_hotkey_switch_disable_and_persistence() {
+        let dir = std::env::temp_dir().join(format!("fovea-e2e-hotkey-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let db_path = dir.join("fovea.db");
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app");
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            ctx.input.shortcuts.push(Shortcut::command(','));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Switch to Ctrl+Shift+Space.
+            let preset_btn = find_node_bounds(&ctx, Role::Button, "全局热键预设：Ctrl+Shift+Space")
+                .expect("Ctrl+Shift+Space preset");
+            click_bounds(&mut ctx, &mut target, &mut app, preset_btn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.configured_global_hotkey(), Some("Ctrl+Shift+Space"));
+            assert_eq!(
+                app.preferences_state().hotkey_status,
+                crate::preferences_ui::GlobalHotkeyStatusUi::Active("Ctrl+Shift+Space".to_string())
+            );
+            assert_eq!(
+                app.storage()
+                    .get_global_quick_entry_hotkey()
+                    .expect("read hotkey"),
+                Some("Ctrl+Shift+Space".to_string())
+            );
+
+            // Disable hotkey via "停用".
+            let disable_btn =
+                find_node_bounds(&ctx, Role::Button, "全局热键预设：停用").expect("disable preset");
+            click_bounds(&mut ctx, &mut target, &mut app, disable_btn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.configured_global_hotkey(), None);
+            assert_eq!(
+                app.preferences_state().hotkey_status,
+                crate::preferences_ui::GlobalHotkeyStatusUi::Disabled
+            );
+            assert!(find_text_bounds(&ctx, "已停用").is_some());
+            assert_eq!(
+                app.storage()
+                    .get_global_quick_entry_hotkey()
+                    .expect("read disabled hotkey"),
+                None
+            );
+        }
+
+        // Reopen database -> disabled hotkey persists; clicking "恢复默认" restores Ctrl+Alt+Space.
+        {
+            let mut app = FoveaApp::open(&db_path).expect("reopen app");
+            assert_eq!(app.configured_global_hotkey(), None);
+            assert_eq!(
+                app.preferences_state().hotkey_status,
+                crate::preferences_ui::GlobalHotkeyStatusUi::Disabled
+            );
+            let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            ctx.input.shortcuts.push(Shortcut::command(','));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let reset_btn =
+                find_node_bounds(&ctx, Role::Button, "恢复默认全局热键").expect("reset hotkey");
+            click_bounds(&mut ctx, &mut target, &mut app, reset_btn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.configured_global_hotkey(), Some("Ctrl+Alt+Space"));
+            assert_eq!(
+                app.preferences_state().hotkey_status,
+                crate::preferences_ui::GlobalHotkeyStatusUi::Active("Ctrl+Alt+Space".to_string())
+            );
+            assert_eq!(
+                app.storage()
+                    .get_global_quick_entry_hotkey()
+                    .expect("read restored hotkey"),
+                Some("Ctrl+Alt+Space".to_string())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_global_hotkey_controller_conflict_and_disable_status_sync() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let conflict_combo: crate::global_hotkey::HotkeyCombo = "Ctrl+Alt+N".parse().unwrap();
+        let attempted = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attempted_cb = std::sync::Arc::clone(&attempted);
+
+        let controller = crate::global_hotkey::GlobalHotkeyController::with_registrar(
+            app.global_quick_entry_signal(),
+            move |combo, _signal| {
+                attempted_cb.lock().unwrap().push(combo);
+                if combo == conflict_combo {
+                    Err(crate::global_hotkey::HotkeyRegisterError::AlreadyRegistered(combo))
+                } else {
+                    Err(crate::global_hotkey::HotkeyRegisterError::Unsupported(
+                        combo,
+                    ))
+                }
+            },
+        );
+        let _guard = app.attach_global_hotkey_controller(controller);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.shortcuts.push(Shortcut::command(','));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Select conflicted Ctrl+Alt+N -> UI badge switches to "被占用" & last_error populated.
+        let conflict_btn = find_node_bounds(&ctx, Role::Button, "全局热键预设：Ctrl+Alt+N")
+            .expect("Ctrl+Alt+N preset");
+        click_bounds(&mut ctx, &mut target, &mut app, conflict_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(matches!(
+            app.preferences_state().hotkey_status,
+            crate::preferences_ui::GlobalHotkeyStatusUi::Conflict(_)
+        ));
+        assert!(find_text_bounds(&ctx, "被占用").is_some());
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("Ctrl+Alt+N") && msg.contains("占用"))
+        );
+
+        // Disabling clears conflict and updates badge to "已停用".
+        let disable_btn =
+            find_node_bounds(&ctx, Role::Button, "全局热键预设：停用").expect("disable preset");
+        click_bounds(&mut ctx, &mut target, &mut app, disable_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.preferences_state().hotkey_status,
+            crate::preferences_ui::GlobalHotkeyStatusUi::Disabled
+        );
+        assert!(attempted.lock().unwrap().contains(&conflict_combo));
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_drag_reorder_task_up_in_project_list() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let project = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "排序测试项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("project");
+        let task_a = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "排序任务 A".to_string(),
+                project_id: Some(project.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("task A");
+        let task_b = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "排序任务 B".to_string(),
+                project_id: Some(project.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("task B");
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let bounds_a = find_text_bounds(&ctx, "排序任务 A").expect("task A bounds");
+        let bounds_b = find_text_bounds(&ctx, "排序任务 B").expect("task B bounds");
+        let from = (
+            ((bounds_b.x0 + bounds_b.x1) * 0.5) as f32,
+            ((bounds_b.y0 + bounds_b.y1) * 0.5) as f32,
+        );
+        // Upper half of Task A => Before(task_a).
+        let to = (
+            ((bounds_a.x0 + bounds_a.x1) * 0.5) as f32,
+            (bounds_a.y0 + 2.0) as f32,
+        );
+        assert!((from.1 - to.1).abs() > 6.0);
+
+        simulate_drag(&mut ctx, &mut target, &mut app, from, to);
+
+        let ordered: Vec<Uuid> = app
+            .storage()
+            .list_project_tasks(project.id, false)
+            .expect("list project tasks")
+            .into_iter()
+            .map(|item| item.task.id)
+            .collect();
+        assert_eq!(ordered, vec![task_b.id, task_a.id]);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_drag_task_to_sidebar_project_and_back_to_rail_inbox() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let proj_src = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "来源项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("proj src");
+        let proj_dst = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "归属目标项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("proj dst");
+        let parent_task = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "跨项目父任务".to_string(),
+                project_id: Some(proj_src.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("parent task");
+        let child_task = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "跟随迁移子任务".to_string(),
+                project_id: Some(proj_src.id),
+                parent_task_id: Some(parent_task.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("child task");
+
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj_src.id);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Drag parent task from Project 1 list onto Project 2 row in sidebar outline.
+        let task_bounds = find_text_bounds(&ctx, "跨项目父任务").expect("task bounds");
+        let dst_bounds = find_text_bounds(&ctx, "归属目标项目").expect("dst project bounds");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((task_bounds.x0 + task_bounds.x1) * 0.5) as f32,
+                ((task_bounds.y0 + task_bounds.y1) * 0.5) as f32,
+            ),
+            (
+                ((dst_bounds.x0 + dst_bounds.x1) * 0.5) as f32,
+                ((dst_bounds.y0 + dst_bounds.y1) * 0.5) as f32,
+            ),
+        );
+
+        assert_eq!(
+            app.storage()
+                .get_task(parent_task.id)
+                .expect("get parent")
+                .expect("exists")
+                .project_id,
+            Some(proj_dst.id)
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(child_task.id)
+                .expect("get child")
+                .expect("exists")
+                .project_id,
+            Some(proj_dst.id),
+            "subtask tree must migrate project_id together with parent"
+        );
+
+        // 2. Select Project 2, then drag the task onto the left icon rail "收件箱" icon.
+        app.select_project(proj_dst.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let moved_task_bounds = find_text_bounds(&ctx, "跨项目父任务").expect("moved task bounds");
+        let inbox_rail = find_node_bounds(&ctx, Role::Link, "收件箱").expect("inbox rail icon");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((moved_task_bounds.x0 + moved_task_bounds.x1) * 0.5) as f32,
+                ((moved_task_bounds.y0 + moved_task_bounds.y1) * 0.5) as f32,
+            ),
+            (
+                ((inbox_rail.x0 + inbox_rail.x1) * 0.5) as f32,
+                ((inbox_rail.y0 + inbox_rail.y1) * 0.5) as f32,
+            ),
+        );
+
+        assert_eq!(
+            app.storage()
+                .get_task(parent_task.id)
+                .expect("get parent")
+                .expect("exists")
+                .project_id,
+            None
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(child_task.id)
+                .expect("get child")
+                .expect("exists")
+                .project_id,
+            None
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_drag_inbox_task_hover_rail_projects_reveals_drawer_and_drops() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let dst_proj = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "弹开抽屉目标项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("dst project");
+        let inbox_task = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "收件箱待归类任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("inbox task");
+        app.refresh().expect("refresh inbox");
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_text_bounds(&ctx, "弹开抽屉目标项目").is_none(),
+            "projects outline should be hidden while resting in Inbox"
+        );
+
+        let task_bounds = find_text_bounds(&ctx, "收件箱待归类任务").expect("inbox task");
+        let projects_rail = find_node_bounds(&ctx, Role::Link, "项目").expect("projects rail");
+        let from = (
+            ((task_bounds.x0 + task_bounds.x1) * 0.5) as f32,
+            ((task_bounds.y0 + task_bounds.y1) * 0.5) as f32,
+        );
+        let over_projects_rail = (
+            ((projects_rail.x0 + projects_rail.x1) * 0.5) as f32,
+            ((projects_rail.y0 + projects_rail.y1) * 0.5) as f32,
+        );
+
+        // Press task -> drag over left rail "项目" icon -> Projects outline drawer pops open.
+        ctx.input.pointer = Some(from);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.pointer = Some(over_projects_rail);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        // One more pass renders the newly revealed Projects outline drawer.
+        ctx.input.pointer = Some(over_projects_rail);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let proj_row = find_text_bounds(&ctx, "弹开抽屉目标项目")
+            .expect("hovering Projects rail icon during task drag must reveal Projects outline");
+        let over_proj_row = (
+            ((proj_row.x0 + proj_row.x1) * 0.5) as f32,
+            ((proj_row.y0 + proj_row.y1) * 0.5) as f32,
+        );
+        ctx.input.pointer = Some(over_proj_row);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.pointer = Some(over_proj_row);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        assert_eq!(
+            app.storage()
+                .get_task(inbox_task.id)
+                .expect("get task")
+                .expect("exists")
+                .project_id,
+            Some(dst_proj.id)
+        );
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert!(
+            find_text_bounds(&ctx, "弹开抽屉目标项目").is_none(),
+            "spring-loaded projects drawer must collapse once drop finishes"
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_drag_outline_projects_reorder_and_move_into_folder() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let folder = app
+            .storage_mut()
+            .create_folder(CreateFolderInput {
+                title: "归档目录".to_string(),
+                ..CreateFolderInput::default()
+            })
+            .expect("folder");
+        let p1 = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "大纲项目一".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("p1");
+        let p2 = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "大纲项目二".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("p2");
+
+        app.set_active_view(BuiltInView::Projects);
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Drag p2 onto upper half of p1 -> reorders root projects to [p2, p1].
+        let p1_bounds = find_text_bounds(&ctx, "大纲项目一").expect("p1 bounds");
+        let p2_bounds = find_text_bounds(&ctx, "大纲项目二").expect("p2 bounds");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((p2_bounds.x0 + p2_bounds.x1) * 0.5) as f32,
+                ((p2_bounds.y0 + p2_bounds.y1) * 0.5) as f32,
+            ),
+            (
+                ((p1_bounds.x0 + p1_bounds.x1) * 0.5) as f32,
+                (p1_bounds.y0 + 2.0) as f32,
+            ),
+        );
+
+        let root_ids: Vec<Uuid> = app
+            .storage()
+            .list_projects(false)
+            .expect("projects")
+            .into_iter()
+            .filter(|s| s.project.folder_id.is_none())
+            .map(|s| s.project.id)
+            .collect();
+        assert_eq!(root_ids, vec![p2.id, p1.id]);
+
+        // 2. Drag p1 onto folder "归档目录" -> moves p1 into folder.
+        let p1_bounds = find_text_bounds(&ctx, "大纲项目一").expect("p1 bounds after reorder");
+        let folder_bounds = find_text_bounds(&ctx, "归档目录").expect("folder bounds");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((p1_bounds.x0 + p1_bounds.x1) * 0.5) as f32,
+                ((p1_bounds.y0 + p1_bounds.y1) * 0.5) as f32,
+            ),
+            (
+                ((folder_bounds.x0 + folder_bounds.x1) * 0.5) as f32,
+                ((folder_bounds.y0 + folder_bounds.y1) * 0.5) as f32,
+            ),
+        );
+
+        assert_eq!(
+            app.storage()
+                .get_project(p1.id)
+                .expect("get p1")
+                .expect("exists")
+                .folder_id,
+            Some(folder.id)
+        );
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_drag_sub_threshold_click_and_escape_cancel_make_zero_db_changes() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let t1 = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "点击测试一".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("t1");
+        let t2 = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "点击测试二".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("t2");
+        app.refresh().expect("refresh inbox");
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let b1 = find_text_bounds(&ctx, "点击测试一").expect("t1 bounds");
+        let b2 = find_text_bounds(&ctx, "点击测试二").expect("t2 bounds");
+        let center2 = (
+            ((b2.x0 + b2.x1) * 0.5) as f32,
+            ((b2.y0 + b2.y1) * 0.5) as f32,
+        );
+
+        // 1. Move only 3px (< 6px threshold) and release: selects t2, ZERO DB writes, order unchanged.
+        let io_before = app.sqlite_io_count();
+        ctx.input.pointer = Some(center2);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.drag_drop_state().is_pending());
+
+        ctx.input.pointer = Some((center2.0 + 2.0, center2.1 - 2.0));
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.drag_drop_state().is_dragging());
+
+        ctx.input.pointer = Some((center2.0 + 2.0, center2.1 - 2.0));
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.drag_drop_state().is_idle());
+        assert_eq!(app.sqlite_io_count(), io_before);
+        assert_eq!(app.selected_task_id(), Some(t2.id));
+
+        // 2. Start real drag (> 6px) then press Escape -> cancels cleanly with ZERO DB writes.
+        let b2_selected = find_text_bounds(&ctx, "点击测试二").expect("t2 selected bounds");
+        let start2 = (
+            ((b2_selected.x0 + b2_selected.x1) * 0.5) as f32,
+            ((b2_selected.y0 + b2_selected.y1) * 0.5) as f32,
+        );
+        ctx.input.pointer = Some(start2);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.pointer = Some((((b1.x0 + b1.x1) * 0.5) as f32, (b1.y0 + 2.0) as f32));
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.drag_drop_state().is_dragging());
+
+        ctx.input.pointer = Some((((b1.x0 + b1.x1) * 0.5) as f32, (b1.y0 + 2.0) as f32));
+        ctx.input.down = true;
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.drag_drop_state().is_idle());
+
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.sqlite_io_count(), io_before);
+
+        let inbox_ids: Vec<Uuid> = app
+            .storage()
+            .list_inbox_tasks(false)
+            .expect("inbox")
+            .into_iter()
+            .map(|i| i.task.id)
+            .collect();
+        assert_eq!(inbox_ids, vec![t1.id, t2.id]);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_drag_folder_cycle_guard_and_tag_perspective_reorder() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let parent_f = app
+            .storage_mut()
+            .create_folder(CreateFolderInput {
+                title: "父文件夹".to_string(),
+                ..CreateFolderInput::default()
+            })
+            .expect("parent folder");
+        let _child_f = app
+            .storage_mut()
+            .create_folder(CreateFolderInput {
+                title: "子文件夹".to_string(),
+                parent_folder_id: Some(parent_f.id),
+                ..CreateFolderInput::default()
+            })
+            .expect("child folder");
+        let tag_a = app
+            .storage_mut()
+            .create_tag(CreateTagInput {
+                title: "标签甲".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("tag a");
+        let tag_b = app
+            .storage_mut()
+            .create_tag(CreateTagInput {
+                title: "标签乙".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("tag b");
+        let persp_a = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::QuickActions15m
+                    .to_create_input()
+                    .expect("pa"),
+            )
+            .expect("create pa");
+        let persp_b = app
+            .storage_mut()
+            .create_perspective(
+                crate::perspective_ui::PerspectivePresetKind::DueSoon
+                    .to_create_input()
+                    .expect("pb"),
+            )
+            .expect("create pb");
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // 1. Folder cycle guard: dragging parent folder onto its child must be rejected cleanly.
+        app.set_active_view(BuiltInView::Projects);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let parent_b = find_text_bounds(&ctx, "父文件夹").expect("parent folder bounds");
+        let child_b = find_text_bounds(&ctx, "子文件夹").expect("child folder bounds");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((parent_b.x0 + parent_b.x1) * 0.5) as f32,
+                ((parent_b.y0 + parent_b.y1) * 0.5) as f32,
+            ),
+            (
+                ((child_b.x0 + child_b.x1) * 0.5) as f32,
+                ((child_b.y0 + child_b.y1) * 0.5) as f32,
+            ),
+        );
+        assert_eq!(
+            app.storage()
+                .get_folder(parent_f.id)
+                .expect("get parent")
+                .expect("exists")
+                .parent_folder_id,
+            None,
+            "folder cycle guard must prevent nesting a folder into its own descendant"
+        );
+
+        // 2. Tags outline drag reorder: drag tag_b above tag_a.
+        app.set_active_view(BuiltInView::Tags);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let ta_b = find_text_bounds(&ctx, "标签甲").expect("tag a bounds");
+        let tb_b = find_text_bounds(&ctx, "标签乙").expect("tag b bounds");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((tb_b.x0 + tb_b.x1) * 0.5) as f32,
+                ((tb_b.y0 + tb_b.y1) * 0.5) as f32,
+            ),
+            (((ta_b.x0 + ta_b.x1) * 0.5) as f32, (ta_b.y0 + 2.0) as f32),
+        );
+        let tag_ids: Vec<Uuid> = app
+            .storage()
+            .list_tags(false)
+            .expect("tags")
+            .into_iter()
+            .map(|t| t.tag.id)
+            .collect();
+        assert_eq!(tag_ids, vec![tag_b.id, tag_a.id]);
+
+        // 3. Perspectives outline drag reorder: drag persp_b above persp_a.
+        app.set_active_view(BuiltInView::Perspectives);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let pa_b = find_text_bounds(&ctx, &persp_a.title).expect("persp a bounds");
+        let pb_b = find_text_bounds(&ctx, &persp_b.title).expect("persp b bounds");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((pb_b.x0 + pb_b.x1) * 0.5) as f32,
+                ((pb_b.y0 + pb_b.y1) * 0.5) as f32,
+            ),
+            (((pa_b.x0 + pa_b.x1) * 0.5) as f32, (pa_b.y0 + 2.0) as f32),
+        );
+        let persp_ids: Vec<Uuid> = app
+            .storage()
+            .list_perspectives()
+            .expect("perspectives")
+            .into_iter()
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(persp_ids, vec![persp_b.id, persp_a.id]);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_drag_flushes_pending_inspector_draft_before_mutating() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let t1 = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "草稿保底任务一".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("t1");
+        let t2 = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "草稿保底任务二".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("t2");
+        app.refresh().expect("refresh inbox");
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Select t1 and type an uncommitted title draft in the inspector.
+        let b1 = find_text_bounds(&ctx, "草稿保底任务一").expect("t1 bounds");
+        click_bounds(&mut ctx, &mut target, &mut app, b1);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let title_input =
+            find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").expect("title input");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.text.push_str("（已编辑）");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Drag t2 above t1 without manually blurring the inspector input first.
+        let b1 = find_text_bounds(&ctx, "草稿保底任务一").expect("t1 bounds");
+        let b2 = find_text_bounds(&ctx, "草稿保底任务二").expect("t2 bounds");
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((b2.x0 + b2.x1) * 0.5) as f32,
+                ((b2.y0 + b2.y1) * 0.5) as f32,
+            ),
+            (((b1.x0 + b1.x1) * 0.5) as f32, (b1.y0 + 2.0) as f32),
+        );
+
+        let t1_saved = app
+            .storage()
+            .get_task(t1.id)
+            .expect("get t1")
+            .expect("exists");
+        assert!(
+            t1_saved.title.contains("（已编辑）"),
+            "drag drop must flush pending inspector draft before reordering; got '{}'",
+            t1_saved.title
+        );
+        let ordered: Vec<Uuid> = app
+            .storage()
+            .list_inbox_tasks(false)
+            .expect("inbox")
+            .into_iter()
+            .map(|i| i.task.id)
+            .collect();
+        assert_eq!(ordered, vec![t2.id, t1.id]);
+    }
+
+    #[test]
+    fn offscreen_e2e_v03_preferences_and_drag_drop_steady_state_30_frames_zero_sql_zero_repaint() {
+        let storage = Storage::open_in_memory().expect("storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let proj = app
+            .storage_mut()
+            .create_project(CreateProjectInput {
+                title: "稳态联调项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("proj");
+        let _t1 = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "稳态任务甲".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("t1");
+        let _t2 = app
+            .storage_mut()
+            .create_task(CreateTaskInput {
+                title: "稳态任务乙".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .expect("t2");
+
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(proj.id);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Open Preferences, switch to Dark theme, close Preferences.
+        ctx.input.shortcuts.push(Shortcut::command(','));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let dark_btn = find_node_bounds(&ctx, Role::Button, "外观主题：深色").expect("dark");
+        click_bounds(&mut ctx, &mut target, &mut app, dark_btn);
+        ctx.input.push_key(Key::Escape);
+        let mut sim_time = Instant::now();
+        for _ in 0..8 {
+            sim_time += Duration::from_millis(120);
+            ctx.input.time = Some(sim_time);
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            if !out.repaint {
+                break;
+            }
+        }
+
+        // Perform a drag reorder using monotonic time, then settle layout & hover transitions.
+        let b1 = find_text_bounds(&ctx, "稳态任务甲").expect("t1 bounds");
+        let b2 = find_text_bounds(&ctx, "稳态任务乙").expect("t2 bounds");
+        sim_time += Duration::from_millis(50);
+        ctx.input.time = Some(sim_time);
+        simulate_drag(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            (
+                ((b2.x0 + b2.x1) * 0.5) as f32,
+                ((b2.y0 + b2.y1) * 0.5) as f32,
+            ),
+            (((b1.x0 + b1.x1) * 0.5) as f32, (b1.y0 + 2.0) as f32),
+        );
+        ctx.input.pointer = None;
+        for _ in 0..6 {
+            sim_time += Duration::from_millis(120);
+            ctx.input.time = Some(sim_time);
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            if !out.repaint {
+                break;
+            }
+        }
+
+        let io_before = app.sqlite_io_count();
+        for frame_idx in 0..30 {
+            sim_time += Duration::from_millis(16);
+            ctx.input.time = Some(sim_time);
+            let out = ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                app.sqlite_io_count(),
+                io_before,
+                "post-preferences/drag steady frame #{frame_idx} must execute 0 SQL queries"
+            );
+            assert!(
+                !out.repaint,
+                "post-preferences/drag steady frame #{frame_idx} must keep repaint == false"
+            );
+        }
     }
 }

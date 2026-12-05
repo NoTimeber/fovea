@@ -983,6 +983,22 @@ pub fn render_perspective_outline_with_appear_hook<F>(
     model: &PerspectiveUiModel,
     state: &mut PerspectiveUiState,
     width: f32,
+    appear_progress: F,
+) -> Vec<PerspectiveUiAction>
+where
+    F: FnMut(&mut Ui<'_>, Uuid) -> f32,
+{
+    render_perspective_outline_with_drag_drop(ui, model, state, width, None, appear_progress)
+}
+
+/// Crate-internal Perspectives outline renderer with optional [`crate::drag_drop::DragDropState`]
+/// integration for dragging custom perspectives to reorder them (`F-13`).
+pub(crate) fn render_perspective_outline_with_drag_drop<F>(
+    ui: &mut Ui<'_>,
+    model: &PerspectiveUiModel,
+    state: &mut PerspectiveUiState,
+    width: f32,
+    mut drag_drop: Option<&mut crate::drag_drop::DragDropState>,
     mut appear_progress: F,
 ) -> Vec<PerspectiveUiAction>
 where
@@ -1092,7 +1108,10 @@ where
                                         progress,
                                         AppearSpec::OUTLINE_ROW,
                                         |ui, _anim| {
-                                            let (row_action, resp) =
+                                            let is_being_dragged = drag_drop
+                                                .as_deref()
+                                                .is_some_and(|dd| dd.is_dragging_id(item.id));
+                                            let (row_action, resp, btns_resp) =
                                                 render_custom_perspective_outline_row(
                                                     ui,
                                                     &palette,
@@ -1101,8 +1120,34 @@ where
                                                     selected,
                                                     can_move_up,
                                                     can_move_down,
+                                                    is_being_dragged,
                                                 );
-                                            if let Some(action) = row_action {
+                                            if let Some(dd) = drag_drop.as_deref_mut() {
+                                                if !dd.is_idle() {
+                                                    dd.register_drop_zone(
+                                                        resp.rect(),
+                                                        crate::drag_drop::DropZoneKind::PerspectiveOutlineRow {
+                                                            perspective_id: item.id,
+                                                            title: item.title.clone(),
+                                                            list_index: idx,
+                                                        },
+                                                    );
+                                                }
+                                                dd.track_draggable_excluding(
+                                                    ui,
+                                                    &resp,
+                                                    &[&btns_resp],
+                                                    || crate::drag_drop::DragPayload::Perspective {
+                                                        id: item.id,
+                                                        title: item.title.clone(),
+                                                    },
+                                                );
+                                            }
+                                            if let Some(action) = row_action
+                                                && !drag_drop
+                                                    .as_deref()
+                                                    .is_some_and(|dd| dd.is_dragging())
+                                            {
                                                 actions.push(action);
                                             }
                                             ((), resp.rect().h)
@@ -1242,6 +1287,7 @@ fn render_built_in_today_outline_row(
     resp.clicked()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_custom_perspective_outline_row(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -1250,17 +1296,19 @@ fn render_custom_perspective_outline_row(
     selected: bool,
     can_move_up: bool,
     can_move_down: bool,
-) -> (Option<PerspectiveUiAction>, Response) {
+    is_being_dragged: bool,
+) -> (Option<PerspectiveUiAction>, Response, Response) {
     let selected_bg = accent.alpha(if palette.is_dark { 0.24 } else { 0.13 });
     let mut row_action: Option<PerspectiveUiAction> = None;
 
-    let (_, resp) = ui
+    let (btns_resp, resp) = ui
         .column()
         .w_fill()
         .px(8)
         .py(7)
         .gap(4)
         .rounded(8)
+        .when(is_being_dragged, |s| s.opacity(0.45))
         .when(selected, |s| {
             s.bg(selected_bg).border(1, accent.alpha(0.35))
         })
@@ -1300,7 +1348,7 @@ fn render_custom_perspective_outline_row(
                     .w_fill()
                     .truncate();
 
-                ui.row().gap(2).items_center().children(|ui| {
+                let (_, btns_resp) = ui.row().gap(2).items_center().children_with_response(|ui| {
                     if ui.key(("persp_up", item.id), |ui| {
                         mini_outline_action_button(
                             ui,
@@ -1357,7 +1405,8 @@ fn render_custom_perspective_outline_row(
                         row_action = Some(PerspectiveUiAction::DeletePerspective(item.id));
                     }
                 });
-            });
+                btns_resp
+            })
         });
 
     if resp.hovered() {
@@ -1366,7 +1415,7 @@ fn render_custom_perspective_outline_row(
     if row_action.is_none() && resp.clicked() {
         row_action = Some(PerspectiveUiAction::SelectPerspective(item.id));
     }
-    (row_action, resp)
+    (row_action, resp, btns_resp)
 }
 
 fn outline_count_pill(

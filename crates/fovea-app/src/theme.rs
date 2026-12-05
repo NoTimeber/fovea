@@ -1,11 +1,25 @@
 //! OmniFocus 4-inspired visual palette and compact schedule formatting helpers.
 
 use chrono::{Datelike, NaiveDateTime};
-use cpui::{Color, IconName, Theme};
+use cpui::{BaseColor, Color, IconName, Theme};
 use fovea_core::{
     FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, TaskItemView,
     TaskLifecycleStatus, TaskUrgency, compute_project_urgency,
 };
+
+/// Returns Fovea's standard CPUI light theme.
+pub fn fovea_light_theme() -> Theme {
+    Theme::light()
+        .with_base_color(BaseColor::Gray)
+        .with_accent(Color::hex(0x2E90FA))
+}
+
+/// Returns Fovea's standard CPUI dark theme.
+pub fn fovea_dark_theme() -> Theme {
+    Theme::dark()
+        .with_base_color(BaseColor::Gray)
+        .with_accent(Color::hex(0x53A8FF))
+}
 
 /// Semantic view accents matching the OmniFocus 4 reference palette.
 pub const COLOR_INBOX: Color = Color::hex(0x5E6AD2);
@@ -96,7 +110,12 @@ pub struct Palette {
 impl Palette {
     /// Derives Fovea's OmniFocus 4-inspired color palette for light or dark themes.
     pub fn from_theme(theme: &Theme) -> Self {
-        if theme.is_dark() {
+        Self::for_dark_mode(theme.is_dark())
+    }
+
+    /// Derives Fovea's OmniFocus 4-inspired color palette directly from an explicit dark-mode flag.
+    pub fn for_dark_mode(is_dark: bool) -> Self {
+        if is_dark {
             Self {
                 is_dark: true,
                 toolbar_bg: Color::hex(0x1E2026),

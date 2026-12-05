@@ -287,6 +287,8 @@ cpui::actions! {
         ImportData = "import-data",
         /// Show or hide the keyboard shortcut reference (`F1` / `Ctrl+/` / `⌘/`).
         ShowShortcuts = "show-shortcuts",
+        /// Open or close the topbar Preferences panel (`Ctrl+,` / `⌘,`).
+        OpenPreferences = "open-preferences",
     }
 }
 
@@ -638,6 +640,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     .mac_order(&["mod-r", "f5"]),
     ShortcutSpec::command(
         ShortcutGroup::Window,
+        AppCommand::OpenPreferences,
+        &["mod-,"],
+        "打开或关闭偏好设置面板",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Window,
         AppCommand::ShowShortcuts,
         &["f1", "mod-/"],
         "显示或关闭本快捷键参考",
@@ -887,6 +895,7 @@ mod tests {
                 AppCommand::ShowShortcuts,
                 vec![Shortcut::new(Key::F1), Shortcut::command('/')],
             ),
+            (AppCommand::OpenPreferences, vec![Shortcut::command(',')]),
         ]
     }
 

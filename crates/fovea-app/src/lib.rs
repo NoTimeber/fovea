@@ -37,7 +37,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use cpui::{Appearance, BaseColor, Color, Locale, Options, Theme};
+use cpui::{Appearance, Locale, Options};
 use fovea_core::{CoreError, Storage};
 use uuid::Uuid;
 
@@ -58,12 +58,8 @@ pub const MIN_WINDOW_SIZE: (f32, f32) = (840.0, 560.0);
 
 /// Builds the default [`cpui::Options`] for Fovea's main desktop window.
 pub fn window_options() -> Options {
-    let light = Theme::light()
-        .with_base_color(BaseColor::Gray)
-        .with_accent(Color::hex(0x2E90FA));
-    let dark = Theme::dark()
-        .with_base_color(BaseColor::Gray)
-        .with_accent(Color::hex(0x53A8FF));
+    let light = theme::fovea_light_theme();
+    let dark = theme::fovea_dark_theme();
 
     Options::new("Fovea")
         .size(DEFAULT_WINDOW_SIZE.0, DEFAULT_WINDOW_SIZE.1)
@@ -357,12 +353,13 @@ pub fn run() -> AppResult<()> {
         let _ = app.enable_daily_backups(backup_dir);
     }
     // --- F-03 global quick-entry hotkey (begin) ---
-    // Opt-in for the real desktop window only. A combination owned by another program is
-    // reported in the error banner and never blocks startup; dropping the guard after
-    // `cpui::run` returns unregisters the hotkey and joins its listener thread.
-    let _quick_entry_hotkey =
-        app.enable_global_quick_entry_hotkey(global_hotkey::DEFAULT_QUICK_ENTRY_HOTKEY);
+    // Opt-in for the real desktop window only. Loads the persisted hotkey setting (`None` when
+    // disabled, otherwise registers the configured combo) and attaches a runtime-rebindable
+    // controller so changes in Preferences immediately unregister the old key and bind the new
+    // one without restarting. Dropping the guard after `cpui::run` returns unregisters cleanly.
+    let _quick_entry_hotkey = app.enable_persisted_global_quick_entry_hotkey();
     // --- F-03 global quick-entry hotkey (end) ---
+    let initial_appearance = app.initial_appearance();
     let wake_slot = app.attach_desktop_wake_slot();
     if let Some(host) = &tray_host {
         app.enable_tray_mode(host.link());
@@ -370,7 +367,7 @@ pub fn run() -> AppResult<()> {
     }
     app.enable_window_icon();
     let _wake_guard = DesktopWakeGuard::start(wake_slot);
-    cpui::run(window_options(), app)?;
+    cpui::run(window_options().appearance(initial_appearance), app)?;
     Ok(())
 }
 

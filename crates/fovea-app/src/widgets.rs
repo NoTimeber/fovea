@@ -323,13 +323,15 @@ fn history_arrow_button(
     canvas_activated(ui, &resp, !enabled)
 }
 
-/// Narrow vertical colored icon rail item with top-right capsule count badge and centered label.
-pub fn rail_nav_item(
+/// Narrow vertical colored icon rail item with top-right capsule count badge, centered label,
+/// and optional drag-drop container highlight (`F-13`).
+pub fn rail_nav_item_with_drop_highlight(
     ui: &mut Ui<'_>,
     palette: &Palette,
     view: BuiltInView,
     count: u64,
     selected: bool,
+    drop_highlighted: bool,
     tooltip: &str,
 ) -> Response {
     const ITEM_W: f32 = ICON_RAIL_WIDTH;
@@ -342,6 +344,7 @@ pub fn rail_nav_item(
     } else {
         count.to_string()
     };
+    let drop_hl = crate::drag_drop::drop_container_highlight_colors(palette.is_dark);
 
     // Only claim Space/Enter on the rail item itself; bare Up/Down/Home/End navigation is
     // handled directly in `render_icon_rail` with an explicit modifier check so chords such as
@@ -356,7 +359,20 @@ pub fn rail_nav_item(
             let hovered = p.response().hovered();
             let pressed = p.response().pressed();
 
-            if selected {
+            if drop_highlighted {
+                p.rounded(
+                    Rect::new(4.0, 2.0, ITEM_W - 8.0, ITEM_H - 4.0),
+                    9.0,
+                    drop_hl.border,
+                );
+                p.rounded(
+                    Rect::new(5.5, 3.5, ITEM_W - 11.0, ITEM_H - 7.0),
+                    7.5,
+                    palette
+                        .rail_bg
+                        .mix(drop_hl.accent, if palette.is_dark { 0.24 } else { 0.14 }),
+                );
+            } else if selected {
                 p.rounded(
                     Rect::new(6.0, 3.0, ITEM_W - 14.0, ITEM_H - 6.0),
                     8.0,
@@ -460,6 +476,18 @@ pub fn completion_circle_button(
     effective_flagged: bool,
     urgency: TaskUrgency,
 ) -> bool {
+    completion_circle_button_with_response(ui, palette, task, effective_flagged, urgency).0
+}
+
+/// Same as [`completion_circle_button`], also returning the underlying [`Response`] so drag-drop
+/// hit exclusion can avoid intercepting completion-circle clicks.
+pub fn completion_circle_button_with_response(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    task: &Task,
+    effective_flagged: bool,
+    urgency: TaskUrgency,
+) -> (bool, Response) {
     const SIZE: f32 = 22.0;
     let status = task.lifecycle_status();
     let status_text = match status {
@@ -539,7 +567,7 @@ pub fn completion_circle_button(
         TaskLifecycleStatus::Active => "点击标记为已完成",
     };
     ui.tooltip(&resp, tip);
-    canvas_activated(ui, &resp, false)
+    (canvas_activated(ui, &resp, false), resp)
 }
 
 /// Draws a crisp OmniFocus-style solid filled flag inside `rect`.
@@ -572,6 +600,17 @@ pub fn flag_button(
     task: &Task,
     effective: &EffectiveTaskAttributes,
 ) -> bool {
+    flag_button_with_response(ui, palette, task, effective).0
+}
+
+/// Same as [`flag_button`], also returning the underlying [`Response`] so drag-drop hit exclusion
+/// can avoid intercepting flag button clicks.
+pub fn flag_button_with_response(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    task: &Task,
+    effective: &EffectiveTaskAttributes,
+) -> (bool, Response) {
     const SIZE: f32 = 24.0;
     let value_label = if task.flagged {
         "自身旗标"
@@ -647,7 +686,7 @@ pub fn flag_button(
         "添加旗标"
     };
     ui.tooltip(&resp, tip);
-    canvas_activated(ui, &resp, false)
+    (canvas_activated(ui, &resp, false), resp)
 }
 
 /// Compact light-orange pill badge rendered on task rows whose flag is inherited from a parent
@@ -812,6 +851,16 @@ pub fn chevron_toggle_button(
     collapsed: bool,
     label: &str,
 ) -> bool {
+    chevron_toggle_button_with_response(ui, palette, collapsed, label).0
+}
+
+/// Same as [`chevron_toggle_button`], also returning its [`Response`] for drag-drop exclusion.
+pub fn chevron_toggle_button_with_response(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    collapsed: bool,
+    label: &str,
+) -> (bool, Response) {
     const SIZE: f32 = 18.0;
     let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
@@ -832,7 +881,7 @@ pub fn chevron_toggle_button(
     if resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    canvas_activated(ui, &resp, false)
+    (canvas_activated(ui, &resp, false), resp)
 }
 
 /// Compact ghost icon action button used in the stage header for selected task actions

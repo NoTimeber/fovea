@@ -614,6 +614,139 @@ impl fmt::Debug for GlobalHotkeyGuard {
     }
 }
 
+type HotkeyRegistrarFn = dyn Fn(HotkeyCombo, QuickEntrySignal) -> Result<GlobalHotkeyGuard, HotkeyRegisterError>
+    + Send
+    + Sync;
+
+struct ControllerInner {
+    signal: QuickEntrySignal,
+    active: Option<GlobalHotkeyGuard>,
+    registrar: Arc<HotkeyRegistrarFn>,
+}
+
+/// Thread-safe handle that owns and dynamically rebinds the active system-wide quick-entry
+/// [`GlobalHotkeyGuard`] at runtime (`F-03`).
+///
+/// Calling [`rebind`](Self::rebind) with `Some(new_combo)` immediately unregisters any previously
+/// bound hotkey (dropping the previous guard and joining its Win32 listener thread) before
+/// registering `new_combo`. Calling `rebind(None)` unregisters the active hotkey cleanly without
+/// keeping a background thread running.
+#[derive(Clone)]
+pub struct GlobalHotkeyController {
+    inner: Arc<Mutex<ControllerInner>>,
+}
+
+impl GlobalHotkeyController {
+    /// Creates an inactive controller bound to `signal` using the real OS [`GlobalHotkeyGuard::register`]
+    /// backend. Call [`rebind`](Self::rebind) to register an initial combination.
+    pub fn new(signal: QuickEntrySignal) -> Self {
+        Self::with_registrar(signal, GlobalHotkeyGuard::register)
+    }
+
+    /// Creates an inactive controller with an injectable registration callback so tests can verify
+    /// runtime rebinding, disable, and conflict handling without registering a real OS hotkey.
+    pub fn with_registrar(
+        signal: QuickEntrySignal,
+        registrar: impl Fn(
+            HotkeyCombo,
+            QuickEntrySignal,
+        ) -> Result<GlobalHotkeyGuard, HotkeyRegisterError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(ControllerInner {
+                signal,
+                active: None,
+                registrar: Arc::new(registrar),
+            })),
+        }
+    }
+
+    /// Returns the currently registered [`HotkeyCombo`], or `None` when disabled or conflicted.
+    pub fn active_combo(&self) -> Option<HotkeyCombo> {
+        let guard = self.lock_inner();
+        guard.active.as_ref().map(GlobalHotkeyGuard::combo)
+    }
+
+    /// Dynamically rebinds the system-wide hotkey to `next` (`Some(combo)` to register, `None` to
+    /// unregister and disable).
+    ///
+    /// - If `next == self.active_combo()`, this is a fast no-op and returns `Ok(next)`.
+    /// - Otherwise, the previous guard is dropped first (unregistering the old OS hotkey) and, when
+    ///   `next` is `Some(combo)`, the new combination is registered immediately.
+    /// - On registration failure, no stale hotkey remains active and the typed
+    ///   [`HotkeyRegisterError`] is returned so the UI can surface conflict feedback.
+    pub fn rebind(
+        &self,
+        next: Option<HotkeyCombo>,
+    ) -> Result<Option<HotkeyCombo>, HotkeyRegisterError> {
+        let mut inner = self.lock_inner();
+        if inner.active.as_ref().map(GlobalHotkeyGuard::combo) == next {
+            return Ok(next);
+        }
+        // Explicitly drop the previous guard first so Win32 `UnregisterHotKey` completes on the
+        // listener thread before attempting to register the replacement combination.
+        inner.active = None;
+        let Some(combo) = next else {
+            return Ok(None);
+        };
+        let signal = inner.signal.clone();
+        let registrar = Arc::clone(&inner.registrar);
+        match registrar(combo, signal) {
+            Ok(guard) => {
+                inner.active = Some(guard);
+                Ok(Some(combo))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Unregisters any currently active global hotkey and stops its listener thread.
+    pub fn unregister(&self) {
+        let mut inner = self.lock_inner();
+        inner.active = None;
+    }
+
+    fn lock_inner(&self) -> MutexGuard<'_, ControllerInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl fmt::Debug for GlobalHotkeyController {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GlobalHotkeyController")
+            .field("active_combo", &self.active_combo())
+            .finish_non_exhaustive()
+    }
+}
+
+/// RAII desktop-lifetime guard that unregisters the hotkey held by a [`GlobalHotkeyController`]
+/// when dropped (e.g. right after `cpui::run` exits).
+#[derive(Debug)]
+pub struct GlobalHotkeyControllerGuard {
+    controller: GlobalHotkeyController,
+}
+
+impl GlobalHotkeyControllerGuard {
+    /// Wraps `controller` so dropping this guard immediately unregisters any active hotkey.
+    pub fn new(controller: GlobalHotkeyController) -> Self {
+        Self { controller }
+    }
+
+    /// Borrows the underlying [`GlobalHotkeyController`].
+    pub fn controller(&self) -> &GlobalHotkeyController {
+        &self.controller
+    }
+}
+
+impl Drop for GlobalHotkeyControllerGuard {
+    fn drop(&mut self) {
+        self.controller.unregister();
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Win32 listener thread
 // ---------------------------------------------------------------------------------------------
@@ -1179,6 +1312,70 @@ mod win32 {
                 .expect_err("other Win32 errors are reported too");
             assert_eq!(err, HotkeyRegisterError::System { combo, code: 5 });
             assert!(err.to_string().contains("系统错误 5"));
+        }
+
+        #[test]
+        fn controller_dynamically_rebinds_handles_conflicts_and_unregisters_on_guard_drop() {
+            use super::super::{GlobalHotkeyController, GlobalHotkeyControllerGuard};
+
+            let log = Arc::new(Mutex::new(HostLog::default()));
+            let conflict_combo: HotkeyCombo = "Ctrl+Alt+Q".parse().unwrap();
+            let log_for_cb = Arc::clone(&log);
+            let controller = GlobalHotkeyController::with_registrar(
+                QuickEntrySignal::new(),
+                move |combo, signal| {
+                    let fail_with = (combo == conflict_combo).then_some(1409);
+                    let host = Box::new(FakeHost {
+                        log: Arc::clone(&log_for_cb),
+                        fail_with,
+                    });
+                    GlobalHotkeyGuard::start(combo, signal, host)
+                },
+            );
+            let guard = GlobalHotkeyControllerGuard::new(controller.clone());
+
+            let initial: HotkeyCombo = "Ctrl+Alt+Space".parse().unwrap();
+            assert_eq!(controller.rebind(Some(initial)), Ok(Some(initial)));
+            assert_eq!(controller.active_combo(), Some(initial));
+
+            // Rebinding to the same combo is a no-op (no duplicate register/unregister).
+            assert_eq!(controller.rebind(Some(initial)), Ok(Some(initial)));
+            assert_eq!(log.lock().unwrap().registered.len(), 1);
+            assert_eq!(log.lock().unwrap().unregistered, 0);
+
+            // Rebinding to a new combo unregisters the previous combo first, then registers new.
+            let next: HotkeyCombo = "Ctrl+Shift+Space".parse().unwrap();
+            assert_eq!(controller.rebind(Some(next)), Ok(Some(next)));
+            assert_eq!(controller.active_combo(), Some(next));
+            {
+                let log = log.lock().unwrap();
+                assert_eq!(log.unregistered, 1);
+                assert_eq!(log.registered.len(), 2);
+                assert_eq!(
+                    log.registered[1],
+                    (next.win32_modifiers(), next.virtual_key())
+                );
+            }
+
+            // Rebinding to a conflicted combo unregisters the previous one and reports error.
+            assert_eq!(
+                controller.rebind(Some(conflict_combo)),
+                Err(HotkeyRegisterError::AlreadyRegistered(conflict_combo))
+            );
+            assert_eq!(controller.active_combo(), None);
+            assert_eq!(log.lock().unwrap().unregistered, 2);
+
+            // Rebinding back to a free combo succeeds again, and disabling unregisters it.
+            assert_eq!(controller.rebind(Some(initial)), Ok(Some(initial)));
+            assert_eq!(controller.rebind(None), Ok(None));
+            assert_eq!(controller.active_combo(), None);
+            assert_eq!(log.lock().unwrap().unregistered, 3);
+
+            // Guard drop unregisters an active hotkey immediately.
+            assert_eq!(controller.rebind(Some(next)), Ok(Some(next)));
+            drop(guard);
+            assert_eq!(controller.active_combo(), None);
+            assert_eq!(log.lock().unwrap().unregistered, 4);
         }
     }
 }
