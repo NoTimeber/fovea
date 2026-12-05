@@ -20,6 +20,7 @@ mod outline;
 pub mod paths;
 pub mod perspective_editor;
 pub mod perspective_ui;
+pub mod preferences_ui;
 pub mod repeat_ui;
 pub mod review_ui;
 pub mod search_ui;
