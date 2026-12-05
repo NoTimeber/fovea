@@ -1,0 +1,90 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional release version override (e.g. 0.3.0); defaults to Cargo.toml"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Package Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cargoToml = Get-Content -LiteralPath 'Cargo.toml' -Raw
+          if ($cargoToml -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"') {
+            throw 'Unable to parse [workspace.package].version from Cargo.toml'
+          }
+          $cargoVersion = $Matches[1]
+
+          if ('${{ github.event_name }}' -eq 'push' -and '${{ github.ref }}'.StartsWith('refs/tags/v')) {
+            $rawVersion = '${{ github.ref_name }}'
+          } elseif ('${{ inputs.version }}'.Trim() -ne '') {
+            $rawVersion = '${{ inputs.version }}'.Trim()
+          } else {
+            $rawVersion = $cargoVersion
+          }
+
+          $cleanVersion = $rawVersion.TrimStart('v', 'V')
+          $tagVersion = "v$cleanVersion"
+          Write-Host "Resolved release version: $tagVersion (Cargo.toml: $cargoVersion)"
+
+          "version=$cleanVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tagVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows Release binary
+        run: cargo build --release --locked -p fovea
+
+      - name: Package portable archive & verify binary
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -File scripts/package-windows.ps1 `
+            -BinaryPath target/release/fovea.exe `
+            -OutDir dist `
+            -Version "${{ steps.version.outputs.tag }}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fovea-${{ steps.version.outputs.tag }}-x86_64-pc-windows-msvc
+          path: |
+            dist/fovea-${{ steps.version.outputs.tag }}-x86_64-pc-windows-msvc.zip
+            dist/fovea.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/fovea-${{ steps.version.outputs.tag }}-x86_64-pc-windows-msvc.zip
+            dist/fovea.exe
+            dist/SHA256SUMS.txt
