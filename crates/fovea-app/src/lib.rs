@@ -12,6 +12,7 @@ mod appear;
 pub mod data_transfer;
 pub mod display_popover;
 pub mod drag_drop;
+mod drawer;
 pub mod error;
 pub mod forecast_ui;
 pub mod global_hotkey;

@@ -42,6 +42,7 @@ use crate::drag_drop::{
     drop_container_highlight_style, folder_would_create_cycle, render_drag_ghost_overlay,
     render_drop_insertion_line,
 };
+use crate::drawer::{DrawerLayout, DrawerSide, sample_progress as sample_drawer_progress};
 use crate::error::AppResult;
 use crate::forecast_ui::{
     DEFAULT_FORECAST_HORIZON_DAYS, ForecastEntryKind, ForecastFilterSelection,
@@ -464,6 +465,12 @@ pub struct FoveaApp {
     show_sidebar: bool,
     show_inspector: bool,
     inspector_width: f32,
+    sidebar_drawer_progress: f32,
+    sidebar_drawer_full_width: f32,
+    sidebar_drawer_slot_width: f32,
+    inspector_drawer_progress: f32,
+    inspector_drawer_full_width: f32,
+    inspector_drawer_slot_width: f32,
 
     // Cached read models populated only on init, mutations, view/filter switches, or refresh.
     counts: WorkspaceCounts,
@@ -694,6 +701,12 @@ impl FoveaApp {
             show_sidebar: true,
             show_inspector: true,
             inspector_width: INSPECTOR_DEFAULT_WIDTH,
+            sidebar_drawer_progress: 1.0,
+            sidebar_drawer_full_width: ICON_RAIL_WIDTH + 1.0,
+            sidebar_drawer_slot_width: ICON_RAIL_WIDTH + 1.0,
+            inspector_drawer_progress: 1.0,
+            inspector_drawer_full_width: INSPECTOR_DEFAULT_WIDTH,
+            inspector_drawer_slot_width: INSPECTOR_DEFAULT_WIDTH,
             counts,
             journal_mode,
             due_soon_days,
@@ -1218,6 +1231,42 @@ impl FoveaApp {
         self.show_inspector
     }
 
+    /// Returns the most recently sampled right-hand inspector drawer progress in `[0.0, 1.0]`.
+    #[cfg(test)]
+    pub const fn inspector_drawer_progress(&self) -> f32 {
+        self.inspector_drawer_progress
+    }
+
+    /// Returns the most recently rendered right-hand inspector clipping-slot width (logical px).
+    #[cfg(test)]
+    pub const fn inspector_drawer_slot_width(&self) -> f32 {
+        self.inspector_drawer_slot_width
+    }
+
+    /// Returns the natural full width (logical px) of the right-hand inspector panel.
+    #[cfg(test)]
+    pub const fn inspector_drawer_full_width(&self) -> f32 {
+        self.inspector_drawer_full_width
+    }
+
+    /// Returns the most recently sampled left sidebar drawer progress in `[0.0, 1.0]`.
+    #[cfg(test)]
+    pub const fn sidebar_drawer_progress(&self) -> f32 {
+        self.sidebar_drawer_progress
+    }
+
+    /// Returns the most recently rendered left sidebar clipping-slot width (logical px).
+    #[cfg(test)]
+    pub const fn sidebar_drawer_slot_width(&self) -> f32 {
+        self.sidebar_drawer_slot_width
+    }
+
+    /// Returns the natural full width (logical px) of the left sidebar group (rail + outline).
+    #[cfg(test)]
+    pub const fn sidebar_drawer_full_width(&self) -> f32 {
+        self.sidebar_drawer_full_width
+    }
+
     /// Returns the active [`TaskViewFilter`] (`AvailableOnly` | `Remaining` | `All`).
     pub const fn view_filter(&self) -> TaskViewFilter {
         self.view_filter
@@ -1706,9 +1755,15 @@ impl FoveaApp {
         ui.request_repaint();
     }
 
-    /// Toggles visibility of the left narrow colored icon rail.
+    /// Toggles visibility of the left narrow colored icon rail and secondary outline sidebar.
     pub fn toggle_sidebar(&mut self) {
+        if self.show_sidebar && self.outline_editor.is_some() && !self.flush_pending_edits() {
+            return;
+        }
         self.show_sidebar = !self.show_sidebar;
+        if !self.show_sidebar {
+            self.outline_editor_was_focused = false;
+        }
     }
 
     /// Toggles visibility of the right-hand inspector panel.
@@ -7064,6 +7119,13 @@ impl FoveaApp {
     }
 
     fn active_outline_width(&self, window_w: f32) -> Option<f32> {
+        if !self.show_sidebar {
+            return None;
+        }
+        self.active_outline_width_if_sidebar_open(window_w)
+    }
+
+    fn active_outline_width_if_sidebar_open(&self, window_w: f32) -> Option<f32> {
         let spring_projects_drawer = self.drag_reveal_projects_outline
             && self.drag_drop.is_dragging()
             && matches!(
@@ -7081,7 +7143,7 @@ impl FoveaApp {
         {
             return None;
         }
-        compute_outline_width(window_w, self.show_sidebar, self.show_inspector)
+        compute_outline_width(window_w, true, self.show_inspector)
     }
 
     fn render_secondary_outline(&mut self, ui: &mut Ui<'_>, palette: &Palette, width: f32) {
@@ -8447,29 +8509,107 @@ impl FoveaApp {
         available_width: f32,
         now_local: NaiveDateTime,
     ) {
-        if !self.show_inspector {
+        let max_stage = compute_stage_max_width(available_width);
+        let settled_stage_w = compute_stage_width(available_width, self.inspector_width);
+        let full_inspector_w = (available_width - DIVIDER_WIDTH - settled_stage_w).max(0.0);
+
+        let inspector_progress =
+            sample_drawer_progress(ui, "inspector_drawer", self.show_inspector);
+        let inspector_layout = DrawerLayout::compute(
+            inspector_progress,
+            self.show_inspector,
+            full_inspector_w,
+            DrawerSide::Right,
+        );
+        self.inspector_drawer_progress = inspector_layout.progress;
+        self.inspector_drawer_full_width = inspector_layout.full_width;
+        self.inspector_drawer_slot_width = inspector_layout.slot_width;
+
+        if !inspector_layout.mounted {
             self.inspector.clear_focus_flags();
             self.render_stage(ui, palette, now_local);
             return;
         }
 
-        let max_stage = compute_stage_max_width(available_width);
-        let initial_stage_width = compute_stage_width(available_width, self.inspector_width);
+        if inspector_layout.closing {
+            self.inspector.clear_focus_flags();
+            let total_closing_full_w = DIVIDER_WIDTH + full_inspector_w;
+            let total_closing_slot_w = (total_closing_full_w * inspector_layout.progress)
+                .round()
+                .clamp(0.0, total_closing_full_w);
+            let border_color = ui.theme().border;
+
+            ui.row().fill().overflow_hidden().children(|ui| {
+                ui.column().fill().overflow_hidden().children(|ui| {
+                    self.render_stage(ui, palette, now_local);
+                });
+                if total_closing_slot_w > 0.0 {
+                    ui.row()
+                        .w(total_closing_slot_w)
+                        .h_fill()
+                        .overflow_hidden()
+                        .disabled(true)
+                        .children(|ui| {
+                            ui.row()
+                                .w(total_closing_full_w)
+                                .h_fill()
+                                .opacity(inspector_layout.opacity)
+                                .children(|ui| {
+                                    // Non-interactive visual divider matching `Resizable` handle
+                                    // so closing glides out seamlessly without a 4px seam jump or
+                                    // lingering `Role::Splitter`.
+                                    ui.row().w(DIVIDER_WIDTH).h_fill().px(2).children(|ui| {
+                                        ui.container(Style::default().fill().bg(border_color));
+                                    });
+                                    ui.key("inspector_drawer_content", |ui| {
+                                        ui.column().w(full_inspector_w).h_fill().children(|ui| {
+                                            self.render_inspector(ui, palette, now_local, false);
+                                        });
+                                    });
+                                });
+                        });
+                }
+            });
+            return;
+        }
+
+        // Open (either smoothly expanding or settled). Keeping the same `ui.resizable` +
+        // `ui.key("inspector_drawer_content")` subtree across opening and settled frames preserves
+        // focus/caret inside inspector inputs (e.g. F2 auto-expand).
+        let (min_stage, max_resizable_stage, initial_stage_width) = if inspector_layout.animating {
+            let max_anim = (available_width - DIVIDER_WIDTH).max(0.0);
+            let anim_stage = (available_width - DIVIDER_WIDTH - inspector_layout.slot_width)
+                .clamp(0.0, max_anim);
+            (0.0, max_anim, anim_stage)
+        } else {
+            (STAGE_MIN_WIDTH, max_stage, settled_stage_w)
+        };
         let mut stage_width = initial_stage_width;
 
         // `STAGE_MIN_WIDTH == INSPECTOR_MIN_WIDTH` keeps CPUI's symmetric `Resizable` clamp exact
         // across every viewport width (including 2K/4K widescreen), preventing pointer-release jump.
         ui.resizable(&mut stage_width)
-            .min(STAGE_MIN_WIDTH)
-            .max(max_stage)
+            .min(min_stage)
+            .max(max_resizable_stage)
             .first(|ui| {
                 self.render_stage(ui, palette, now_local);
             })
             .second(|ui| {
-                self.render_inspector(ui, palette, now_local);
+                ui.key("inspector_drawer_content", |ui| {
+                    let mut inner = ui.column().h_fill();
+                    if inspector_layout.animating {
+                        inner = inner.w(full_inspector_w).opacity(inspector_layout.opacity);
+                    } else {
+                        inner = inner.w_fill();
+                    }
+                    inner.children(|ui| {
+                        self.render_inspector(ui, palette, now_local, true);
+                    });
+                });
             });
 
-        if (stage_width - initial_stage_width).abs() > f32::EPSILON
+        if !inspector_layout.animating
+            && (stage_width - initial_stage_width).abs() > f32::EPSILON
             && available_width >= STAGE_MIN_WIDTH + DIVIDER_WIDTH + INSPECTOR_MIN_WIDTH
         {
             let max_inspector = compute_inspector_max_width(available_width);
@@ -9964,7 +10104,16 @@ impl FoveaApp {
         }
     }
 
-    fn render_inspector(&mut self, ui: &mut Ui<'_>, palette: &Palette, now_local: NaiveDateTime) {
+    fn render_inspector(
+        &mut self,
+        ui: &mut Ui<'_>,
+        palette: &Palette,
+        now_local: NaiveDateTime,
+        interactive: bool,
+    ) {
+        if !interactive {
+            self.inspector.focus_request = None;
+        }
         let context_project_id = self.inspector_context_project_id();
 
         // If the inspector is binding to `context_project_id` for the first time while a
@@ -10037,6 +10186,11 @@ impl FoveaApp {
         };
         let actions =
             render_inspector_panel(ui, palette, &mut self.inspector, &mut self.text_edit, &ctx);
+
+        if !interactive {
+            self.inspector.clear_focus_flags();
+            return;
+        }
 
         // Immediately propagate any live inspector edit of the project's title or note to all
         // competing inline editors (main stage / outline) with a strictly increasing `edit_seq`.
@@ -12048,27 +12202,70 @@ impl App for FoveaApp {
             self.render_toolbar(ui, &palette, window_w);
             ui.container(Style::default().w_fill().h(1).bg(palette.toolbar_divider));
 
-            // 2. Main horizontal shell: optional narrow icon rail + optional secondary outline
-            //    sidebar (Projects/Tags/Review/Perspectives) + stage (+ optional inspector)
+            // 2. Main horizontal shell: animated left sidebar drawer (narrow icon rail + optional
+            //    secondary outline for Projects/Tags/Review/Perspectives) + stage (+ animated
+            //    right-hand inspector drawer)
             ui.row().fill().children(|ui| {
-                let rail_used = if self.show_sidebar {
-                    self.render_icon_rail(ui, &palette);
-                    ui.container(Style::default().w(1).h_fill().bg(palette.rail_divider));
-                    ICON_RAIL_WIDTH + 1.0
-                } else {
-                    0.0
-                };
+                let outline_w_if_open = self.active_outline_width_if_sidebar_open(window_w);
+                let sidebar_full_w =
+                    ICON_RAIL_WIDTH + 1.0 + outline_w_if_open.map_or(0.0, |w| w + 1.0);
+                let sidebar_progress =
+                    sample_drawer_progress(ui, "sidebar_drawer", self.show_sidebar);
+                let sidebar_layout = DrawerLayout::compute(
+                    sidebar_progress,
+                    self.show_sidebar,
+                    sidebar_full_w,
+                    DrawerSide::Left,
+                );
+                self.sidebar_drawer_progress = sidebar_layout.progress;
+                self.sidebar_drawer_full_width = sidebar_layout.full_width;
+                self.sidebar_drawer_slot_width = sidebar_layout.slot_width;
 
-                let outline_used = if let Some(outline_w) = self.active_outline_width(window_w) {
-                    self.render_secondary_outline(ui, &palette, outline_w);
-                    ui.container(Style::default().w(1).h_fill().bg(palette.outline_divider));
-                    outline_w + 1.0
+                let sidebar_used = if sidebar_layout.mounted {
+                    let saved_actions_len = self.deferred_shell_actions.len();
+                    let mut slot = ui
+                        .row()
+                        .w(sidebar_layout.slot_width)
+                        .h_fill()
+                        .overflow_hidden();
+                    if sidebar_layout.closing {
+                        slot = slot.disabled(true);
+                    }
+                    slot.children(|ui| {
+                        ui.key("sidebar_drawer_content", |ui| {
+                            let mut inner = ui.row().w(sidebar_full_w).h_fill();
+                            if sidebar_layout.animating {
+                                inner = inner
+                                    .offset(sidebar_layout.content_offset_x, 0.0)
+                                    .opacity(sidebar_layout.opacity);
+                            }
+                            inner.children(|ui| {
+                                self.render_icon_rail(ui, &palette);
+                                ui.container(
+                                    Style::default().w(1).h_fill().bg(palette.rail_divider),
+                                );
+                                if let Some(outline_w) = outline_w_if_open {
+                                    self.render_secondary_outline(ui, &palette, outline_w);
+                                    ui.container(
+                                        Style::default().w(1).h_fill().bg(palette.outline_divider),
+                                    );
+                                } else {
+                                    self.outline_editor_was_focused = false;
+                                }
+                            });
+                        });
+                    });
+                    if sidebar_layout.closing {
+                        self.outline_editor_was_focused = false;
+                        self.deferred_shell_actions.truncate(saved_actions_len);
+                    }
+                    sidebar_layout.slot_width
                 } else {
                     self.outline_editor_was_focused = false;
                     0.0
                 };
 
-                let exact_rest_width = (window_w - rail_used - outline_used).max(0.0);
+                let exact_rest_width = (window_w - sidebar_used).max(0.0);
                 ui.key("stage_inspector_shell", |ui| {
                     ui.column().fill().overflow_hidden().children(|ui| {
                         self.render_stage_and_inspector(ui, &palette, exact_rest_width, now_local);
@@ -12614,30 +12811,46 @@ mod tests {
             TaskLifecycleStatus::Active
         );
 
-        // 4. Test toolbar `边栏` and `检查器` toggles.
+        // 4. Test toolbar `边栏` and `检查器` toggles (including drawer collapse settle).
         assert!(app.show_sidebar());
         assert_eq!(splitter_bounds(&ctx).len(), 1);
+        let mut anim_now = Instant::now();
         let sidebar_btn =
             find_node_bounds(&ctx, Role::Button, "边栏").expect("toolbar 边栏 button should exist");
-        click_bounds(&mut ctx, &mut target, &mut app, sidebar_btn);
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, sidebar_btn, &mut anim_now);
         assert!(!app.show_sidebar());
+        let _ = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut anim_now, 240);
         assert!(
             find_node_bounds(&ctx, Role::Link, "收件箱").is_none(),
-            "hiding sidebar must hide left icon rail links"
+            "hiding sidebar must unmount left icon rail links once slide-out settles"
         );
-        click_bounds(&mut ctx, &mut target, &mut app, sidebar_btn);
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, sidebar_btn, &mut anim_now);
         assert!(app.show_sidebar());
+        let _ = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut anim_now, 240);
         assert!(find_node_bounds(&ctx, Role::Link, "收件箱").is_some());
 
         let inspector_btn = find_node_bounds(&ctx, Role::Button, "检查器")
             .expect("toolbar 检查器 button should exist");
-        click_bounds(&mut ctx, &mut target, &mut app, inspector_btn);
+        let _ = click_bounds_at(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            inspector_btn,
+            &mut anim_now,
+        );
         assert!(!app.show_inspector());
         assert!(
             splitter_bounds(&ctx).is_empty(),
             "hiding inspector must remove stage/inspector splitter"
         );
-        click_bounds(&mut ctx, &mut target, &mut app, inspector_btn);
+        let _ = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut anim_now, 240);
+        let _ = click_bounds_at(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            inspector_btn,
+            &mut anim_now,
+        );
         assert!(app.show_inspector());
         assert_eq!(splitter_bounds(&ctx).len(), 1);
     }
@@ -13629,14 +13842,31 @@ mod tests {
             assert!(inspector_btn.x1 <= 840.5);
         }
 
-        // Toggling `边栏` at 840x560 hides both icon rail and secondary outline together.
+        // Toggling `边栏` at 840x560 hides both icon rail and secondary outline together once
+        // the smooth drawer slide-out settles.
+        let mut sidebar_now = Instant::now();
         let sidebar_btn = find_node_bounds(&ctx, Role::Button, "边栏").unwrap();
-        click_bounds(&mut ctx, &mut min_target, &mut app, sidebar_btn);
+        let _ = click_bounds_at(
+            &mut ctx,
+            &mut min_target,
+            &mut app,
+            sidebar_btn,
+            &mut sidebar_now,
+        );
         assert!(!app.show_sidebar());
+        let _ = step_virtual_frames(&mut ctx, &mut min_target, &mut app, &mut sidebar_now, 240);
         assert!(find_text_bounds(&ctx, "标签树").is_none());
-        click_bounds(&mut ctx, &mut min_target, &mut app, sidebar_btn);
+        let _ = click_bounds_at(
+            &mut ctx,
+            &mut min_target,
+            &mut app,
+            sidebar_btn,
+            &mut sidebar_now,
+        );
         assert!(app.show_sidebar());
+        let _ = step_virtual_frames(&mut ctx, &mut min_target, &mut app, &mut sidebar_now, 240);
         assert!(find_text_bounds(&ctx, "标签树").is_some());
+        ctx.input.time = None;
 
         // 2. Defensive tiny window (320x240) renders both Projects and Tags without panicking.
         let mut tiny_target =
@@ -15722,19 +15952,39 @@ mod tests {
         let settled_tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
         assert!(!settled_tail.last().unwrap().repaint);
 
-        // Advance virtual clock by 60 seconds and reopen sidebar with Ctrl+B -> MUST be static!
+        // Advance virtual clock by 60 seconds and reopen sidebar with Ctrl+B -> the sidebar drawer
+        // itself slides open smoothly, while the stale tag created 60s ago MUST NOT replay an
+        // appear entrance animation (`appear.active_count() == 0`).
         now += Duration::from_secs(60);
         ctx.input.shortcuts.push(Shortcut::command('b'));
-        let reopen_frame = frame_at(&mut ctx, &mut target, &mut app, now);
+        let _reopen_frame = frame_at(&mut ctx, &mut target, &mut app, now);
         assert!(app.show_sidebar());
         assert!(
             find_text_bounds(&ctx, "隐藏时新建标签").is_some(),
             "reopened Tags outline must render the tag created 60s ago"
         );
+        assert_eq!(
+            app.appear.active_count(),
+            0,
+            "reopening sidebar 60s later must NOT replay stale appear animation"
+        );
+        let new_tag_id = app
+            .tags()
+            .iter()
+            .find(|s| s.tag.title == "隐藏时新建标签")
+            .expect("new tag should exist")
+            .tag
+            .id;
+        assert_eq!(
+            app.appear.current_progress(AppearEntity::Tag(new_tag_id)),
+            None,
+            "tag created 60s ago must render at full settled state without appear progress"
+        );
+        let reopen_settled = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
         assert_eq!(app.appear.active_count(), 0);
         assert!(
-            !reopen_frame.repaint,
-            "reopening sidebar 60s later must NOT replay stale appear animation (repaint must be false)"
+            !reopen_settled.last().unwrap().repaint,
+            "once the sidebar drawer finishes sliding open, steady state must keep repaint == false"
         );
     }
 
@@ -27533,5 +27783,548 @@ mod tests {
                 "post-preferences/drag steady frame #{frame_idx} must keep repaint == false"
             );
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Inspector & Sidebar Smooth Drawer Slide-In / Collapse Regression Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn offscreen_inspector_toolbar_close_and_open_slide_smoothly_without_reflow_and_settle() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "检查器抽屉平滑过渡测试任务".to_string(),
+                note: Some("确保滑动期间内部卡片定宽不换行抖动".to_string()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp");
+        app.selected_task_id = Some(task.id);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        // 0. Startup frame 0 aligns directly with initial open state: zero entrance slide, zero repaint.
+        let frame0 = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(app.show_inspector());
+        assert_eq!(app.inspector_drawer_progress(), 1.0);
+        let full_w = app.inspector_drawer_full_width();
+        assert!((full_w - INSPECTOR_DEFAULT_WIDTH).abs() <= 1.0);
+        assert_eq!(app.inspector_drawer_slot_width(), full_w);
+        assert!(
+            !frame0.repaint,
+            "startup frame 0 must not trigger drawer animation"
+        );
+        let settled_title_bounds = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector title input should exist on frame 0");
+        let settled_title_w = settled_title_bounds.x1 - settled_title_bounds.x0;
+        assert!(settled_title_w > 180.0);
+
+        // 1. Click top-right toolbar `检查器` to close: frame 1 enters smooth collapse with
+        //    `0 < slot_width < full_width`, constant inner text input width (zero reflow),
+        //    and `repaint == true`.
+        let inspector_btn = find_node_bounds(&ctx, Role::Button, "检查器")
+            .expect("toolbar 检查器 button should exist");
+        let close_first = click_bounds_at(&mut ctx, &mut target, &mut app, inspector_btn, &mut now);
+        assert!(!app.show_inspector());
+        assert!(close_first.repaint, "closing frame 1 must request repaint");
+        assert!(
+            splitter_bounds(&ctx).is_empty(),
+            "closing inspector must remove interactive Role::Splitter immediately"
+        );
+        let first_close_w = app.inspector_drawer_slot_width();
+        assert!(
+            first_close_w > 0.0 && first_close_w < full_w,
+            "closing frame 1 slot_width must be in (0, {full_w}), got {first_close_w}"
+        );
+        let close_title_bounds = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("closing inspector keeps fixed-width inner content mounted while sliding out");
+        assert!(
+            ((close_title_bounds.x1 - close_title_bounds.x0) - settled_title_w).abs() <= 0.5,
+            "inner inspector input width must stay constant ({settled_title_w}) during close (got {})",
+            close_title_bounds.x1 - close_title_bounds.x0
+        );
+        assert!(
+            close_title_bounds.x0 > settled_title_bounds.x0,
+            "closing inspector content must slide rightward toward the window edge"
+        );
+        let close_frame1_pixels = target.snapshot().pixels.clone();
+
+        // Mid-flight frames: slot_width monotonically decreases while inner width stays constant.
+        ctx.input.pointer = None;
+        let mut prev_w = first_close_w;
+        let mut saw_strict_decrease = false;
+        let mut saw_pixel_change = false;
+        for step in 0..14 {
+            now += Duration::from_millis(16);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            let w = app.inspector_drawer_slot_width();
+            assert!(
+                w <= prev_w,
+                "closing slot_width must decrease monotonically at step {step}: prev={prev_w}, got={w}"
+            );
+            if w < prev_w {
+                saw_strict_decrease = true;
+            }
+            if w > 0.0 {
+                let mid_title = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+                    .expect("mounted closing inspector retains inner input");
+                assert!(
+                    ((mid_title.x1 - mid_title.x0) - settled_title_w).abs() <= 0.5,
+                    "inner inspector input width must never shrink/reflow during close (expected {settled_title_w}, got {})",
+                    mid_title.x1 - mid_title.x0
+                );
+            }
+            if target.snapshot().pixels != close_frame1_pixels {
+                saw_pixel_change = true;
+            }
+            prev_w = w;
+            if w == 0.0 && !out.repaint {
+                break;
+            }
+        }
+        assert!(
+            saw_strict_decrease,
+            "closing drawer must visibly shrink across frames"
+        );
+        assert!(
+            saw_pixel_change,
+            "closing drawer must visually animate rendered pixels"
+        );
+
+        // After >220ms: completely collapsed (0px, unmounted) and steady 30 frames keep repaint == false & 0 SQL.
+        let tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 64);
+        assert_eq!(app.inspector_drawer_slot_width(), 0.0);
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").is_none(),
+            "collapsed inspector must unmount all inner controls completely"
+        );
+        assert!(
+            !tail.last().unwrap().repaint,
+            "collapsed inspector must stop repainting"
+        );
+
+        let io_before = app.sqlite_io_count();
+        for frame_idx in 0..30 {
+            now += Duration::from_millis(16);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            assert!(
+                !out.repaint,
+                "closed steady frame #{frame_idx} must keep repaint == false"
+            );
+            assert_eq!(
+                out.damaged, 0.0,
+                "closed steady frame #{frame_idx} must incur zero damage"
+            );
+            assert_eq!(
+                app.sqlite_io_count(),
+                io_before,
+                "closed steady frame must do 0 SQL"
+            );
+        }
+
+        // 2. Click `检查器` again to expand: width eases smoothly from 0 -> full_w with constant inner width.
+        let open_first = click_bounds_at(&mut ctx, &mut target, &mut app, inspector_btn, &mut now);
+        assert!(app.show_inspector());
+        assert!(open_first.repaint, "opening frame 1 must request repaint");
+        let first_open_w = app.inspector_drawer_slot_width();
+        assert!(
+            first_open_w > 0.0 && first_open_w < full_w,
+            "opening frame 1 slot_width must be in (0, {full_w}), got {first_open_w}"
+        );
+
+        ctx.input.pointer = None;
+        let mut prev_open_w = first_open_w;
+        let mut mid_sample_w = 0.0;
+        for step in 0..14 {
+            now += Duration::from_millis(16);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            let w = app.inspector_drawer_slot_width();
+            assert!(
+                w >= prev_open_w,
+                "opening slot_width must increase monotonically at step {step}: prev={prev_open_w}, got={w}"
+            );
+            let open_title = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+                .expect("expanding inspector mounts fixed-width inner input");
+            assert!(
+                ((open_title.x1 - open_title.x0) - settled_title_w).abs() <= 0.5,
+                "inner inspector input width must stay constant ({settled_title_w}) during expand (got {})",
+                open_title.x1 - open_title.x0
+            );
+            if step == 4 {
+                mid_sample_w = w;
+            }
+            prev_open_w = w;
+            if (w - full_w).abs() <= 0.5 && !out.repaint {
+                break;
+            }
+        }
+        assert!(
+            mid_sample_w > full_w * 0.55,
+            "deceleration easing should cover >55% of width by ~96ms (got {mid_sample_w}/{full_w})"
+        );
+
+        let open_tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 64);
+        assert_eq!(app.inspector_drawer_slot_width(), full_w);
+        assert_eq!(splitter_bounds(&ctx).len(), 1);
+        assert!(
+            !open_tail.last().unwrap().repaint,
+            "reopened inspector must settle with repaint == false"
+        );
+        now += Duration::from_millis(16);
+        let open_idle = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!open_idle.repaint);
+        assert_eq!(open_idle.damaged, 0.0);
+    }
+
+    #[test]
+    fn offscreen_inspector_shortcut_ctrl_i_drives_same_smooth_drawer_transition() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        let frame0 = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!frame0.repaint);
+        let full_w = app.inspector_drawer_full_width();
+
+        // Ctrl+I collapses smoothly.
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('i'));
+        let close_start = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!app.show_inspector());
+        assert!(close_start.repaint);
+        assert!(
+            app.inspector_drawer_slot_width() > 0.0 && app.inspector_drawer_slot_width() < full_w
+        );
+
+        let close_tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert_eq!(app.inspector_drawer_slot_width(), 0.0);
+        assert!(!close_tail.last().unwrap().repaint);
+
+        // Ctrl+I expands smoothly and settles.
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('i'));
+        let open_start = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(app.show_inspector());
+        assert!(open_start.repaint);
+        assert!(
+            app.inspector_drawer_slot_width() > 0.0 && app.inspector_drawer_slot_width() < full_w
+        );
+
+        let open_tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert_eq!(app.inspector_drawer_slot_width(), full_w);
+        assert!(!open_tail.last().unwrap().repaint);
+    }
+
+    #[test]
+    fn offscreen_inspector_mid_flight_reversal_continues_smoothly_without_jump() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        let full_w = app.inspector_drawer_full_width();
+        let inspector_btn = find_node_bounds(&ctx, Role::Button, "检查器").unwrap();
+
+        // Start closing and advance to a mid-flight width.
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, inspector_btn, &mut now);
+        ctx.input.pointer = None;
+        now += Duration::from_millis(32);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        let mid_close_w = app.inspector_drawer_slot_width();
+        assert!(
+            mid_close_w > 20.0 && mid_close_w < full_w - 20.0,
+            "expected clear intermediate closing width, got {mid_close_w}/{full_w}"
+        );
+
+        // Reverse mid-close back to open via toolbar button: must NOT jump back to 0 or snap to full_w.
+        let rev_open = click_bounds_at(&mut ctx, &mut target, &mut app, inspector_btn, &mut now);
+        assert!(app.show_inspector());
+        assert!(rev_open.repaint);
+        let after_rev_open_w = app.inspector_drawer_slot_width();
+        assert!(
+            after_rev_open_w > 0.0 && after_rev_open_w < full_w,
+            "reversing mid-close must stay smoothly in-flight without jumping to 0 or full_w (got {after_rev_open_w})"
+        );
+        // On press frame (16ms before release) it continued closing slightly, then reversed upward on release.
+        assert!(
+            after_rev_open_w >= mid_close_w * 0.4,
+            "reversed open width {after_rev_open_w} must not reset to near-zero from {mid_close_w}"
+        );
+
+        ctx.input.pointer = None;
+        let tail_open = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert_eq!(app.inspector_drawer_slot_width(), full_w);
+        assert!(!tail_open.last().unwrap().repaint);
+
+        // Now close fully, start opening, and reverse mid-open back to close via Ctrl+I.
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('i'));
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        let _ = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert_eq!(app.inspector_drawer_slot_width(), 0.0);
+
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('i'));
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        now += Duration::from_millis(32);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        let mid_open_w = app.inspector_drawer_slot_width();
+        assert!(
+            mid_open_w > 20.0 && mid_open_w < full_w - 20.0,
+            "expected intermediate opening width, got {mid_open_w}/{full_w}"
+        );
+
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('i'));
+        let rev_close = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!app.show_inspector());
+        assert!(rev_close.repaint);
+        let after_rev_close_w = app.inspector_drawer_slot_width();
+        assert!(
+            after_rev_close_w > 0.0 && after_rev_close_w <= mid_open_w,
+            "reversing mid-open must decrease smoothly from {mid_open_w} without jumping to {full_w} (got {after_rev_close_w})"
+        );
+        let tail_close = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert_eq!(app.inspector_drawer_slot_width(), 0.0);
+        assert!(!tail_close.last().unwrap().repaint);
+    }
+
+    #[test]
+    fn offscreen_inspector_close_flushes_dirty_title_draft_immediately_and_blocks_closing_clicks() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "原始待办标题".to_string(),
+                flagged: false,
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp");
+        app.selected_task_id = Some(task.id);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        // Focus inspector title input and type an uncommitted draft (no Enter pressed).
+        let title_bounds = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector title input");
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, title_bounds, &mut now);
+        ctx.input.pointer = None;
+        now += Duration::from_millis(16);
+        ctx.input.push_key(Key::SelectAll);
+        ctx.input.text.push_str("收起瞬间落盘的新标题");
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        // Confirm draft is dirty in memory and not yet committed to SQLite.
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "原始待办标题"
+        );
+
+        let flag_bounds =
+            find_node_bounds(&ctx, Role::Button, "检查器切换旗标").expect("inspector flag button");
+        let inspector_btn = find_node_bounds(&ctx, Role::Button, "检查器").unwrap();
+
+        // Click `检查器` to collapse: dirty title must flush to SQLite IMMEDIATELY on frame 1!
+        let close_start = click_bounds_at(&mut ctx, &mut target, &mut app, inspector_btn, &mut now);
+        assert!(!app.show_inspector());
+        assert!(close_start.repaint);
+        assert!(
+            app.inspector_drawer_slot_width() > 0.0,
+            "drawer should still be visibly sliding closed on frame 1"
+        );
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "收起瞬间落盘的新标题",
+            "uncommitted title draft must be flushed to SQLite the instant close is triggered"
+        );
+
+        // Attempt to click the flag button inside the closing drawer: must be completely inert!
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, flag_bounds, &mut now);
+        assert!(
+            !app.storage().get_task(task.id).unwrap().unwrap().flagged,
+            "controls inside a closing inspector drawer must ignore clicks and focus"
+        );
+
+        ctx.input.pointer = None;
+        let tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert_eq!(app.inspector_drawer_slot_width(), 0.0);
+        assert!(!tail.last().unwrap().repaint);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "收起瞬间落盘的新标题"
+        );
+    }
+
+    #[test]
+    fn offscreen_left_sidebar_and_outline_drawer_collapse_expand_and_reverse_smoothly() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let _project = storage
+            .create_project(CreateProjectInput {
+                title: "大纲抽屉测试项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp");
+        app.set_active_view(BuiltInView::Projects);
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        let frame0 = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!frame0.repaint);
+        assert!(app.show_sidebar());
+        let full_w = app.sidebar_drawer_full_width();
+        assert!(
+            full_w > ICON_RAIL_WIDTH + super::OUTLINE_MIN_WIDTH,
+            "Projects view sidebar full width must include both rail and outline (got {full_w})"
+        );
+        assert_eq!(app.sidebar_drawer_slot_width(), full_w);
+        let settled_heading = find_text_bounds(&ctx, "项目大纲")
+            .expect("Projects outline heading should exist on frame 0");
+        let settled_heading_w = settled_heading.x1 - settled_heading.x0;
+
+        // 1. Click top-left toolbar `边栏` to collapse rail + Projects outline smoothly.
+        let sidebar_btn = find_node_bounds(&ctx, Role::Button, "边栏").unwrap();
+        let close_first = click_bounds_at(&mut ctx, &mut target, &mut app, sidebar_btn, &mut now);
+        assert!(!app.show_sidebar());
+        assert!(close_first.repaint);
+        let w1 = app.sidebar_drawer_slot_width();
+        assert!(
+            w1 > 0.0 && w1 < full_w,
+            "closing sidebar frame 1 width={w1}/{full_w}"
+        );
+        let closing_heading = find_text_bounds(&ctx, "项目大纲")
+            .expect("closing sidebar keeps fixed-width outline mounted while sliding out");
+        assert!(
+            ((closing_heading.x1 - closing_heading.x0) - settled_heading_w).abs() <= 0.5,
+            "sidebar outline heading must not reflow while sliding closed"
+        );
+        assert!(
+            closing_heading.x0 < settled_heading.x0,
+            "closing left sidebar content must slide leftward toward the left window edge"
+        );
+
+        ctx.input.pointer = None;
+        let mut prev_w = w1;
+        for _ in 0..14 {
+            now += Duration::from_millis(16);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            let w = app.sidebar_drawer_slot_width();
+            assert!(
+                w <= prev_w,
+                "sidebar closing width must decrease monotonically"
+            );
+            if w > 0.0 {
+                let h = find_text_bounds(&ctx, "项目大纲").expect("mounted closing outline");
+                assert!(((h.x1 - h.x0) - settled_heading_w).abs() <= 0.5);
+            }
+            prev_w = w;
+            if w == 0.0 && !out.repaint {
+                break;
+            }
+        }
+        let close_tail = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 64);
+        assert_eq!(app.sidebar_drawer_slot_width(), 0.0);
+        assert!(find_text_bounds(&ctx, "项目大纲").is_none());
+        assert!(find_node_bounds(&ctx, Role::Link, "收件箱").is_none());
+        assert!(!close_tail.last().unwrap().repaint);
+
+        // 2. Expand via Ctrl+B, reverse mid-flight, then reopen and settle to repaint == false.
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('b'));
+        let open_first = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(app.show_sidebar());
+        assert!(open_first.repaint);
+        let open_w1 = app.sidebar_drawer_slot_width();
+        assert!(open_w1 > 0.0 && open_w1 < full_w);
+
+        now += Duration::from_millis(32);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        let open_mid = app.sidebar_drawer_slot_width();
+        assert!(open_mid > open_w1 && open_mid < full_w);
+
+        // Reverse mid-open back to close via Ctrl+B without jumping to full_w.
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('b'));
+        let rev_close = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!app.show_sidebar());
+        assert!(rev_close.repaint);
+        assert!(
+            app.sidebar_drawer_slot_width() > 0.0 && app.sidebar_drawer_slot_width() <= open_mid
+        );
+
+        // Open fully and confirm steady state (0 SQL, repaint == false).
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('b'));
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+        let settled = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 240);
+        assert_eq!(app.sidebar_drawer_slot_width(), full_w);
+        assert!(!settled.last().unwrap().repaint);
+        assert!(find_text_bounds(&ctx, "项目大纲").is_some());
+
+        let io_before = app.sqlite_io_count();
+        now += Duration::from_millis(16);
+        let idle = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!idle.repaint);
+        assert_eq!(idle.damaged, 0.0);
+        assert_eq!(app.sqlite_io_count(), io_before);
+    }
+
+    #[test]
+    fn offscreen_drawers_honor_reduced_motion_and_initial_closed_state_without_startup_slide() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp");
+        app.show_inspector = false;
+        app.show_sidebar = false;
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        // 1. Initial closed state aligns on frame 0 with zero startup animation and zero repaint.
+        let frame0 = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!frame0.repaint);
+        assert_eq!(app.inspector_drawer_progress(), 0.0);
+        assert_eq!(app.inspector_drawer_slot_width(), 0.0);
+        assert_eq!(app.sidebar_drawer_progress(), 0.0);
+        assert_eq!(app.sidebar_drawer_slot_width(), 0.0);
+
+        // 2. Reduced motion (`theme.motion == 0.0`) settles toggles in one frame with repaint == false.
+        let mut reduced_theme = Theme::light();
+        reduced_theme.motion = 0.0;
+        ctx.set_theme(reduced_theme);
+        now += Duration::from_millis(16);
+        let _ = frame_at(&mut ctx, &mut target, &mut app, now);
+
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('i'));
+        let open_insp = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(app.show_inspector());
+        assert_eq!(app.inspector_drawer_progress(), 1.0);
+        assert!(
+            !open_insp.repaint,
+            "reduced motion must open inspector immediately without repaint"
+        );
+
+        now += Duration::from_millis(16);
+        ctx.input.shortcuts.push(Shortcut::command('b'));
+        let open_side = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(app.show_sidebar());
+        assert_eq!(app.sidebar_drawer_progress(), 1.0);
+        assert!(
+            !open_side.repaint,
+            "reduced motion must open sidebar immediately without repaint"
+        );
     }
 }
