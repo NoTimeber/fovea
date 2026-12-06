@@ -504,7 +504,11 @@ pub struct FoveaApp {
     next_edit_seq: u64,
 
     quick_capture_draft: String,
-    inbox_quick_entry_mode: bool,
+    /// Whether the on-demand centered Quick Entry (`快速入口`, `F-01` / `F-03`) modal card is open.
+    quick_entry_open: bool,
+    /// Tracks a pointer press that started on the dimmed Quick Entry backdrop so releasing closes
+    /// the modal cleanly without clicking through to background widgets.
+    quick_entry_backdrop_pressed: bool,
     focus_quick_capture_requested: bool,
     focus_search_requested: bool,
     sync_rail_focus_requested: bool,
@@ -726,7 +730,8 @@ impl FoveaApp {
             focus_project_note_requested: false,
             next_edit_seq: 1,
             quick_capture_draft: String::new(),
-            inbox_quick_entry_mode: false,
+            quick_entry_open: false,
+            quick_entry_backdrop_pressed: false,
             focus_quick_capture_requested: false,
             focus_search_requested: false,
             sync_rail_focus_requested: false,
@@ -915,6 +920,8 @@ impl FoveaApp {
         if self.preferences_open {
             self.close_preferences_panel();
         } else if self.flush_pending_edits() {
+            self.quick_entry_open = false;
+            self.quick_entry_backdrop_pressed = false;
             self.drag_drop.cancel();
             self.drag_reveal_projects_outline = false;
             self.preferences_open = true;
@@ -1473,9 +1480,22 @@ impl FoveaApp {
         &self.quick_capture_draft
     }
 
-    /// Returns whether the top toolbar `快速入口` (`F-01`) Inbox-capture mode is currently active.
+    /// Returns whether the on-demand Quick Entry (`快速入口`, `F-01` / `F-03`) modal card is open.
+    pub const fn is_quick_entry_open(&self) -> bool {
+        self.quick_entry_open
+    }
+
+    /// Returns whether the top toolbar `快速入口` (`F-01`) Inbox-capture modal is currently open.
     pub const fn is_inbox_quick_entry_mode(&self) -> bool {
-        self.inbox_quick_entry_mode
+        self.quick_entry_open
+    }
+
+    /// Closes the Quick Entry modal without creating a task and clears any unsubmitted draft.
+    fn close_quick_entry_cancel(&mut self) {
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
+        self.focus_quick_capture_requested = false;
+        self.quick_capture_draft.clear();
     }
 
     /// Returns a shared reference to the underlying [`Storage`].
@@ -1775,7 +1795,8 @@ impl FoveaApp {
             self.history_index -= 1;
             self.active_view = self.view_history[self.history_index];
             self.inspector.inspect_project_override = false;
-            self.inbox_quick_entry_mode = false;
+            self.quick_entry_open = false;
+            self.quick_entry_backdrop_pressed = false;
             self.reset_task_list_scroll_cache();
             self.appear.clear();
             self.clear_search_buffers();
@@ -1793,7 +1814,8 @@ impl FoveaApp {
             self.history_index += 1;
             self.active_view = self.view_history[self.history_index];
             self.inspector.inspect_project_override = false;
-            self.inbox_quick_entry_mode = false;
+            self.quick_entry_open = false;
+            self.quick_entry_backdrop_pressed = false;
             self.reset_task_list_scroll_cache();
             self.appear.clear();
             self.clear_search_buffers();
@@ -1810,7 +1832,8 @@ impl FoveaApp {
         }
         let was_searching = self.is_searching();
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         if self.active_view != view {
             self.view_history.truncate(self.history_index + 1);
             self.view_history.push(view);
@@ -2921,7 +2944,8 @@ impl FoveaApp {
             return;
         }
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.active_perspective_selection = selection;
         self.selected_task_id = None;
         self.inspector.inspect_project_override = false;
@@ -3005,7 +3029,8 @@ impl FoveaApp {
                     self.active_perspective_selection = PerspectiveSelection::Custom(updated.id);
                     self.selected_task_id = None;
                     self.inspector.inspect_project_override = false;
-                    self.inbox_quick_entry_mode = false;
+                    self.quick_entry_open = false;
+                    self.quick_entry_backdrop_pressed = false;
                     self.clear_search_buffers();
                     self.push_view_history(BuiltInView::Perspectives);
                     self.perspective_ui_state.reset_scroll();
@@ -3029,7 +3054,8 @@ impl FoveaApp {
                     self.active_perspective_selection = PerspectiveSelection::Custom(created.id);
                     self.selected_task_id = None;
                     self.inspector.inspect_project_override = false;
-                    self.inbox_quick_entry_mode = false;
+                    self.quick_entry_open = false;
+                    self.quick_entry_backdrop_pressed = false;
                     self.clear_search_buffers();
                     self.push_view_history(BuiltInView::Perspectives);
                     self.perspective_ui_state.reset_scroll();
@@ -3124,7 +3150,8 @@ impl FoveaApp {
             return;
         }
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.cancel_project_inline_editors();
         self.selected_folder_id = Some(folder_id);
         self.selected_project_id = None;
@@ -3141,7 +3168,8 @@ impl FoveaApp {
             return;
         }
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         if self.selected_project_id != Some(project_id) {
             self.cancel_project_inline_editors();
         }
@@ -3160,7 +3188,8 @@ impl FoveaApp {
             return;
         }
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.selected_tag_id = Some(tag_id);
         self.inspector.inspect_project_override = false;
         self.reset_task_list_scroll_cache();
@@ -4010,14 +4039,16 @@ impl FoveaApp {
         if trimmed.is_empty() {
             return None;
         }
-        let created = if self.inbox_quick_entry_mode {
+        let created = if self.quick_entry_open {
             self.create_inbox_task_via_quick_entry(trimmed)
         } else {
             self.create_task_in_context(trimmed)
         };
         if created.is_some() {
             self.quick_capture_draft.clear();
-            self.inbox_quick_entry_mode = false;
+            self.quick_entry_open = false;
+            self.quick_entry_backdrop_pressed = false;
+            self.focus_quick_capture_requested = false;
         }
         created
     }
@@ -4031,7 +4062,8 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return None;
         }
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         let trimmed = self.quick_capture_draft.trim().to_string();
         let (title, used_draft) = if !trimmed.is_empty() {
             (trimmed, true)
@@ -4539,7 +4571,8 @@ impl FoveaApp {
             return;
         }
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.cancel_all_inline_editors();
 
         let now_local = self.now_local();
@@ -4708,7 +4741,8 @@ impl FoveaApp {
             return false;
         }
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.cancel_all_inline_editors();
 
         let project_is_closed = self
@@ -4746,7 +4780,8 @@ impl FoveaApp {
             return false;
         }
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.cancel_all_inline_editors();
         self.expand_tag_ancestors(Some(tag_id));
         self.push_view_history(BuiltInView::Tags);
@@ -4785,7 +4820,8 @@ impl FoveaApp {
 
         // Unassigned task -> navigate to Inbox and select it.
         self.clear_search_buffers();
-        self.inbox_quick_entry_mode = false;
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.cancel_all_inline_editors();
         self.relax_view_filter_for_task(task_id, now_local);
         self.push_view_history(BuiltInView::Inbox);
@@ -6226,7 +6262,12 @@ impl FoveaApp {
         self.inspector.inspect_project_override = false;
     }
 
-    fn handle_commands(&mut self, ui: &mut Ui<'_>, drag_cancelled_by_escape: bool) {
+    fn handle_commands(
+        &mut self,
+        ui: &mut Ui<'_>,
+        drag_cancelled_by_escape: bool,
+        quick_entry_cancelled_by_escape: bool,
+    ) {
         // Declared before any command is read: while the reference is open CPUI keeps the
         // keyboard inside it, so every command below stays inert until it closes.
         let palette = Palette::for_dark_mode(self.effective_is_dark(&ui.theme()));
@@ -6402,6 +6443,16 @@ impl FoveaApp {
         if reference_open || ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY) {
             return;
         }
+        if quick_entry_cancelled_by_escape {
+            return;
+        }
+        if self.quick_entry_open {
+            if ui.key_pressed(Key::Escape) {
+                self.close_quick_entry_cancel();
+                ui.request_repaint();
+            }
+            return;
+        }
         if plain_key_pressed(ui, Key::Delete) {
             let _ = self.soft_delete_selected_task();
             ui.request_repaint();
@@ -6423,9 +6474,6 @@ impl FoveaApp {
             } else if self.preferences_open {
                 self.close_preferences_panel();
                 ui.request_repaint();
-            } else if self.inbox_quick_entry_mode {
-                self.inbox_quick_entry_mode = false;
-                ui.request_repaint();
             } else if self.outline_editor.is_some()
                 || self.editing_project_title.is_some()
                 || self.editing_project_note.is_some()
@@ -6443,7 +6491,11 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return;
         }
-        self.inbox_quick_entry_mode = true;
+        self.close_preferences_panel();
+        self.drag_drop.cancel();
+        self.drag_reveal_projects_outline = false;
+        self.quick_entry_open = true;
+        self.quick_entry_backdrop_pressed = false;
         self.focus_quick_capture_requested = true;
     }
 
@@ -6508,6 +6560,8 @@ impl FoveaApp {
     /// editor of the selected folder or tag. Returns whether anything was focused or opened.
     fn edit_selected_title(&mut self) -> bool {
         if self.selected_task().is_some() || self.inspector_context_project_id().is_some() {
+            self.quick_entry_open = false;
+            self.quick_entry_backdrop_pressed = false;
             self.show_inspector = true;
             self.inspector.focus_request = Some(InspectorFocusRequest::Title);
             return true;
@@ -6528,6 +6582,8 @@ impl FoveaApp {
         let Some(mode) = rename else {
             return false;
         };
+        self.quick_entry_open = false;
+        self.quick_entry_backdrop_pressed = false;
         self.show_sidebar = true;
         self.open_outline_editor(mode);
         true
@@ -6844,7 +6900,7 @@ impl FoveaApp {
                     if toolbar_quick_entry_button(
                         ui,
                         palette,
-                        self.inbox_quick_entry_mode,
+                        self.quick_entry_open,
                         &quick_entry_tip,
                     ) {
                         self.deferred_shell_actions
@@ -7111,7 +7167,8 @@ impl FoveaApp {
                     &self.perspective_model,
                     &mut self.perspective_ui_state,
                     width,
-                    (!self.preferences_open).then_some(&mut self.drag_drop),
+                    (!self.preferences_open && !self.quick_entry_open)
+                        .then_some(&mut self.drag_drop),
                     |ui, id| self.appear.progress(ui, AppearEntity::Perspective(id)),
                 );
                 for action in actions {
@@ -7405,7 +7462,7 @@ impl FoveaApp {
                                             },
                                         );
                                     }
-                                    if !self.preferences_open {
+                                    if !self.preferences_open && !self.quick_entry_open {
                                         if let Some(ref c_resp) = chevron_resp {
                                             self.drag_drop.track_draggable_excluding(
                                                 ui,
@@ -7581,7 +7638,7 @@ impl FoveaApp {
                                             },
                                         );
                                     }
-                                    if !self.preferences_open {
+                                    if !self.preferences_open && !self.quick_entry_open {
                                         self.drag_drop.track_draggable(ui, &resp, || {
                                             DragPayload::Project {
                                                 id: project_id,
@@ -8065,7 +8122,7 @@ impl FoveaApp {
                                     },
                                 );
                             }
-                            if !self.preferences_open {
+                            if !self.preferences_open && !self.quick_entry_open {
                                 if let Some(ref c_resp) = chevron_resp {
                                     self.drag_drop.track_draggable_excluding(
                                         ui,
@@ -8490,8 +8547,6 @@ impl FoveaApp {
         let is_perspective = !searching && view == BuiltInView::Perspectives;
         if is_global_search || is_forecast || is_review || is_perspective {
             let mut dismiss_error = false;
-            let mut quick_submitted = false;
-            let mut exit_inbox_quick_entry = false;
 
             ui.column().fill().bg(palette.stage_bg).children(|ui| {
                 // Non-blocking top due notification banner (`F-60`)
@@ -8501,72 +8556,6 @@ impl FoveaApp {
                 {
                     self.deferred_shell_actions
                         .push(DeferredShellAction::Notification(act));
-                }
-
-                // Optional Quick Entry Inbox capture bar when triggered via toolbar / Ctrl+Shift+N
-                if self.inbox_quick_entry_mode {
-                    let inbox_accent = BuiltInView::Inbox.accent_color(palette.is_dark);
-                    ui.column().w_fill().px(24).pt(10).pb(4).children(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .gap(6)
-                            .items_center()
-                            .p(3)
-                            .rounded(8)
-                            .bg(inbox_accent.alpha(0.08))
-                            .border(1, inbox_accent.alpha(0.35))
-                            .children(|ui| {
-                                ui.row()
-                                    .px(7)
-                                    .py(3)
-                                    .gap(4)
-                                    .items_center()
-                                    .bg(inbox_accent.alpha(0.16))
-                                    .rounded(6)
-                                    .children(|ui| {
-                                        ui.icon(IconName::Inbox).size(12).text_color(inbox_accent);
-                                        ui.text("收件箱快速入口")
-                                            .text_size(11)
-                                            .font_semibold()
-                                            .text_color(inbox_accent);
-                                    });
-                                let qc_out = self.text_edit.show(
-                                    ui,
-                                    TextFieldKey::QuickCapture,
-                                    &mut self.quick_capture_draft,
-                                    false,
-                                    |ui, buf| {
-                                        ui.text_input(buf)
-                                            .icon(IconName::Inbox)
-                                            .placeholder(
-                                                "快速收集到收件箱，回车保存（Esc 退出快速入口）…",
-                                            )
-                                            .clearable()
-                                            .aria_label("快速收集任务标题")
-                                            .w_fill()
-                                            .response()
-                                    },
-                                );
-                                if std::mem::take(&mut self.focus_quick_capture_requested) {
-                                    ui.focus(&qc_out.response);
-                                }
-                                if qc_out.submitted {
-                                    quick_submitted = true;
-                                }
-                                if ui.key_pressed_on(&qc_out.response, Key::Escape) {
-                                    exit_inbox_quick_entry = true;
-                                }
-                                if ui
-                                    .button("退出")
-                                    .ghost()
-                                    .small()
-                                    .aria_label("退出收件箱快速入口")
-                                    .clicked()
-                                {
-                                    exit_inbox_quick_entry = true;
-                                }
-                            });
-                    });
                 }
 
                 if let Some(err) = &self.last_error {
@@ -8640,13 +8629,6 @@ impl FoveaApp {
                 }
             });
 
-            if exit_inbox_quick_entry {
-                self.inbox_quick_entry_mode = false;
-            }
-            if quick_submitted {
-                self.deferred_shell_actions
-                    .push(DeferredShellAction::SubmitQuickCapture);
-            }
             if dismiss_error {
                 self.last_error = None;
             }
@@ -8663,12 +8645,6 @@ impl FoveaApp {
         let selected_tag = (!searching && view == BuiltInView::Tags)
             .then(|| self.selected_tag().cloned())
             .flatten();
-
-        let show_quick_capture = self.inbox_quick_entry_mode
-            || searching
-            || matches!(view, BuiltInView::Inbox | BuiltInView::Flagged)
-            || selected_project.is_some()
-            || selected_tag.is_some();
 
         let has_selected_task = self.selected_task().is_some();
         let can_move_up = self.can_move_selected_up();
@@ -8688,7 +8664,6 @@ impl FoveaApp {
         let mut move_down_clicked = false;
         let mut delete_clicked = false;
         let mut clear_search_clicked = false;
-        let mut quick_submitted = false;
 
         // Deferred project & tag stage header actions
         let mut start_edit_project_title: Option<(Uuid, String)> = None;
@@ -9340,147 +9315,28 @@ impl FoveaApp {
             }
 
             // ---------------------------------------------------------------
-            // 2. Context-aware inline quick-capture bar & friendly error banner
+            // 2. Friendly error banner (zero layout space when absent)
             // ---------------------------------------------------------------
-            if show_quick_capture || self.last_error.is_some() {
-                let inbox_mode = self.inbox_quick_entry_mode;
-                let quick_placeholder = if inbox_mode {
-                    "快速收集到收件箱，回车保存（Esc 退出快速入口）…".to_string()
-                } else if searching {
-                    "快速收集新任务到收件箱… 按 Enter 创建".to_string()
-                } else if let Some(summary) = &selected_project {
-                    format!(
-                        "快速添加动作到「{}」… 输入标题按 Enter 立即创建",
-                        summary.project.title
-                    )
-                } else if let Some(summary) = &selected_tag {
-                    format!(
-                        "快速添加带「{}」标签的动作… 按 Enter 立即创建",
-                        summary.tag.title
-                    )
-                } else {
-                    match view {
-                        BuiltInView::Inbox => {
-                            "快速收集到收件箱… 输入标题按 Enter 立即创建".to_string()
-                        }
-                        BuiltInView::Flagged => {
-                            "快速添加已标注动作… 按 Enter 立即创建（默认带旗标）".to_string()
-                        }
-                        BuiltInView::Projects
-                        | BuiltInView::Tags
-                        | BuiltInView::Forecast
-                        | BuiltInView::Review
-                        | BuiltInView::Perspectives => {
-                            "快速收集新任务到收件箱… 按 Enter 立即创建".to_string()
-                        }
-                    }
-                };
-
-                let mut exit_inbox_quick_entry = false;
+            if let Some(err) = &self.last_error {
                 ui.column().w_fill().px(24).pb(10).gap(8).children(|ui| {
-                    if show_quick_capture {
-                        let inbox_accent = BuiltInView::Inbox.accent_color(palette.is_dark);
-                        ui.row()
-                            .w_fill()
-                            .gap(6)
-                            .items_center()
-                            .when(inbox_mode, |r| {
-                                r.p(3)
-                                    .rounded(8)
-                                    .bg(inbox_accent.alpha(0.08))
-                                    .border(1, inbox_accent.alpha(0.35))
-                            })
-                            .children(|ui| {
-                                if inbox_mode {
-                                    ui.row()
-                                        .px(7)
-                                        .py(3)
-                                        .gap(4)
-                                        .items_center()
-                                        .bg(inbox_accent.alpha(0.16))
-                                        .rounded(6)
-                                        .children(|ui| {
-                                            ui.icon(IconName::Inbox)
-                                                .size(12)
-                                                .text_color(inbox_accent);
-                                            ui.text("收件箱快速入口")
-                                                .text_size(11)
-                                                .font_semibold()
-                                                .text_color(inbox_accent);
-                                        });
-                                }
-
-                                let qc_out = self.text_edit.show(
-                                    ui,
-                                    TextFieldKey::QuickCapture,
-                                    &mut self.quick_capture_draft,
-                                    false,
-                                    |ui, buf| {
-                                        ui.text_input(buf)
-                                            .icon(if inbox_mode {
-                                                IconName::Inbox
-                                            } else {
-                                                IconName::Plus
-                                            })
-                                            .placeholder(&quick_placeholder)
-                                            .clearable()
-                                            .aria_label("快速收集任务标题")
-                                            .w_fill()
-                                            .response()
-                                    },
-                                );
-
-                                if std::mem::take(&mut self.focus_quick_capture_requested) {
-                                    ui.focus(&qc_out.response);
-                                }
-                                if qc_out.submitted {
-                                    quick_submitted = true;
-                                }
-                                if inbox_mode && ui.key_pressed_on(&qc_out.response, Key::Escape) {
-                                    exit_inbox_quick_entry = true;
-                                }
-
-                                if inbox_mode
-                                    && ui
-                                        .button("退出")
-                                        .ghost()
-                                        .small()
-                                        .aria_label("退出收件箱快速入口")
-                                        .clicked()
-                                {
-                                    exit_inbox_quick_entry = true;
-                                }
-                            });
-                    }
-
-                    if let Some(err) = &self.last_error {
-                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            ui.column().w_fill().children(|ui| {
-                                ui.alert(err).danger().title("操作提示");
-                            });
-                            if outline_icon_button(
-                                ui,
-                                palette,
-                                IconName::Close,
-                                "关闭错误提示",
-                                "关闭提示",
-                                false,
-                                false,
-                                false,
-                            ) {
-                                dismiss_error = true;
-                            }
+                    ui.row().w_fill().gap(6).items_center().children(|ui| {
+                        ui.column().w_fill().children(|ui| {
+                            ui.alert(err).danger().title("操作提示");
                         });
-                    }
+                        if outline_icon_button(
+                            ui,
+                            palette,
+                            IconName::Close,
+                            "关闭错误提示",
+                            "关闭提示",
+                            false,
+                            false,
+                            false,
+                        ) {
+                            dismiss_error = true;
+                        }
+                    });
                 });
-                if exit_inbox_quick_entry {
-                    self.inbox_quick_entry_mode = false;
-                }
-            }
-
-            if quick_submitted {
-                self.deferred_shell_actions
-                    .push(DeferredShellAction::SubmitQuickCapture);
             }
 
             // ---------------------------------------------------------------
@@ -9631,13 +9487,13 @@ impl FoveaApp {
                                     ui.empty(format!("「{}」暂无动作", summary.project.title))
                                         .icon(IconName::Folders)
                                         .description(format!(
-                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」{new_task_hint} 自动归属到本项目。"
+                                            "点击顶部「新建动作」{new_task_hint} 自动归属到本项目，或点击「快速入口」直接收集到收件箱。"
                                         ));
                                 } else if let Some(summary) = &selected_tag {
                                     ui.empty(format!("标签「{}」暂无关联任务", summary.tag.title))
                                         .icon(IconName::Tag)
                                         .description(format!(
-                                            "在上方快速收集栏输入标题按回车，或点击顶部「新建动作」{new_task_hint} 自动打上该标签。"
+                                            "点击顶部「新建动作」{new_task_hint} 自动打上该标签，或点击「快速入口」直接收集到收件箱。"
                                         ));
                                 } else {
                                     ui.empty(view.empty_title())
@@ -9717,6 +9573,7 @@ impl FoveaApp {
                                     }
 
                                     let task_drag_allowed = !self.preferences_open
+                                        && !self.quick_entry_open
                                         && !self.is_searching()
                                         && matches!(
                                             self.active_view,
@@ -11882,6 +11739,186 @@ impl FoveaApp {
         }
     }
 
+    /// Renders the on-demand centered Quick Entry (`快速入口`, `F-01` / `F-03`) modal card above a
+    /// dimmed backdrop. Returns `true` when `Key::Escape` was consumed to cancel and close the
+    /// modal so `handle_commands` does not cascade `Escape` to underlying views.
+    fn render_quick_entry_modal(
+        &mut self,
+        ui: &mut Ui<'_>,
+        palette: &Palette,
+        window_w: f32,
+        window_h: f32,
+        just_opened: bool,
+    ) -> bool {
+        if !self.quick_entry_open {
+            return false;
+        }
+
+        let other_dialog_open = ui.is_dialog_open(SHORTCUT_DIALOG_KEY)
+            || ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY);
+        let scrim = if palette.is_dark {
+            Color::hex(0x000000).alpha(0.52)
+        } else {
+            Color::hex(0x0F172A).alpha(0.26)
+        };
+        let shadow_color = Color::hex(0x000000).alpha(if palette.is_dark { 0.55 } else { 0.20 });
+        let inbox_accent = BuiltInView::Inbox.accent_color(palette.is_dark);
+        let card_w = (window_w - 48.0)
+            .clamp(320.0, 560.0)
+            .min(window_w.max(320.0));
+
+        let mut submitted = false;
+        let mut cancel_clicked = false;
+        let mut escape_consumed = false;
+
+        let card_resp = ui.key("fovea-quick-entry-modal", |ui| {
+            // Full-window dimmed backdrop beneath the centered card.
+            ui.overlay(Place::At(0.0, 0.0))
+                .size(window_w.max(1.0), window_h.max(1.0))
+                .bg(scrim)
+                .children(|_| {});
+
+            let (_, resp) = ui
+                .overlay(Place::Center)
+                .w(card_w)
+                .bg(palette.inspector_card_bg)
+                .border(1, palette.inspector_border)
+                .rounded(12)
+                .shadow(28, 10, shadow_color)
+                .p(18)
+                .gap(12)
+                .children_with_response(|ui| {
+                    // Header: Inbox badge + title + close icon button.
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.row()
+                            .px(7)
+                            .py(4)
+                            .gap(5)
+                            .items_center()
+                            .bg(inbox_accent.alpha(0.14))
+                            .rounded(7)
+                            .children(|ui| {
+                                ui.icon(IconName::Inbox).size(14).text_color(inbox_accent);
+                                ui.text("快速收集到收件箱")
+                                    .text_size(13)
+                                    .font_semibold()
+                                    .text_color(inbox_accent);
+                            });
+                        ui.spacer();
+                        if outline_icon_button(
+                            ui,
+                            palette,
+                            IconName::Close,
+                            "关闭快速入口",
+                            "关闭快速入口 (Esc)",
+                            false,
+                            false,
+                            false,
+                        ) {
+                            cancel_clicked = true;
+                        }
+                    });
+
+                    // Main quick-capture title input (`TextFieldKey::QuickCapture`).
+                    let qc_out = self.text_edit.show(
+                        ui,
+                        TextFieldKey::QuickCapture,
+                        &mut self.quick_capture_draft,
+                        false,
+                        |ui, buf| {
+                            ui.text_input(buf)
+                                .icon(IconName::Inbox)
+                                .placeholder("输入任务标题，按 Enter 立即保存到收件箱…")
+                                .clearable()
+                                .aria_label("快速收集任务标题")
+                                .w_fill()
+                                .response()
+                        },
+                    );
+                    if std::mem::take(&mut self.focus_quick_capture_requested) {
+                        ui.focus(&qc_out.response);
+                    }
+                    if qc_out.submitted {
+                        submitted = true;
+                    }
+                    if !just_opened
+                        && !other_dialog_open
+                        && (ui.key_pressed_on(&qc_out.response, Key::Escape)
+                            || ui.key_pressed(Key::Escape))
+                    {
+                        escape_consumed = true;
+                    }
+
+                    // Footer: keyboard hint + Cancel / Submit actions.
+                    let can_submit = !self.quick_capture_draft.trim().is_empty();
+                    ui.row().w_fill().items_center().gap(8).children(|ui| {
+                        ui.text("按 Enter 保存到收件箱 · Esc 取消")
+                            .text_size(11)
+                            .text_color(palette.text_muted);
+                        ui.spacer();
+                        if ui
+                            .button("取消")
+                            .ghost()
+                            .small()
+                            .aria_label("取消快速收集")
+                            .clicked()
+                        {
+                            cancel_clicked = true;
+                        }
+                        if ui
+                            .button("添加到收件箱")
+                            .primary()
+                            .small()
+                            .disabled(!can_submit)
+                            .aria_label("添加到收件箱")
+                            .clicked()
+                        {
+                            submitted = true;
+                        }
+                    });
+                });
+            resp
+        });
+
+        if escape_consumed || cancel_clicked {
+            self.close_quick_entry_cancel();
+            ui.request_repaint();
+            return escape_consumed;
+        }
+
+        if submitted {
+            self.deferred_shell_actions
+                .push(DeferredShellAction::SubmitQuickCapture);
+            return false;
+        }
+
+        // Dismiss when clicking cleanly on the dimmed backdrop outside the centered card.
+        if !just_opened && !other_dialog_open && card_resp.rect().w > 0.0 {
+            let input = ui.input();
+            let outside_card = input
+                .pointer
+                .is_some_and(|(px, py)| !card_resp.rect().contains(px, py));
+            if input.pressed && outside_card {
+                if input.released {
+                    self.close_quick_entry_cancel();
+                    ui.request_repaint();
+                } else {
+                    self.quick_entry_backdrop_pressed = true;
+                }
+            } else if input.released && self.quick_entry_backdrop_pressed {
+                self.quick_entry_backdrop_pressed = false;
+                if outside_card {
+                    self.close_quick_entry_cancel();
+                    ui.request_repaint();
+                }
+            } else if !input.down {
+                self.quick_entry_backdrop_pressed = false;
+            }
+        }
+
+        false
+    }
+
     /// Executes a semantic [`DropCommand`] emitted on drag release (`F-13`), flushing any pending
     /// text edits before mutating SQLite so unsaved drafts are never lost.
     pub fn execute_drop_command(&mut self, command: DropCommand) -> bool {
@@ -12039,9 +12076,12 @@ impl App for FoveaApp {
         let editor_was_open = self.perspective_editor.is_open;
         if editor_was_open {
             self.close_preferences_panel();
+            self.quick_entry_open = false;
+            self.quick_entry_backdrop_pressed = false;
             self.drag_drop.cancel();
             self.drag_reveal_projects_outline = false;
         }
+        let quick_entry_was_open = self.quick_entry_open;
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
             // 1. Unified OmniFocus 4 top toolbar
@@ -12088,21 +12128,44 @@ impl App for FoveaApp {
             if self.preferences_open {
                 self.render_preferences_overlay(ui, &palette, window_h);
             }
+            let quick_entry_cancelled_by_escape = if quick_entry_was_open {
+                // Isolate pointer clicks on the dimmed backdrop/modal from background stage,
+                // rail, toolbar, and inspector controls rendered underneath.
+                self.deferred_shell_actions.clear();
+                self.render_quick_entry_modal(ui, &palette, window_w, window_h, false)
+            } else {
+                false
+            };
             self.render_perspective_delete_confirm_dialog(ui, &palette);
             // Execute deferred mouse/click shell actions and global commands AFTER all UI inputs
-            // (toolbar, outline, stage, and inspector) have consumed same-frame text/IME/paste
-            // events into their draft buffers, so `flush_pending_edits()` never drops trailing
-            // text.
+            // (toolbar, outline, stage, inspector, and quick-entry modal) have consumed same-frame
+            // text/IME/paste events into their draft buffers, so `flush_pending_edits()` never
+            // drops trailing text.
             self.execute_deferred_shell_actions(ui);
-            self.handle_commands(ui, drag_cancelled_by_escape);
+            self.handle_commands(
+                ui,
+                drag_cancelled_by_escape,
+                quick_entry_cancelled_by_escape,
+            );
             if self.perspective_editor.is_open {
                 self.close_preferences_panel();
+                self.quick_entry_open = false;
+                self.quick_entry_backdrop_pressed = false;
                 self.render_and_handle_perspective_editor_modal(ui);
+                ui.request_repaint();
+            } else if !quick_entry_was_open && self.quick_entry_open {
+                // Just opened this frame via toolbar button, Ctrl+Shift+N, or global hotkey:
+                // render the centered modal immediately and focus its input on this same frame.
+                let _ = self.render_quick_entry_modal(ui, &palette, window_w, window_h, true);
                 ui.request_repaint();
             }
         }
         let drop_command = self.drag_drop.end_frame(ui);
-        if self.drag_drop.is_dragging() && !editor_was_open && !self.preferences_open {
+        if self.drag_drop.is_dragging()
+            && !editor_was_open
+            && !self.preferences_open
+            && !self.quick_entry_open
+        {
             render_drop_insertion_line(ui, &self.drag_drop, palette.is_dark);
             render_drag_ghost_overlay(ui, &self.drag_drop, palette.is_dark);
         }
@@ -12443,10 +12506,21 @@ mod tests {
         let mut ctx = headless_context(Theme::light());
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        // Focus quick-capture TextInput via real pointer click.
-        let input_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
-            .expect("quick-capture TextInput should exist");
-        click_bounds(&mut ctx, &mut target, &mut app, input_bounds);
+        // Default Inbox stage must NOT show an inline quick-capture input.
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none(),
+            "inline quick-capture TextInput must not exist by default"
+        );
+
+        // Open on-demand Quick Entry modal via toolbar `快速入口` button (auto-focuses input).
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口")
+            .expect("toolbar 快速入口 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_some(),
+            "quick-capture TextInput should appear inside Quick Entry modal"
+        );
 
         // Typing '2' while focused must enter input buffer without switching views.
         ctx.input.shortcuts.push(Shortcut::new('2'));
@@ -12464,7 +12538,8 @@ mod tests {
         ctx.input.push_key(Key::Enter);
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        // Task is now persisted in SQLite, draft is cleared, counts refreshed, and task selected!
+        // Task is now persisted in SQLite, draft is cleared, modal closed, counts refreshed, and task selected!
+        assert!(!app.is_quick_entry_open());
         assert!(app.quick_capture_draft().is_empty());
         assert_eq!(app.counts().inbox_tasks, 1);
         assert_eq!(app.tasks().len(), 1);
@@ -12706,13 +12781,21 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.counts().inbox_tasks, 4);
 
-        // 3. Click `快速入口` -> focuses quick-capture TextInput (IME enabled).
+        // 3. Click `快速入口` -> opens Quick Entry modal and focuses its TextInput (IME enabled),
+        //    then Esc closes the modal cleanly.
         let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
         let after_qe = ctx.frame(&mut target, &mut app);
         assert!(
             after_qe.ime,
             "clicking 快速入口 should focus quick-capture input"
+        );
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            !app.is_quick_entry_open(),
+            "Esc should close the Quick Entry modal"
         );
 
         // 4. Focus toolbar `搜索此处` and type Chinese query -> live Storage::search_tasks filter!
@@ -12958,9 +13041,10 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.active_view(), BuiltInView::Inbox);
 
-        // 5. Focusing quick-capture TextInput keeps arrows and Alt+Up/Down from hijacking views.
-        let input_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
-        click_bounds(&mut ctx, &mut target, &mut app, input_bounds);
+        // 5. Focusing quick-capture TextInput inside Quick Entry keeps arrows and Alt+Up/Down from hijacking views.
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
 
         ctx.input.text.push_str("输入测试");
         ctx.input.push_key(Key::Home);
@@ -12983,8 +13067,9 @@ mod tests {
             .expect("offscreen software renderer should initialize");
 
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        let input_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
-        click_bounds(&mut ctx, &mut target, &mut app, input_bounds);
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
 
         app.storage_mut()
             .create_task(CreateTaskInput {
@@ -13079,14 +13164,15 @@ mod tests {
         assert!(!app.is_searching());
         assert_eq!(app.tasks().len(), 2);
 
-        // 2. Select second task by clicking row; focus quick-capture and press Delete ->
-        //    must NOT soft-delete the selected task while TextInput owns keyboard focus!
+        // 2. Select second task by clicking row; open Quick Entry (focusing its TextInput) and
+        //    press Delete -> must NOT soft-delete the selected task while TextInput owns focus!
         let t2_bounds = find_text_bounds(&ctx, "贝塔任务").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, t2_bounds);
         assert_eq!(app.selected_task_id(), Some(t2.id));
 
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
-        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
         ctx.input.push_key(Key::Delete);
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(
@@ -13094,6 +13180,9 @@ mod tests {
             2,
             "Delete while TextInput is focused must not delete selected task"
         );
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
 
         // 3. Click task row again (blurring TextInput), reorder with Ctrl+Shift+Up,
         //    then soft-delete via Delete key.
@@ -13182,13 +13271,20 @@ mod tests {
             "selected project title should render"
         );
 
-        // 4. Quick-capture inside selected project -> task auto-assigned to `project_id`!
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
-            .expect("quick capture should appear for selected project");
-        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
-        ctx.input.text.push_str("实现大纲树交互");
-        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
-        ctx.input.push_key(Key::Enter);
+        // 4. Projects stage has no inline quick-capture bar; toolbar `+ 新建动作` inside selected
+        //    project auto-assigns `project_id`, and inspector title edit persists cleanly!
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none(),
+            "Projects stage must not render a permanent inline quick-capture input"
+        );
+        let new_action_btn = find_node_bounds(&ctx, Role::Button, "新建动作")
+            .expect("toolbar 新建动作 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, new_action_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let created_id = app
+            .selected_task_id()
+            .expect("new project task should be selected");
+        assert!(app.update_task_title(created_id, "实现大纲树交互".to_string()));
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
         assert_eq!(app.tasks().len(), 1);
@@ -13196,7 +13292,7 @@ mod tests {
         assert_eq!(
             app.tasks()[0].task.project_id,
             Some(project_id),
-            "quick capture in selected project must assign project_id automatically"
+            "+ 新建动作 in selected project must assign project_id automatically"
         );
         assert_eq!(app.counts().inbox_tasks, 0);
         assert_eq!(app.projects()[0].remaining_task_count, 1);
@@ -13377,12 +13473,18 @@ mod tests {
         click_bounds(&mut ctx, &mut target, &mut app, cancel_btn);
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        // 5. Quick-capture inside selected tag `办公室` -> task automatically tagged!
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
-        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
-        ctx.input.text.push_str("打印评审材料");
-        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
-        ctx.input.push_key(Key::Enter);
+        // 5. Tags stage has no inline quick-capture bar; Ctrl+N inside selected tag `办公室`
+        //    automatically attaches `child_tag_id`!
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none(),
+            "Tags stage must not render a permanent inline quick-capture input"
+        );
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let tagged_id = app
+            .selected_task_id()
+            .expect("new tagged task should be selected");
+        assert!(app.update_task_title(tagged_id, "打印评审材料".to_string()));
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
         assert_eq!(app.tasks().len(), 1);
@@ -13474,13 +13576,18 @@ mod tests {
             Some("继承自项目")
         );
 
-        // 2. Quick-capture in Flagged view -> defaults `flagged = true` (own solid orange flag)!
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
-        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
-        ctx.input.text.push_str("紧急修复脚本");
-        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
-        ctx.input.push_key(Key::Enter);
+        // 2. Flagged stage has no inline quick-capture bar; Ctrl+N in Flagged view defaults
+        //    `flagged = true` (own solid orange flag)!
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none(),
+            "Flagged stage must not render a permanent inline quick-capture input"
+        );
+        ctx.input.shortcuts.push(Shortcut::command('n'));
         assert!(ctx.frame(&mut target, &mut app).drawn);
+        let new_flagged_id = app
+            .selected_task_id()
+            .expect("new flagged task should be selected");
+        assert!(app.update_task_title(new_flagged_id, "紧急修复脚本".to_string()));
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
         let own_item = app
@@ -14844,10 +14951,12 @@ mod tests {
         assert_eq!(app.appear.active_count(), 0);
         assert!(!tail_b.last().unwrap().repaint);
 
-        // 3. Stage quick-capture Enter creates a task with entrance transition and settles cleanly.
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
-            .expect("quick capture input should exist");
-        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, qc_bounds, &mut now);
+        // 3. On-demand Quick Entry modal Enter creates a task with entrance transition, closes the
+        //    modal, and settles cleanly.
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口")
+            .expect("toolbar 快速入口 button should exist");
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, qe_btn, &mut now);
+        assert!(app.is_quick_entry_open());
         let _ = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 160);
         ctx.input.pointer = None;
 
@@ -14856,6 +14965,7 @@ mod tests {
         ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
         ctx.input.push_key(Key::Enter);
         let qc_frame = frame_at(&mut ctx, &mut target, &mut app, now);
+        assert!(!app.is_quick_entry_open());
         let task_c = app
             .selected_task_id()
             .expect("quick-captured task should be selected");
@@ -15493,13 +15603,19 @@ mod tests {
         assert_eq!(inbox_tasks[0].task.title, "直入收件箱事项");
         assert_eq!(inbox_tasks[0].task.project_id, None);
 
-        // 2. Default stage quick-capture (without toolbar 快速入口) still assigns to the active project.
-        let qc_input = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
-            .expect("stage quick-capture input should exist");
-        click_bounds(&mut ctx, &mut target, &mut app, qc_input);
-        ctx.input.text.push_str("项目上下文事项");
-        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
-        ctx.input.push_key(Key::Enter);
+        // 2. Projects stage has no inline quick-capture bar; toolbar `+ 新建动作` / `Ctrl+N`
+        //    assigns directly to the active project without touching Inbox.
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none(),
+            "stage must not render a permanent quick-capture input after Quick Entry closes"
+        );
+        let new_action_btn = find_node_bounds(&ctx, Role::Button, "新建动作")
+            .expect("toolbar 新建动作 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, new_action_btn);
+        let proj_task_id = app
+            .selected_task_id()
+            .expect("new project action should be selected");
+        assert!(app.update_task_title(proj_task_id, "项目上下文事项".to_string()));
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
         assert_eq!(app.tasks().len(), 1);
@@ -16043,23 +16159,25 @@ mod tests {
         let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
         let mut ctx = headless_context(Theme::light());
 
-        // Warm up initial layout and hover stage so the scrollbar thumb becomes visible.
+        // Warm up initial layout and compute scrollbar thumb coordinates from the live viewport.
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        ctx.input.pointer = Some((810.0, 183.0));
+        let stage_vp = app.task_list_viewport_rect;
+        assert!(stage_vp.h > 400.0, "stage viewport should be laid out");
+        let thumb_x = stage_vp.x + stage_vp.w - 4.0;
+        let thumb_start_y = stage_vp.y + 12.0;
+        ctx.input.pointer = Some((thumb_x, thumb_start_y));
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        // Press the scrollbar thumb at (810, 183).
-        ctx.input.pointer = Some((810.0, 183.0));
+        // Press the scrollbar thumb at its top position.
+        ctx.input.pointer = Some((thumb_x, thumb_start_y));
         ctx.input.pressed = true;
         ctx.input.down = true;
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        let stage_vp = app.task_list_viewport_rect;
-        assert!(stage_vp.h > 400.0, "stage viewport should be laid out");
-
         let mut last_min_index: Option<usize> = None;
-        for drag_y in [250.0_f32, 330.0, 420.0, 520.0, 620.0, 727.0] {
-            ctx.input.pointer = Some((810.0, drag_y));
+        for frac in [0.16_f32, 0.32, 0.48, 0.65, 0.82, 0.98] {
+            let drag_y = stage_vp.y + stage_vp.h * frac;
+            ctx.input.pointer = Some((thumb_x, drag_y));
             ctx.input.down = true;
             assert!(ctx.frame(&mut target, &mut app).drawn);
 
@@ -16164,14 +16282,30 @@ mod tests {
         assert_eq!(app.tasks()[0].task.project_id, Some(project.id));
         assert_eq!(app.selected_task_id(), Some(app.tasks()[0].task.id));
 
-        // 2. Open toolbar Quick Entry again, type title, then click toolbar "+ 新建动作" -> belongs to current project!
+        // 2. Open toolbar Quick Entry again, type title, click dimmed backdrop -> dismisses modal
+        //    without creating any task; then clicking toolbar "+ 新建动作" belongs to current project!
         let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
         ctx.input.pointer = None;
         assert!(app.is_inbox_quick_entry_mode());
 
-        ctx.input.text.push_str("上下文动作二");
+        ctx.input.text.push_str("取消的草稿");
         assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Click dimmed backdrop in upper-left corner outside centered modal card.
+        ctx.input.pointer = Some((24.0, 80.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+
+        assert!(!app.is_inbox_quick_entry_mode());
+        assert!(app.quick_capture_draft().is_empty());
+        assert_eq!(app.counts().inbox_tasks, 0);
+        assert_eq!(app.tasks().len(), 1);
 
         let new_action_btn = find_node_bounds(&ctx, Role::Button, "新建动作")
             .expect("toolbar 新建动作 button should exist");
@@ -16182,9 +16316,7 @@ mod tests {
         assert_eq!(app.counts().inbox_tasks, 0);
         assert_eq!(app.tasks().len(), 2);
         let second = app
-            .tasks()
-            .iter()
-            .find(|item| item.task.title == "上下文动作二")
+            .selected_task()
             .expect("second action created in project");
         assert_eq!(second.task.project_id, Some(project.id));
         assert_eq!(app.selected_task_id(), Some(second.task.id));
@@ -18050,12 +18182,12 @@ mod tests {
         );
 
         // --- Part C: Cross-input click isolation (zero leakage, zero double-write) ---
-        // C1: Inspector task title `[ABCD]` + same-frame "ZZ" + click Quick Capture -> title "ZZ", QC ""
+        // C1: Inspector task title `[ABCD]` + same-frame "ZZ" + click Search -> title "ZZ", search ""
         reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
         ctx.input.push_key(Key::SelectAll);
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
-        click_same_frame(&mut ctx, &mut target, &mut app, qc_box, "ZZ", &[]);
+        let search_box = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
+        click_same_frame(&mut ctx, &mut target, &mut app, search_box, "ZZ", &[]);
         assert_eq!(
             app.storage()
                 .get_task(inbox_task.id)
@@ -18065,9 +18197,9 @@ mod tests {
             "ZZ"
         );
         assert_eq!(
-            app.quick_capture_draft(),
+            app.search_query(),
             "",
-            "Quick Capture must NOT receive queued text meant for blurred inspector title"
+            "Search must NOT receive queued text meant for blurred inspector title"
         );
 
         // C2: Inspector task title `[ABCD]` + same-frame "ZZ" + click Task Note -> title "ZZ", note None/""
@@ -18084,7 +18216,7 @@ mod tests {
         );
         assert_eq!(app.inspector.task_drafts.note, "");
 
-        // C3: Main-stage project title "prefix" + same-frame "尾" + click Quick Capture -> stage "prefix尾", QC ""
+        // C3: Main-stage project title "prefix" + same-frame "尾" + click Search -> stage "prefix尾", search ""
         app.set_active_view(BuiltInView::Projects);
         app.select_project(project.id);
         assert!(ctx.frame(&mut target, &mut app).drawn);
@@ -18095,13 +18227,13 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         ctx.input.text.push_str("prefix");
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
-        click_same_frame(&mut ctx, &mut target, &mut app, qc_box, "尾", &[]);
+        let search_box = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
+        click_same_frame(&mut ctx, &mut target, &mut app, search_box, "尾", &[]);
         assert_eq!(app.project_title_draft, "prefix尾");
         assert_eq!(
-            app.quick_capture_draft(),
+            app.search_query(),
             "",
-            "Quick Capture must NOT receive trailing text from blurred stage project title"
+            "Search must NOT receive trailing text from blurred stage project title"
         );
         assert!(app.flush_pending_edits());
         assert_eq!(
@@ -18113,15 +18245,15 @@ mod tests {
             "prefix尾"
         );
 
-        // C4: Combined press+release in ONE frame on Quick Capture while task title is `[ABCD]`
-        //     with "ZZ" queued -> task title saves "ZZ" and Quick Capture remains empty!
+        // C4: Combined press+release in ONE frame on Search while task title is `[ABCD]`
+        //     with "ZZ" queued -> task title saves "ZZ" and Search remains empty!
         reset_and_focus_abcd(&mut app, &mut ctx, &mut target);
         ctx.input.push_key(Key::SelectAll);
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        let search_box = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
         ctx.input.pointer = Some((
-            ((qc_box.x0 + qc_box.x1) / 2.0) as f32,
-            ((qc_box.y0 + qc_box.y1) / 2.0) as f32,
+            ((search_box.x0 + search_box.x1) / 2.0) as f32,
+            ((search_box.y0 + search_box.y1) / 2.0) as f32,
         ));
         ctx.input.pressed = true;
         ctx.input.released = true;
@@ -18137,7 +18269,7 @@ mod tests {
                 .title,
             "ZZ"
         );
-        assert_eq!(app.quick_capture_draft(), "");
+        assert_eq!(app.search_query(), "");
     }
 
     /// Round-4/Round-5 close contract: minimized `close_requested` flushes immediately on the
@@ -18398,7 +18530,7 @@ mod tests {
         let w_abc = measure_ui_text_width(&mut target, theme, false, "ABC");
 
         let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
-        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
         let qc_center = (
             ((qc_box.x0 + qc_box.x1) / 2.0) as f32,
             ((qc_box.y0 + qc_box.y1) / 2.0) as f32,
@@ -19037,7 +19169,7 @@ mod tests {
         let w_b = measure_ui_text_width(&mut target, theme, false, "B");
         let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
         let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
-        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
         let after_b = (
             title_box.x0 as f32 + pad_x + w_b,
             ((title_box.y0 + title_box.y1) / 2.0) as f32,
@@ -19117,7 +19249,7 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
         let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
-        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
         let qc_center = (
             ((qc_box.x0 + qc_box.x1) / 2.0) as f32,
             ((qc_box.y0 + qc_box.y1) / 2.0) as f32,
@@ -19194,7 +19326,7 @@ mod tests {
 
         let title_box = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题").unwrap();
         let note_box = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务备注").unwrap();
-        let qc_box = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").unwrap();
+        let qc_box = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
         let qc_center = (
             ((qc_box.x0 + qc_box.x1) / 2.0) as f32,
             ((qc_box.y0 + qc_box.y1) / 2.0) as f32,
@@ -19933,11 +20065,6 @@ mod tests {
                 } else {
                     "快速收集任务标题"
                 };
-                let other_label = if is_search {
-                    "快速收集任务标题"
-                } else {
-                    "搜索此处"
-                };
 
                 let run_case = |same_frame_blur: bool| -> usize {
                     let mut storage = Storage::open_in_memory().expect("in-memory storage");
@@ -19953,6 +20080,14 @@ mod tests {
                     app.selected_task_id = Some(task.id);
                     assert!(ctx.frame(&mut target, &mut app).drawn);
 
+                    // For QuickCapture, open the on-demand Quick Entry modal first.
+                    if !is_search {
+                        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
+                        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+                        ctx.input.pointer = None;
+                        assert!(app.is_quick_entry_open());
+                    }
+
                     // 1. Click empty input -> type long text so clearable `×` button appears ->
                     //    render stabilization frames so layout & scroll settle.
                     let field_box_empty =
@@ -19966,7 +20101,15 @@ mod tests {
 
                     // 2. Click near the left edge of the stabilized visible text area.
                     let field_box = find_node_bounds(&ctx, Role::TextInput, target_label).unwrap();
-                    let other_box = find_node_bounds(&ctx, Role::TextInput, other_label).unwrap();
+                    let other_box = if is_search {
+                        // Click the stage heading outside the search box to blur Search without
+                        // relying on a matching search result row being selected.
+                        find_text_bounds(&ctx, "搜索结果").unwrap()
+                    } else {
+                        // Click inside the Quick Entry card header (outside the TextInput, inside
+                        // the modal card) so QuickCapture blurs without dismissing the modal.
+                        find_text_bounds(&ctx, "快速收集到收件箱").unwrap()
+                    };
                     let left_edge_pt = (
                         field_box.x0 as f32 + 6.0,
                         ((field_box.y0 + field_box.y1) / 2.0) as f32,
@@ -24221,9 +24364,10 @@ mod tests {
         //    typed into it deletes nothing.
         let selected = app.selected_task_id().expect("a task stays selected");
         let was_flagged = flagged(&app, selected);
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
-            .expect("quick capture input should exist");
-        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口")
+            .expect("toolbar 快速入口 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
         ctx.input.text.push_str("草稿");
         assert!(ctx.frame(&mut target, &mut app).drawn);
         ctx.input.shortcuts.push(Shortcut::command('l').shift());
@@ -24355,9 +24499,10 @@ mod tests {
         );
 
         // 2. From a focused quick-capture input F2 moves focus without touching its draft.
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
-            .expect("quick capture input should exist");
-        click_bounds(&mut ctx, &mut target, &mut app, qc_bounds);
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口")
+            .expect("toolbar 快速入口 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
         ctx.input.text.push_str("未提交草稿");
         assert!(ctx.frame(&mut target, &mut app).drawn);
         ctx.input.shortcuts.push(Shortcut::new(Key::F2));
@@ -24844,11 +24989,11 @@ mod tests {
         assert_eq!(app.active_view(), BuiltInView::Inbox);
 
         // 5. Ctrl+/ opens it from a focused text input, F1 closes it again, and the draft is kept.
-        let qc_bounds = find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题")
-            .expect("quick capture input should exist");
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口")
+            .expect("toolbar 快速入口 button should exist");
         let center = (
-            ((qc_bounds.x0 + qc_bounds.x1) / 2.0) as f32,
-            ((qc_bounds.y0 + qc_bounds.y1) / 2.0) as f32,
+            ((qe_btn.x0 + qe_btn.x1) / 2.0) as f32,
+            ((qe_btn.y0 + qe_btn.y1) / 2.0) as f32,
         );
         ctx.input.pointer = Some(center);
         ctx.input.pressed = true;
@@ -24857,6 +25002,8 @@ mod tests {
         ctx.input.released = true;
         ctx.input.down = false;
         step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        ctx.input.pointer = None;
+        assert!(app.is_quick_entry_open());
         ctx.input.text.push_str("帮助前草稿");
         step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
         ctx.input.shortcuts.push(Shortcut::command('/'));
@@ -24870,6 +25017,11 @@ mod tests {
         assert!(!dialog_shown(&ctx), "F1 must close the open reference");
         assert_eq!(app.quick_capture_draft(), "帮助前草稿");
         assert_eq!(app.counts().inbox_tasks, 1);
+
+        // Close Quick Entry via Escape before interacting with the task row underneath.
+        ctx.input.push_key(Key::Escape);
+        step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
+        assert!(!app.is_quick_entry_open());
 
         // 6. With the reference closed, Delete reaches the shell again outside text inputs.
         let row = find_label_bounds(&ctx, "参考面板下的任务").expect("task row label");
@@ -27531,6 +27683,244 @@ mod tests {
             assert!(
                 !out.repaint,
                 "post-preferences/drag steady frame #{frame_idx} must keep repaint == false"
+            );
+        }
+    }
+
+    #[test]
+    fn offscreen_v03_no_inline_quick_capture_and_on_demand_quick_entry_modal_flow() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        storage
+            .create_task(CreateTaskInput {
+                title: "转化毒理学 课程论文".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create inbox task");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "界面打磨项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "专注".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create tag");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // 1. Default startup across every built-in view (including selected Project / Tag)
+        //    must render ZERO inline quick-capture inputs or placeholder text in the a11y tree.
+        for view in BuiltInView::all() {
+            app.set_active_view(*view);
+            match view {
+                BuiltInView::Projects => app.select_project(project.id),
+                BuiltInView::Tags => app.select_tag(tag.id),
+                _ => {}
+            }
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(
+                !app.is_quick_entry_open(),
+                "{view:?}: quick entry modal must be closed by default"
+            );
+            assert!(
+                find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none(),
+                "{view:?}: default stage must NOT render inline quick-capture TextInput"
+            );
+            let texts = all_access_texts(&ctx);
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t.contains("快速收集到收件箱")
+                        || t.contains("输入标题按 Enter 立即创建")),
+                "{view:?}: default stage must not contain inline quick-capture placeholder text; texts={texts:?}"
+            );
+        }
+
+        // 2. From Projects view, clicking toolbar `快速入口` opens the centered Quick Entry modal
+        //    and auto-focuses the input; whitespace Enter creates nothing; Esc cancels & closes.
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口")
+            .expect("toolbar 快速入口 button should exist");
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        ctx.input.pointer = None;
+        assert!(app.is_quick_entry_open());
+        assert!(quick_capture_has_caret(&ctx, &app));
+        assert!(find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_some());
+
+        ctx.input.text.push_str("   ");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.counts().inbox_tasks,
+            1,
+            "whitespace-only Enter must not create an empty task"
+        );
+        assert!(
+            app.is_quick_entry_open(),
+            "modal stays open when whitespace Enter is ignored"
+        );
+
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
+        assert!(app.quick_capture_draft().is_empty());
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert!(find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none());
+
+        // 3. Global hotkey (`F-03`) wakes Quick Entry modal from Projects view; clicking dimmed
+        //    backdrop cancels cleanly without creating any task or leaving Projects view.
+        app.trigger_global_quick_entry();
+        let wake = ctx.frame(&mut target, &mut app);
+        assert!(wake.drawn);
+        assert!(wake.focus_window);
+        assert!(wake.ime);
+        assert!(app.is_quick_entry_open());
+        assert!(quick_capture_has_caret(&ctx, &app));
+
+        ctx.input.text.push_str("误点遮罩取消草稿");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = Some((20.0, 90.0));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+        assert!(!app.is_quick_entry_open());
+        assert!(app.quick_capture_draft().is_empty());
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+
+        // 4. Open Quick Entry via toolbar `快速入口` in Inbox view, type title + Enter ->
+        //    creates real SQLite Inbox task, auto-closes modal, restores clean Inbox list.
+        app.set_active_view(BuiltInView::Inbox);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        ctx.input.pointer = None;
+        assert!(app.is_quick_entry_open());
+        assert!(quick_capture_has_caret(&ctx, &app));
+
+        ctx.input.text.push_str("弹窗新建收件箱任务");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
+        assert!(app.quick_capture_draft().is_empty());
+        assert_eq!(app.counts().inbox_tasks, 2);
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none(),
+            "after submit, modal must close and leave zero quick-capture TextInput nodes"
+        );
+        let created = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.title == "弹窗新建收件箱任务")
+            .expect("created task must appear in Inbox list");
+        assert_eq!(created.task.project_id, None);
+        assert!(
+            app.storage()
+                .get_task(created.task.id)
+                .expect("query task")
+                .is_some()
+        );
+
+        // 5. Dark theme smoke check with Quick Entry modal open and closed.
+        ctx.set_theme(Theme::dark());
+        app.trigger_global_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_quick_entry_open());
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
+    }
+
+    #[test]
+    fn offscreen_v03_clean_stage_and_post_quick_entry_30_idle_frames_zero_sql_zero_repaint() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        storage
+            .create_task(CreateTaskInput {
+                title: "初始收件箱任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = Instant::now();
+
+        // Warm up default clean Inbox stage until settled.
+        for _ in 0..4 {
+            now += Duration::from_millis(16);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            assert!(out.drawn);
+            if !out.repaint {
+                break;
+            }
+        }
+        assert!(find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none());
+
+        // 1. 30 consecutive steady frames on clean default Inbox stage: 0 SQL & repaint == false.
+        let io_before_default = app.sqlite_io_count();
+        for idx in 0..30 {
+            now += Duration::from_millis(16);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            assert_eq!(
+                app.sqlite_io_count(),
+                io_before_default,
+                "clean default Inbox idle frame #{idx} must execute 0 SQL queries"
+            );
+            assert!(
+                !out.repaint,
+                "clean default Inbox idle frame #{idx} must keep repaint == false"
+            );
+        }
+
+        // 2. Open Quick Entry via toolbar button, submit a task, settle entrance animation,
+        //    then verify 30 consecutive steady frames remain 0 SQL & repaint == false.
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").unwrap();
+        let _ = click_bounds_at(&mut ctx, &mut target, &mut app, qe_btn, &mut now);
+        ctx.input.pointer = None;
+        assert!(app.is_quick_entry_open());
+
+        now += Duration::from_millis(16);
+        ctx.input.text.push_str("弹窗稳态验证任务");
+        ctx.input.push_key(Key::Enter);
+        assert!(frame_at(&mut ctx, &mut target, &mut app, now).drawn);
+        assert!(!app.is_quick_entry_open());
+        assert_eq!(app.counts().inbox_tasks, 2);
+
+        let _ = step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 360);
+        for _ in 0..6 {
+            now += Duration::from_millis(32);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            assert!(out.drawn);
+            if !out.repaint {
+                break;
+            }
+        }
+        assert!(find_node_bounds(&ctx, Role::TextInput, "快速收集任务标题").is_none());
+
+        let io_after_submit = app.sqlite_io_count();
+        for idx in 0..30 {
+            now += Duration::from_millis(16);
+            let out = frame_at(&mut ctx, &mut target, &mut app, now);
+            assert_eq!(
+                app.sqlite_io_count(),
+                io_after_submit,
+                "post-quick-entry idle frame #{idx} must execute 0 SQL queries"
+            );
+            assert!(
+                !out.repaint,
+                "post-quick-entry idle frame #{idx} must keep repaint == false"
             );
         }
     }

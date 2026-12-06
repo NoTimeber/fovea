@@ -123,9 +123,7 @@ impl BuiltInView {
     /// Empty-state guidance explaining what belongs in the current view.
     pub const fn empty_description(self) -> &'static str {
         match self {
-            Self::Inbox => {
-                "在上方快速收集栏输入标题并按回车，或点击顶部「新建动作」立即记录新事项。"
-            }
+            Self::Inbox => "点击顶部「新建动作」或「快速入口」立即记录新事项。",
             Self::Projects => {
                 "项目按文件夹组织多步骤成果，项目截止日期与旗标会自动向下继承至子任务。"
             }
