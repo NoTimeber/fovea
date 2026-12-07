@@ -9,6 +9,7 @@
 pub mod app;
 pub mod app_icon;
 mod appear;
+pub mod context_menu;
 pub mod data_transfer;
 pub mod display_popover;
 pub mod drag_drop;
