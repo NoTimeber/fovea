@@ -31,6 +31,7 @@ mod single_instance;
 mod text_edit;
 mod theme;
 mod tray;
+pub mod undo;
 pub mod views;
 mod widgets;
 

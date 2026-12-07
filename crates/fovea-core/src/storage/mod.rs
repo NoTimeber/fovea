@@ -16,6 +16,7 @@ pub mod search;
 pub mod tags;
 pub mod tasks;
 pub mod transfer;
+pub mod undo;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -49,6 +50,12 @@ pub use tasks::{CreateTaskInput, UpdateTaskInput};
 pub use transfer::{
     ExportDocument, ExportSummary, FolderRecord, ImportRepairStats, ImportReport, ImportTableStats,
     PerspectiveRecord, ProjectRecord, SettingRecord, TagRecord, TaskRecord, TaskTagRecord,
+};
+pub use undo::{
+    FolderPlacement, FolderSubtreeSnapshot, PerspectivePlacement, PerspectiveUndoSnapshot,
+    ProjectPlacement, ProjectSubtreeSnapshot, SortOrderSnapshot, TagPlacement, TagSubtreeSnapshot,
+    TaskCompletionUndoOutcome, TaskCompletionUndoSnapshot, TaskPlacement, TaskSubtreeSnapshot,
+    TaskUndoSnapshot,
 };
 
 /// Current logical schema version used by SQLite `PRAGMA user_version` and JSON exports.
