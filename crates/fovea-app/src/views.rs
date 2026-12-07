@@ -255,7 +255,13 @@ cpui::actions! {
         OutdentTask = "outdent-task",
         /// Re-query workspace counts and current view from SQLite (`F5` / `Ctrl+R` / `⌘R`).
         Refresh = "refresh",
-        /// Toggle completion of the selected task (`Ctrl+K` / `⌘K`).
+        /// Undo the most recent structural workspace mutation (`Ctrl+Z` / `⌘Z`).
+        Undo = "undo",
+        /// Redo the most recently undone workspace mutation (`Ctrl+Y` / `Ctrl+Shift+Z` / `⇧⌘Z`).
+        Redo = "redo",
+        /// Immediately clean up recently completed/dropped grace-buffered items (`Ctrl+K` / `⌘K`).
+        CleanUp = "clean-up",
+        /// Toggle completion of the selected task (`Ctrl+Shift+K` / `⇧⌘K`).
         ToggleTaskComplete = "toggle-task-complete",
         /// Toggle the selected task's flag, or the shown project's flag when no task is selected
         /// (`Ctrl+Shift+L` / `⇧⌘L`).
@@ -410,8 +416,9 @@ impl ShortcutSpec {
 ///   keys are either function keys, which type nothing, or fixed keys that a focused text input
 ///   claims (`Delete`, arrows) and the shell therefore only sees outside text inputs.
 /// - Nothing CPUI text editing, Windows, or common Chinese IMEs already use: `mod-a`/`c`/`x`/`v`,
-///   `mod-z`/`y` (reserved for undo), `mod-left`/`right` (word movement), `Ctrl+Space`,
-///   `Shift+Space`, and `Ctrl+.` (IME mode and punctuation switches).
+///   `mod-left`/`right` (word movement), `Ctrl+Space`, `Shift+Space`, and `Ctrl+.` (IME mode and
+///   punctuation switches). Global `mod-z` / `mod-y` / `mod-shift-z` (Undo / Redo) are routed only
+///   when no text editor holds focus via [`crate::undo::should_route_global_undo_shortcut`].
 /// - No `mod-enter` or `mod-space` chords: CPUI also reports the bare `Enter`/`Space`, which
 ///   would activate whichever button holds focus.
 pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
@@ -551,9 +558,28 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec::command(
         ShortcutGroup::Task,
         AppCommand::ToggleTaskComplete,
-        &["mod-k"],
+        &["mod-shift-k"],
         "完成或恢复选中任务",
     ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::CleanUp,
+        &["mod-k"],
+        "立即清理已完成/已放弃的缓冲项",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::Undo,
+        &["mod-z"],
+        "撤销上一步操作（非文本输入焦点时生效）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
+        AppCommand::Redo,
+        &["mod-y", "mod-shift-z"],
+        "重做上一步撤销的操作（非文本输入焦点时生效）",
+    )
+    .mac_order(&["mod-shift-z", "mod-y"]),
     ShortcutSpec::command(
         ShortcutGroup::Task,
         AppCommand::ToggleFlag,
@@ -864,7 +890,16 @@ mod tests {
                 AppCommand::Refresh,
                 vec![Shortcut::new(Key::F5), Shortcut::command('r')],
             ),
-            (AppCommand::ToggleTaskComplete, vec![Shortcut::command('k')]),
+            (AppCommand::Undo, vec![Shortcut::command('z')]),
+            (
+                AppCommand::Redo,
+                vec![Shortcut::command('y'), Shortcut::command('z').shift()],
+            ),
+            (AppCommand::CleanUp, vec![Shortcut::command('k')]),
+            (
+                AppCommand::ToggleTaskComplete,
+                vec![Shortcut::command('k').shift()],
+            ),
             (AppCommand::ToggleFlag, vec![Shortcut::command('l').shift()]),
             (AppCommand::AddSubtask, vec![Shortcut::command(']').shift()]),
             (AppCommand::EditTitle, vec![Shortcut::new(Key::F2)]),
@@ -910,6 +945,10 @@ mod tests {
                     command,
                     vec![Shortcut::command('/'), Shortcut::new(Key::F1)],
                 ),
+                AppCommand::Redo => (
+                    command,
+                    vec![Shortcut::command('z').shift(), Shortcut::command('y')],
+                ),
                 _ => (command, keys),
             })
             .collect()
@@ -951,14 +990,11 @@ mod tests {
     #[test]
     fn every_binding_types_nothing_and_avoids_alt_chars_and_reserved_chords() {
         let reserved: Vec<Shortcut> = [
-            // CPUI text editing and the undo/redo every user expects.
+            // CPUI text editing keys that must stay reserved exclusively for text inputs.
             "mod-a",
             "mod-c",
             "mod-x",
             "mod-v",
-            "mod-z",
-            "mod-y",
-            "mod-shift-z",
             "mod-left",
             "mod-right",
             "mod-backspace",

@@ -17,6 +17,7 @@ use cpui::{
 };
 use fovea_core::DEFAULT_REVIEW_INTERVAL_DAYS;
 
+use crate::cleanup_grace::CleanUpMode;
 use crate::global_hotkey::HotkeyCombo;
 use crate::theme::Palette;
 use crate::widgets::{canvas_activated, focusable_button_canvas};
@@ -238,6 +239,8 @@ pub struct PreferencesPanelState {
     pub hotkey_was_focused: bool,
     /// Inline Simplified Chinese validation error for custom hotkey input, if any.
     pub hotkey_error: Option<String>,
+    /// Post-completion grace / Clean Up behavior (`OPT-02`).
+    pub cleanup_mode: CleanUpMode,
 }
 
 impl Default for PreferencesPanelState {
@@ -283,7 +286,19 @@ impl PreferencesPanelState {
             hotkey_input,
             hotkey_was_focused: false,
             hotkey_error: None,
+            cleanup_mode: CleanUpMode::default(),
         }
+    }
+
+    /// Sets the initial [`CleanUpMode`] (`OPT-02`).
+    pub const fn with_cleanup_mode(mut self, cleanup_mode: CleanUpMode) -> Self {
+        self.cleanup_mode = cleanup_mode;
+        self
+    }
+
+    /// Synchronizes [`CleanUpMode`] from host-persisted settings.
+    pub fn sync_cleanup_mode(&mut self, cleanup_mode: CleanUpMode) {
+        self.cleanup_mode = cleanup_mode;
     }
 
     /// Synchronizes state from host-persisted settings without clobbering any actively focused
@@ -346,6 +361,8 @@ pub enum PreferencesAction {
     SetGlobalHotkey(Option<String>),
     /// User requested restoring the default global quick-entry hotkey (`Ctrl+Alt+Space`) (`F-03`).
     ResetGlobalHotkeyDefault,
+    /// User updated the post-completion grace / Clean Up behavior (`OPT-02`).
+    SetCleanUpMode(CleanUpMode),
 }
 
 // ---------------------------------------------------------------------------
@@ -467,7 +484,14 @@ pub(crate) fn render_preferences_panel_with_palette(
         ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
 
         // -------------------------------------------------------------------
-        // Section 3: F-03 Global Quick-Entry Hotkey
+        // Section 3: OPT-02 Post-Completion Grace / Clean Up Mode
+        // -------------------------------------------------------------------
+        render_cleanup_mode_section(ui, palette, accent, state, &mut actions);
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // -------------------------------------------------------------------
+        // Section 4: F-03 Global Quick-Entry Hotkey
         // -------------------------------------------------------------------
         render_global_hotkey_section(ui, palette, accent, state, &mut actions);
     });
@@ -718,6 +742,81 @@ fn render_default_review_section(
             .w_fill()
             .text_size(11)
             .text_color(palette.text_muted);
+    });
+}
+
+fn render_cleanup_mode_section(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    accent: Color,
+    state: &mut PreferencesPanelState,
+    actions: &mut Vec<PreferencesAction>,
+) {
+    ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .justify_between()
+            .items_center()
+            .gap(8)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(5)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Check).size(13).text_color(accent);
+                        ui.text("完成后清理方式")
+                            .w_fill()
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .truncate();
+                    });
+                ui.row().items_center().layout_priority(1.0).children(|ui| {
+                    ui.text(state.cleanup_mode.label())
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(accent);
+                });
+            });
+
+        ui.flow().w_fill().min_w(0).gap(5).children(|ui| {
+            for &mode in &CleanUpMode::ALL {
+                let label = mode.label();
+                let aria = format!("完成后清理方式：{label}");
+                let selected = state.cleanup_mode == mode;
+                if preset_pill_button(
+                    ui,
+                    palette,
+                    label,
+                    &aria,
+                    mode.description(),
+                    selected,
+                    accent,
+                ) && state.cleanup_mode != mode
+                {
+                    state.cleanup_mode = mode;
+                    actions.push(PreferencesAction::SetCleanUpMode(mode));
+                }
+            }
+        });
+
+        ui.column()
+            .w_fill()
+            .min_w(0)
+            .px(8)
+            .py(5)
+            .bg(palette.inspector_pill_bg)
+            .border(1, palette.inspector_border)
+            .rounded(6)
+            .children(|ui| {
+                ui.text(state.cleanup_mode.description())
+                    .w_fill()
+                    .text_size(11)
+                    .text_color(palette.text_secondary);
+            });
     });
 }
 

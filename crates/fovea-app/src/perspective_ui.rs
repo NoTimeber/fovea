@@ -32,6 +32,7 @@ use fovea_core::{
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_motion, appear_reveal};
+use crate::context_menu::{ContextMenuState, PerspectiveTarget, Point, context_menu_trigger_point};
 use crate::repeat_ui::{RepeatRuleSpec, format_repeat_chip_label};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
@@ -563,7 +564,7 @@ impl PerspectiveUiModel {
 
 /// Deferred user interactions emitted by [`render_perspective_outline`] and
 /// [`render_perspective_stage`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PerspectiveUiAction {
     /// Switch to the pinned built-in「今天可做」perspective.
     SelectBuiltInTodayDoable,
@@ -597,6 +598,13 @@ pub enum PerspectiveUiAction {
     ToggleTaskComplete(Uuid),
     /// Toggle flag status of a task row.
     ToggleTaskFlag(Uuid),
+    /// Open the desktop right-click context menu for a task row in the perspective stage (`OPT-03`).
+    ContextMenuTask { task_id: Uuid, anchor: Point },
+    /// Open the desktop right-click context menu for a perspective row in the outline (`OPT-03`).
+    ContextMenuPerspective {
+        target: PerspectiveTarget,
+        anchor: Point,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -988,17 +996,19 @@ pub fn render_perspective_outline_with_appear_hook<F>(
 where
     F: FnMut(&mut Ui<'_>, Uuid) -> f32,
 {
-    render_perspective_outline_with_drag_drop(ui, model, state, width, None, appear_progress)
+    render_perspective_outline_with_drag_drop(ui, model, state, width, None, None, appear_progress)
 }
 
 /// Crate-internal Perspectives outline renderer with optional [`crate::drag_drop::DragDropState`]
-/// integration for dragging custom perspectives to reorder them (`F-13`).
+/// integration for dragging custom perspectives to reorder them (`F-13`) and optional
+/// [`ContextMenuState`] right-click menu triggers (`OPT-03`).
 pub(crate) fn render_perspective_outline_with_drag_drop<F>(
     ui: &mut Ui<'_>,
     model: &PerspectiveUiModel,
     state: &mut PerspectiveUiState,
     width: f32,
     mut drag_drop: Option<&mut crate::drag_drop::DragDropState>,
+    context_menu: Option<&ContextMenuState>,
     mut appear_progress: F,
 ) -> Vec<PerspectiveUiAction>
 where
@@ -1068,13 +1078,25 @@ where
                     });
 
                     ui.key("perspective_outline_builtin_today", |ui| {
-                        if render_built_in_today_outline_row(
+                        let (clicked, resp) = render_built_in_today_outline_row(
                             ui,
                             &palette,
                             today_accent,
                             model.built_in_today_count,
                             model.active_selection == PerspectiveSelection::BuiltInTodayDoable,
-                        ) {
+                        );
+                        let drag_active = drag_drop
+                            .as_deref()
+                            .is_some_and(|dd| dd.is_dragging());
+                        if let Some(cm) = context_menu
+                            && let Some(anchor) =
+                                context_menu_trigger_point(ui, &resp, cm, drag_active)
+                        {
+                            actions.push(PerspectiveUiAction::ContextMenuPerspective {
+                                target: PerspectiveTarget::BuiltInTodayDoable,
+                                anchor,
+                            });
+                        } else if clicked {
                             actions.push(PerspectiveUiAction::SelectBuiltInTodayDoable);
                         }
                     });
@@ -1143,10 +1165,25 @@ where
                                                     },
                                                 );
                                             }
-                                            if let Some(action) = row_action
-                                                && !drag_drop
-                                                    .as_deref()
-                                                    .is_some_and(|dd| dd.is_dragging())
+                                            let drag_active = drag_drop
+                                                .as_deref()
+                                                .is_some_and(|dd| dd.is_dragging());
+                                            if let Some(cm) = context_menu
+                                                && let Some(anchor) = context_menu_trigger_point(
+                                                    ui,
+                                                    &resp,
+                                                    cm,
+                                                    drag_active,
+                                                )
+                                            {
+                                                actions.push(
+                                                    PerspectiveUiAction::ContextMenuPerspective {
+                                                        target: PerspectiveTarget::Custom(item.id),
+                                                        anchor,
+                                                    },
+                                                );
+                                            } else if let Some(action) = row_action
+                                                && !drag_active
                                             {
                                                 actions.push(action);
                                             }
@@ -1225,7 +1262,7 @@ fn render_built_in_today_outline_row(
     accent: Color,
     count: usize,
     selected: bool,
-) -> bool {
+) -> (bool, Response) {
     let selected_bg = accent.alpha(if palette.is_dark { 0.24 } else { 0.13 });
     let (_, resp) = ui
         .column()
@@ -1284,7 +1321,7 @@ fn render_built_in_today_outline_row(
         &resp,
         "内置「今天可做」透视（不可删除，可查看规则摘要或复制为自定义透视）",
     );
-    resp.clicked()
+    (resp.clicked(), resp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1860,16 +1897,17 @@ pub fn render_perspective_stage(
     model: &PerspectiveUiModel,
     state: &mut PerspectiveUiState,
 ) -> Vec<PerspectiveUiAction> {
-    render_perspective_stage_with_appear(ui, model, state, None)
+    render_perspective_stage_with_appear(ui, model, state, None, None)
 }
 
 /// Renders the Perspective main stage while optionally playing [`AppearTracker`] 220 ms entrance
-/// animations for newly created tasks.
+/// animations for newly created tasks and detecting right-click context menu triggers (`OPT-03`).
 pub(crate) fn render_perspective_stage_with_appear(
     ui: &mut Ui<'_>,
     model: &PerspectiveUiModel,
     state: &mut PerspectiveUiState,
     appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
 ) -> Vec<PerspectiveUiAction> {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
@@ -1895,7 +1933,16 @@ pub(crate) fn render_perspective_stage_with_appear(
         ui.container(Style::default().w_fill().h(1).bg(palette.row_divider));
 
         // 2. Virtualized grouped task list (or friendly empty state)
-        render_perspective_grouped_list(ui, &palette, accent, model, state, appear, &mut actions);
+        render_perspective_grouped_list(
+            ui,
+            &palette,
+            accent,
+            model,
+            state,
+            appear,
+            context_menu,
+            &mut actions,
+        );
     });
 
     actions
@@ -2140,6 +2187,7 @@ fn render_stage_accent_button(
     canvas_activated(ui, &resp, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_perspective_grouped_list(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -2147,6 +2195,7 @@ fn render_perspective_grouped_list(
     model: &PerspectiveUiModel,
     state: &mut PerspectiveUiState,
     mut appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
     actions: &mut Vec<PerspectiveUiAction>,
 ) {
     if model.groups.is_empty() {
@@ -2304,6 +2353,7 @@ fn render_perspective_grouped_list(
                                                                     row,
                                                                     selected,
                                                                     model.now_local,
+                                                                    context_menu,
                                                                     actions,
                                                                 );
                                                                 if !selected
@@ -2470,6 +2520,7 @@ fn render_perspective_task_row(
     row: &PerspectiveTaskRow,
     selected: bool,
     now_local: NaiveDateTime,
+    context_menu: Option<&ContextMenuState>,
     actions: &mut Vec<PerspectiveUiAction>,
 ) {
     let is_closed = row.lifecycle_status.is_closed();
@@ -2649,7 +2700,14 @@ fn render_perspective_task_row(
             },
         );
 
-        if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
+        if let Some(cm) = context_menu
+            && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
+        {
+            row_action = Some(PerspectiveUiAction::ContextMenuTask {
+                task_id: row.task_id,
+                anchor,
+            });
+        } else if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
             row_action = Some(PerspectiveUiAction::SelectTask(row.task_id));
         }
     } else {
@@ -2795,7 +2853,14 @@ fn render_perspective_task_row(
         if row_resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
+        if let Some(cm) = context_menu
+            && let Some(anchor) = context_menu_trigger_point(ui, &row_resp, cm, false)
+        {
+            row_action = Some(PerspectiveUiAction::ContextMenuTask {
+                task_id: row.task_id,
+                anchor,
+            });
+        } else if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
             row_action = Some(PerspectiveUiAction::SelectTask(row.task_id));
         }
     }

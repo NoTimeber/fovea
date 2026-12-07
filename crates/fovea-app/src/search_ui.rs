@@ -16,6 +16,7 @@ use fovea_core::{
 };
 use uuid::Uuid;
 
+use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
 use crate::theme::{
     Palette, format_compact_schedule, project_status_label, project_type_short_label,
     tag_status_label,
@@ -255,7 +256,7 @@ impl GlobalSearchViewModel {
 }
 
 /// Interactive action emitted by [`render_global_search_stage`] for the host application to execute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SearchUiAction {
     SetScope(SearchScope),
     ClearSearch,
@@ -265,6 +266,7 @@ pub enum SearchUiAction {
     JumpToTaskContext(Uuid),
     ToggleTaskComplete(Uuid),
     ToggleTaskFlag(Uuid),
+    ContextMenuTask { task_id: Uuid, anchor: Point },
 }
 
 /// Persistent scroll & viewport-culling telemetry retained across frames for
@@ -630,9 +632,11 @@ pub fn render_global_search_stage(
         selected_task_id,
         now_local,
         scroll_state,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_global_search_stage_with_palette(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -640,6 +644,7 @@ pub(crate) fn render_global_search_stage_with_palette(
     selected_task_id: Option<Uuid>,
     now_local: NaiveDateTime,
     scroll_state: &mut SearchStageScrollState,
+    context_menu: Option<&ContextMenuState>,
 ) -> Option<SearchUiAction> {
     let mut action: Option<SearchUiAction> = None;
 
@@ -799,6 +804,7 @@ pub(crate) fn render_global_search_stage_with_palette(
                                                     &model.query,
                                                     selected,
                                                     now_local,
+                                                    context_menu,
                                                 );
                                                 if !selected && !next_selected && !is_last_task {
                                                     ui.row().w_fill().px(14).py(1).children(|ui| {
@@ -1360,6 +1366,7 @@ fn render_task_hit_row(
     query: &str,
     selected: bool,
     now_local: NaiveDateTime,
+    context_menu: Option<&ContextMenuState>,
 ) -> Option<SearchUiAction> {
     let item = &hit.item;
     let task = &item.task;
@@ -1575,7 +1582,14 @@ fn render_task_hit_row(
     if card_resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    if action.is_none() && (card_resp.clicked() || bubble_clicked) {
+    if let Some(cm) = context_menu
+        && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
+    {
+        action = Some(SearchUiAction::ContextMenuTask {
+            task_id: task.id,
+            anchor,
+        });
+    } else if action.is_none() && (card_resp.clicked() || bubble_clicked) {
         action = Some(SearchUiAction::SelectTask(task.id));
     }
     action

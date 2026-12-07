@@ -1695,7 +1695,7 @@ pub fn context_menu_trigger_point_excluding(
     state: &ContextMenuState,
     drag_active: bool,
 ) -> Option<Point> {
-    if drag_active || state.is_drag_suppressed() || state.was_just_opened() {
+    if drag_active || state.is_drag_suppressed() {
         return None;
     }
     let input = ui.input();
@@ -1704,6 +1704,9 @@ pub fn context_menu_trigger_point_excluding(
     }
     let (px, py) = input.pointer?;
     let point = Point::new(px, py);
+    if state.was_just_opened() && state.anchor() == Some(point) {
+        return None;
+    }
 
     let rect = response.rect();
     if rect.w <= 0.0 || rect.h <= 0.0 {
@@ -1770,9 +1773,14 @@ pub(crate) fn render_context_menu_with_palette(
     let input_pointer = ui.input().pointer;
     let input_keys: Vec<Key> = ui.input().keys.clone();
 
-    // 1. Handle outside-click / external right-click dismissal (skip on the exact opening pass).
-    let just_opened = state.open.as_ref().is_some_and(|m| m.just_opened);
-    if !just_opened && (input_pressed || input_secondary) {
+    // 1. Handle outside-click / external right-click dismissal.
+    //    CPUI may execute multiple layout-settle passes within a single frame while carrying the
+    //    same opening `input_secondary` event; treat a repeated pass at the opening anchor as part
+    //    of the opening frame so menus that flip away from right/bottom edges never self-dismiss.
+    let same_opening_secondary = state.open.as_ref().is_some_and(|m| {
+        m.just_opened && input_secondary && input_pointer == Some((m.anchor.x, m.anchor.y))
+    });
+    if !same_opening_secondary && (input_pressed || input_secondary) {
         let inside = input_pointer.is_some_and(|(px, py)| state.contains_point(Point::new(px, py)));
         if !inside {
             state.close();
@@ -1792,7 +1800,7 @@ pub(crate) fn render_context_menu_with_palette(
 
     let generation = state.generation;
     let menu = state.open.as_mut()?;
-    menu.just_opened = false;
+    menu.just_opened = same_opening_secondary;
 
     let pointer_moved = input_pointer != menu.last_pointer_pos;
     if input_pointer.is_some() {

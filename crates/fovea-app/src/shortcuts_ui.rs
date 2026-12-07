@@ -208,7 +208,7 @@ mod tests {
     #[test]
     fn reference_follows_a_rebound_keymap_and_hides_unbound_commands() {
         let (keymap, problems) =
-            default_keymap().with_overrides::<AppCommand>("toggle-task-complete = mod-shift-k\n");
+            default_keymap().with_overrides::<AppCommand>("toggle-task-complete = mod-shift-j\n");
         assert!(problems.is_empty(), "{problems:?}");
         let (keymap, problems) = keymap.with_overrides::<AppCommand>("export-data =\n");
         assert!(problems.is_empty(), "{problems:?}");
@@ -221,7 +221,7 @@ mod tests {
             .expect("rebound command is listed");
         assert_eq!(
             complete.keys,
-            vec![cpui::Shortcut::command('k').shift().to_string()]
+            vec![cpui::Shortcut::command('j').shift().to_string()]
         );
         assert!(
             rows.iter()

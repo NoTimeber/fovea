@@ -364,6 +364,25 @@ impl Storage {
         upsert_setting(&self.conn, SETTING_GLOBAL_QUICK_ENTRY_HOTKEY, &value_json)
     }
 
+    /// Reads an arbitrary string setting from `settings(key, value_json)`, unwrapping JSON-encoded
+    /// string quotes when present and falling back to the raw stored string otherwise.
+    pub fn get_setting_string(&self, key: &str) -> CoreResult<Option<String>> {
+        let Some(raw) = load_raw_setting(&self.conn, key)? else {
+            return Ok(None);
+        };
+        if let Ok(decoded) = serde_json::from_str::<String>(raw.trim()) {
+            Ok(Some(decoded))
+        } else {
+            Ok(Some(raw))
+        }
+    }
+
+    /// Persists an arbitrary string setting to `settings(key, value_json)` as a JSON string literal.
+    pub fn set_setting_string(&mut self, key: &str, value: &str) -> CoreResult<()> {
+        let value_json = serde_json::to_string(value)?;
+        upsert_setting(&self.conn, key, &value_json)
+    }
+
     /// Queries high-level sidebar navigation counts and the current schema version at explicit
     /// `now_local` (for Forecast overdue + due-today count), `now_utc` (for due Review count),
     /// and `filter` (governing which tasks count toward `forecast_due_tasks`).

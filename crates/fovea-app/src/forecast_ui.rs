@@ -17,6 +17,7 @@ use fovea_core::{
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
+use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
 };
@@ -461,7 +462,7 @@ fn record_entry_into_summary(summary: &mut ForecastDaySummary, row: &ForecastTas
 }
 
 /// Deferred user interactions emitted by [`render_forecast_stage`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ForecastUiAction {
     /// Switch the active date-strip filter (clicking the already-selected tile resets to `All`).
     SetFilter(ForecastFilterSelection),
@@ -480,6 +481,8 @@ pub enum ForecastUiAction {
         task_id: Uuid,
         field: ForecastInspectorField,
     },
+    /// Open the desktop right-click context menu for a Forecast task row (`OPT-03`).
+    ContextMenuTask { task_id: Uuid, anchor: Point },
 }
 
 /// Transient UI-only virtualization state for [`render_forecast_stage`].
@@ -579,16 +582,17 @@ pub fn render_forecast_stage(
     model: &ForecastUiModel,
     state: &mut ForecastUiState,
 ) -> Vec<ForecastUiAction> {
-    render_forecast_stage_with_appear(ui, model, state, None)
+    render_forecast_stage_with_appear(ui, model, state, None, None)
 }
 
 /// Renders the Forecast stage while optionally playing [`AppearTracker`] 220ms entrance
-/// animations for newly created tasks.
+/// animations for newly created tasks and detecting right-click context menu triggers (`OPT-03`).
 pub(crate) fn render_forecast_stage_with_appear(
     ui: &mut Ui<'_>,
     model: &ForecastUiModel,
     state: &mut ForecastUiState,
     appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
 ) -> Vec<ForecastUiAction> {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
@@ -611,7 +615,16 @@ pub(crate) fn render_forecast_stage_with_appear(
         }
 
         // 3. Virtualized grouped schedule task list
-        render_forecast_timeline(ui, &palette, accent, model, state, appear, &mut actions);
+        render_forecast_timeline(
+            ui,
+            &palette,
+            accent,
+            model,
+            state,
+            appear,
+            context_menu,
+            &mut actions,
+        );
     });
 
     actions
@@ -1340,6 +1353,7 @@ fn compute_virtual_slice(
     (start_idx, end_idx, top_spacer_h, bottom_spacer_h, total_h)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_forecast_timeline(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -1347,6 +1361,7 @@ fn render_forecast_timeline(
     model: &ForecastUiModel,
     state: &mut ForecastUiState,
     mut appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
     actions: &mut Vec<ForecastUiAction>,
 ) {
     let flat_items = build_flat_timeline(model, palette, accent);
@@ -1501,6 +1516,7 @@ fn render_forecast_timeline(
                                                                     row,
                                                                     selected,
                                                                     model.now_local,
+                                                                    context_menu,
                                                                     actions,
                                                                 );
                                                                 if !selected
@@ -1650,6 +1666,7 @@ fn render_forecast_task_row(
     row: &ForecastTaskRow,
     selected: bool,
     now_local: NaiveDateTime,
+    context_menu: Option<&ContextMenuState>,
     actions: &mut Vec<ForecastUiAction>,
 ) {
     let is_closed = row.lifecycle_status.is_closed();
@@ -1816,7 +1833,14 @@ fn render_forecast_task_row(
                 })
         });
 
-        if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
+        if let Some(cm) = context_menu
+            && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
+        {
+            row_action = Some(ForecastUiAction::ContextMenuTask {
+                task_id: row.task_id,
+                anchor,
+            });
+        } else if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
             row_action = Some(ForecastUiAction::SelectTask(row.task_id));
         }
     } else {
@@ -1889,7 +1913,14 @@ fn render_forecast_task_row(
         if row_resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
+        if let Some(cm) = context_menu
+            && let Some(anchor) = context_menu_trigger_point(ui, &row_resp, cm, false)
+        {
+            row_action = Some(ForecastUiAction::ContextMenuTask {
+                task_id: row.task_id,
+                anchor,
+            });
+        } else if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
             row_action = Some(ForecastUiAction::SelectTask(row.task_id));
         }
     }

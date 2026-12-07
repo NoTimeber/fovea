@@ -18,6 +18,7 @@ use fovea_core::{
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
+use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, project_status_icon,
     project_type_short_label, task_urgency,
@@ -359,7 +360,7 @@ fn sort_review_projects(list: &mut [&ReviewProjectItem]) {
 }
 
 /// Deferred user actions emitted by [`render_review_outline`] and [`render_review_stage`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ReviewUiAction {
     /// Select a project in the review outline sidebar.
     SelectProject(Uuid),
@@ -383,6 +384,8 @@ pub enum ReviewUiAction {
     ToggleTaskComplete(Uuid),
     /// Toggle flag status of a task inside the reviewed project.
     ToggleTaskFlag(Uuid),
+    /// Open the desktop right-click context menu for a task row in the Review workbench (`OPT-03`).
+    ContextMenuTask { task_id: Uuid, anchor: Point },
 }
 
 /// Transient UI-only draft and viewport virtualization state for [`render_review_stage`].
@@ -399,6 +402,8 @@ pub struct ReviewUiState {
     synced_interval_days: Option<u32>,
     /// Inline validation feedback when a custom interval entry is invalid.
     pub custom_interval_error: Option<String>,
+    /// Whether any Review workbench `TextInput` held focus on the most recent pass (`OPT-01`).
+    pub has_focused_input: bool,
     viewport_rect: Rect,
     tasks_anchor_rect: Rect,
     last_scroll_y: f32,
@@ -417,6 +422,7 @@ impl Default for ReviewUiState {
             custom_interval_project_id: None,
             synced_interval_days: None,
             custom_interval_error: None,
+            has_focused_input: false,
             viewport_rect: Rect::default(),
             tasks_anchor_rect: Rect::default(),
             last_scroll_y: 0.0,
@@ -895,21 +901,23 @@ pub fn render_review_stage(
     model: &ReviewUiModel,
     state: &mut ReviewUiState,
 ) -> Vec<ReviewUiAction> {
-    render_review_stage_with_appear(ui, model, state, None)
+    render_review_stage_with_appear(ui, model, state, None, None)
 }
 
 /// Renders the Review workbench while optionally playing [`AppearTracker`] 220ms entrance
-/// animations for newly created tasks.
+/// animations for newly created tasks and detecting right-click context menu triggers (`OPT-03`).
 pub(crate) fn render_review_stage_with_appear(
     ui: &mut Ui<'_>,
     model: &ReviewUiModel,
     state: &mut ReviewUiState,
     appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
 ) -> Vec<ReviewUiAction> {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
     let accent = review_accent(palette.is_dark);
     let mut actions = Vec::new();
+    state.has_focused_input = false;
 
     ui.column().fill().bg(palette.stage_bg).children(|ui| {
         let Some(project) = model.selected_project() else {
@@ -1021,6 +1029,7 @@ pub(crate) fn render_review_stage_with_appear(
                                         selected_row_h: state.selected_row_h.max(56.0),
                                     },
                                     appear,
+                                    context_menu,
                                     &mut actions,
                                 );
                                 new_tasks_anchor_rect = metrics.tasks_anchor_rect;
@@ -1408,6 +1417,7 @@ fn render_review_summary_card(
                                 .aria_label("自定义检查周期天数")
                                 .w(72)
                                 .response();
+                            state.has_focused_input |= input_resp.focused();
 
                             let apply_clicked = ui
                                 .button("应用天数")
@@ -1610,6 +1620,7 @@ fn render_inline_next_action_bar(
             .aria_label("为此项目添加下一步动作")
             .w_fill()
             .response();
+        state.has_focused_input |= input_resp.focused();
 
         let add_clicked = ui
             .button("添加动作")
@@ -1783,6 +1794,7 @@ fn render_review_project_tasks(
     project: &ReviewProjectItem,
     vctx: ReviewTaskListVirtualCtx,
     mut appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
     actions: &mut Vec<ReviewUiAction>,
 ) -> ReviewTaskListMetrics {
     let mut metrics = ReviewTaskListMetrics {
@@ -1903,6 +1915,7 @@ fn render_review_project_tasks(
                                 row,
                                 selected,
                                 model.now_local,
+                                context_menu,
                                 actions,
                             );
                             if !selected && idx + 1 < total && !next_selected {
@@ -1937,6 +1950,7 @@ fn render_review_project_tasks(
     metrics
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_review_task_row(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -1944,6 +1958,7 @@ fn render_review_task_row(
     row: &ReviewTaskRow,
     selected: bool,
     now_local: NaiveDateTime,
+    context_menu: Option<&ContextMenuState>,
     actions: &mut Vec<ReviewUiAction>,
 ) {
     let is_closed = row.lifecycle_status.is_closed();
@@ -2056,7 +2071,14 @@ fn render_review_task_row(
                 bubble
             });
 
-        if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
+        if let Some(cm) = context_menu
+            && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
+        {
+            row_action = Some(ReviewUiAction::ContextMenuTask {
+                task_id: row.task_id,
+                anchor,
+            });
+        } else if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
             row_action = Some(ReviewUiAction::SelectTask(row.task_id));
         }
     } else {
@@ -2116,7 +2138,14 @@ fn render_review_task_row(
         if row_resp.hovered() {
             ui.set_cursor(CursorIcon::Pointer);
         }
-        if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
+        if let Some(cm) = context_menu
+            && let Some(anchor) = context_menu_trigger_point(ui, &row_resp, cm, false)
+        {
+            row_action = Some(ReviewUiAction::ContextMenuTask {
+                task_id: row.task_id,
+                anchor,
+            });
+        } else if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
             row_action = Some(ReviewUiAction::SelectTask(row.task_id));
         }
     }
