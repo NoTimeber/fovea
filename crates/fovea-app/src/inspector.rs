@@ -22,6 +22,7 @@ use crate::display_popover::{
     ProjectExecutionAction, ProjectExecutionState, SubtaskControlAction, SubtaskControlState,
     render_project_execution_card_with_palette, render_subtask_control_bar_with_palette,
 };
+use crate::note_links::{extract_note_urls, render_note_link_pills_with_palette};
 use crate::outline::{flatten_project_outline, folder_breadcrumb_path};
 use crate::repeat_ui::{
     RepeatDraftState, RepeatModeUi, RepeatRuleSpec, RepeatUiAction, parse_repeat_interval_input,
@@ -226,6 +227,9 @@ pub enum InspectorAction {
         project_id: Uuid,
         note: String,
     },
+
+    /// Open a validated `http://` or `https://` hyperlink extracted from task/project notes (`OPT-08`).
+    OpenNoteUrl(String),
 
     /// Friendly Chinese validation message surfaced in the stage alert banner.
     ReportValidationError(String),
@@ -1660,6 +1664,23 @@ fn render_task_inspector(
                         note: drafts.note.clone(),
                     });
                 }
+
+                let note_urls = extract_note_urls(&drafts.note);
+                if !note_urls.is_empty() {
+                    ui.row().w_fill().pt(6).children(|ui| {
+                        let pills = render_note_link_pills_with_palette(
+                            ui,
+                            palette,
+                            ("inspector_task_note_links", task_id),
+                            &note_urls,
+                            false,
+                            false,
+                        );
+                        if let Some(url) = pills.clicked_url {
+                            actions.push(InspectorAction::OpenNoteUrl(url));
+                        }
+                    });
+                }
             });
     });
 
@@ -1974,6 +1995,23 @@ fn render_project_inspector(
                     actions.push(InspectorAction::UpdateProjectNote {
                         project_id,
                         note: drafts.note.clone(),
+                    });
+                }
+
+                let note_urls = extract_note_urls(&drafts.note);
+                if !note_urls.is_empty() {
+                    ui.row().w_fill().pt(6).children(|ui| {
+                        let pills = render_note_link_pills_with_palette(
+                            ui,
+                            palette,
+                            ("inspector_project_note_links", project_id),
+                            &note_urls,
+                            false,
+                            false,
+                        );
+                        if let Some(url) = pills.clicked_url {
+                            actions.push(InspectorAction::OpenNoteUrl(url));
+                        }
                     });
                 }
             });

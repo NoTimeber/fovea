@@ -431,6 +431,9 @@ pub enum ContextMenuAction {
     },
 
     // --- ④ Perspective actions ---
+    TogglePinPerspective {
+        target: PerspectiveTarget,
+    },
     EditPerspective {
         target: PerspectiveTarget,
     },
@@ -1297,6 +1300,8 @@ pub struct PerspectiveContextMenuInput {
     pub title: String,
     /// When `true` (e.g. built-in「今天可做」), rule editing and deletion are disabled.
     pub is_builtin: bool,
+    /// Whether this perspective is currently pinned to the left narrow colored icon rail (`OPT-16`).
+    pub is_pinned: bool,
 }
 
 /// Builds the right-click context menu for a built-in or custom perspective row.
@@ -1305,8 +1310,23 @@ pub fn build_perspective_context_menu(
 ) -> Vec<ContextMenuEntry> {
     let target = input.target;
     let mutable = !input.is_builtin;
+    let pin_label = if input.is_pinned {
+        "从左侧图标轨取消固定"
+    } else {
+        "固定到左侧图标轨"
+    };
 
     vec![
+        ContextMenuEntry::Item(
+            ContextMenuItem::new(
+                "perspective.toggle_pin",
+                pin_label,
+                ContextMenuAction::TogglePinPerspective { target },
+            )
+            .icon(IconName::Sidebar)
+            .checked(input.is_pinned),
+        ),
+        ContextMenuEntry::Separator,
         ContextMenuEntry::Item(
             ContextMenuItem::new(
                 "perspective.edit",
@@ -2905,7 +2925,12 @@ mod tests {
             target: PerspectiveTarget::BuiltInTodayDoable,
             title: "今天可做".to_string(),
             is_builtin: true,
+            is_pinned: false,
         });
+        assert_eq!(
+            find_item(&builtin, "perspective.toggle_pin").unwrap().label,
+            "固定到左侧图标轨"
+        );
         assert!(!find_item(&builtin, "perspective.edit").unwrap().enabled);
         assert!(
             find_item(&builtin, "perspective.duplicate")
@@ -2920,7 +2945,12 @@ mod tests {
             target: PerspectiveTarget::Custom(custom_id),
             title: "高优任务".to_string(),
             is_builtin: false,
+            is_pinned: true,
         });
+        assert_eq!(
+            find_item(&custom, "perspective.toggle_pin").unwrap().label,
+            "从左侧图标轨取消固定"
+        );
         assert!(find_item(&custom, "perspective.edit").unwrap().enabled);
         assert!(find_item(&custom, "perspective.duplicate").unwrap().enabled);
         assert!(find_item(&custom, "perspective.delete").unwrap().enabled);

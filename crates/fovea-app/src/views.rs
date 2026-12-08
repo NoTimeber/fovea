@@ -222,6 +222,10 @@ cpui::actions! {
         ViewReview = "view-review",
         /// Switch to the Custom Perspectives view (`Ctrl+7` / `⌘7`).
         ViewPerspectives = "view-perspectives",
+        /// Switch directly to the 1st pinned perspective on the left icon rail (`Ctrl+8` / `⌘8`).
+        ViewPinnedPerspective1 = "view-pinned-perspective-1",
+        /// Switch directly to the 2nd pinned perspective on the left icon rail (`Ctrl+9` / `⌘9`).
+        ViewPinnedPerspective2 = "view-pinned-perspective-2",
         /// Switch to the previous built-in view (`Alt+Up` / `⌥↑`).
         PrevView = "prev-view",
         /// Switch to the next built-in view (`Alt+Down` / `⌥↓`).
@@ -468,6 +472,18 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         AppCommand::ViewPerspectives,
         &["mod-7"],
         "切换到透视",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewPinnedPerspective1,
+        &["mod-8"],
+        "切换到左侧第 1 个固定透视",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::ViewPinnedPerspective2,
+        &["mod-9"],
+        "切换到左侧第 2 个固定透视",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Navigation,
@@ -874,6 +890,14 @@ mod tests {
             (AppCommand::ViewForecast, vec![Shortcut::command('5')]),
             (AppCommand::ViewReview, vec![Shortcut::command('6')]),
             (AppCommand::ViewPerspectives, vec![Shortcut::command('7')]),
+            (
+                AppCommand::ViewPinnedPerspective1,
+                vec![Shortcut::command('8')],
+            ),
+            (
+                AppCommand::ViewPinnedPerspective2,
+                vec![Shortcut::command('9')],
+            ),
             (AppCommand::PrevView, vec![Shortcut::new(Key::Up).alt()]),
             (AppCommand::NextView, vec![Shortcut::new(Key::Down).alt()]),
             (AppCommand::NavBack, vec![Shortcut::new(Key::Left).alt()]),

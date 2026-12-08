@@ -182,12 +182,15 @@ pub fn forecast_day_key_to_filter(day_key: Option<&str>) -> ForecastFilterSelect
     ForecastFilterSelection::All
 }
 
-/// Complete navigation coordinate capturing both the top-level [`BuiltInView`] and its active
-/// secondary sub-container context (project, folder, tag, perspective, or forecast day tile).
+/// Complete navigation coordinate capturing both the top-level [`BuiltInView`] (or independent
+///「已完成」Completed Archive view) and its active secondary sub-container context (project,
+/// folder, tag, perspective, or forecast day tile).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct NavigationLocation {
-    /// Active top-level built-in view.
+    /// Active top-level built-in view (ignored when `completed_archive == true`).
     pub view: BuiltInView,
+    /// When `true`, targets the independent「已完成」Completed Archive stage (`OPT-16` / `F-55`).
+    pub completed_archive: bool,
     /// Selected project UUID in [`BuiltInView::Projects`] or [`BuiltInView::Review`].
     pub project_id: Option<Uuid>,
     /// Selected folder UUID in [`BuiltInView::Projects`] (`None` when viewing all projects or a
@@ -213,6 +216,20 @@ impl NavigationLocation {
     pub const fn root(view: BuiltInView) -> Self {
         Self {
             view,
+            completed_archive: false,
+            project_id: None,
+            folder_id: None,
+            tag_id: None,
+            perspective_target: None,
+            forecast_day_key: None,
+        }
+    }
+
+    /// Constructs a navigation location targeting the independent「已完成」Completed Archive stage.
+    pub const fn for_completed_archive() -> Self {
+        Self {
+            view: BuiltInView::Inbox,
+            completed_archive: true,
             project_id: None,
             folder_id: None,
             tag_id: None,
@@ -230,6 +247,7 @@ impl NavigationLocation {
     pub const fn for_project(project_id: Uuid) -> Self {
         Self {
             view: BuiltInView::Projects,
+            completed_archive: false,
             project_id: Some(project_id),
             folder_id: None,
             tag_id: None,
@@ -243,6 +261,7 @@ impl NavigationLocation {
     pub const fn for_project_in_folder(project_id: Uuid, folder_id: Option<Uuid>) -> Self {
         Self {
             view: BuiltInView::Projects,
+            completed_archive: false,
             project_id: Some(project_id),
             folder_id,
             tag_id: None,
@@ -255,6 +274,7 @@ impl NavigationLocation {
     pub const fn for_folder(folder_id: Uuid) -> Self {
         Self {
             view: BuiltInView::Projects,
+            completed_archive: false,
             project_id: None,
             folder_id: Some(folder_id),
             tag_id: None,
@@ -272,6 +292,7 @@ impl NavigationLocation {
     pub const fn for_tag(tag_id: Uuid) -> Self {
         Self {
             view: BuiltInView::Tags,
+            completed_archive: false,
             project_id: None,
             folder_id: None,
             tag_id: Some(tag_id),
@@ -284,6 +305,7 @@ impl NavigationLocation {
     pub const fn for_perspective(target: PerspectiveNavTarget) -> Self {
         Self {
             view: BuiltInView::Perspectives,
+            completed_archive: false,
             project_id: None,
             folder_id: None,
             tag_id: None,
@@ -298,6 +320,7 @@ impl NavigationLocation {
         let trimmed = key.trim();
         Self {
             view: BuiltInView::Forecast,
+            completed_archive: false,
             project_id: None,
             folder_id: None,
             tag_id: None,
@@ -310,6 +333,7 @@ impl NavigationLocation {
     pub fn for_forecast_filter(filter: ForecastFilterSelection) -> Self {
         Self {
             view: BuiltInView::Forecast,
+            completed_archive: false,
             project_id: None,
             folder_id: None,
             tag_id: None,
@@ -322,6 +346,7 @@ impl NavigationLocation {
     pub const fn for_review_project(project_id: Uuid) -> Self {
         Self {
             view: BuiltInView::Review,
+            completed_archive: false,
             project_id: Some(project_id),
             folder_id: None,
             tag_id: None,
@@ -333,10 +358,14 @@ impl NavigationLocation {
     /// Returns a canonicalized copy of this location where sub-container fields belonging to
     /// other [`BuiltInView`]s are cleared and blank forecast day keys are collapsed to `None`.
     pub fn normalized(&self) -> Self {
+        if self.completed_archive {
+            return Self::for_completed_archive();
+        }
         match self.view {
             BuiltInView::Inbox | BuiltInView::Flagged => Self::root(self.view),
             BuiltInView::Projects => Self {
                 view: BuiltInView::Projects,
+                completed_archive: false,
                 project_id: self.project_id,
                 folder_id: self.folder_id,
                 tag_id: None,
@@ -345,6 +374,7 @@ impl NavigationLocation {
             },
             BuiltInView::Tags => Self {
                 view: BuiltInView::Tags,
+                completed_archive: false,
                 project_id: None,
                 folder_id: None,
                 tag_id: self.tag_id,
@@ -360,6 +390,7 @@ impl NavigationLocation {
                     .map(ToOwned::to_owned);
                 Self {
                     view: BuiltInView::Forecast,
+                    completed_archive: false,
                     project_id: None,
                     folder_id: None,
                     tag_id: None,
@@ -369,6 +400,7 @@ impl NavigationLocation {
             }
             BuiltInView::Review => Self {
                 view: BuiltInView::Review,
+                completed_archive: false,
                 project_id: self.project_id,
                 folder_id: None,
                 tag_id: None,
@@ -377,6 +409,7 @@ impl NavigationLocation {
             },
             BuiltInView::Perspectives => Self {
                 view: BuiltInView::Perspectives,
+                completed_archive: false,
                 project_id: None,
                 folder_id: None,
                 tag_id: None,
@@ -391,6 +424,9 @@ impl NavigationLocation {
     /// For [`BuiltInView::Perspectives`], falls back to the pinned built-in「今天可做」perspective
     /// so the user always lands on a valid view rather than an empty dangling selection.
     pub const fn fallback_root(&self) -> Self {
+        if self.completed_archive {
+            return Self::for_completed_archive();
+        }
         match self.view {
             BuiltInView::Perspectives => {
                 Self::for_perspective(PerspectiveNavTarget::BuiltInTodayDoable)
@@ -525,6 +561,9 @@ pub fn sanitize_location(
     registry: &impl NavTargetRegistry,
 ) -> NavigationLocation {
     let mut cleaned = loc.normalized();
+    if cleaned.completed_archive {
+        return cleaned;
+    }
     match cleaned.view {
         BuiltInView::Projects => {
             if let Some(pid) = cleaned.project_id
@@ -1589,6 +1628,7 @@ mod tests {
         // A location with stale unrelated fields normalizes to the same Projects coordinate.
         let noisy = NavigationLocation {
             view: BuiltInView::Projects,
+            completed_archive: false,
             project_id: Some(proj),
             folder_id: None,
             tag_id: Some(stray_tag),

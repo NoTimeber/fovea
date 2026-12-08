@@ -33,6 +33,9 @@ use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_motion, appear_reveal};
 use crate::context_menu::{ContextMenuState, PerspectiveTarget, Point, context_menu_trigger_point};
+use crate::rail_and_archive::{
+    PinnedPerspectiveId, PinnedRailState, render_perspective_pin_star_button,
+};
 use crate::repeat_ui::{RepeatRuleSpec, format_repeat_chip_label};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
@@ -619,6 +622,8 @@ pub enum PerspectiveUiAction {
         target: PerspectiveTarget,
         anchor: Point,
     },
+    /// Toggle pinning a built-in or custom perspective to the left narrow colored icon rail (`OPT-16`).
+    TogglePinPerspective(PinnedPerspectiveId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1010,12 +1015,23 @@ pub fn render_perspective_outline_with_appear_hook<F>(
 where
     F: FnMut(&mut Ui<'_>, Uuid) -> f32,
 {
-    render_perspective_outline_with_drag_drop(ui, model, state, width, None, None, appear_progress)
+    render_perspective_outline_with_drag_drop(
+        ui,
+        model,
+        state,
+        width,
+        None,
+        None,
+        None,
+        appear_progress,
+    )
 }
 
 /// Crate-internal Perspectives outline renderer with optional [`crate::drag_drop::DragDropState`]
-/// integration for dragging custom perspectives to reorder them (`F-13`) and optional
-/// [`ContextMenuState`] right-click menu triggers (`OPT-03`).
+/// integration for dragging custom perspectives to reorder them (`F-13`), optional
+/// [`ContextMenuState`] right-click menu triggers (`OPT-03`), and optional [`PinnedRailState`]
+/// star-pin toggles (`OPT-16`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_perspective_outline_with_drag_drop<F>(
     ui: &mut Ui<'_>,
     model: &PerspectiveUiModel,
@@ -1023,6 +1039,7 @@ pub(crate) fn render_perspective_outline_with_drag_drop<F>(
     width: f32,
     mut drag_drop: Option<&mut crate::drag_drop::DragDropState>,
     context_menu: Option<&ContextMenuState>,
+    pinned_rail: Option<&PinnedRailState>,
     mut appear_progress: F,
 ) -> Vec<PerspectiveUiAction>
 where
@@ -1092,12 +1109,15 @@ where
                     });
 
                     ui.key("perspective_outline_builtin_today", |ui| {
-                        let (clicked, resp) = render_built_in_today_outline_row(
+                        let is_pinned = pinned_rail
+                            .is_some_and(|rail| rail.is_pinned(PinnedPerspectiveId::BuiltInToday));
+                        let (clicked, star_clicked, resp) = render_built_in_today_outline_row(
                             ui,
                             &palette,
                             today_accent,
                             model.built_in_today_count,
                             model.active_selection == PerspectiveSelection::BuiltInTodayDoable,
+                            is_pinned,
                         );
                         let drag_active = drag_drop
                             .as_deref()
@@ -1110,6 +1130,10 @@ where
                                 target: PerspectiveTarget::BuiltInTodayDoable,
                                 anchor,
                             });
+                        } else if star_clicked && !drag_active {
+                            actions.push(PerspectiveUiAction::TogglePinPerspective(
+                                PinnedPerspectiveId::BuiltInToday,
+                            ));
                         } else if clicked {
                             actions.push(PerspectiveUiAction::SelectBuiltInTodayDoable);
                         }
@@ -1147,6 +1171,9 @@ where
                                             let is_being_dragged = drag_drop
                                                 .as_deref()
                                                 .is_some_and(|dd| dd.is_dragging_id(item.id));
+                                            let is_pinned = pinned_rail.is_some_and(|rail| {
+                                                rail.is_pinned(PinnedPerspectiveId::Custom(item.id))
+                                            });
                                             let (row_action, resp, btns_resp) =
                                                 render_custom_perspective_outline_row(
                                                     ui,
@@ -1154,6 +1181,7 @@ where
                                                     accent,
                                                     item,
                                                     selected,
+                                                    is_pinned,
                                                     can_move_up,
                                                     can_move_down,
                                                     is_being_dragged,
@@ -1276,8 +1304,10 @@ fn render_built_in_today_outline_row(
     accent: Color,
     count: usize,
     selected: bool,
-) -> (bool, Response) {
+    is_pinned: bool,
+) -> (bool, bool, Response) {
     let selected_bg = accent.alpha(if palette.is_dark { 0.24 } else { 0.13 });
+    let mut star_clicked = false;
     let (_, resp) = ui
         .column()
         .w_fill()
@@ -1293,7 +1323,7 @@ fn render_built_in_today_outline_row(
                 .hover(|h| h.bg(palette.outline_hover))
         })
         .children_with_response(|ui| {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
                 ui.icon(IconName::CalendarCheck).size(15).text_color(accent);
 
                 ui.text(DOABLE_TODAY_TITLE)
@@ -1307,17 +1337,15 @@ fn render_built_in_today_outline_row(
                     .w_fill()
                     .truncate();
 
-                ui.row()
-                    .px(5)
-                    .py(1)
-                    .bg(accent.alpha(if palette.is_dark { 0.22 } else { 0.12 }))
-                    .rounded(999)
-                    .children(|ui| {
-                        ui.text("内置")
-                            .text_size(9)
-                            .font_semibold()
-                            .text_color(accent);
-                    });
+                if render_perspective_pin_star_button(
+                    ui,
+                    palette,
+                    PinnedPerspectiveId::BuiltInToday,
+                    DOABLE_TODAY_TITLE,
+                    is_pinned,
+                ) {
+                    star_clicked = true;
+                }
 
                 outline_count_pill(ui, palette, accent, count, selected);
             });
@@ -1333,9 +1361,9 @@ fn render_built_in_today_outline_row(
     }
     ui.tooltip(
         &resp,
-        "内置「今天可做」透视（不可删除，可查看规则摘要或复制为自定义透视）",
+        "内置「今天可做」透视（不可删除，可点击星标固定到左侧图标轨或复制为自定义透视）",
     );
-    (resp.clicked(), resp)
+    (!star_clicked && resp.clicked(), star_clicked, resp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1345,6 +1373,7 @@ fn render_custom_perspective_outline_row(
     accent: Color,
     item: &PerspectiveOutlineItem,
     selected: bool,
+    is_pinned: bool,
     can_move_up: bool,
     can_move_down: bool,
     is_being_dragged: bool,
@@ -1391,7 +1420,7 @@ fn render_custom_perspective_outline_row(
                 outline_count_pill(ui, palette, accent, item.matched_count, selected);
             });
 
-            // Line 2: compact layout summary + reorder (↑/↓), edit (✎), delete buttons
+            // Line 2: compact layout summary + pin star (★/☆), reorder (↑/↓), edit (✎), delete buttons
             ui.row().w_fill().gap(4).items_center().children(|ui| {
                 ui.text(&item.summary)
                     .text_size(10)
@@ -1400,6 +1429,18 @@ fn render_custom_perspective_outline_row(
                     .truncate();
 
                 let (_, btns_resp) = ui.row().gap(2).items_center().children_with_response(|ui| {
+                    if render_perspective_pin_star_button(
+                        ui,
+                        palette,
+                        PinnedPerspectiveId::Custom(item.id),
+                        &item.title,
+                        is_pinned,
+                    ) {
+                        row_action = Some(PerspectiveUiAction::TogglePinPerspective(
+                            PinnedPerspectiveId::Custom(item.id),
+                        ));
+                    }
+
                     if ui.key(("persp_up", item.id), |ui| {
                         mini_outline_action_button(
                             ui,

@@ -74,6 +74,7 @@ pub fn toolbar_button_response(
     let resp = focusable_button_canvas(ui, width, HEIGHT, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(label)
+        .aria_value(if active { "已开启" } else { "已关闭" })
         .rounded(6)
         .paint(|p| {
             let hovered = !disabled && p.response().hovered();

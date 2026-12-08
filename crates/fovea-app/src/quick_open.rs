@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use crate::outline::{folder_breadcrumb_path, tag_ancestor_breadcrumb_path};
 use crate::perspective_ui::{PerspectiveSelection, built_in_today_accent, perspective_accent};
+use crate::rail_and_archive::completed_archive_accent;
 use crate::theme::{Palette, project_status_icon, project_status_label, tag_status_label};
 use crate::views::BuiltInView;
 use crate::widgets::paint_solid_flag;
@@ -214,6 +215,8 @@ impl From<TagStatus> for QuickOpenItemStatus {
 pub enum QuickOpenDestination {
     /// Switch directly to one of the 7 built-in views.
     BuiltInView(BuiltInView),
+    /// Switch directly to the independent「已完成」Completed Archive stage (`OPT-16` / `F-55`).
+    CompletedArchive,
     /// Switch to the Perspectives view and select either built-in「今天可做」or a custom perspective.
     Perspective(PerspectiveSelection),
     /// Switch to the Projects view and select the given project.
@@ -301,14 +304,14 @@ pub fn build_quick_open_items(input: &QuickOpenIndexInput<'_>) -> Vec<QuickOpenI
         .collect();
 
     let total_cap = BuiltInView::ALL.len()
-        + 1
+        + 2
         + active_perspectives.len()
         + active_projects.len()
         + active_folders.len()
         + active_tags.len();
     let mut items = Vec::with_capacity(total_cap);
 
-    // 1. Built-in views (7 items in canonical sidebar order).
+    // 1. Built-in views (7 items in canonical sidebar order + independent Completed Archive).
     for view in BuiltInView::ALL {
         let count = match view {
             BuiltInView::Perspectives => input.perspective_today_count as u64,
@@ -327,6 +330,24 @@ pub fn build_quick_open_items(input: &QuickOpenIndexInput<'_>) -> Vec<QuickOpenI
             recency_ms: None,
         });
     }
+    items.push(QuickOpenItem {
+        id: "view:CompletedArchive".to_string(),
+        kind: QuickOpenKind::BuiltInView,
+        destination: QuickOpenDestination::CompletedArchive,
+        title: "已完成".to_string(),
+        breadcrumb: Some("归档回顾".to_string()),
+        status: QuickOpenItemStatus::Active,
+        count: None,
+        flagged: false,
+        aliases: vec![
+            "completed".to_string(),
+            "archive".to_string(),
+            "done".to_string(),
+            "history".to_string(),
+            "归档".to_string(),
+        ],
+        recency_ms: None,
+    });
 
     // 2. Built-in「今天可做」perspective + all user-saved custom perspectives.
     items.push(QuickOpenItem {
@@ -1044,6 +1065,7 @@ fn compute_card_geometry(win_w: f32, win_h: f32) -> QuickOpenCardGeometry {
 pub(crate) fn item_accent_color(item: &QuickOpenItem, palette: &Palette) -> Color {
     match item.destination {
         QuickOpenDestination::BuiltInView(view) => view.accent_color(palette.is_dark),
+        QuickOpenDestination::CompletedArchive => completed_archive_accent(palette.is_dark),
         QuickOpenDestination::Perspective(PerspectiveSelection::BuiltInTodayDoable) => {
             built_in_today_accent(palette.is_dark)
         }
@@ -1076,6 +1098,7 @@ pub(crate) fn item_accent_color(item: &QuickOpenItem, palette: &Palette) -> Colo
 const fn item_icon(item: &QuickOpenItem) -> IconName {
     match item.destination {
         QuickOpenDestination::BuiltInView(view) => view.icon(),
+        QuickOpenDestination::CompletedArchive => IconName::SquareCheck,
         QuickOpenDestination::Perspective(_) => IconName::Layers,
         QuickOpenDestination::Project(_) => match item.status {
             QuickOpenItemStatus::Active => project_status_icon(fovea_core::ProjectStatus::Active),
@@ -1945,8 +1968,8 @@ mod tests {
             tags: &tags,
         });
 
-        // 7 built-in views + 2 perspectives + 1 active project + 2 active folders + 2 active tags = 14
-        assert_eq!(items.len(), 14);
+        // 7 built-in views + Completed Archive + 2 perspectives + 1 active project + 2 active folders + 2 active tags = 15
+        assert_eq!(items.len(), 15);
         assert!(items.iter().all(|i| !i.title.contains("已删")));
 
         let inbox = items
@@ -2054,14 +2077,18 @@ mod tests {
         });
 
         let empty_matches = filter_and_rank_quick_open(&items, "   ");
-        // 7 views + 2 perspectives + DEFAULT_EMPTY_PROJECT_LIMIT (8) recent active projects
-        assert_eq!(empty_matches.len(), 7 + 2 + DEFAULT_EMPTY_PROJECT_LIMIT);
+        // 8 views (7 built-in + Completed Archive) + 2 perspectives + DEFAULT_EMPTY_PROJECT_LIMIT (8) recent active projects
+        assert_eq!(empty_matches.len(), 8 + 2 + DEFAULT_EMPTY_PROJECT_LIMIT);
 
         assert_eq!(empty_matches[0].item.kind, QuickOpenKind::BuiltInView);
-        assert_eq!(empty_matches[7].item.kind, QuickOpenKind::Perspective);
+        assert_eq!(
+            empty_matches[7].item.destination,
+            QuickOpenDestination::CompletedArchive
+        );
         assert_eq!(empty_matches[8].item.kind, QuickOpenKind::Perspective);
+        assert_eq!(empty_matches[9].item.kind, QuickOpenKind::Perspective);
 
-        let default_projects: Vec<&str> = empty_matches[9..]
+        let default_projects: Vec<&str> = empty_matches[10..]
             .iter()
             .map(|m| m.item.title.as_str())
             .collect();
