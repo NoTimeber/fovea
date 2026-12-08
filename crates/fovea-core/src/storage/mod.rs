@@ -30,6 +30,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::domain::time::{DefaultTimes, ScheduleKind, TimeOfDay};
 use crate::domain::{
     DEFAULT_DUE_SOON_DAYS, TaskViewFilter, ThemePreference, UtcTimestamp, WorkspaceCounts,
 };
@@ -88,6 +89,11 @@ pub const DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY: &str = "Ctrl+Alt+Space";
 
 /// Maximum allowed character length for a global quick-entry hotkey string (`F-03`).
 pub const MAX_GLOBAL_HOTKEY_CHARS: usize = 64;
+
+/// Setting key storing the default wall-clock times added to date-only defer / planned / due
+/// input (`settings.key`), as a JSON object of `HH:MM` strings:
+/// `{"defer":"00:00","planned":"00:00","due":"17:00"}`.
+pub const SETTING_DEFAULT_SCHEDULE_TIMES: &str = "default_schedule_times";
 
 /// Placement choice when auto-generating a fractional `sort_key` for newly inserted items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -373,6 +379,28 @@ impl Storage {
         upsert_setting(&self.conn, SETTING_GLOBAL_QUICK_ENTRY_HOTKEY, &value_json)
     }
 
+    /// Reads the default wall-clock times for date-only defer / planned / due input from
+    /// `settings.default_schedule_times`.
+    ///
+    /// Each entry falls back independently to its [`DefaultTimes::FACTORY`] value when the
+    /// setting is absent, is not a JSON object, or holds a missing or malformed `HH:MM` string
+    /// for that entry.
+    pub fn get_default_times(&self) -> CoreResult<DefaultTimes> {
+        let Some(raw) = load_raw_setting(&self.conn, SETTING_DEFAULT_SCHEDULE_TIMES)? else {
+            return Ok(DefaultTimes::FACTORY);
+        };
+        Ok(parse_default_times_json(&raw))
+    }
+
+    /// Persists the default wall-clock times for date-only defer / planned / due input to
+    /// `settings.default_schedule_times`.
+    ///
+    /// Only later date-only input is affected; stored schedule timestamps are never rewritten.
+    pub fn set_default_times(&mut self, times: DefaultTimes) -> CoreResult<()> {
+        let value_json = serde_json::to_string(&times)?;
+        upsert_setting(&self.conn, SETTING_DEFAULT_SCHEDULE_TIMES, &value_json)
+    }
+
     /// Reads an arbitrary string setting from `settings(key, value_json)`, unwrapping JSON-encoded
     /// string quotes when present and falling back to the raw stored string otherwise.
     pub fn get_setting_string(&self, key: &str) -> CoreResult<Option<String>> {
@@ -640,6 +668,30 @@ fn parse_theme_preference_json(raw: &str) -> ThemePreference {
         Ok(_) => ThemePreference::System,
         Err(_) => ThemePreference::from_persisted_lossy(trimmed),
     }
+}
+
+fn parse_default_times_json(raw: &str) -> DefaultTimes {
+    let Ok(serde_json::Value::Object(fields)) =
+        serde_json::from_str::<serde_json::Value>(raw.trim())
+    else {
+        return DefaultTimes::FACTORY;
+    };
+    let mut times = DefaultTimes::FACTORY;
+    for kind in ScheduleKind::ALL {
+        let key = match kind {
+            ScheduleKind::Defer => "defer",
+            ScheduleKind::Planned => "planned",
+            ScheduleKind::Due => "due",
+        };
+        if let Some(time) = fields
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|text| TimeOfDay::parse(text).ok())
+        {
+            times = times.with_kind(kind, time);
+        }
+    }
+    times
 }
 
 fn parse_global_quick_entry_hotkey_json(raw: &str) -> Option<Option<String>> {

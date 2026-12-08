@@ -214,9 +214,9 @@ cpui::actions! {
         ViewProjects = "view-projects",
         /// Switch to the Tags view (`Ctrl+3` / `⌘3`).
         ViewTags = "view-tags",
-        /// Switch to the Flagged view (`Ctrl+4` / `⌘4`).
+        /// Switch to the Flagged view (`Ctrl+5` / `⌘5`, as in OmniFocus).
         ViewFlagged = "view-flagged",
-        /// Switch to the Forecast view (`Ctrl+5` / `⌘5`).
+        /// Switch to the Forecast view (`Ctrl+4` / `⌘4`, as in OmniFocus).
         ViewForecast = "view-forecast",
         /// Switch to the Review view (`Ctrl+6` / `⌘6`).
         ViewReview = "view-review",
@@ -236,19 +236,24 @@ cpui::actions! {
         NavForward = "nav-forward",
         /// Create a new task in the current context (`Ctrl+N` / `⌘N`).
         NewTask = "new-task",
-        /// Focus the quick-entry capture input (`Ctrl+Shift+N` / `⇧⌘N`).
+        /// Focus the quick-entry capture input (`Ctrl+Alt+N` / `⌥⌘N`). The system-wide hotkey
+        /// (`Ctrl+Alt+Space` by default) runs the same command from any program.
         FocusQuickEntry = "focus-quick-entry",
         /// Focus the top toolbar search input (`Ctrl+F` / `⌘F`).
         FocusSearch = "focus-search",
-        /// Focus the top toolbar search input in global Everywhere scope (`Ctrl+Shift+F` / `⇧⌘F`).
+        /// Focus the top toolbar search input in global Everywhere scope (`Ctrl+Alt+F` / `⌥⌘F`,
+        /// the OmniFocus search-field chord).
         FocusGlobalSearch = "focus-global-search",
         /// Open or close the Quick Open command palette (`Ctrl+O` / `⌘O`).
         QuickOpen = "quick-open",
-        /// Toggle global Focus mode or open the Focus range picker (`Ctrl+Shift+U` / `⇧⌘U`).
+        /// Toggle global Focus mode or open the Focus range picker (`Ctrl+Shift+F` / `⇧⌘F` as in
+        /// OmniFocus, or `Ctrl+Shift+U` / `⇧⌘U`).
         ToggleFocus = "toggle-focus",
-        /// Toggle left narrow icon rail visibility (`Ctrl+B` / `⌘B`).
+        /// Toggle left narrow icon rail visibility (`Ctrl+B` / `⌘B`, or `Ctrl+Alt+S` / `⌥⌘S` as
+        /// in OmniFocus).
         ToggleSidebar = "toggle-sidebar",
-        /// Toggle right inspector panel visibility (`Ctrl+I` / `⌘I`).
+        /// Toggle right inspector panel visibility (`Ctrl+I` / `⌘I`, or `Ctrl+Alt+I` / `⌥⌘I` as
+        /// in OmniFocus).
         ToggleInspector = "toggle-inspector",
         /// Cycle the view filter `Remaining -> AvailableOnly -> NextOnly -> All` (`Ctrl+Shift+H` /
         /// `⇧⌘H`).
@@ -285,7 +290,8 @@ cpui::actions! {
         PrevOutlineItem = "prev-outline-item",
         /// Select the next row of the Projects, Tags, or Review outline (`Ctrl+Down` / `⌘↓`).
         NextOutlineItem = "next-outline-item",
-        /// Open the outline editor for a new project (`Ctrl+Shift+P` / `⇧⌘P`).
+        /// Open the outline editor for a new project (`Ctrl+Shift+N` / `⇧⌘N` as in OmniFocus, or
+        /// `Ctrl+Shift+P` / `⇧⌘P`).
         NewProject = "new-project",
         /// Open the outline editor for a new folder (`Ctrl+Shift+D` / `⇧⌘D`).
         NewFolder = "new-folder",
@@ -421,9 +427,14 @@ impl ShortcutSpec {
 /// lists them.
 ///
 /// Rules every key here follows (enforced by the tests below):
-/// - No printable `Alt+<char>`: Windows `winit` also types the character into a focused
-///   `TextInput` in the same frame. No `Ctrl+Alt+<char>` either, which is `AltGr` text on many
-///   keyboard layouts.
+/// - No printable `Alt+<char>` without `mod`: Windows `winit` also types the character into a
+///   focused `TextInput` in the same frame.
+/// - `mod-alt-<char>` only for the few chords OmniFocus writes `⌥⌘<char>` (the test list
+///   `MOD_ALT_CHORDS`). They do not get in the way of `AltGr` text: CPUI matches modifiers
+///   exactly and types nothing while `Ctrl` is held, and `winit` reports a real `AltGr` press
+///   (right `Alt` on a layout that has `AltGr`) with neither `Ctrl` nor `Alt`, so an `AltGr`
+///   character such as `ń` or `@` arrives as plain text that the focused `TextInput` claims.
+///   Only left `Ctrl+Alt` runs the command, a combination CPUI never typed a character for.
 /// - A character key always carries `mod`, so typing never triggers a command. Unmodified named
 ///   keys are either function keys, which type nothing, or fixed keys that a focused text input
 ///   claims (`Delete`, arrows) and the shell therefore only sees outside text inputs.
@@ -455,15 +466,15 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ),
     ShortcutSpec::command(
         ShortcutGroup::Navigation,
-        AppCommand::ViewFlagged,
+        AppCommand::ViewForecast,
         &["mod-4"],
-        "切换到已标注",
+        "切换到预测",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Navigation,
-        AppCommand::ViewForecast,
+        AppCommand::ViewFlagged,
         &["mod-5"],
-        "切换到预测",
+        "切换到已标注",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Navigation,
@@ -527,7 +538,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec::command(
         ShortcutGroup::Navigation,
         AppCommand::FocusGlobalSearch,
-        &["mod-shift-f"],
+        &["mod-alt-f"],
         "聚焦搜索框并搜索全部内容",
     ),
     ShortcutSpec::command(
@@ -546,8 +557,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec::command(
         ShortcutGroup::Create,
         AppCommand::FocusQuickEntry,
-        &["mod-shift-n"],
+        &["mod-alt-n"],
         "打开收件箱快速入口",
+    ),
+    ShortcutSpec::fixed(
+        ShortcutGroup::Create,
+        &["mod-enter", "shift-enter"],
+        "快速入口中保存并继续录入下一条",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Create,
@@ -558,7 +574,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec::command(
         ShortcutGroup::Create,
         AppCommand::NewProject,
-        &["mod-shift-p"],
+        &["mod-shift-n", "mod-shift-p"],
         "新建项目（转到项目视图）",
     ),
     ShortcutSpec::command(
@@ -587,8 +603,25 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ),
     ShortcutSpec::fixed(
         ShortcutGroup::Task,
+        &["shift-up", "shift-down"],
+        "向上 / 向下扩展任务选区",
+    ),
+    ShortcutSpec::fixed(ShortcutGroup::Task, &["mod-a"], "全选当前视图中的任务"),
+    ShortcutSpec::fixed(
+        ShortcutGroup::Task,
         &["left", "right"],
         "折叠 / 展开子任务组或在父子任务间跳转",
+    ),
+    ShortcutSpec::fixed(
+        ShortcutGroup::Task,
+        &["enter", "shift-enter"],
+        "在选中任务的下方 / 上方新建动作",
+    ),
+    ShortcutSpec::fixed(ShortcutGroup::Task, &["space"], "切换选中任务的完成状态"),
+    ShortcutSpec::fixed(
+        ShortcutGroup::Task,
+        &["tab", "shift-tab"],
+        "行内编辑时移到下一个 / 上一个字段",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Task,
@@ -681,13 +714,13 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec::command(
         ShortcutGroup::Window,
         AppCommand::ToggleSidebar,
-        &["mod-b"],
+        &["mod-b", "mod-alt-s"],
         "显示或隐藏左侧边栏",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Window,
         AppCommand::ToggleInspector,
-        &["mod-i"],
+        &["mod-i", "mod-alt-i"],
         "显示或隐藏右侧检查器",
     ),
     ShortcutSpec::command(
@@ -699,7 +732,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ShortcutSpec::command(
         ShortcutGroup::Window,
         AppCommand::ToggleFocus,
-        &["mod-shift-u"],
+        &["mod-shift-f", "mod-shift-u"],
         "开启或关闭全局聚焦范围选择器（已聚焦时可快速调整或退出）",
     ),
     ShortcutSpec::command(
@@ -799,6 +832,91 @@ mod tests {
         default_keymap_for,
     };
 
+    /// The only `mod-alt-<char>` chords a command may use: the Windows and Linux form of the
+    /// OmniFocus `⌥⌘F` (search field), `⌥⌘I` (inspector) and `⌥⌘S` (sidebar) chords, plus
+    /// `mod-alt-n` for in-window Quick Entry next to its system-wide `Ctrl+Alt+Space`.
+    ///
+    /// `Ctrl+Alt` is how Windows spells `AltGr`. See [`SHORTCUT_SPECS`] for why these stay clear
+    /// of `AltGr` text entry before adding another one.
+    const MOD_ALT_CHORDS: &[&str] = &["mod-alt-f", "mod-alt-n", "mod-alt-i", "mod-alt-s"];
+
+    /// Every command `shortcut` is bound to in `keymap`.
+    fn commands_bound_to(keymap: &cpui::Keymap, shortcut: Shortcut) -> Vec<AppCommand> {
+        AppCommand::all()
+            .iter()
+            .copied()
+            .filter(|&command| keymap.keys(command).any(|key| key == shortcut))
+            .collect()
+    }
+
+    #[test]
+    fn omnifocus_chords_reach_their_commands_and_displaced_keys_moved_with_them() {
+        for is_macos in [false, true] {
+            let keymap = default_keymap_for(is_macos);
+            for (key, command) in [
+                // Views follow the rail: Forecast before Flagged.
+                ("mod-4", AppCommand::ViewForecast),
+                ("mod-5", AppCommand::ViewFlagged),
+                // New Project took over `mod-shift-n`; in-window Quick Entry moved off it.
+                ("mod-shift-n", AppCommand::NewProject),
+                ("mod-shift-p", AppCommand::NewProject),
+                ("mod-alt-n", AppCommand::FocusQuickEntry),
+                // Focus took over `mod-shift-f`; global search moved to the search-field chord.
+                ("mod-shift-f", AppCommand::ToggleFocus),
+                ("mod-shift-u", AppCommand::ToggleFocus),
+                ("mod-alt-f", AppCommand::FocusGlobalSearch),
+                ("mod-f", AppCommand::FocusSearch),
+                // Inspector and sidebar keep their keys and gain the OmniFocus ones.
+                ("mod-i", AppCommand::ToggleInspector),
+                ("mod-alt-i", AppCommand::ToggleInspector),
+                ("mod-b", AppCommand::ToggleSidebar),
+                ("mod-alt-s", AppCommand::ToggleSidebar),
+            ] {
+                let shortcut = Shortcut::parse(key).expect("key spec parses");
+                assert_eq!(
+                    commands_bound_to(&keymap, shortcut),
+                    vec![command],
+                    "`{key}` (macOS = {is_macos})"
+                );
+            }
+
+            // Tooltips name the first key: the OmniFocus one where it replaced Fovea's own.
+            assert_eq!(
+                keymap.keys(AppCommand::NewProject).next(),
+                Some(Shortcut::command('n').shift())
+            );
+            assert_eq!(
+                keymap.keys(AppCommand::ToggleFocus).next(),
+                Some(Shortcut::command('f').shift())
+            );
+            assert_eq!(
+                keymap.keys(AppCommand::ToggleInspector).next(),
+                Some(Shortcut::command('i'))
+            );
+            assert_eq!(
+                keymap.keys(AppCommand::ToggleSidebar).next(),
+                Some(Shortcut::command('b'))
+            );
+
+            // Every allowed `mod-alt-<char>` chord is in use, and is exactly `mod` + `Alt`.
+            for key in MOD_ALT_CHORDS {
+                let shortcut = Shortcut::parse(key).expect("chord parses");
+                assert!(
+                    shortcut.mods.alt
+                        && !shortcut.mods.shift
+                        && (shortcut.mods.ctrl || shortcut.mods.cmd),
+                    "`{key}` must be mod-alt-<char>"
+                );
+                assert!(matches!(shortcut.key, KeyCode::Char(_)), "`{key}`");
+                assert_eq!(
+                    commands_bound_to(&keymap, shortcut).len(),
+                    1,
+                    "`{key}` is allowed but not bound to exactly one command"
+                );
+            }
+        }
+    }
+
     #[test]
     fn refresh_keymap_prefers_platform_primary_key_without_alt_char_alias() {
         let mac_keys: Vec<Shortcut> = default_keymap_for(true).keys(AppCommand::Refresh).collect();
@@ -838,8 +956,8 @@ mod tests {
             ('1', AppCommand::ViewInbox),
             ('2', AppCommand::ViewProjects),
             ('3', AppCommand::ViewTags),
-            ('4', AppCommand::ViewFlagged),
-            ('5', AppCommand::ViewForecast),
+            ('4', AppCommand::ViewForecast),
+            ('5', AppCommand::ViewFlagged),
             ('6', AppCommand::ViewReview),
             ('7', AppCommand::ViewPerspectives),
         ] {
@@ -851,11 +969,25 @@ mod tests {
             );
         }
 
+        // The digits follow the rail order, as in OmniFocus (`⌘4` Forecast, `⌘5` Flagged).
+        for (index, view) in BuiltInView::ALL.iter().enumerate() {
+            let digit = char::from_digit(index as u32 + 1, 10).expect("seven views");
+            assert_eq!(
+                keymap.keys(view.command()).collect::<Vec<_>>(),
+                vec![Shortcut::command(digit)],
+                "{view:?} must be on Ctrl+{digit}"
+            );
+        }
+
         assert_eq!(
             keymap
                 .keys(AppCommand::FocusGlobalSearch)
                 .collect::<Vec<_>>(),
-            vec![Shortcut::command('f').shift()]
+            vec![Shortcut::command('f').alt()]
+        );
+        assert_eq!(
+            keymap.keys(AppCommand::FocusSearch).collect::<Vec<_>>(),
+            vec![Shortcut::command('f')]
         );
         assert_eq!(
             keymap.keys(AppCommand::PrevView).collect::<Vec<_>>(),
@@ -871,11 +1003,11 @@ mod tests {
         );
         assert_eq!(
             keymap.keys(AppCommand::ToggleInspector).collect::<Vec<_>>(),
-            vec![Shortcut::command('i')]
+            vec![Shortcut::command('i'), Shortcut::command('i').alt()]
         );
         assert_eq!(
             keymap.keys(AppCommand::ToggleSidebar).collect::<Vec<_>>(),
-            vec![Shortcut::command('b')]
+            vec![Shortcut::command('b'), Shortcut::command('s').alt()]
         );
 
         assert_eq!(BuiltInView::Inbox.prev(), BuiltInView::Perspectives);
@@ -902,8 +1034,8 @@ mod tests {
             (AppCommand::ViewInbox, vec![Shortcut::command('1')]),
             (AppCommand::ViewProjects, vec![Shortcut::command('2')]),
             (AppCommand::ViewTags, vec![Shortcut::command('3')]),
-            (AppCommand::ViewFlagged, vec![Shortcut::command('4')]),
-            (AppCommand::ViewForecast, vec![Shortcut::command('5')]),
+            (AppCommand::ViewForecast, vec![Shortcut::command('4')]),
+            (AppCommand::ViewFlagged, vec![Shortcut::command('5')]),
             (AppCommand::ViewReview, vec![Shortcut::command('6')]),
             (AppCommand::ViewPerspectives, vec![Shortcut::command('7')]),
             (
@@ -924,20 +1056,29 @@ mod tests {
             (AppCommand::NewTask, vec![Shortcut::command('n')]),
             (
                 AppCommand::FocusQuickEntry,
-                vec![Shortcut::command('n').shift()],
+                vec![Shortcut::command('n').alt()],
             ),
             (AppCommand::FocusSearch, vec![Shortcut::command('f')]),
             (
                 AppCommand::FocusGlobalSearch,
-                vec![Shortcut::command('f').shift()],
+                vec![Shortcut::command('f').alt()],
             ),
             (AppCommand::QuickOpen, vec![Shortcut::command('o')]),
             (
                 AppCommand::ToggleFocus,
-                vec![Shortcut::command('u').shift()],
+                vec![
+                    Shortcut::command('f').shift(),
+                    Shortcut::command('u').shift(),
+                ],
             ),
-            (AppCommand::ToggleSidebar, vec![Shortcut::command('b')]),
-            (AppCommand::ToggleInspector, vec![Shortcut::command('i')]),
+            (
+                AppCommand::ToggleSidebar,
+                vec![Shortcut::command('b'), Shortcut::command('s').alt()],
+            ),
+            (
+                AppCommand::ToggleInspector,
+                vec![Shortcut::command('i'), Shortcut::command('i').alt()],
+            ),
             (
                 AppCommand::ToggleIncludeClosed,
                 vec![Shortcut::command('h').shift()],
@@ -977,7 +1118,13 @@ mod tests {
                 AppCommand::NextOutlineItem,
                 vec![Shortcut::command(Key::Down)],
             ),
-            (AppCommand::NewProject, vec![Shortcut::command('p').shift()]),
+            (
+                AppCommand::NewProject,
+                vec![
+                    Shortcut::command('n').shift(),
+                    Shortcut::command('p').shift(),
+                ],
+            ),
             (AppCommand::NewFolder, vec![Shortcut::command('d').shift()]),
             (AppCommand::NewTag, vec![Shortcut::command('t').shift()]),
             (
@@ -1098,13 +1245,14 @@ mod tests {
                     match shortcut.key {
                         KeyCode::Char(c) => {
                             assert!(
-                                !shortcut.mods.alt,
-                                "`{key}` ({command:?}): Alt+{c} types text on Windows, and \
-                                 Ctrl+Alt+{c} is AltGr text on many layouts"
+                                has_command_mod,
+                                "`{key}` ({command:?}) would trigger while typing; Alt+{c} \
+                                 alone also types text on Windows"
                             );
                             assert!(
-                                has_command_mod,
-                                "`{key}` ({command:?}) would trigger while typing"
+                                !shortcut.mods.alt || MOD_ALT_CHORDS.contains(key),
+                                "`{key}` ({command:?}): Ctrl+Alt+{c} is the AltGr chord of many \
+                                 layouts; add it to MOD_ALT_CHORDS only for an OmniFocus ⌥⌘ chord"
                             );
                         }
                         KeyCode::Named(named) => {

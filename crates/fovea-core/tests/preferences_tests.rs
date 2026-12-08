@@ -350,6 +350,199 @@ fn theme_preference_persists_across_reopen_and_falls_back_on_dirty_values() {
 }
 
 #[test]
+fn default_times_default_to_factory_and_persist_across_reopen() {
+    use fovea_core::storage::SETTING_DEFAULT_SCHEDULE_TIMES;
+    use fovea_core::{DefaultTimes, ScheduleKind, TimeOfDay};
+
+    let dir = TempDirGuard::new("prefs-default-times-reopen");
+    let db_path = dir.path().join("fovea.db");
+    let custom = DefaultTimes {
+        defer: TimeOfDay::new(8, 0).unwrap(),
+        planned: TimeOfDay::new(9, 30).unwrap(),
+        due: TimeOfDay::new(18, 45).unwrap(),
+    };
+
+    {
+        let mut storage = Storage::open(&db_path).expect("open file db");
+        let factory = storage.get_default_times().unwrap();
+        assert_eq!(factory, DefaultTimes::FACTORY);
+        assert_eq!(factory.defer.to_string(), "00:00");
+        assert_eq!(factory.planned.to_string(), "00:00");
+        assert_eq!(factory.due.to_string(), "17:00");
+
+        storage.set_default_times(custom).unwrap();
+        assert_eq!(storage.get_default_times().unwrap(), custom);
+        let first_modified = read_setting_modified_at(&storage, SETTING_DEFAULT_SCHEDULE_TIMES);
+
+        // Changing a single kind keeps the other two and advances `modified_at`.
+        let due_only = custom.with_kind(ScheduleKind::Due, TimeOfDay::new(21, 15).unwrap());
+        storage.set_default_times(due_only).unwrap();
+        assert_eq!(storage.get_default_times().unwrap(), due_only);
+        assert!(
+            read_setting_modified_at(&storage, SETTING_DEFAULT_SCHEDULE_TIMES) > first_modified,
+            "default times modified_at must advance monotonically"
+        );
+        let stored: String = storage
+            .connection()
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [SETTING_DEFAULT_SCHEDULE_TIMES],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored,
+            r#"{"defer":"08:00","planned":"09:30","due":"21:15"}"#
+        );
+    }
+
+    let reopened = Storage::open(&db_path).expect("reopen file db");
+    let persisted = reopened.get_default_times().unwrap();
+    assert_eq!(persisted.defer.to_string(), "08:00");
+    assert_eq!(persisted.planned.to_string(), "09:30");
+    assert_eq!(persisted.due.to_string(), "21:15");
+}
+
+#[test]
+fn default_times_fall_back_per_entry_on_bad_stored_values() {
+    use fovea_core::DefaultTimes;
+    use fovea_core::storage::SETTING_DEFAULT_SCHEDULE_TIMES;
+
+    let storage = Storage::open_in_memory().expect("in-memory storage");
+    let now = UtcTimestamp::now();
+    let write_raw = |raw: &str| {
+        storage
+            .connection()
+            .execute(
+                "INSERT INTO settings (key, value_json, modified_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (SETTING_DEFAULT_SCHEDULE_TIMES, raw, now.as_str()),
+            )
+            .unwrap();
+    };
+    let read = || {
+        let times = storage.get_default_times().unwrap();
+        (
+            times.defer.to_string(),
+            times.planned.to_string(),
+            times.due.to_string(),
+        )
+    };
+    let triple = |defer: &str, planned: &str, due: &str| {
+        (defer.to_string(), planned.to_string(), due.to_string())
+    };
+
+    // Anything that is not a JSON object decodes as the factory defaults.
+    for dirty in [
+        "",
+        "garbage",
+        "null",
+        "true",
+        "17",
+        "\"18:00\"",
+        "[\"08:00\",\"09:00\",\"18:00\"]",
+        "{\"due\":\"18:00\"",
+    ] {
+        write_raw(dirty);
+        assert_eq!(
+            storage.get_default_times().unwrap(),
+            DefaultTimes::FACTORY,
+            "dirty value '{dirty}' should fall back to the factory defaults"
+        );
+    }
+
+    // A valid entry survives next to missing, mistyped, or out-of-range siblings.
+    for (raw, expected) in [
+        ("{}", triple("00:00", "00:00", "17:00")),
+        (r#"{"due":"18:30"}"#, triple("00:00", "00:00", "18:30")),
+        (
+            r#"{"defer":"06:45","planned":"25:00","due":"18:30"}"#,
+            triple("06:45", "00:00", "18:30"),
+        ),
+        (
+            r#"{"defer":"8:05","planned":"09:60","due":1800}"#,
+            triple("08:05", "00:00", "17:00"),
+        ),
+        (
+            r#"{"defer":null,"planned":"7pm","due":"23:59","extra":"ignored"}"#,
+            triple("00:00", "00:00", "23:59"),
+        ),
+        (
+            r#" {"defer":"","planned":"12:00:00","due":"-1:00"} "#,
+            triple("00:00", "00:00", "17:00"),
+        ),
+    ] {
+        write_raw(raw);
+        assert_eq!(read(), expected, "stored value {raw}");
+    }
+}
+
+#[test]
+fn changing_default_times_never_rewrites_stored_schedule_times() {
+    use fovea_core::{CreateTaskInput, DefaultTimes, TimeOfDay, normalize_due_at};
+
+    let mut storage = Storage::open_in_memory().expect("in-memory storage");
+    let end_of_day = storage
+        .create_task(CreateTaskInput {
+            title: "旧的截止时刻".to_string(),
+            defer_at: Some(fovea_core::normalize_defer_at("2026-12-10T00:00").unwrap()),
+            planned_at: Some(fovea_core::normalize_defer_at("2026-12-11T00:00").unwrap()),
+            due_at: Some(normalize_due_at("2026-12-20T23:59").unwrap()),
+            ..CreateTaskInput::default()
+        })
+        .unwrap();
+    let factory_due = storage
+        .create_task(CreateTaskInput {
+            title: "出厂默认截止时刻".to_string(),
+            due_at: Some(normalize_due_at("2026-12-21").unwrap()),
+            ..CreateTaskInput::default()
+        })
+        .unwrap();
+    assert_eq!(
+        factory_due.due_at.as_ref().unwrap().as_str(),
+        "2026-12-21T17:00"
+    );
+
+    storage
+        .set_default_times(DefaultTimes {
+            defer: TimeOfDay::new(8, 0).unwrap(),
+            planned: TimeOfDay::new(9, 0).unwrap(),
+            due: TimeOfDay::new(12, 0).unwrap(),
+        })
+        .unwrap();
+
+    let reread = storage.get_task(end_of_day.id).unwrap().unwrap();
+    assert_eq!(reread.defer_at.unwrap().as_str(), "2026-12-10T00:00");
+    assert_eq!(reread.planned_at.unwrap().as_str(), "2026-12-11T00:00");
+    assert_eq!(reread.due_at.unwrap().as_str(), "2026-12-20T23:59");
+    let reread_factory = storage.get_task(factory_due.id).unwrap().unwrap();
+    assert_eq!(reread_factory.due_at.unwrap().as_str(), "2026-12-21T17:00");
+}
+
+#[test]
+fn json_export_and_import_transfers_default_times_to_fresh_storage() {
+    use fovea_core::storage::SETTING_DEFAULT_SCHEDULE_TIMES;
+    use fovea_core::{DefaultTimes, TimeOfDay};
+
+    let custom = DefaultTimes {
+        defer: TimeOfDay::new(7, 30).unwrap(),
+        planned: TimeOfDay::new(10, 0).unwrap(),
+        due: TimeOfDay::new(19, 0).unwrap(),
+    };
+    let mut source = Storage::open_in_memory().expect("source storage");
+    source.set_default_times(custom).unwrap();
+
+    let json = source.export_json().expect("export json");
+    assert!(json.contains(SETTING_DEFAULT_SCHEDULE_TIMES));
+
+    let mut target = Storage::open_in_memory().expect("target storage");
+    assert_eq!(target.get_default_times().unwrap(), DefaultTimes::FACTORY);
+    target.import_json(&json).expect("import json");
+    assert_eq!(target.get_default_times().unwrap(), custom);
+}
+
+#[test]
 fn global_quick_entry_hotkey_defaults_persists_and_disables_across_reopen() {
     let dir = TempDirGuard::new("prefs-hotkey-reopen");
     let db_path = dir.path().join("fovea.db");

@@ -1025,7 +1025,7 @@ mod tests {
             sort_key: "a0".to_string(),
             defer_at: Some(normalize_defer_at("2026-12-03").unwrap()),
             planned_at: None,
-            due_at: Some(normalize_due_at("2026-12-05").unwrap()),
+            due_at: Some(normalize_due_at("2026-12-05T23:59").unwrap()),
             flagged: true,
             estimated_minutes: Some(15),
             repeat_rule: None,

@@ -20,10 +20,10 @@ use chrono::NaiveDateTime;
 use cpui::{Color, IconName, Input, Key, KeyCode, Place, Rect, Ui};
 use fovea_core::domain::outline_text::{
     OutlineExportFormat, OutlineSummaryStats, ParsedOutlineDocument, export_project_to_outline,
-    export_tasks_to_outline, parse_structured_outline,
+    export_tasks_to_outline, parse_structured_outline_with_defaults,
 };
 use fovea_core::storage::OutlineImportTarget;
-use fovea_core::{Project, TaskItemView};
+use fovea_core::{DefaultTimes, Project, TaskItemView};
 
 use crate::theme::{COLOR_INBOX, COLOR_PROJECTS, Palette};
 use crate::widgets::outline_icon_button;
@@ -543,6 +543,8 @@ pub struct OutlineImportModalState {
     backdrop_pressed: bool,
     card_rect: Rect,
     textarea_was_focused: bool,
+    // Default times added to date-only `@due(...)` / `@defer(...)` / `@planned(...)` directives.
+    default_times: DefaultTimes,
     // Cached parse result keyed by `(draft_text, now_local)` to avoid redundant idle-frame work.
     cache_valid: bool,
     cached_text: String,
@@ -571,11 +573,21 @@ impl OutlineImportModalState {
             backdrop_pressed: false,
             card_rect: Rect::default(),
             textarea_was_focused: false,
+            default_times: DefaultTimes::FACTORY,
             cache_valid: false,
             cached_text: String::new(),
             cached_now: None,
             cached_doc: ParsedOutlineDocument::default(),
             cached_stats: OutlineSummaryStats::default(),
+        }
+    }
+
+    /// Sets the default times that date-only `@due(...)` / `@defer(...)` / `@planned(...)`
+    /// directives receive when the draft is parsed, re-parsing the draft if they changed.
+    pub fn set_default_times(&mut self, default_times: DefaultTimes) {
+        if self.default_times != default_times {
+            self.default_times = default_times;
+            self.cache_valid = false;
         }
     }
 
@@ -647,7 +659,11 @@ impl OutlineImportModalState {
             || self.cached_now != Some(now_local)
             || self.cached_text != self.draft_text;
         if needs_parse {
-            let doc = parse_structured_outline(&self.draft_text, now_local);
+            let doc = parse_structured_outline_with_defaults(
+                &self.draft_text,
+                now_local,
+                self.default_times,
+            );
             let stats = doc.stats();
             self.cached_text.clone_from(&self.draft_text);
             self.cached_now = Some(now_local);
@@ -1353,6 +1369,48 @@ mod tests {
             state.preview_summary(now),
             "已识别：1 个项目 · 2 条动作（含 1 条子动作、2 个标签）"
         );
+    }
+
+    #[test]
+    fn unit_modal_state_reparses_date_only_directives_when_default_times_change() {
+        use fovea_core::{DefaultTimes, TimeOfDay};
+
+        let now = sample_now();
+        let mut state = OutlineImportModalState::new();
+        state.open(
+            OutlineImportTarget::Inbox,
+            "收件箱",
+            Some(
+                "- [ ] 仅日期 @due(2026-12-20)\n- [ ] 写明时刻 @due(2026-12-20 09:00)".to_string(),
+            ),
+        );
+        let dues = |state: &mut OutlineImportModalState| -> Vec<String> {
+            let (doc, _) = state.ensure_parsed(now);
+            doc.root_tasks
+                .iter()
+                .map(|task| task.due_at.as_ref().unwrap().as_str().to_string())
+                .collect()
+        };
+
+        // Factory default for due dates until the host pushes the preference.
+        assert_eq!(dues(&mut state), ["2026-12-20T17:00", "2026-12-20T09:00"]);
+
+        // Changing the preference invalidates the cached parse of the unchanged draft.
+        let evening = DefaultTimes::FACTORY.with_kind(
+            fovea_core::ScheduleKind::Due,
+            TimeOfDay::new(21, 30).unwrap(),
+        );
+        state.set_default_times(evening);
+        assert_eq!(dues(&mut state), ["2026-12-20T21:30", "2026-12-20T09:00"]);
+
+        // The preference outlives closing and reopening the modal.
+        state.close();
+        state.open(
+            OutlineImportTarget::Inbox,
+            "收件箱",
+            Some("- [ ] 再次粘贴 @due(12/25)".to_string()),
+        );
+        assert_eq!(dues(&mut state), ["2026-12-25T21:30"]);
     }
 
     // -----------------------------------------------------------------------

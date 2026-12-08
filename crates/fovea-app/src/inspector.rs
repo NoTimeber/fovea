@@ -11,12 +11,12 @@ use cpui::{
     Align, Color, CursorIcon, Date, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
 };
 use fovea_core::{
-    CoreError, CoreResult, DefaultClockPolicy, FloatingLocalDateTime, Folder, InheritanceSource,
-    OrderMode, Project, ProjectStatus, ProjectSummary, ProjectType, RepeatRule,
+    CoreError, CoreResult, DefaultClockPolicy, DefaultTimes, FloatingLocalDateTime, Folder,
+    InheritanceSource, OrderMode, Project, ProjectStatus, ProjectSummary, ProjectType, RepeatRule,
     STANDARD_REMINDER_LEAD_MINUTES, ScheduleKind, ScheduleQuickOffset, TagSummary, Task,
-    TaskItemView, TaskLifecycleStatus, TaskNotificationConfig, TaskUrgency, UtcTimestamp,
-    WorkspaceCounts, apply_quick_offset, format_reminder_lead_short, format_reminder_lead_zh,
-    format_smart_datetime_preview, parse_smart_datetime,
+    TaskItemView, TaskLifecycleStatus, TaskNotificationConfig, TaskUrgency, TimeOfDay,
+    UtcTimestamp, WorkspaceCounts, apply_quick_offset_with_default, format_reminder_lead_short,
+    format_reminder_lead_zh, format_smart_datetime_preview, parse_smart_datetime,
 };
 use uuid::Uuid;
 
@@ -40,39 +40,41 @@ use crate::widgets::{canvas_activated, focusable_button_canvas, paint_solid_flag
 /// Quick estimated-duration presets rendered in the inspector's 5-segment capsule bar.
 const QUICK_DURATION_PRESETS: [u32; 4] = [5, 15, 30, 60];
 
-/// Common wall-clock presets `(hour, minute, label)` for Defer schedule calendar popovers.
-pub const DEFER_TIME_PRESETS: [(u32, u32, &str); 5] = [
-    (0, 0, "00:00"),
-    (9, 0, "09:00"),
-    (12, 0, "12:00"),
-    (14, 0, "14:00"),
-    (18, 0, "18:00"),
-];
+/// Common wall-clock presets `(hour, minute)` for Defer schedule calendar popovers, shown next
+/// to the configured default time for defer dates.
+pub const DEFER_TIME_PRESETS: [(u32, u32); 4] = [(9, 0), (12, 0), (14, 0), (18, 0)];
 
-/// Common wall-clock presets `(hour, minute, label)` for Planned schedule calendar popovers (`OPT-17`).
-pub const PLANNED_TIME_PRESETS: [(u32, u32, &str); 5] = [
-    (0, 0, "00:00"),
-    (9, 0, "09:00"),
-    (12, 0, "12:00"),
-    (14, 0, "14:00"),
-    (18, 0, "18:00"),
-];
+/// Common wall-clock presets `(hour, minute)` for Planned schedule calendar popovers (`OPT-17`),
+/// shown next to the configured default time for planned dates.
+pub const PLANNED_TIME_PRESETS: [(u32, u32); 4] = [(9, 0), (12, 0), (14, 0), (18, 0)];
 
-/// Common wall-clock presets `(hour, minute, label)` for Due schedule calendar popovers.
-pub const DUE_TIME_PRESETS: [(u32, u32, &str); 5] = [
-    (9, 0, "09:00"),
-    (12, 0, "12:00"),
-    (18, 0, "18:00"),
-    (21, 0, "21:00"),
-    (23, 59, "23:59"),
-];
+/// Common wall-clock presets `(hour, minute)` for Due schedule calendar popovers, shown next to
+/// the configured default time for due dates.
+pub const DUE_TIME_PRESETS: [(u32, u32); 4] = [(9, 0), (12, 0), (18, 0), (21, 0)];
 
-/// Returns the calendar popover wall-clock presets corresponding to `kind`.
-pub const fn schedule_time_presets(kind: ScheduleKind) -> &'static [(u32, u32, &'static str)] {
-    match kind {
+/// Returns the calendar popover wall-clock presets for `kind`: its common times plus the
+/// configured default time for that kind (see [`time_presets_with_default`]).
+pub fn schedule_time_presets(kind: ScheduleKind, default_times: DefaultTimes) -> Vec<TimeOfDay> {
+    let common: &[(u32, u32)] = match kind {
         ScheduleKind::Defer => &DEFER_TIME_PRESETS,
+        ScheduleKind::Planned => &PLANNED_TIME_PRESETS,
         ScheduleKind::Due => &DUE_TIME_PRESETS,
-    }
+    };
+    time_presets_with_default(common, default_times.for_kind(kind))
+}
+
+/// Merges `common` wall-clock presets with `default_time` (the configured default time of the
+/// field being edited) into chronological order without duplicates, so the default is always
+/// one click away whatever the user set it to.
+pub fn time_presets_with_default(common: &[(u32, u32)], default_time: TimeOfDay) -> Vec<TimeOfDay> {
+    let mut presets: Vec<TimeOfDay> = common
+        .iter()
+        .filter_map(|&(hour, minute)| TimeOfDay::new(hour, minute))
+        .collect();
+    presets.push(default_time);
+    presets.sort_unstable();
+    presets.dedup();
+    presets
 }
 
 /// Maximum accepted manual estimate in minutes (supports multi-week budgets while preventing typos).
@@ -430,6 +432,9 @@ pub struct TaskInspectorDrafts {
     /// Most recent local clock snapshot injected into [`render_inspector_panel`], used when
     /// flushing dirty natural-language date drafts outside of frame rendering.
     pub last_now_local: Option<NaiveDateTime>,
+    /// Most recent default times for date-only input injected into [`render_inspector_panel`],
+    /// used alongside [`Self::last_now_local`] when flushing dirty date drafts.
+    pub default_times: DefaultTimes,
 }
 
 impl TaskInspectorDrafts {
@@ -776,11 +781,10 @@ impl TaskInspectorDrafts {
         if self.planned_text == synced_planned_str {
             return (None, None);
         }
-        let parsed_res = match self.last_now_local {
-            Some(now) => parse_planned_schedule_input_at(&self.planned_text, now),
-            None => parse_planned_schedule_input(&self.planned_text),
-        };
-        match parsed_res {
+        let now_local = self
+            .last_now_local
+            .unwrap_or_else(|| chrono::Local::now().naive_local());
+        match parse_planned_schedule_input_at(&self.planned_text, now_local, self.default_times) {
             Ok(parsed) => {
                 self.planned_text = parsed
                     .as_ref()
@@ -844,9 +848,12 @@ impl TaskInspectorDrafts {
             }
         }
 
-        let parse_with_clock = |raw: &str, kind: ScheduleKind| match self.last_now_local {
-            Some(now) => parse_schedule_input_at(raw, kind, now),
-            None => parse_schedule_input(raw, kind),
+        let now_local = self
+            .last_now_local
+            .unwrap_or_else(|| chrono::Local::now().naive_local());
+        let default_times = self.default_times;
+        let parse_with_clock = |raw: &str, kind: ScheduleKind| {
+            parse_schedule_input_with_defaults(raw, kind, now_local, default_times)
         };
 
         let synced_defer_str = self
@@ -1025,6 +1032,9 @@ pub struct ProjectInspectorDrafts {
     /// Most recent local clock snapshot injected into [`render_inspector_panel`], used when
     /// flushing dirty natural-language date drafts outside of frame rendering.
     pub last_now_local: Option<NaiveDateTime>,
+    /// Most recent default times for date-only input injected into [`render_inspector_panel`],
+    /// used alongside [`Self::last_now_local`] when flushing dirty date drafts.
+    pub default_times: DefaultTimes,
 }
 
 impl ProjectInspectorDrafts {
@@ -1318,7 +1328,7 @@ impl ProjectInspectorDrafts {
         let now_local = self
             .last_now_local
             .unwrap_or_else(|| chrono::Local::now().naive_local());
-        match parse_planned_schedule_input_at(&self.planned_text, now_local) {
+        match parse_planned_schedule_input_at(&self.planned_text, now_local, self.default_times) {
             Ok(parsed) => {
                 self.planned_text = parsed
                     .as_ref()
@@ -1390,7 +1400,12 @@ impl ProjectInspectorDrafts {
         if skip != InspectorDirtySkip::ProjectDefer(project_id)
             && self.defer_text != synced_defer_str
         {
-            match parse_schedule_input_at(&self.defer_text, ScheduleKind::Defer, now_local) {
+            match parse_schedule_input_with_defaults(
+                &self.defer_text,
+                ScheduleKind::Defer,
+                now_local,
+                self.default_times,
+            ) {
                 Ok(parsed) => {
                     self.defer_text = parsed
                         .as_ref()
@@ -1416,7 +1431,12 @@ impl ProjectInspectorDrafts {
             .map(format_inspector_schedule)
             .unwrap_or_default();
         if skip != InspectorDirtySkip::ProjectDue(project_id) && self.due_text != synced_due_str {
-            match parse_schedule_input_at(&self.due_text, ScheduleKind::Due, now_local) {
+            match parse_schedule_input_with_defaults(
+                &self.due_text,
+                ScheduleKind::Due,
+                now_local,
+                self.default_times,
+            ) {
                 Ok(parsed) => {
                     self.due_text = parsed
                         .as_ref()
@@ -1544,6 +1564,8 @@ pub struct InspectorRenderContext<'a> {
     pub journal_mode: &'a str,
     pub now_local: NaiveDateTime,
     pub due_soon_days: u32,
+    /// Default times added to date-only defer / planned / due input (Preferences「日期与时间」).
+    pub default_times: DefaultTimes,
     pub can_indent_selected_task: bool,
     pub can_outdent_selected_task: bool,
 }
@@ -1576,6 +1598,8 @@ pub fn render_inspector_panel(
     let mut actions = Vec::new();
     state.task_drafts.last_now_local = Some(ctx.now_local);
     state.project_drafts.last_now_local = Some(ctx.now_local);
+    state.task_drafts.default_times = ctx.default_times;
+    state.project_drafts.default_times = ctx.default_times;
     let target = resolve_inspector_target(
         ctx.selected_task,
         ctx.context_project,
@@ -1963,6 +1987,7 @@ fn render_task_inspector(
             defer_inherited_hint.as_deref(),
             TaskUrgency::None,
             now_local,
+            drafts.default_times,
             actions,
         ) {
             actions.push(InspectorAction::SetTaskDefer {
@@ -2010,6 +2035,7 @@ fn render_task_inspector(
             task.planned_at.as_ref(),
             planned_inherited_hint.as_deref(),
             now_local,
+            drafts.default_times,
             actions,
         ) {
             planned_actions.push(InspectorPlannedAction::SetTaskPlanned {
@@ -2071,6 +2097,7 @@ fn render_task_inspector(
             due_inherited_hint.as_deref(),
             due_urgency,
             now_local,
+            drafts.default_times,
             actions,
         ) {
             actions.push(InspectorAction::SetTaskDue {
@@ -2493,6 +2520,7 @@ fn render_project_inspector(
             None,
             TaskUrgency::None,
             now_local,
+            drafts.default_times,
             actions,
         ) {
             actions.push(InspectorAction::SetProjectDefer {
@@ -2525,6 +2553,7 @@ fn render_project_inspector(
             project.planned_at.as_ref(),
             None,
             now_local,
+            drafts.default_times,
             actions,
         ) {
             planned_actions.push(InspectorPlannedAction::SetProjectPlanned {
@@ -2562,6 +2591,7 @@ fn render_project_inspector(
             Some("项目排期（推迟 / 计划 / 截止）会自动向下继承至子任务"),
             due_urgency,
             now_local,
+            drafts.default_times,
             actions,
         ) {
             actions.push(InspectorAction::SetProjectDue {
@@ -4398,6 +4428,7 @@ fn render_schedule_section(
     hint: Option<&str>,
     urgency: TaskUrgency,
     now_local: NaiveDateTime,
+    default_times: DefaultTimes,
     actions: &mut Vec<InspectorAction>,
 ) -> Option<Option<FloatingLocalDateTime>> {
     let mut result: Option<Option<FloatingLocalDateTime>> = None;
@@ -4490,7 +4521,12 @@ fn render_schedule_section(
                     *was_focused = out.focused;
 
                     if out.submitted || out.blurred {
-                        match parse_schedule_input_at(draft, kind, now_local) {
+                        match parse_schedule_input_with_defaults(
+                            draft,
+                            kind,
+                            now_local,
+                            default_times,
+                        ) {
                             Ok(parsed) => {
                                 *draft = parsed
                                     .as_ref()
@@ -4524,7 +4560,7 @@ fn render_schedule_section(
                             if ui.calendar(&mut picked_date).changed()
                                 && let Some(date) = picked_date
                             {
-                                match date_from_calendar(date, own_value, kind) {
+                                match date_from_calendar(date, own_value, kind, default_times) {
                                     Ok(dt) => {
                                         result = Some(Some(dt));
                                         ui.close_popover();
@@ -4546,6 +4582,7 @@ fn render_schedule_section(
                                 own_value,
                                 today,
                                 labels.time_preset_aria_prefix,
+                                default_times,
                             ) {
                                 result = Some(Some(updated));
                             }
@@ -4555,7 +4592,7 @@ fn render_schedule_section(
         });
 
         // Live natural-language / shorthand parsing preview beneath the date input
-        match preview_schedule_input(draft, kind, now_local) {
+        match preview_schedule_input(draft, kind, now_local, default_times) {
             ScheduleInputPreview::Hidden => {}
             ScheduleInputPreview::Resolved { preview, .. } => {
                 ui.text(&preview)
@@ -4585,9 +4622,15 @@ fn render_schedule_section(
         }
 
         // 5-segment OmniFocus quick offset bar: `今天 | +1 天 | +1 周 | +1 个月 | ✕`
-        if let Some(quick_result) =
-            quick_date_offset_bar(ui, palette, own_value, today, kind, labels, actions)
-        {
+        if let Some(quick_result) = quick_date_offset_bar(
+            ui,
+            palette,
+            own_value,
+            today,
+            default_times.for_kind(kind),
+            labels,
+            actions,
+        ) {
             result = Some(quick_result);
         }
     });
@@ -4597,8 +4640,8 @@ fn render_schedule_section(
 
 /// Reusable planned-date schedule section (`计划`, `OPT-17`) placed between `推迟` and `截止`.
 ///
-/// Supports `OPT-06` natural-language shorthands (defaulting date-only inputs to `00:00` via
-/// `DefaultClockPolicy::DeferStartOfDay`), live gray parsing preview, `ui.calendar` popover with
+/// Supports `OPT-06` natural-language shorthands (filling date-only inputs with the configured
+/// default time for planned dates), live gray parsing preview, `ui.calendar` popover with
 /// `PLANNED_TIME_PRESETS`, inherited planned-date hints, and the 5-segment quick offset bar
 /// (`今天 | +1 天 | +1 周 | +1 个月 | ✕`). Never renders red overdue warnings.
 #[allow(clippy::too_many_arguments)]
@@ -4612,6 +4655,7 @@ fn render_planned_schedule_section(
     own_value: Option<&FloatingLocalDateTime>,
     hint: Option<&str>,
     now_local: NaiveDateTime,
+    default_times: DefaultTimes,
     actions: &mut Vec<InspectorAction>,
 ) -> Option<Option<FloatingLocalDateTime>> {
     let mut result: Option<Option<FloatingLocalDateTime>> = None;
@@ -4638,7 +4682,7 @@ fn render_planned_schedule_section(
             *was_focused = focused;
 
             if resp.submitted() || blurred {
-                match parse_planned_schedule_input_at(draft, now_local) {
+                match parse_planned_schedule_input_at(draft, now_local, default_times) {
                     Ok(parsed) => {
                         *draft = parsed
                             .as_ref()
@@ -4671,7 +4715,7 @@ fn render_planned_schedule_section(
                     if ui.calendar(&mut picked_date).changed()
                         && let Some(date) = picked_date
                     {
-                        match planned_date_from_calendar(date, own_value) {
+                        match planned_date_from_calendar(date, own_value, default_times) {
                             Ok(dt) => {
                                 result = Some(Some(dt));
                                 ui.close_popover();
@@ -4691,6 +4735,7 @@ fn render_planned_schedule_section(
                         own_value,
                         today,
                         labels.time_preset_aria_prefix,
+                        default_times,
                     ) {
                         result = Some(Some(updated));
                     }
@@ -4699,7 +4744,7 @@ fn render_planned_schedule_section(
         });
 
         // Live natural-language / shorthand parsing preview beneath the date input
-        match preview_planned_schedule_input(draft, now_local) {
+        match preview_planned_schedule_input(draft, now_local, default_times) {
             ScheduleInputPreview::Hidden => {}
             ScheduleInputPreview::Resolved { preview, .. } => {
                 ui.text(&preview)
@@ -4729,7 +4774,7 @@ fn render_planned_schedule_section(
             palette,
             own_value,
             today,
-            ScheduleKind::Defer,
+            default_times.planned,
             labels,
             actions,
         ) {
@@ -4741,79 +4786,29 @@ fn render_planned_schedule_section(
 }
 
 /// Renders the compact wall-clock preset capsule strip for Planned calendar popovers (`OPT-17`):
-/// `00:00 | 09:00 | 12:00 | 14:00 | 18:00`.
+/// the configured default time for planned dates plus `09:00 | 12:00 | 14:00 | 18:00`.
 pub fn render_planned_time_preset_bar(
     ui: &mut Ui<'_>,
     palette: &Palette,
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
     aria_prefix: &str,
+    default_times: DefaultTimes,
 ) -> Option<FloatingLocalDateTime> {
-    let presets = &PLANNED_TIME_PRESETS;
-    let current_hm = current.map(|dt| {
-        let t = dt.time();
-        (t.hour(), t.minute())
-    });
-    let mut chosen = None;
-
-    ui.column().w_fill().gap(4).children(|ui| {
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .children(|ui| {
-                ui.text("时刻预设")
-                    .text_size(11)
-                    .font_medium()
-                    .text_color(palette.text_secondary);
-                if let Some(dt) = current {
-                    ui.text(dt.time_part())
-                        .text_size(11)
-                        .mono()
-                        .text_color(palette.text_muted);
-                }
-            });
-
-        ui.row()
-            .w_fill()
-            .h(26)
-            .p(1)
-            .bg(palette.inspector_field_bg)
-            .rounded(6)
-            .items_center()
-            .children(|ui| {
-                for (idx, &(hour, minute, label)) in presets.iter().enumerate() {
-                    if idx > 0 {
-                        let prev = presets[idx - 1];
-                        let prev_active = current_hm == Some((prev.0, prev.1));
-                        let this_active = current_hm == Some((hour, minute));
-                        let div_color = if prev_active || this_active {
-                            COLOR_TRANSPARENT
-                        } else {
-                            palette.inspector_seg_divider
-                        };
-                        ui.container(Style::default().w(1).h(12).bg(div_color));
-                    }
-
-                    let active = current_hm == Some((hour, minute));
-                    let aria = format!("{aria_prefix}：{label}");
-                    let tip = format!("将时刻设为 {label}");
-                    if segment_text_button(
-                        ui, palette, label, &aria, &tip, active, false, 44.0, 24.0,
-                    ) && let Ok(dt) = apply_time_preset(current, today, hour, minute)
-                    {
-                        chosen = Some(dt);
-                    }
-                }
-            });
-    });
-
-    chosen
+    render_calendar_time_preset_bar(
+        ui,
+        palette,
+        ScheduleKind::Planned,
+        current,
+        today,
+        aria_prefix,
+        default_times,
+    )
 }
 
-/// Renders the compact wall-clock preset capsule strip at the bottom of a calendar popover:
-/// - Defer: `00:00 | 09:00 | 12:00 | 14:00 | 18:00`
-/// - Due:   `09:00 | 12:00 | 18:00 | 21:00 | 23:59`
+/// Renders the compact wall-clock preset capsule strip at the bottom of a calendar popover: the
+/// configured default time for `kind` merged chronologically with its common times
+/// (Defer / Planned: `09:00 | 12:00 | 14:00 | 18:00`; Due: `09:00 | 12:00 | 18:00 | 21:00`).
 ///
 /// Clicking any preset updates the field's wall-clock time immediately (retaining `current`'s date
 /// if set, or defaulting to `today` when unset).
@@ -4824,8 +4819,9 @@ pub fn render_calendar_time_preset_bar(
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
     aria_prefix: &str,
+    default_times: DefaultTimes,
 ) -> Option<FloatingLocalDateTime> {
-    let presets = schedule_time_presets(kind);
+    let presets = schedule_time_presets(kind, default_times);
     let current_hm = current.map(|dt| {
         let t = dt.time();
         (t.hour(), t.minute())
@@ -4858,10 +4854,11 @@ pub fn render_calendar_time_preset_bar(
             .rounded(6)
             .items_center()
             .children(|ui| {
-                for (idx, &(hour, minute, label)) in presets.iter().enumerate() {
+                for (idx, preset) in presets.iter().enumerate() {
+                    let (hour, minute) = preset.hour_minute();
+                    let label = preset.to_string();
                     if idx > 0 {
-                        let prev = presets[idx - 1];
-                        let prev_active = current_hm == Some((prev.0, prev.1));
+                        let prev_active = current_hm == Some(presets[idx - 1].hour_minute());
                         let this_active = current_hm == Some((hour, minute));
                         let div_color = if prev_active || this_active {
                             COLOR_TRANSPARENT
@@ -4875,7 +4872,7 @@ pub fn render_calendar_time_preset_bar(
                     let aria = format!("{aria_prefix}：{label}");
                     let tip = format!("将时刻设为 {label}");
                     if segment_text_button(
-                        ui, palette, label, &aria, &tip, active, false, 44.0, 24.0,
+                        ui, palette, &label, &aria, &tip, active, false, 44.0, 24.0,
                     ) && let Ok(dt) = apply_time_preset(current, today, hour, minute)
                     {
                         chosen = Some(dt);
@@ -4894,7 +4891,7 @@ fn quick_date_offset_bar(
     palette: &Palette,
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
-    kind: ScheduleKind,
+    default_time: TimeOfDay,
     labels: &ScheduleSectionLabels<'_>,
     actions: &mut Vec<InspectorAction>,
 ) -> Option<Option<FloatingLocalDateTime>> {
@@ -4946,7 +4943,7 @@ fn quick_date_offset_bar(
                     );
                 }
                 if segment_text_button(ui, palette, text, aria, tip, false, false, 50.0, 20.0) {
-                    match apply_quick_offset(current, today, offset, kind) {
+                    match apply_quick_offset_with_default(current, today, offset, default_time) {
                         Ok(dt) => next_value = Some(Some(dt)),
                         Err(err) => {
                             actions.push(InspectorAction::ReportValidationError(err.to_string()));
@@ -5190,98 +5187,90 @@ pub enum ScheduleInputPreview {
     Invalid(String),
 }
 
-/// Parses a user-typed defer/due schedule string relative to `now` using the smart natural-language
-/// and shorthand parser (`""` -> `Ok(None)`).
+/// Parses a user-typed defer / planned / due schedule string relative to `now` using the smart
+/// natural-language and shorthand parser (`""` -> `Ok(None)`), filling date-only input with the
+/// configured default time for `kind`. A time typed by the user always wins.
+pub fn parse_schedule_input_with_defaults(
+    raw: &str,
+    kind: ScheduleKind,
+    now: NaiveDateTime,
+    default_times: DefaultTimes,
+) -> Result<Option<FloatingLocalDateTime>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_smart_datetime(trimmed, now, default_times.clock_policy(kind))
+        .map(Some)
+        .map_err(|_| match kind {
+            ScheduleKind::Planned => {
+                "计划日期格式无效，支持 YYYY-MM-DD HH:MM 或简写（如 明天、周五、+2d、12/20）。"
+                    .to_string()
+            }
+            ScheduleKind::Defer | ScheduleKind::Due => {
+                "日期格式无效，支持 YYYY-MM-DD HH:MM 或简写（如 明天 18:00、+3d、下周一、12/20）。"
+                    .to_string()
+            }
+        })
+}
+
+/// Parses a user-typed defer/due schedule string relative to `now` with the factory default
+/// times (`""` -> `Ok(None)`).
+///
+/// Kept with this exact signature for [`crate::inline_edit::ScheduleParserFn`] callbacks; callers
+/// that have the user's preference at hand use [`parse_schedule_input_with_defaults`].
 pub fn parse_schedule_input_at(
     raw: &str,
     kind: ScheduleKind,
     now: NaiveDateTime,
 ) -> Result<Option<FloatingLocalDateTime>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    parse_smart_datetime(trimmed, now, DefaultClockPolicy::for_kind(kind))
-        .map(Some)
-        .map_err(|_| {
-            "日期格式无效，支持 YYYY-MM-DD HH:MM 或简写（如 明天 18:00、+3d、下周一、12/20）。"
-                .to_string()
-        })
-}
-
-/// Parses a user-typed defer/due schedule string relative to the current local wall-clock time
-/// (`""` -> `Ok(None)`).
-pub fn parse_schedule_input(
-    raw: &str,
-    kind: ScheduleKind,
-) -> Result<Option<FloatingLocalDateTime>, String> {
-    parse_schedule_input_at(raw, kind, chrono::Local::now().naive_local())
+    parse_schedule_input_with_defaults(raw, kind, now, DefaultTimes::FACTORY)
 }
 
 /// Parses a user-typed planned schedule string relative to `now` using the smart natural-language
-/// parser with soft start-of-day defaults (`DefaultClockPolicy::DeferStartOfDay`, `00:00`, `OPT-17`).
+/// parser, filling date-only input with the configured default time for planned dates (`OPT-17`).
 pub fn parse_planned_schedule_input_at(
     raw: &str,
     now: NaiveDateTime,
+    default_times: DefaultTimes,
 ) -> Result<Option<FloatingLocalDateTime>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    parse_smart_datetime(trimmed, now, DefaultClockPolicy::DeferStartOfDay)
-        .map(Some)
-        .map_err(|_| {
-            "计划日期格式无效，支持 YYYY-MM-DD HH:MM 或简写（如 明天、周五、+2d、12/20）。"
-                .to_string()
-        })
-}
-
-/// Parses a user-typed planned schedule string relative to the current local wall-clock time (`OPT-17`).
-pub fn parse_planned_schedule_input(raw: &str) -> Result<Option<FloatingLocalDateTime>, String> {
-    parse_planned_schedule_input_at(raw, chrono::Local::now().naive_local())
+    parse_schedule_input_with_defaults(raw, ScheduleKind::Planned, now, default_times)
 }
 
 /// Computes the live parsing preview for an in-progress planned-date text draft (`OPT-17`).
-pub fn preview_planned_schedule_input(draft: &str, now: NaiveDateTime) -> ScheduleInputPreview {
-    let trimmed = draft.trim();
-    if trimmed.is_empty() {
-        return ScheduleInputPreview::Hidden;
-    }
-    match parse_smart_datetime(trimmed, now, DefaultClockPolicy::DeferStartOfDay) {
-        Ok(parsed) => {
-            if trimmed == format_inspector_schedule(&parsed) {
-                ScheduleInputPreview::Hidden
-            } else {
-                let preview = format_smart_datetime_preview(parsed.to_naive(), now);
-                ScheduleInputPreview::Resolved { parsed, preview }
-            }
-        }
-        Err(_) => {
-            ScheduleInputPreview::Invalid("无法识别日期，支持：明天、周五、+2d、12/20".to_string())
-        }
-    }
+pub fn preview_planned_schedule_input(
+    draft: &str,
+    now: NaiveDateTime,
+    default_times: DefaultTimes,
+) -> ScheduleInputPreview {
+    preview_schedule_input(draft, ScheduleKind::Planned, now, default_times)
 }
 
 /// Applies a quick schedule offset (`今天` / `+1 天` / `+1 周` / `+1 个月`) to a planned date
-/// (`OPT-17`), preserving existing custom `HH:MM` or defaulting to `00:00`.
+/// (`OPT-17`), preserving existing custom `HH:MM` or using the configured default time for
+/// planned dates.
 pub fn apply_planned_quick_offset(
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
     offset: ScheduleQuickOffset,
+    default_times: DefaultTimes,
 ) -> CoreResult<FloatingLocalDateTime> {
-    apply_quick_offset(current, today, offset, ScheduleKind::Defer)
+    apply_quick_offset_with_default(current, today, offset, default_times.planned)
 }
 
 /// Converts a `cpui::Date` selected from a calendar popup into a planned [`FloatingLocalDateTime`]
-/// (`OPT-17`), preserving existing custom `HH:MM` or defaulting to `00:00`.
+/// (`OPT-17`), preserving existing custom `HH:MM` or using the configured default time for
+/// planned dates.
 pub fn planned_date_from_calendar(
     cpui_date: Date,
     current: Option<&FloatingLocalDateTime>,
+    default_times: DefaultTimes,
 ) -> CoreResult<FloatingLocalDateTime> {
-    date_from_calendar(cpui_date, current, ScheduleKind::Defer)
+    date_from_calendar(cpui_date, current, ScheduleKind::Planned, default_times)
 }
 
-/// Computes the live parsing preview shown beneath a schedule text input as the user types.
+/// Computes the live parsing preview shown beneath a schedule text input as the user types,
+/// resolving date-only drafts with the configured default time for `kind`.
 ///
 /// Returns [`ScheduleInputPreview::Hidden`] when the input is blank or already matches the
 /// canonical `YYYY-MM-DD HH:MM` display format so settled values stay visually uncluttered.
@@ -5289,12 +5278,13 @@ pub fn preview_schedule_input(
     draft: &str,
     kind: ScheduleKind,
     now: NaiveDateTime,
+    default_times: DefaultTimes,
 ) -> ScheduleInputPreview {
     let trimmed = draft.trim();
     if trimmed.is_empty() {
         return ScheduleInputPreview::Hidden;
     }
-    match parse_smart_datetime(trimmed, now, DefaultClockPolicy::for_kind(kind)) {
+    match parse_smart_datetime(trimmed, now, default_times.clock_policy(kind)) {
         Ok(parsed) => {
             if trimmed == format_inspector_schedule(&parsed) {
                 ScheduleInputPreview::Hidden
@@ -5303,9 +5293,12 @@ pub fn preview_schedule_input(
                 ScheduleInputPreview::Resolved { parsed, preview }
             }
         }
-        Err(_) => ScheduleInputPreview::Invalid(
-            "无法识别日期，支持：明天 18:00、+3d、下周一、12/20".to_string(),
-        ),
+        Err(_) => ScheduleInputPreview::Invalid(match kind {
+            ScheduleKind::Planned => "无法识别日期，支持：明天、周五、+2d、12/20".to_string(),
+            ScheduleKind::Defer | ScheduleKind::Due => {
+                "无法识别日期，支持：明天 18:00、+3d、下周一、12/20".to_string()
+            }
+        }),
     }
 }
 
@@ -5322,11 +5315,13 @@ pub fn apply_time_preset(
 }
 
 /// Converts a `cpui::Date` selected from a calendar popup into a [`FloatingLocalDateTime`],
-/// preserving any existing custom `HH:MM` or falling back to `kind.default_time()`.
+/// preserving any existing custom `HH:MM` or falling back to the configured default time for
+/// `kind`.
 pub fn date_from_calendar(
     cpui_date: Date,
     current: Option<&FloatingLocalDateTime>,
     kind: ScheduleKind,
+    default_times: DefaultTimes,
 ) -> CoreResult<FloatingLocalDateTime> {
     let naive = NaiveDate::from_ymd_opt(
         cpui_date.year(),
@@ -5339,7 +5334,7 @@ pub fn date_from_calendar(
             let t = existing.time();
             (t.hour(), t.minute())
         }
-        None => kind.default_time(),
+        None => default_times.for_kind(kind).hour_minute(),
     };
     FloatingLocalDateTime::from_date_and_time(naive, hour, minute)
 }
@@ -5421,9 +5416,10 @@ mod tests {
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{App, Context, Date, Key, Locale, Offscreen, Shortcut, Theme, Ui};
     use fovea_core::{
-        EffectiveTaskAttributes, FloatingLocalDateTime, OrderMode, Project, ProjectStatus,
-        ProjectSummary, ProjectType, ScheduleKind, Task, TaskAvailability, TaskItemView,
-        UtcTimestamp, WorkspaceCounts, normalize_defer_at, normalize_due_at,
+        DefaultTimes, EffectiveTaskAttributes, FloatingLocalDateTime, OrderMode, Project,
+        ProjectStatus, ProjectSummary, ProjectType, ScheduleKind, Task, TaskAvailability,
+        TaskItemView, TimeOfDay, UtcTimestamp, WorkspaceCounts, normalize_defer_at,
+        normalize_due_at,
     };
     use uuid::Uuid;
 
@@ -5433,51 +5429,188 @@ mod tests {
     use super::{
         DEFER_TIME_PRESETS, DUE_TIME_PRESETS, InspectorAction, InspectorRenderContext,
         InspectorState, ScheduleInputPreview, apply_time_preset, date_from_calendar,
-        parse_estimated_minutes_input, parse_schedule_input, parse_schedule_input_at,
-        preview_schedule_input, render_inspector_panel, schedule_time_presets, to_cpui_date,
+        parse_estimated_minutes_input, parse_schedule_input_at, parse_schedule_input_with_defaults,
+        preview_schedule_input, render_inspector_panel, schedule_time_presets,
+        time_presets_with_default, to_cpui_date,
     };
+
+    /// Non-factory default times used to prove that the preference, not a constant, is applied.
+    fn custom_default_times() -> DefaultTimes {
+        DefaultTimes {
+            defer: TimeOfDay::new(8, 0).unwrap(),
+            planned: TimeOfDay::new(9, 30).unwrap(),
+            due: TimeOfDay::new(18, 45).unwrap(),
+        }
+    }
 
     #[test]
     fn parses_schedule_inputs_with_defer_and_due_default_times() {
-        assert_eq!(parse_schedule_input("", ScheduleKind::Defer).unwrap(), None);
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 15, 0)
+            .unwrap();
+        let parse = |raw: &str, kind: ScheduleKind| parse_schedule_input_at(raw, kind, now);
+
+        assert_eq!(parse("", ScheduleKind::Defer).unwrap(), None);
+        assert_eq!(parse("   ", ScheduleKind::Due).unwrap(), None);
         assert_eq!(
-            parse_schedule_input("   ", ScheduleKind::Due).unwrap(),
-            None
-        );
-        assert_eq!(
-            parse_schedule_input("2026-12-10", ScheduleKind::Defer)
+            parse("2026-12-10", ScheduleKind::Defer)
                 .unwrap()
                 .unwrap()
                 .as_str(),
             "2026-12-10T00:00"
         );
         assert_eq!(
-            parse_schedule_input("2026-12-10", ScheduleKind::Due)
+            parse("2026-12-10", ScheduleKind::Due)
                 .unwrap()
                 .unwrap()
                 .as_str(),
-            "2026-12-10T23:59"
+            "2026-12-10T17:00"
         );
         assert_eq!(
-            parse_schedule_input("2026-12-10 14:30", ScheduleKind::Due)
+            parse("2026-12-10 14:30", ScheduleKind::Due)
                 .unwrap()
                 .unwrap()
                 .as_str(),
             "2026-12-10T14:30"
         );
         assert_eq!(
-            parse_schedule_input("2026/12/10", ScheduleKind::Defer)
+            parse("2026/12/10", ScheduleKind::Defer)
                 .unwrap()
                 .unwrap()
                 .as_str(),
             "2026-12-10T00:00"
         );
         assert!(
-            parse_schedule_input("not-a-date", ScheduleKind::Due)
+            parse("not-a-date", ScheduleKind::Due)
                 .unwrap_err()
                 .contains("日期格式无效")
         );
-        assert!(parse_schedule_input("2026-02-30", ScheduleKind::Defer).is_err());
+        assert!(parse("2026-02-30", ScheduleKind::Defer).is_err());
+    }
+
+    #[test]
+    fn date_only_schedule_inputs_use_the_configured_default_time_of_each_kind() {
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 15, 0)
+            .unwrap();
+        let times = custom_default_times();
+        let parse = |raw: &str, kind: ScheduleKind| {
+            parse_schedule_input_with_defaults(raw, kind, now, times)
+                .unwrap()
+                .unwrap()
+                .as_str()
+                .to_string()
+        };
+
+        for (kind, time) in [
+            (ScheduleKind::Defer, "08:00"),
+            (ScheduleKind::Planned, "09:30"),
+            (ScheduleKind::Due, "18:45"),
+        ] {
+            assert_eq!(parse("明天", kind), format!("2026-12-09T{time}"));
+            assert_eq!(parse("12/20", kind), format!("2026-12-20T{time}"));
+            assert_eq!(parse("+3d", kind), format!("2026-12-11T{time}"));
+            assert_eq!(parse("2026-12-20", kind), format!("2026-12-20T{time}"));
+            // A time typed by the user always wins.
+            assert_eq!(parse("明天 07:15", kind), "2026-12-09T07:15");
+            assert_eq!(parse("2026-12-20 23:59", kind), "2026-12-20T23:59");
+            assert_eq!(parse("12/20 00:00", kind), "2026-12-20T00:00");
+
+            // Live preview resolves with the same default.
+            assert_eq!(
+                preview_schedule_input("+3d", kind, now, times),
+                ScheduleInputPreview::Resolved {
+                    parsed: FloatingLocalDateTime::parse_datetime(&format!("2026-12-11T{time}"))
+                        .unwrap(),
+                    preview: format!("→ 2026-12-11 周五 {time}"),
+                }
+            );
+
+            // Picking a day in the calendar popover on an empty field uses it too...
+            let picked = Date::new(2026, 12, 20).unwrap();
+            assert_eq!(
+                date_from_calendar(picked, None, kind, times)
+                    .unwrap()
+                    .as_str(),
+                format!("2026-12-20T{time}")
+            );
+            // ...while an existing value keeps its own time.
+            let existing = normalize_due_at("2026-12-05T09:15").unwrap();
+            assert_eq!(
+                date_from_calendar(picked, Some(&existing), kind, times)
+                    .unwrap()
+                    .as_str(),
+                "2026-12-20T09:15"
+            );
+        }
+
+        // Kind-specific validation hints survive the unified parser.
+        assert!(
+            parse_schedule_input_with_defaults("无效", ScheduleKind::Planned, now, times)
+                .unwrap_err()
+                .contains("计划日期格式无效")
+        );
+        assert!(
+            parse_schedule_input_with_defaults("无效", ScheduleKind::Due, now, times)
+                .unwrap_err()
+                .starts_with("日期格式无效")
+        );
+    }
+
+    #[test]
+    fn time_preset_pills_always_include_the_configured_default_time() {
+        let labels = |presets: Vec<TimeOfDay>| -> Vec<String> {
+            presets.iter().map(ToString::to_string).collect()
+        };
+
+        // Factory defaults: defer / planned 00:00, due 17:00.
+        let factory = DefaultTimes::FACTORY;
+        assert_eq!(
+            labels(schedule_time_presets(ScheduleKind::Defer, factory)),
+            ["00:00", "09:00", "12:00", "14:00", "18:00"]
+        );
+        assert_eq!(
+            labels(schedule_time_presets(ScheduleKind::Planned, factory)),
+            ["00:00", "09:00", "12:00", "14:00", "18:00"]
+        );
+        assert_eq!(
+            labels(schedule_time_presets(ScheduleKind::Due, factory)),
+            ["09:00", "12:00", "17:00", "18:00", "21:00"]
+        );
+
+        // A configured default is merged chronologically...
+        let custom = custom_default_times();
+        assert_eq!(
+            labels(schedule_time_presets(ScheduleKind::Defer, custom)),
+            ["08:00", "09:00", "12:00", "14:00", "18:00"]
+        );
+        assert_eq!(
+            labels(schedule_time_presets(ScheduleKind::Planned, custom)),
+            ["09:00", "09:30", "12:00", "14:00", "18:00"]
+        );
+        assert_eq!(
+            labels(schedule_time_presets(ScheduleKind::Due, custom)),
+            ["09:00", "12:00", "18:00", "18:45", "21:00"]
+        );
+
+        // ...an end-of-day due default restores the classic 23:59 pill...
+        let end_of_day = factory.with_kind(ScheduleKind::Due, TimeOfDay::new(23, 59).unwrap());
+        assert_eq!(
+            labels(schedule_time_presets(ScheduleKind::Due, end_of_day)),
+            ["09:00", "12:00", "18:00", "21:00", "23:59"]
+        );
+
+        // ...and a default equal to a common time is not duplicated.
+        assert_eq!(
+            labels(time_presets_with_default(
+                &DUE_TIME_PRESETS,
+                TimeOfDay::new(18, 0).unwrap()
+            )),
+            ["09:00", "12:00", "18:00", "21:00"]
+        );
+        assert_eq!(DEFER_TIME_PRESETS.len(), 4);
     }
 
     #[test]
@@ -5487,30 +5620,31 @@ mod tests {
             .and_hms_opt(10, 15, 0)
             .unwrap();
 
+        let factory = DefaultTimes::FACTORY;
         assert_eq!(
-            preview_schedule_input("", ScheduleKind::Due, now),
+            preview_schedule_input("", ScheduleKind::Due, now, factory),
             ScheduleInputPreview::Hidden
         );
         assert_eq!(
-            preview_schedule_input("2026-12-09 18:00", ScheduleKind::Due, now),
+            preview_schedule_input("2026-12-09 18:00", ScheduleKind::Due, now, factory),
             ScheduleInputPreview::Hidden
         );
         assert_eq!(
-            preview_schedule_input("明天 18:00", ScheduleKind::Due, now),
+            preview_schedule_input("明天 18:00", ScheduleKind::Due, now, factory),
             ScheduleInputPreview::Resolved {
                 parsed: normalize_due_at("2026-12-09T18:00").unwrap(),
                 preview: "→ 2026-12-09 周三 18:00".to_string(),
             }
         );
         assert_eq!(
-            preview_schedule_input("+3d", ScheduleKind::Due, now),
+            preview_schedule_input("+3d", ScheduleKind::Due, now, factory),
             ScheduleInputPreview::Resolved {
-                parsed: normalize_due_at("2026-12-11T23:59").unwrap(),
-                preview: "→ 2026-12-11 周五 23:59".to_string(),
+                parsed: normalize_due_at("2026-12-11T17:00").unwrap(),
+                preview: "→ 2026-12-11 周五 17:00".to_string(),
             }
         );
         assert!(matches!(
-            preview_schedule_input("明天 25:99", ScheduleKind::Due, now),
+            preview_schedule_input("明天 25:99", ScheduleKind::Due, now, factory),
             ScheduleInputPreview::Invalid(_)
         ));
         assert_eq!(
@@ -5520,12 +5654,6 @@ mod tests {
                 .as_str(),
             "2026-12-11T00:00"
         );
-
-        assert_eq!(
-            schedule_time_presets(ScheduleKind::Defer),
-            &DEFER_TIME_PRESETS
-        );
-        assert_eq!(schedule_time_presets(ScheduleKind::Due), &DUE_TIME_PRESETS);
 
         let today = now.date();
         let fresh = apply_time_preset(None, today, 18, 0).unwrap();
@@ -5734,6 +5862,7 @@ mod tests {
                 journal_mode: "wal",
                 now_local: self.now_local,
                 due_soon_days: 2,
+                default_times: DefaultTimes::FACTORY,
                 can_indent_selected_task: false,
                 can_outdent_selected_task: false,
             };
@@ -5915,16 +6044,16 @@ mod tests {
         );
         proj_ctx.input.text.push_str("+3d");
         assert!(proj_ctx.frame(&mut target, &mut proj_app).drawn);
-        assert!(has_label_text(&proj_ctx, "→ 2026-12-11 周五 23:59"));
+        assert!(has_label_text(&proj_ctx, "→ 2026-12-11 周五 17:00"));
         proj_ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
         proj_ctx.input.push_key(Key::Enter);
         assert!(proj_ctx.frame(&mut target, &mut proj_app).drawn);
         assert!(proj_ctx.frame(&mut target, &mut proj_app).drawn);
         assert_eq!(
             proj_app.project_due().map(FloatingLocalDateTime::as_str),
-            Some("2026-12-11T23:59")
+            Some("2026-12-11T17:00")
         );
-        assert_eq!(proj_app.state.project_drafts.due_text, "2026-12-11 23:59");
+        assert_eq!(proj_app.state.project_drafts.due_text, "2026-12-11 17:00");
     }
 
     #[test]
@@ -5939,7 +6068,8 @@ mod tests {
         let mut app = InspectorHarness::with_task(&theme, now);
         settle_frames(&mut ctx, &mut target, &mut app);
 
-        // 1. Open Due calendar popover and verify all 5 Due time presets exist.
+        // 1. Open Due calendar popover and verify all 5 Due time presets exist (the factory
+        //    default 17:00 merged with the common times).
         click_node(
             &mut ctx,
             &mut target,
@@ -5947,7 +6077,7 @@ mod tests {
             Role::Button,
             "选择截止日期",
         );
-        for label in ["09:00", "12:00", "18:00", "21:00", "23:59"] {
+        for label in ["09:00", "12:00", "17:00", "18:00", "21:00"] {
             assert!(
                 find_node_bounds(&ctx, Role::Button, &format!("截止时刻：{label}")).is_some(),
                 "expected due time preset button {label}"
@@ -6066,20 +6196,23 @@ mod tests {
     #[test]
     fn calendar_conversion_preserves_custom_time_or_applies_kind_default() {
         let picked = Date::new(2026, 12, 20).unwrap();
-        let fresh_defer = date_from_calendar(picked, None, ScheduleKind::Defer).unwrap();
+        let factory = DefaultTimes::FACTORY;
+        let fresh_defer = date_from_calendar(picked, None, ScheduleKind::Defer, factory).unwrap();
         assert_eq!(fresh_defer.as_str(), "2026-12-20T00:00");
         assert_eq!(to_cpui_date(&fresh_defer), Some(picked));
 
-        let fresh_due = date_from_calendar(picked, None, ScheduleKind::Due).unwrap();
-        assert_eq!(fresh_due.as_str(), "2026-12-20T23:59");
+        let fresh_due = date_from_calendar(picked, None, ScheduleKind::Due, factory).unwrap();
+        assert_eq!(fresh_due.as_str(), "2026-12-20T17:00");
 
         let existing = normalize_due_at("2026-12-05T09:15").unwrap();
-        let moved = date_from_calendar(picked, Some(&existing), ScheduleKind::Due).unwrap();
+        let moved =
+            date_from_calendar(picked, Some(&existing), ScheduleKind::Due, factory).unwrap();
         assert_eq!(moved.as_str(), "2026-12-20T09:15");
 
         let existing_defer = normalize_defer_at("2026-12-05T08:30").unwrap();
         let moved_defer =
-            date_from_calendar(picked, Some(&existing_defer), ScheduleKind::Defer).unwrap();
+            date_from_calendar(picked, Some(&existing_defer), ScheduleKind::Defer, factory)
+                .unwrap();
         assert_eq!(moved_defer.as_str(), "2026-12-20T08:30");
     }
 
@@ -6181,59 +6314,93 @@ mod tests {
             .and_hms_opt(10, 15, 0)
             .unwrap();
         let today = now.date();
+        let factory = DefaultTimes::FACTORY;
 
-        assert_eq!(parse_planned_schedule_input_at("", now).unwrap(), None);
         assert_eq!(
-            parse_planned_schedule_input_at("明天", now)
+            parse_planned_schedule_input_at("", now, factory).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_planned_schedule_input_at("明天", now, factory)
                 .unwrap()
                 .unwrap()
                 .as_str(),
             "2026-12-09T00:00"
         );
         assert_eq!(
-            parse_planned_schedule_input_at("+2d", now)
+            parse_planned_schedule_input_at("+2d", now, factory)
                 .unwrap()
                 .unwrap()
                 .as_str(),
             "2026-12-10T00:00"
         );
         assert_eq!(
-            parse_planned_schedule_input_at("周五 09:30", now)
+            parse_planned_schedule_input_at("周五 09:30", now, factory)
                 .unwrap()
                 .unwrap()
                 .as_str(),
             "2026-12-11T09:30"
         );
-        assert!(parse_planned_schedule_input_at("无效日期xyz", now).is_err());
+        assert!(parse_planned_schedule_input_at("无效日期xyz", now, factory).is_err());
 
         // Live preview shows resolved date for shorthand and hides when already canonical.
         assert_eq!(
-            preview_planned_schedule_input("2026-12-09 00:00", now),
+            preview_planned_schedule_input("2026-12-09 00:00", now, factory),
             ScheduleInputPreview::Hidden
         );
         assert!(matches!(
-            preview_planned_schedule_input("明天", now),
+            preview_planned_schedule_input("明天", now, factory),
             ScheduleInputPreview::Resolved { ref parsed, .. } if parsed.as_str() == "2026-12-09T00:00"
         ));
 
         // Quick offset preserves custom HH:MM or defaults to 00:00.
         let preset_today =
-            apply_planned_quick_offset(None, today, ScheduleQuickOffset::Today).unwrap();
+            apply_planned_quick_offset(None, today, ScheduleQuickOffset::Today, factory).unwrap();
         assert_eq!(preset_today.as_str(), "2026-12-08T00:00");
         let with_custom = normalize_defer_at("2026-12-08T09:30").unwrap();
         let plus_week = apply_planned_quick_offset(
             Some(&with_custom),
             today,
             ScheduleQuickOffset::PlusWeeks(1),
+            factory,
         )
         .unwrap();
         assert_eq!(plus_week.as_str(), "2026-12-15T09:30");
 
-        let cal_dt =
-            planned_date_from_calendar(Date::new(2026, 12, 20).unwrap(), Some(&with_custom))
-                .unwrap();
+        let cal_dt = planned_date_from_calendar(
+            Date::new(2026, 12, 20).unwrap(),
+            Some(&with_custom),
+            factory,
+        )
+        .unwrap();
         assert_eq!(cal_dt.as_str(), "2026-12-20T09:30");
-        assert_eq!(PLANNED_TIME_PRESETS.len(), 5);
+        assert_eq!(PLANNED_TIME_PRESETS.len(), 4);
+
+        // The configured default time for planned dates replaces the factory 00:00.
+        let custom = custom_default_times();
+        assert_eq!(
+            parse_planned_schedule_input_at("明天", now, custom)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2026-12-09T09:30"
+        );
+        assert!(matches!(
+            preview_planned_schedule_input("明天", now, custom),
+            ScheduleInputPreview::Resolved { ref parsed, .. } if parsed.as_str() == "2026-12-09T09:30"
+        ));
+        assert_eq!(
+            apply_planned_quick_offset(None, today, ScheduleQuickOffset::PlusDays(1), custom)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T09:30"
+        );
+        assert_eq!(
+            planned_date_from_calendar(Date::new(2026, 12, 20).unwrap(), None, custom)
+                .unwrap()
+                .as_str(),
+            "2026-12-20T09:30"
+        );
     }
 
     #[test]

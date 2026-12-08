@@ -35,17 +35,17 @@ use cpui::{
     Style, Ui,
 };
 use fovea_core::{
-    CoreResult, FloatingLocalDateTime, ProjectStatus, ProjectSummary, ScheduleKind,
+    CoreResult, DefaultTimes, FloatingLocalDateTime, ProjectStatus, ProjectSummary, ScheduleKind,
     ScheduleQuickOffset, TagStatus, TagSummary, TaskItemView, TaskLifecycleStatus,
-    apply_quick_offset,
+    apply_quick_offset_with_default,
 };
 use uuid::Uuid;
 
 use crate::inspector::{
     ScheduleInputPreview, apply_planned_quick_offset, date_from_calendar,
-    parse_planned_schedule_input_at, parse_schedule_input_at, planned_date_from_calendar,
-    preview_planned_schedule_input, preview_schedule_input, render_calendar_time_preset_bar,
-    render_planned_time_preset_bar, to_cpui_date,
+    parse_planned_schedule_input_at, parse_schedule_input_with_defaults,
+    planned_date_from_calendar, preview_planned_schedule_input, preview_schedule_input,
+    render_calendar_time_preset_bar, render_planned_time_preset_bar, to_cpui_date,
 };
 use crate::theme::{
     COLOR_PROJECTS, COLOR_TAGS, Palette, format_inspector_schedule, project_status_label,
@@ -874,14 +874,17 @@ pub fn summarize_batch_selection(
 }
 
 /// Computes the resulting timestamp for one task under a batch quick-offset button
-/// (`今天` / `+1 天` / `+1 周` / `+1 个月`), delegating to `fovea-core`'s [`apply_quick_offset`].
+/// (`今天` / `+1 天` / `+1 周` / `+1 个月`), delegating to `fovea-core`'s
+/// [`apply_quick_offset_with_default`]: a task whose `kind` date is still empty receives the
+/// configured default time for `kind`.
 pub fn resolve_batch_quick_offset(
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
     offset: ScheduleQuickOffset,
     kind: ScheduleKind,
+    default_times: DefaultTimes,
 ) -> CoreResult<FloatingLocalDateTime> {
-    apply_quick_offset(current, today, offset, kind)
+    apply_quick_offset_with_default(current, today, offset, default_times.for_kind(kind))
 }
 
 /// Computes the resulting planned timestamp for one task under a batch quick-offset button
@@ -890,8 +893,9 @@ pub fn resolve_batch_planned_quick_offset(
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
     offset: ScheduleQuickOffset,
+    default_times: DefaultTimes,
 ) -> CoreResult<FloatingLocalDateTime> {
-    apply_planned_quick_offset(current, today, offset)
+    apply_planned_quick_offset(current, today, offset, default_times)
 }
 
 // ---------------------------------------------------------------------------
@@ -955,6 +959,8 @@ pub struct BatchInspectorContext<'a> {
     pub all_projects: &'a [ProjectSummary],
     pub all_tags: &'a [TagSummary],
     pub now_local: NaiveDateTime,
+    /// Default times added to date-only defer / planned / due input (Preferences「日期与时间」).
+    pub default_times: DefaultTimes,
 }
 
 /// In-memory editable draft and popover filter state owned by the host for the Batch Inspector.
@@ -1125,7 +1131,15 @@ pub fn render_batch_inspector(
                     render_tags_card(ui, palette, state, &summary, ctx.all_tags, &mut actions);
 
                     // 5. Batch schedule card (推迟至 / 截止于 with smart input, calendar & quick bar)
-                    render_schedule_card(ui, palette, state, &summary, ctx.now_local, &mut actions);
+                    render_schedule_card(
+                        ui,
+                        palette,
+                        state,
+                        &summary,
+                        ctx.now_local,
+                        ctx.default_times,
+                        &mut actions,
+                    );
 
                     // 5b. Outline clipboard export/import card (`OPT-21`)
                     render_outline_clipboard_card(ui, palette, &mut actions);
@@ -1861,6 +1875,7 @@ fn render_schedule_card(
     state: &mut BatchInspectorState,
     summary: &BatchSelectionSummary,
     now_local: NaiveDateTime,
+    default_times: DefaultTimes,
     actions: &mut Vec<BatchInspectorAction>,
 ) {
     ui.column()
@@ -1893,6 +1908,7 @@ fn render_schedule_card(
                 &summary.defer_at,
                 summary.any_defer_set,
                 now_local,
+                default_times,
                 actions,
             );
 
@@ -1919,6 +1935,7 @@ fn render_schedule_card(
                 &summary.planned_at,
                 summary.any_planned_set,
                 now_local,
+                default_times,
                 actions,
                 &mut state.pending_planned_actions,
             );
@@ -1947,6 +1964,7 @@ fn render_schedule_card(
                 &summary.due_at,
                 summary.any_due_set,
                 now_local,
+                default_times,
                 actions,
             );
         });
@@ -1975,6 +1993,7 @@ fn render_batch_schedule_subsection(
     field_value: &BatchFieldValue<Option<FloatingLocalDateTime>>,
     any_set: bool,
     now_local: NaiveDateTime,
+    default_times: DefaultTimes,
     actions: &mut Vec<BatchInspectorAction>,
 ) {
     let today = now_local.date();
@@ -2023,7 +2042,7 @@ fn render_batch_schedule_subsection(
             *was_focused = input_resp.focused();
 
             if input_resp.submitted() {
-                match parse_schedule_input_at(draft, kind, now_local) {
+                match parse_schedule_input_with_defaults(draft, kind, now_local, default_times) {
                     Ok(parsed) => {
                         *draft = parsed
                             .as_ref()
@@ -2053,7 +2072,7 @@ fn render_batch_schedule_subsection(
                     if ui.calendar(&mut picked_date).changed()
                         && let Some(date) = picked_date
                     {
-                        match date_from_calendar(date, uniform_dt, kind) {
+                        match date_from_calendar(date, uniform_dt, kind, default_times) {
                             Ok(dt) => {
                                 *draft = format_inspector_schedule(&dt);
                                 emit_batch_schedule_set(kind, Some(dt), actions);
@@ -2076,6 +2095,7 @@ fn render_batch_schedule_subsection(
                         uniform_dt,
                         today,
                         labels.time_preset_aria_prefix,
+                        default_times,
                     ) {
                         *draft = format_inspector_schedule(&updated);
                         emit_batch_schedule_set(kind, Some(updated), actions);
@@ -2085,7 +2105,7 @@ fn render_batch_schedule_subsection(
         });
 
         // Live natural-language parsing preview (`OPT-06`)
-        match preview_schedule_input(draft, kind, now_local) {
+        match preview_schedule_input(draft, kind, now_local, default_times) {
             ScheduleInputPreview::Hidden => {}
             ScheduleInputPreview::Resolved { preview, .. } => {
                 ui.text(&preview)
@@ -2116,6 +2136,7 @@ fn render_batch_planned_subsection(
     field_value: &BatchFieldValue<Option<FloatingLocalDateTime>>,
     any_set: bool,
     now_local: NaiveDateTime,
+    default_times: DefaultTimes,
     actions: &mut Vec<BatchInspectorAction>,
     planned_actions: &mut Vec<BatchPlannedAction>,
 ) {
@@ -2165,7 +2186,7 @@ fn render_batch_planned_subsection(
             *was_focused = input_resp.focused();
 
             if input_resp.submitted() {
-                match parse_planned_schedule_input_at(draft, now_local) {
+                match parse_planned_schedule_input_at(draft, now_local, default_times) {
                     Ok(parsed) => {
                         *draft = parsed
                             .as_ref()
@@ -2195,7 +2216,7 @@ fn render_batch_planned_subsection(
                     if ui.calendar(&mut picked_date).changed()
                         && let Some(date) = picked_date
                     {
-                        match planned_date_from_calendar(date, uniform_dt) {
+                        match planned_date_from_calendar(date, uniform_dt, default_times) {
                             Ok(dt) => {
                                 *draft = format_inspector_schedule(&dt);
                                 planned_actions.push(BatchPlannedAction::SetPlanned(Some(dt)));
@@ -2217,6 +2238,7 @@ fn render_batch_planned_subsection(
                         uniform_dt,
                         today,
                         labels.time_preset_aria_prefix,
+                        default_times,
                     ) {
                         *draft = format_inspector_schedule(&updated);
                         planned_actions.push(BatchPlannedAction::SetPlanned(Some(updated)));
@@ -2226,7 +2248,7 @@ fn render_batch_planned_subsection(
         });
 
         // Live natural-language parsing preview (`OPT-06` + `OPT-17`)
-        match preview_planned_schedule_input(draft, now_local) {
+        match preview_planned_schedule_input(draft, now_local, default_times) {
             ScheduleInputPreview::Hidden => {}
             ScheduleInputPreview::Resolved { preview, .. } => {
                 ui.text(&preview)
@@ -2330,6 +2352,8 @@ fn emit_batch_schedule_set(
     match kind {
         ScheduleKind::Defer => actions.push(BatchInspectorAction::SetDefer(value)),
         ScheduleKind::Due => actions.push(BatchInspectorAction::SetDue(value)),
+        // Planned dates have their own subsection, which queues `BatchPlannedAction`s.
+        ScheduleKind::Planned => {}
     }
 }
 
@@ -2341,6 +2365,8 @@ fn emit_batch_schedule_offset(
     match kind {
         ScheduleKind::Defer => actions.push(BatchInspectorAction::OffsetDefer(offset)),
         ScheduleKind::Due => actions.push(BatchInspectorAction::OffsetDue(offset)),
+        // Planned dates have their own subsection, which queues `BatchPlannedAction`s.
+        ScheduleKind::Planned => {}
     }
 }
 
@@ -3284,6 +3310,7 @@ mod tests {
         projects: Vec<ProjectSummary>,
         tags: Vec<TagSummary>,
         now_local: NaiveDateTime,
+        default_times: DefaultTimes,
         state: BatchInspectorState,
         actions: Vec<BatchInspectorAction>,
         width: f32,
@@ -3304,6 +3331,7 @@ mod tests {
                 projects,
                 tags,
                 now_local,
+                default_times: DefaultTimes::FACTORY,
                 state: BatchInspectorState::new(),
                 actions: Vec::new(),
                 width,
@@ -3321,6 +3349,7 @@ mod tests {
                 all_projects: &self.projects,
                 all_tags: &self.tags,
                 now_local: self.now_local,
+                default_times: self.default_times,
             };
             ui.column().w(self.width).h(self.height).children(|ui| {
                 let emitted = render_batch_inspector(ui, &palette, &mut self.state, &ctx);
@@ -3756,9 +3785,47 @@ mod tests {
             today,
             ScheduleQuickOffset::PlusWeeks(1),
             ScheduleKind::Due,
+            DefaultTimes::FACTORY,
         )
         .unwrap();
         assert_eq!(shifted.as_str(), "2026-12-17T23:59");
+
+        // A task with no date yet takes the configured default time of the shifted kind.
+        let custom = DefaultTimes {
+            defer: fovea_core::TimeOfDay::new(8, 0).unwrap(),
+            planned: fovea_core::TimeOfDay::new(9, 30).unwrap(),
+            due: fovea_core::TimeOfDay::new(18, 45).unwrap(),
+        };
+        for (kind, expected) in [
+            (ScheduleKind::Defer, "2026-12-09T08:00"),
+            (ScheduleKind::Planned, "2026-12-09T09:30"),
+            (ScheduleKind::Due, "2026-12-09T18:45"),
+        ] {
+            assert_eq!(
+                resolve_batch_quick_offset(
+                    None,
+                    today,
+                    ScheduleQuickOffset::PlusDays(1),
+                    kind,
+                    custom
+                )
+                .unwrap()
+                .as_str(),
+                expected
+            );
+        }
+        assert_eq!(
+            resolve_batch_quick_offset(
+                None,
+                today,
+                ScheduleQuickOffset::Today,
+                ScheduleKind::Due,
+                DefaultTimes::FACTORY,
+            )
+            .unwrap()
+            .as_str(),
+            "2026-12-08T17:00"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -4100,7 +4167,7 @@ mod tests {
         ctx.input.text.push_str("下周一");
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert!(
-            has_label_containing(&ctx, "→ 2026-12-14 周一 23:59"),
+            has_label_containing(&ctx, "→ 2026-12-14 周一 17:00"),
             "natural-language preview for 下周一 should appear beneath batch due input"
         );
         app.actions.clear();
@@ -4110,7 +4177,7 @@ mod tests {
         assert_eq!(
             app.actions,
             vec![BatchInspectorAction::SetDue(Some(
-                normalize_due_at("2026-12-14T23:59").unwrap()
+                normalize_due_at("2026-12-14T17:00").unwrap()
             ))]
         );
 
@@ -4177,6 +4244,121 @@ mod tests {
                 FloatingLocalDateTime::from_date_and_time(now.date(), 18, 0).unwrap()
             ))]
         );
+    }
+
+    #[test]
+    fn batch_inspector_offscreen_date_only_input_uses_configured_default_times() {
+        use super::BatchPlannedAction;
+        use fovea_core::TimeOfDay;
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 15, 0)
+            .unwrap();
+        let blank = |title: &str| {
+            make_task_item(
+                title,
+                TaskLifecycleStatus::Active,
+                false,
+                None,
+                Vec::new(),
+                None,
+                None,
+            )
+        };
+
+        let mut ctx = new_headless_context(fovea_light_theme());
+        let mut target = Offscreen::new(340.0, 1020.0, 1.0).expect("offscreen init");
+        let mut app = BatchInspectorHarness::new(
+            vec![blank("默认时刻一"), blank("默认时刻二")],
+            Vec::new(),
+            Vec::new(),
+            now,
+            340.0,
+            1020.0,
+        );
+        app.default_times = DefaultTimes {
+            defer: TimeOfDay::new(8, 15).unwrap(),
+            planned: TimeOfDay::new(10, 45).unwrap(),
+            due: TimeOfDay::new(18, 40).unwrap(),
+        };
+        settle_frames(&mut ctx, &mut target, &mut app);
+        let local = |raw: &str| FloatingLocalDateTime::parse_datetime(raw).unwrap();
+
+        // Due: bare date previews and submits with the configured default due time.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::TextInput,
+            "批量截止日期输入",
+        );
+        ctx.input.text.push_str("明天");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(has_label_containing(&ctx, "→ 2026-12-09 周三 18:40"));
+        app.actions.clear();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.actions,
+            vec![BatchInspectorAction::SetDue(Some(local(
+                "2026-12-09T18:40"
+            )))]
+        );
+
+        // Defer: a typed time still wins over the configured default.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::TextInput,
+            "批量推迟日期输入",
+        );
+        ctx.input.text.push_str("12/20 06:30");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.actions.clear();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.actions,
+            vec![BatchInspectorAction::SetDefer(Some(local(
+                "2026-12-20T06:30"
+            )))]
+        );
+
+        // Planned: bare date submits with the configured default planned time.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::TextInput,
+            "批量计划日期输入",
+        );
+        ctx.input.text.push_str("+3d");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let _ = app.state.take_planned_actions();
+        ctx.input.shortcuts.push(Shortcut::new(Key::Enter));
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.state.take_planned_actions(),
+            vec![BatchPlannedAction::SetPlanned(Some(local(
+                "2026-12-11T10:45"
+            )))]
+        );
+
+        // The calendar popover's time pills carry the configured default due time.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "批量选择截止日期",
+        );
+        assert!(find_node_bounds(&ctx, Role::Button, "批量截止时刻：18:40").is_some());
+        assert!(find_node_bounds(&ctx, Role::Button, "批量截止时刻：23:59").is_none());
     }
 
     #[test]
@@ -4301,11 +4483,17 @@ mod tests {
             Some(&dt_a),
             today,
             ScheduleQuickOffset::PlusDays(2),
+            DefaultTimes::FACTORY,
         )
         .unwrap();
         assert_eq!(shifted.as_str(), "2026-12-10T09:00");
-        let defaulted =
-            resolve_batch_planned_quick_offset(None, today, ScheduleQuickOffset::Today).unwrap();
+        let defaulted = resolve_batch_planned_quick_offset(
+            None,
+            today,
+            ScheduleQuickOffset::Today,
+            DefaultTimes::FACTORY,
+        )
+        .unwrap();
         assert_eq!(defaulted.as_str(), "2026-12-08T00:00");
     }
 

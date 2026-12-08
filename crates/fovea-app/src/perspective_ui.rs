@@ -46,7 +46,6 @@ use crate::inline_edit::{
     InlineEditCommit, InlineEditContext, InlineOutlineState, InlinePlannedCommit,
     render_inline_meta_chips, render_inline_note_slot, render_inline_title_slot,
 };
-use crate::inspector::parse_schedule_input_at;
 use crate::multi_select::ClickModifiers;
 use crate::note_links::{
     DEFAULT_EXPANDED_NOTE_INDENT, ExpandedNoteCardAction, ExpandedNotesState, extract_note_urls,
@@ -3531,8 +3530,7 @@ fn render_perspective_task_row(
                                         e.tags,
                                         now_local,
                                         e.due_soon_days,
-                                    )
-                                    .with_schedule_parser(&parse_schedule_input_at);
+                                    );
                                     let chips_res = render_inline_meta_chips(
                                         ui,
                                         palette,

@@ -17,6 +17,7 @@ use cpui::{
     Shortcut, Side, Style, Ui, Waker, Window,
 };
 use fovea_core::domain::outline_text::{OutlineExportFormat, ParsedOutlineDocument};
+use fovea_core::domain::time::{DefaultTimes, TimeOfDay};
 use fovea_core::storage::forecast::ForecastMonthDayCounts;
 use fovea_core::storage::{OutlineImportOutcome, OutlineImportTarget};
 use fovea_core::{
@@ -29,7 +30,6 @@ use fovea_core::{
     TagSummary, TaskAvailability, TaskCompletionUndoSnapshot, TaskItemView, TaskLifecycleStatus,
     TaskUrgency, TaskViewFilter, ThemePreference, UpdateFolderInput, UpdateProjectInput,
     UpdateTagInput, UpdateTaskInput, UtcTimestamp, WorkspaceCounts, evaluate_perspective,
-    normalize_defer_at, normalize_due_at,
 };
 use uuid::Uuid;
 
@@ -66,8 +66,9 @@ use crate::display_popover::{
 };
 use crate::drag_drop::{
     ContainerTargetId, DragDropState, DragPayload, DropCommand, DropReleaseOutcome, DropZoneKind,
-    ForecastDropCommand, apply_forecast_drop_date, drop_container_highlight_style,
-    folder_would_create_cycle, render_drag_ghost_overlay, render_drop_insertion_line,
+    ForecastDateKind, ForecastDropCommand, apply_forecast_drop_date,
+    drop_container_highlight_style, folder_would_create_cycle, render_drag_ghost_overlay,
+    render_drop_insertion_line,
 };
 use crate::drawer::{DrawerLayout, DrawerSide, sample_progress as sample_drawer_progress};
 use crate::error::AppResult;
@@ -80,22 +81,22 @@ use crate::forecast_ui::{
     DEFAULT_FORECAST_HORIZON_DAYS, ForecastAdvancedAction, ForecastFilterSelection,
     ForecastInspectorField, ForecastMiniCalendarAction, ForecastMiniCalendarState,
     ForecastParityAction, ForecastParityContext, ForecastTagOption, ForecastUiAction,
-    ForecastUiModel, ForecastUiState, render_forecast_mini_calendar_sidebar,
-    render_forecast_stage_parity,
+    ForecastUiModel, ForecastUiState, SETTING_FORECAST_ASSIGN_DATE_KIND,
+    render_forecast_mini_calendar_sidebar, render_forecast_stage_parity,
 };
 use crate::global_hotkey::{
     DEFAULT_QUICK_ENTRY_HOTKEY, GlobalHotkeyController, GlobalHotkeyControllerGuard, HotkeyCombo,
     HotkeyRegisterError,
 };
 use crate::inline_edit::{
-    InlineEditCommit, InlineEditContext, InlineOutlineState, InlinePlannedCommit,
-    render_inline_meta_chips, render_inline_note_slot, render_inline_title_slot,
+    InlineEditCommit, InlineEditContext, InlineField, InlineFieldLeave, InlineNewRow,
+    InlineOutlineState, InlinePlannedCommit, render_card_chip_overlay, render_inline_meta_chips,
+    render_inline_note_slot, render_inline_title_slot,
 };
 use crate::inspector::{
     InspectorAction, InspectorDirtySkip, InspectorExtAction, InspectorFocusRequest,
     InspectorPlannedAction, InspectorRenderContext, InspectorState, InspectorVisibleSections,
-    SETTING_INSPECTOR_VISIBLE_SECTIONS, apply_planned_quick_offset, parse_schedule_input_at,
-    render_inspector_panel,
+    SETTING_INSPECTOR_VISIBLE_SECTIONS, apply_planned_quick_offset, render_inspector_panel,
 };
 use crate::multi_select::{
     BatchInspectorAction, BatchInspectorContext, BatchInspectorState, BatchPlannedAction,
@@ -141,8 +142,8 @@ use crate::perspective_ui::{
 };
 use crate::preferences_ui::{
     AppearanceModeUi, GlobalHotkeyStatusUi, PREFERENCES_PANEL_WIDTH, PreferencesAction,
-    PreferencesPanelState, PreferencesReminderAction, parse_global_hotkey_input,
-    render_preferences_panel_with_palette,
+    PreferencesDateTimeAction, PreferencesPanelState, PreferencesReminderAction,
+    parse_global_hotkey_input, render_preferences_panel_with_palette,
 };
 use crate::quick_entry_ui::{
     QuickEntryDraftPayload, QuickEntryModalAction, QuickEntryModalState, QuickEntryRenderContext,
@@ -380,6 +381,8 @@ enum DeferredShellAction {
     Preferences(PreferencesAction),
     /// Apply and persist global fine-grained reminder defaults emitted by Preferences (`OPT-28`).
     PreferencesReminder(PreferencesReminderAction),
+    /// Apply and persist a default time for date-only input emitted by Preferences「日期与时间」.
+    PreferencesDateTime(PreferencesDateTimeAction),
     CreateNewAction,
     RequestFocusQuickEntry,
     ToggleInspector,
@@ -669,6 +672,8 @@ pub struct FoveaApp {
     appearance_sync_pending: bool,
     /// Persisted global default periodic review interval (in days) for newly created projects (`F-81`).
     default_review_interval_days: Option<u32>,
+    /// Persisted default times added to date-only defer / planned / due input.
+    default_times: DefaultTimes,
     /// Persisted global quick-entry hotkey chord (`None` = disabled, `F-03`).
     configured_global_hotkey: Option<String>,
     /// In-memory UI state for the topbar "偏好" Preferences panel.
@@ -899,6 +904,7 @@ impl FoveaApp {
         let due_soon_days = storage.get_due_soon_days()?;
         let theme_preference = storage.get_theme_preference()?;
         let default_review_interval_days = storage.get_default_review_interval_days()?;
+        let default_times = storage.get_default_times()?;
         let configured_global_hotkey = storage.get_global_quick_entry_hotkey()?;
         let cleanup_mode = storage
             .get_setting_string(SETTING_CLEANUP_MODE)?
@@ -924,6 +930,7 @@ impl FoveaApp {
         inspector.sync_visible_sections(inspector_visible_sections);
         let (layout_persist, layout_prefs) = LayoutPersistTracker::load(&storage);
         let pinned_rail = PinnedRailState::load_from_storage(&storage)?;
+        let forecast_assign_date_kind = Self::load_forecast_assign_date_kind(&storage)?;
         let initial_hotkey_status = GlobalHotkeyStatusUi::from_registration_result(
             configured_global_hotkey.as_deref(),
             None,
@@ -972,7 +979,8 @@ impl FoveaApp {
                 ForecastFilterSelection::All,
                 true,
                 None,
-            ),
+            )
+            .with_assign_date_kind(forecast_assign_date_kind),
             forecast_ui_state: ForecastUiState::default(),
             forecast_filter: ForecastFilterSelection::All,
             forecast_show_deferred: true,
@@ -1031,6 +1039,7 @@ impl FoveaApp {
             theme_preference,
             appearance_sync_pending: theme_preference != ThemePreference::System,
             default_review_interval_days,
+            default_times,
             configured_global_hotkey,
             preferences,
             preferences_open: false,
@@ -1156,6 +1165,7 @@ impl FoveaApp {
             appear: AppearTracker::default(),
             sqlite_io_count: 1,
         };
+        app.propagate_default_times();
         app.load_current_view_at(now_local, now_utc)?;
         let _ = app.poll_due_notifications_internal(Instant::now(), now_local);
         Ok(app)
@@ -1318,6 +1328,13 @@ impl FoveaApp {
         self.default_review_interval_days
     }
 
+    /// Returns the persisted default times added to date-only defer / planned / due input
+    /// (Preferences「日期与时间」). Every code path that turns a bare date into a schedule
+    /// timestamp resolves its time through `default_times().for_kind(kind)`.
+    pub const fn default_times(&self) -> DefaultTimes {
+        self.default_times
+    }
+
     /// Returns the persisted global quick-entry hotkey chord (`None` = disabled, `F-03`).
     pub fn configured_global_hotkey(&self) -> Option<&str> {
         self.configured_global_hotkey.as_deref()
@@ -1352,8 +1369,22 @@ impl FoveaApp {
 
     /// Closes the topbar "偏好" Preferences panel and resets its transient focus flags.
     pub fn close_preferences_panel(&mut self) {
-        self.preferences_open = false;
+        let was_open = std::mem::replace(&mut self.preferences_open, false);
         self.preferences.clear_focus_flags();
+        if was_open {
+            // A default time typed just before dismissing the panel still applies. The panel
+            // only opens after pending edits were flushed, so this persists directly (the
+            // panel may be closing in the middle of a frame).
+            self.preferences.commit_default_time_inputs();
+            for action in self.preferences.take_date_time_actions() {
+                match action {
+                    PreferencesDateTimeAction::SetDefaultTime { kind, time } => {
+                        let _ =
+                            self.persist_default_times(self.default_times.with_kind(kind, time));
+                    }
+                }
+            }
+        }
     }
 
     /// Persists a new appearance theme preference (`F-82`) and schedules immediate CPUI + Palette sync.
@@ -1400,6 +1431,51 @@ impl FoveaApp {
                 false
             }
         }
+    }
+
+    /// Persists a new default time for date-only `kind` input, leaving the other two kinds
+    /// untouched (see [`Self::set_default_times`]).
+    pub fn set_default_time(&mut self, kind: ScheduleKind, time: TimeOfDay) -> bool {
+        self.set_default_times(self.default_times.with_kind(kind, time))
+    }
+
+    /// Persists new default times for date-only defer / planned / due input and applies them
+    /// immediately to every editor. Only later date-only input is affected: stored schedule
+    /// timestamps and explicitly typed times never change.
+    pub fn set_default_times(&mut self, times: DefaultTimes) -> bool {
+        if !self.flush_pending_edits() {
+            // Keep the Preferences panel on the value that is actually saved.
+            self.preferences.sync_default_times(self.default_times);
+            return false;
+        }
+        self.persist_default_times(times)
+    }
+
+    fn persist_default_times(&mut self, times: DefaultTimes) -> bool {
+        self.sqlite_io_count += 1;
+        match self.storage.set_default_times(times) {
+            Ok(()) => {
+                self.default_times = times;
+                self.propagate_default_times();
+                self.last_error = None;
+                true
+            }
+            Err(err) => {
+                self.preferences.sync_default_times(self.default_times);
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Pushes the cached default times into the editors that resolve date-only input without
+    /// a per-frame render context (inline chip popovers, outline import) and into the
+    /// Preferences panel. The inspector, batch inspector, and Quick Entry read
+    /// `self.default_times` through their render contexts every frame.
+    fn propagate_default_times(&mut self) {
+        self.inline_edit.set_default_times(self.default_times);
+        self.outline_import.set_default_times(self.default_times);
+        self.preferences.sync_default_times(self.default_times);
     }
 
     /// Validates, persists, and (when attached) dynamically rebinds the global quick-entry hotkey (`F-03`).
@@ -1512,6 +1588,10 @@ impl FoveaApp {
         }
         if let Ok(review_days) = self.storage.get_default_review_interval_days() {
             self.default_review_interval_days = review_days;
+        }
+        if let Ok(default_times) = self.storage.get_default_times() {
+            self.default_times = default_times;
+            self.propagate_default_times();
         }
         if let Ok(hotkey) = self.storage.get_global_quick_entry_hotkey()
             && hotkey != self.configured_global_hotkey
@@ -2103,6 +2183,12 @@ impl FoveaApp {
 
     fn record_undo(&mut self, entry: Option<UndoEntry>) {
         if let Some(e) = entry {
+            // A never-named new row that this change touched is kept from now on, so the step
+            // that created it goes onto the stack ahead of the change.
+            if let Some(created) = self.take_touched_new_row_creation() {
+                self.undo_push_seq = self.undo_push_seq.wrapping_add(1);
+                self.undo_stack.push(created);
+            }
             self.undo_push_seq = self.undo_push_seq.wrapping_add(1);
             self.last_completion_undo = None;
             self.undo_stack.push(e);
@@ -2138,7 +2224,9 @@ impl FoveaApp {
             return true;
         }
         if self.preferences_open
-            && (self.preferences.review_days_was_focused || self.preferences.hotkey_was_focused)
+            && (self.preferences.review_days_was_focused
+                || self.preferences.hotkey_was_focused
+                || self.preferences.has_focused_default_time_input())
         {
             return true;
         }
@@ -2177,7 +2265,7 @@ impl FoveaApp {
     /// window runs: dropping it unregisters the hotkey and stops its listener thread.
     ///
     /// When another program already owns `combo`, records a Chinese message naming it in the
-    /// error banner and returns `None`; the app keeps working and `Ctrl+Shift+N` still opens quick
+    /// error banner and returns `None`; the app keeps working and `Ctrl+Alt+N` still opens quick
     /// entry inside the window. Platforms without a global-hotkey backend return `None` quietly.
     pub fn enable_global_quick_entry_hotkey(
         &mut self,
@@ -2213,7 +2301,7 @@ impl FoveaApp {
     /// any other host integration such as a tray menu item. A
     /// [`request`](crate::global_hotkey::QuickEntrySignal::request) followed by
     /// [`wake`](crate::global_hotkey::QuickEntrySignal::wake) opens Inbox quick entry on the next
-    /// frame, exactly like `Ctrl+Shift+N`.
+    /// frame, exactly like `Ctrl+Alt+N`.
     ///
     /// Attaches a signal on first use; registers nothing by itself.
     pub fn global_quick_entry_signal(&mut self) -> crate::global_hotkey::QuickEntrySignal {
@@ -2230,7 +2318,7 @@ impl FoveaApp {
         self.global_quick_entry_signal().request();
     }
 
-    /// Takes a pending global-hotkey request (`F-03`) and runs the `Ctrl+Shift+N` command for it.
+    /// Takes a pending global-hotkey request (`F-03`) and runs the `Ctrl+Alt+N` command for it.
     ///
     /// Called after every input on the pass has updated its draft, like the other deferred
     /// commands, so the draft flush that quick entry performs first never drops trailing text.
@@ -3413,6 +3501,7 @@ impl FoveaApp {
             };
             let current = match kind {
                 ScheduleKind::Defer => &before.task.defer_at,
+                ScheduleKind::Planned => &before.task.planned_at,
                 ScheduleKind::Due => &before.task.due_at,
             };
             if current == &value {
@@ -3421,6 +3510,10 @@ impl FoveaApp {
             let input = match kind {
                 ScheduleKind::Defer => UpdateTaskInput {
                     defer_at: Some(value.clone()),
+                    ..UpdateTaskInput::default()
+                },
+                ScheduleKind::Planned => UpdateTaskInput {
+                    planned_at: Some(value.clone()),
                     ..UpdateTaskInput::default()
                 },
                 ScheduleKind::Due => UpdateTaskInput {
@@ -3457,6 +3550,8 @@ impl FoveaApp {
         let verb = match (kind, value.is_some()) {
             (ScheduleKind::Defer, true) => "批量设置推迟日期",
             (ScheduleKind::Defer, false) => "批量清除推迟日期",
+            (ScheduleKind::Planned, true) => "批量设置计划日期",
+            (ScheduleKind::Planned, false) => "批量清除计划日期",
             (ScheduleKind::Due, true) => "批量设置截止日期",
             (ScheduleKind::Due, false) => "批量清除截止日期",
         };
@@ -3494,9 +3589,16 @@ impl FoveaApp {
             };
             let current = match kind {
                 ScheduleKind::Defer => before.task.defer_at.as_ref(),
+                ScheduleKind::Planned => before.task.planned_at.as_ref(),
                 ScheduleKind::Due => before.task.due_at.as_ref(),
             };
-            let next_dt = match resolve_batch_quick_offset(current, today, offset, kind) {
+            let next_dt = match resolve_batch_quick_offset(
+                current,
+                today,
+                offset,
+                kind,
+                self.default_times,
+            ) {
                 Ok(dt) => dt,
                 Err(err) => {
                     if first_err.is_none() {
@@ -3511,6 +3613,10 @@ impl FoveaApp {
             let input = match kind {
                 ScheduleKind::Defer => UpdateTaskInput {
                     defer_at: Some(Some(next_dt)),
+                    ..UpdateTaskInput::default()
+                },
+                ScheduleKind::Planned => UpdateTaskInput {
+                    planned_at: Some(Some(next_dt)),
                     ..UpdateTaskInput::default()
                 },
                 ScheduleKind::Due => UpdateTaskInput {
@@ -3546,6 +3652,7 @@ impl FoveaApp {
 
         let verb = match kind {
             ScheduleKind::Defer => "批量偏移推迟日期",
+            ScheduleKind::Planned => "批量偏移计划日期",
             ScheduleKind::Due => "批量偏移截止日期",
         };
         let label = format_batch_action(verb, undo_entries.len());
@@ -3654,6 +3761,7 @@ impl FoveaApp {
         }
 
         let today = self.now_local().date();
+        let default_times = self.default_times;
         let mut undo_entries = Vec::with_capacity(target_ids.len());
         let mut first_err: Option<CoreError> = None;
 
@@ -3662,7 +3770,7 @@ impl FoveaApp {
                 continue;
             };
             let current = before.task.planned_at.as_ref();
-            let next_dt = match apply_planned_quick_offset(current, today, offset) {
+            let next_dt = match apply_planned_quick_offset(current, today, offset, default_times) {
                 Ok(dt) => dt,
                 Err(err) => {
                     if first_err.is_none() {
@@ -4997,46 +5105,123 @@ impl FoveaApp {
         }
     }
 
-    /// Reschedules `task_id`'s due date to `target_date` (preserving existing `HH:MM` or
-    /// defaulting to `23:59` via [`apply_forecast_drop_date`]) and records an Undo step (`OPT-15`).
-    pub fn reschedule_task_due_to_date(&mut self, task_id: Uuid, target_date: NaiveDate) -> bool {
+    /// Reads the persisted Forecast "添加或拖拽时设置" date field
+    /// (`settings.forecast_assign_date_kind`), defaulting to due when unset or unrecognized.
+    fn load_forecast_assign_date_kind(storage: &Storage) -> CoreResult<ForecastDateKind> {
+        Ok(storage
+            .get_setting_string(SETTING_FORECAST_ASSIGN_DATE_KIND)?
+            .map(|raw| ForecastDateKind::from_persisted_lossy(&raw))
+            .unwrap_or_default())
+    }
+
+    /// Returns the date field that Forecast "add" controls and day drops assign
+    /// (`settings.forecast_assign_date_kind`, default due).
+    pub const fn forecast_assign_date_kind(&self) -> ForecastDateKind {
+        self.forecast_model.options.assign_date_kind
+    }
+
+    /// Persists which date field Forecast "add" controls and day drops assign
+    /// (`settings.forecast_assign_date_kind`) and reloads Forecast.
+    pub fn set_forecast_assign_date_kind(&mut self, kind: ForecastDateKind) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.sqlite_io_count += 1;
+        match self
+            .storage
+            .set_setting_string(SETTING_FORECAST_ASSIGN_DATE_KIND, kind.as_str())
+        {
+            Ok(()) => {
+                self.forecast_model.options.assign_date_kind = kind;
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Moves `task_id`'s `kind` date field (due, defer or planned) to `target_date` after a drop
+    /// on a Forecast day, leaving its other two dates untouched, and records one Undo step
+    /// (`OPT-15`).
+    ///
+    /// The field keeps its existing `HH:MM`; an empty field gets the kind's default time via
+    /// [`apply_forecast_drop_date`]. Like the inspector's date fields, a defer date later than
+    /// the due date is saved as given.
+    pub fn assign_task_date_on_forecast_day(
+        &mut self,
+        task_id: Uuid,
+        target_date: NaiveDate,
+        kind: ForecastDateKind,
+    ) -> bool {
         if !self.flush_pending_edits() {
             return false;
         }
         let Some(before) = capture_task_before(&self.storage, task_id).ok().flatten() else {
             return false;
         };
-        let existing_due = before.task.due_at.as_ref().map(|dt| dt.to_naive());
-        let next_naive = apply_forecast_drop_date(existing_due, target_date);
-        let Ok(next_due) = FloatingLocalDateTime::from_date_and_time(
+        let existing = match kind {
+            ForecastDateKind::Due => before.task.due_at.as_ref(),
+            ForecastDateKind::Defer => before.task.defer_at.as_ref(),
+            ForecastDateKind::Planned => before.task.planned_at.as_ref(),
+        };
+        // An empty field takes its time of day from the user's configured default for that
+        // kind, so `apply_forecast_drop_date` never reaches its factory fallback.
+        let time_source = existing.map(|dt| dt.to_naive()).or_else(|| {
+            let (hour, minute) = self
+                .default_times
+                .for_kind(kind.schedule_kind())
+                .hour_minute();
+            target_date.and_hms_opt(hour, minute, 0)
+        });
+        let next_naive = apply_forecast_drop_date(time_source, target_date, kind);
+        let Ok(next) = FloatingLocalDateTime::from_date_and_time(
             next_naive.date(),
             next_naive.hour(),
             next_naive.minute(),
         ) else {
             return false;
         };
-        if before.task.due_at.as_ref() == Some(&next_due) {
+        if existing == Some(&next) {
             return false;
         }
 
-        self.sqlite_io_count += 1;
-        match self.storage.update_task(
-            task_id,
-            UpdateTaskInput {
-                due_at: Some(Some(next_due)),
+        let input = match kind {
+            ForecastDateKind::Due => UpdateTaskInput {
+                due_at: Some(Some(next)),
                 ..UpdateTaskInput::default()
             },
-        ) {
+            ForecastDateKind::Defer => UpdateTaskInput {
+                defer_at: Some(Some(next)),
+                ..UpdateTaskInput::default()
+            },
+            ForecastDateKind::Planned => UpdateTaskInput {
+                planned_at: Some(Some(next)),
+                ..UpdateTaskInput::default()
+            },
+        };
+        self.sqlite_io_count += 1;
+        match self.storage.update_task(task_id, input) {
             Ok(updated) => {
-                let label = format_labeled_action("拖拽改期任务", &updated.title);
-                if let Ok(entry) = record_task_updated(&self.storage, label.clone(), before) {
+                let label = format_labeled_action(
+                    match kind {
+                        ForecastDateKind::Due => "改截止日期",
+                        ForecastDateKind::Defer => "改推迟日期",
+                        ForecastDateKind::Planned => "改计划日期",
+                    },
+                    &updated.title,
+                );
+                if let Ok(entry) = record_task_updated(&self.storage, label, before) {
                     self.record_undo(entry);
                 }
                 let mono_now = self.monotonic_now();
                 self.undo_toast.show_action_recorded(
                     format!(
-                        "已将「{}」改期至 {}",
+                        "已将「{}」的{}改为 {}",
                         updated.title,
+                        kind.label(),
                         target_date.format("%m/%d")
                     ),
                     true,
@@ -6943,6 +7128,7 @@ impl FoveaApp {
                         title: s.tag.title.clone(),
                     })
                     .collect();
+                let assign_date_kind = Self::load_forecast_assign_date_kind(&self.storage)?;
                 self.forecast_model = if let Some(anchor_snap) = &anchor_snapshot_opt {
                     ForecastUiModel::from_anchor_snapshot(
                         anchor_snap,
@@ -6963,7 +7149,8 @@ impl FoveaApp {
                         self.forecast_show_deferred,
                         self.selected_task_id,
                     )
-                };
+                }
+                .with_assign_date_kind(assign_date_kind);
                 self.forecast_mini_calendar.selected_filter = self.forecast_filter;
                 self.refresh_forecast_month_counts_at(now_local)?;
                 return Ok(());
@@ -8879,7 +9066,7 @@ impl FoveaApp {
         if trimmed.is_empty() {
             return None;
         }
-        let created = self.create_task_in_context(trimmed);
+        let created = self.create_task_in_context(trimmed, false);
         if created.is_some() {
             self.quick_capture_draft.clear();
             self.quick_entry.close();
@@ -8887,8 +9074,12 @@ impl FoveaApp {
         created
     }
 
-    /// Creates a new task strictly in the current view context (using `quick_capture_draft` if
-    /// non-empty, otherwise `"新建动作"`) and automatically selects it.
+    /// Creates a new task strictly in the current view context and automatically selects it.
+    ///
+    /// A non-empty `quick_capture_draft` becomes its title. Otherwise the row is created under
+    /// the `"新建动作"` placeholder and, where the stage edits titles in place, its title opens
+    /// right away with an empty draft: committing it empty or pressing `Escape` removes the row
+    /// again, and naming it records creation and name as one undo step.
     ///
     /// Explicit `Ctrl+N` / `+ 新建动作` actions always exit Inbox Quick Entry mode and belong to
     /// the current perspective/project/tag context — never hijacked into Inbox.
@@ -8903,17 +9094,19 @@ impl FoveaApp {
         } else {
             (DEFAULT_NEW_ACTION_TITLE.to_string(), false)
         };
-        let created = self.create_task_in_context(title);
+        let created = self.create_task_in_context(title, !used_draft);
         if created.is_some() && used_draft {
             self.quick_capture_draft.clear();
         }
         created
     }
 
-    fn create_task_in_context(&mut self, title: String) -> Option<Uuid> {
+    fn create_task_in_context(&mut self, title: String, name_inline: bool) -> Option<Uuid> {
         if !self.flush_pending_edits() {
             return None;
         }
+        self.release_new_row();
+        let previous_selection = self.selected_task_id;
         let mut input = CreateTaskInput {
             title,
             ..CreateTaskInput::default()
@@ -8948,7 +9141,10 @@ impl FoveaApp {
                 }
                 BuiltInView::Forecast => {
                     let target_date = self.forecast_model.quick_add_target_date();
-                    if let Ok(due) = normalize_due_at(&target_date.format("%Y-%m-%d").to_string()) {
+                    if let Ok(due) = FloatingLocalDateTime::from_date_and_time_of_day(
+                        target_date,
+                        self.default_times.due,
+                    ) {
                         input.due_at = Some(due);
                     }
                 }
@@ -8968,23 +9164,20 @@ impl FoveaApp {
         match self.storage.create_task(input) {
             Ok(task) => {
                 let id = task.id;
-                if let Ok(entry) = record_task_created(
+                let created = record_task_created(
                     &self.storage,
                     format_labeled_action("新建任务", &task.title),
                     id,
-                ) {
-                    self.record_undo(entry);
-                }
-                self.selected_task_id = Some(id);
-                self.inspector.inspect_project_override = false;
-                self.reload_all_recording_error();
-                self.subtask_tree
-                    .expand_ancestors_of(id, self.tasks.as_slice());
-                if self.tasks.iter().any(|item| item.task.id == id) {
-                    self.selected_task_id = Some(id);
-                    self.appear.mark_new(AppearEntity::Task(id));
-                    self.pending_scroll_to_task = Some(id);
-                }
+                )
+                .ok()
+                .flatten();
+                let visible = self.select_created_task(id);
+                self.name_or_record_created_task(
+                    id,
+                    created,
+                    name_inline && visible,
+                    previous_selection,
+                );
                 Some(id)
             }
             Err(err) => {
@@ -8994,23 +9187,192 @@ impl FoveaApp {
         }
     }
 
-    /// Creates a new sibling task directly below `anchor_task_id` (`OPT-03` context menu).
+    /// Selects the just-created task `id`, reloads every cache, and reveals the row with its
+    /// entrance animation. Returns whether the active view shows the row.
+    fn select_created_task(&mut self, id: Uuid) -> bool {
+        self.selected_task_id = Some(id);
+        self.inspector.inspect_project_override = false;
+        self.reload_all_recording_error();
+        self.subtask_tree
+            .expand_ancestors_of(id, self.tasks.as_slice());
+        let visible = self.tasks.iter().any(|item| item.task.id == id);
+        if visible {
+            self.selected_task_id = Some(id);
+            self.appear.mark_new(AppearEntity::Task(id));
+            self.pending_scroll_to_task = Some(id);
+        }
+        visible
+    }
+
+    /// Whether the stage shows task rows whose title is edited in place: the main Fluid Outline
+    /// and the Forecast, Review and Perspectives stages (not Global Search or the archive).
+    fn stage_edits_titles_inline(&self) -> bool {
+        self.is_main_fluid_outline_active()
+            || (!self.is_searching()
+                && !self.completed_archive_active
+                && matches!(
+                    self.active_view,
+                    BuiltInView::Forecast | BuiltInView::Review | BuiltInView::Perspectives
+                ))
+    }
+
+    /// Finishes creating task `id`: with `name_inline` on a stage that edits titles in place, the
+    /// row's title opens with an empty draft and `created`, its undo step, waits until the row is
+    /// named or otherwise kept. Otherwise the creation is recorded right away.
+    fn name_or_record_created_task(
+        &mut self,
+        id: Uuid,
+        created: Option<UndoEntry>,
+        name_inline: bool,
+        restore_selection: Option<Uuid>,
+    ) {
+        if name_inline && self.stage_edits_titles_inline() {
+            self.sync_specialized_view_selection(None);
+            if self.selected_task_id == Some(id) {
+                self.set_single_task_selection(Some(id));
+                self.close_preferences_panel();
+                self.context_menu.close();
+                let _ = self.inline_edit.begin_new_row_title_edit(InlineNewRow {
+                    task_id: id,
+                    restore_selection: restore_selection.filter(|prev| *prev != id),
+                    created,
+                });
+                return;
+            }
+        }
+        self.record_undo(created);
+    }
+
+    /// Whether the never-named new row still equals what was inserted: nothing but its pending
+    /// title was edited.
+    fn new_row_is_untouched(&self) -> bool {
+        let Some(row) = self.inline_edit.new_row() else {
+            return false;
+        };
+        let Some(UndoEntry {
+            operation: UndoOperation::CreateTask { created },
+            ..
+        }) = row.created.as_ref()
+        else {
+            return false;
+        };
+        self.storage
+            .capture_task_subtree_snapshot(row.task_id)
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(created)
+    }
+
+    /// When the change about to be recorded touched the never-named new row, stops treating the
+    /// row as disposable and returns the undo step of its creation.
+    fn take_touched_new_row_creation(&mut self) -> Option<UndoEntry> {
+        self.inline_edit.new_row()?;
+        if self.new_row_is_untouched() {
+            return None;
+        }
+        self.inline_edit.take_new_row().and_then(|row| row.created)
+    }
+
+    /// Removes the never-named new row without touching the undo stack. With `reselect`, the
+    /// task that was selected before the row was created is selected again.
+    fn discard_new_row(&mut self, reselect: bool) {
+        let Some(row) = self.inline_edit.take_new_row() else {
+            return;
+        };
+        match self.storage.soft_delete_task(row.task_id) {
+            Ok(_) | Err(CoreError::NotFound(_)) => {}
+            Err(err) => self.handle_mutation_error(err),
+        }
+        self.discard_deleted_task_drafts(row.task_id);
+        let was_selected = self.selected_task_id == Some(row.task_id);
+        self.reload_all_recording_error();
+        if reselect
+            && was_selected
+            && let Some(prev) = row.restore_selection
+            && self.tasks.iter().any(|item| item.task.id == prev)
+        {
+            self.set_single_task_selection(Some(prev));
+            self.inspector.inspect_project_override = false;
+            self.pending_scroll_to_task = Some(prev);
+        }
+        self.sync_specialized_view_selection(None);
+    }
+
+    /// Settles the never-named new row once the user moved on from it: a row that was only
+    /// created is removed, a row that was changed in any other way is kept.
+    fn release_new_row(&mut self) {
+        if self.inline_edit.new_row().is_none() {
+            return;
+        }
+        if self.new_row_is_untouched() {
+            self.discard_new_row(false);
+        } else if let Some(created) = self.inline_edit.take_new_row().and_then(|row| row.created) {
+            self.record_undo(Some(created));
+        }
+    }
+
+    /// Per-pass upkeep of the never-named new row: removes it after an empty commit or `Escape`,
+    /// and settles it once its title editor closed and the selection left it.
+    fn settle_new_row(&mut self) {
+        let Some(task_id) = self.inline_edit.new_row().map(|row| row.task_id) else {
+            return;
+        };
+        if self.inline_edit.new_row_abandoned() {
+            self.discard_new_row(true);
+        } else if !self.inline_edit.is_editing_title(task_id)
+            && (self.selected_task_id != Some(task_id) || self.multi_select.is_multi_select())
+        {
+            self.release_new_row();
+        }
+    }
+
+    /// Creates a new sibling task directly below `anchor_task_id` (`OPT-03` context menu) and
+    /// starts naming it in place, like `Return` on the selected row.
     pub fn create_task_below(&mut self, anchor_task_id: Uuid) -> Option<Uuid> {
+        self.create_sibling_task(anchor_task_id, false)
+    }
+
+    /// Creates a new sibling of `anchor_task_id` directly below it, or directly above it with
+    /// `above` (`Return` / `Shift+Return`): same project and same parent, plus what `Ctrl+N` adds
+    /// in the active view (the selected tag, a flag in Flagged, a due date in Forecast).
+    ///
+    /// The row is selected, scrolled into view and its title opens in place with an empty draft.
+    /// A sibling the active view would hide (for example below the next action of a sequential
+    /// project while only next actions show) is not created at all.
+    pub fn create_sibling_task(&mut self, anchor_task_id: Uuid, above: bool) -> Option<Uuid> {
         if !self.flush_pending_edits() {
             return None;
         }
+        if self.inline_edit.is_new_row(anchor_task_id) {
+            // `Return` on a row that is still unnamed carries on naming it.
+            self.set_single_task_selection(Some(anchor_task_id));
+            let _ = self
+                .inline_edit
+                .begin_title_edit(anchor_task_id, String::new());
+            self.pending_scroll_to_task = Some(anchor_task_id);
+            return Some(anchor_task_id);
+        }
+        self.release_new_row();
         let anchor = self.storage.get_task(anchor_task_id).ok().flatten()?;
-        let next_sibling_id = self
-            .workspace_tasks_cache
-            .iter()
-            .filter(|other| {
-                other.task.id != anchor.id
-                    && other.task.project_id == anchor.project_id
-                    && other.task.parent_task_id == anchor.parent_task_id
-                    && other.task.sort_key > anchor.sort_key
-            })
-            .min_by(|a, b| a.task.sort_key.cmp(&b.task.sort_key))
-            .map(|other| other.task.id);
+        let siblings = self.workspace_tasks_cache.iter().filter(|other| {
+            other.task.id != anchor.id
+                && other.task.project_id == anchor.project_id
+                && other.task.parent_task_id == anchor.parent_task_id
+        });
+        let (prev_id, next_id) = if above {
+            let prev = siblings
+                .filter(|other| other.task.sort_key < anchor.sort_key)
+                .max_by(|a, b| a.task.sort_key.cmp(&b.task.sort_key))
+                .map(|other| other.task.id);
+            (prev, Some(anchor_task_id))
+        } else {
+            let next = siblings
+                .filter(|other| other.task.sort_key > anchor.sort_key)
+                .min_by(|a, b| a.task.sort_key.cmp(&b.task.sort_key))
+                .map(|other| other.task.id);
+            (Some(anchor_task_id), next)
+        };
         let mut input = CreateTaskInput {
             title: DEFAULT_NEW_ACTION_TITLE.to_string(),
             project_id: anchor.project_id,
@@ -9018,35 +9380,50 @@ impl FoveaApp {
             position: InsertPosition::Back,
             ..CreateTaskInput::default()
         };
-        if !self.is_searching()
-            && self.active_view == BuiltInView::Tags
-            && let Some(tid) = self.selected_tag_id
-        {
-            input.tag_ids.push(tid);
+        if !self.is_searching() && !self.completed_archive_active {
+            match self.active_view {
+                BuiltInView::Tags => input.tag_ids.extend(self.selected_tag_id),
+                BuiltInView::Flagged => input.flagged = true,
+                BuiltInView::Forecast => {
+                    let target_date = self.forecast_model.quick_add_target_date();
+                    input.due_at = FloatingLocalDateTime::from_date_and_time_of_day(
+                        target_date,
+                        self.default_times.due,
+                    )
+                    .ok();
+                }
+                BuiltInView::Inbox
+                | BuiltInView::Projects
+                | BuiltInView::Review
+                | BuiltInView::Perspectives => {}
+            }
         }
         match self.storage.create_task(input) {
             Ok(task) => {
                 let id = task.id;
-                let _ = self
-                    .storage
-                    .reorder_task(id, Some(anchor_task_id), next_sibling_id);
-                if let Ok(entry) = record_task_created(
+                let _ = self.storage.reorder_task(id, prev_id, next_id);
+                let created = record_task_created(
                     &self.storage,
                     format_labeled_action("新建任务", &task.title),
                     id,
-                ) {
-                    self.record_undo(entry);
+                )
+                .ok()
+                .flatten();
+                let shown = self.select_created_task(id) && {
+                    self.sync_specialized_view_selection(None);
+                    self.selected_task_id == Some(id)
+                };
+                if !shown {
+                    // Hidden by the view's filter or rules: leave no placeholder out of sight.
+                    let _ = self.storage.soft_delete_task(id);
+                    self.selected_task_id = Some(anchor_task_id);
+                    self.reload_all_recording_error();
+                    self.sync_specialized_view_selection(None);
+                    self.last_error =
+                        Some("新建的动作不会显示在当前视图中，已取消新建。".to_string());
+                    return None;
                 }
-                self.selected_task_id = Some(id);
-                self.inspector.inspect_project_override = false;
-                self.reload_all_recording_error();
-                self.subtask_tree
-                    .expand_ancestors_of(id, self.tasks.as_slice());
-                if self.tasks.iter().any(|item| item.task.id == id) {
-                    self.selected_task_id = Some(id);
-                    self.appear.mark_new(AppearEntity::Task(id));
-                    self.pending_scroll_to_task = Some(id);
-                }
+                self.name_or_record_created_task(id, created, true, Some(anchor_task_id));
                 Some(id)
             }
             Err(err) => {
@@ -9154,7 +9531,17 @@ impl FoveaApp {
             },
         ) {
             Ok(updated) => {
-                if let Some(prev) = before
+                if self.inline_edit.is_new_row(task_id) {
+                    // Naming a never-named new row: creation and name are one undo step.
+                    self.inline_edit.take_new_row();
+                    if let Ok(entry) = record_task_created(
+                        &self.storage,
+                        format_labeled_action("新建任务", &updated.title),
+                        task_id,
+                    ) {
+                        self.record_undo(entry);
+                    }
+                } else if let Some(prev) = before
                     && let Ok(entry) = record_task_updated(
                         &self.storage,
                         format_labeled_action("修改任务标题", &updated.title),
@@ -9800,24 +10187,43 @@ impl FoveaApp {
             .expand_ancestors_of(task_id, self.tasks.as_slice());
     }
 
-    /// Creates a new task due on `date` (used by the Forecast view `+ 新建当日截止` button) with
-    /// an entrance animation and focuses the inspector title editor.
-    pub fn create_task_due_on(&mut self, date: NaiveDate) -> Option<Uuid> {
+    /// Creates a new task whose `kind` date field (due, defer or planned) is `date` at that
+    /// kind's default time (used by the Forecast view `+ 新建当日…` / `+ 添加` controls) with an
+    /// entrance animation and focuses the inspector title editor.
+    pub fn create_task_on_forecast_date(
+        &mut self,
+        date: NaiveDate,
+        kind: ForecastDateKind,
+    ) -> Option<Uuid> {
         if !self.flush_pending_edits() {
             return None;
         }
-        let due_at = match normalize_due_at(&date.format("%Y-%m-%d").to_string()) {
+        let default_time = self.default_times.for_kind(kind.schedule_kind());
+        let at = match FloatingLocalDateTime::from_date_and_time_of_day(date, default_time) {
             Ok(dt) => dt,
             Err(err) => {
                 self.handle_mutation_error(err);
                 return None;
             }
         };
-        match self.storage.create_task(CreateTaskInput {
-            title: DEFAULT_NEW_ACTION_TITLE.to_string(),
-            due_at: Some(due_at),
-            ..CreateTaskInput::default()
-        }) {
+        let input = match kind {
+            ForecastDateKind::Due => CreateTaskInput {
+                title: DEFAULT_NEW_ACTION_TITLE.to_string(),
+                due_at: Some(at),
+                ..CreateTaskInput::default()
+            },
+            ForecastDateKind::Defer => CreateTaskInput {
+                title: DEFAULT_NEW_ACTION_TITLE.to_string(),
+                defer_at: Some(at),
+                ..CreateTaskInput::default()
+            },
+            ForecastDateKind::Planned => CreateTaskInput {
+                title: DEFAULT_NEW_ACTION_TITLE.to_string(),
+                planned_at: Some(at),
+                ..CreateTaskInput::default()
+            },
+        };
+        match self.storage.create_task(input) {
             Ok(task) => {
                 let id = task.id;
                 if let Ok(entry) = record_task_created(
@@ -12229,7 +12635,12 @@ impl FoveaApp {
         // Declared before any command is read: while the reference is open CPUI keeps the
         // keyboard inside it, so every command below stays inert until it closes.
         let palette = Palette::for_dark_mode(self.effective_is_dark(&ui.theme()));
-        render_shortcut_reference_dialog(ui, &palette, &mut self.shortcut_reference_cursor);
+        render_shortcut_reference_dialog(
+            ui,
+            &palette,
+            &mut self.shortcut_reference_cursor,
+            &self.preferences.hotkey_status,
+        );
         let reference_open = ui.is_dialog_open(SHORTCUT_DIALOG_KEY);
 
         if outline_import_was_open
@@ -12518,6 +12929,14 @@ impl FoveaApp {
             return;
         }
 
+        // `Tab` / `Shift+Tab` walk the selected row's inline fields while one of them holds
+        // keyboard input; everywhere else CPUI's own focus traversal applies.
+        self.inline_edit.expire_focus_release();
+        if self.step_inline_field_on_tab(ui) {
+            ui.request_repaint();
+            return;
+        }
+
         // Multi-selection keyboard shortcuts (`OPT-04`: `Ctrl+A`, `Shift+Up/Down`).
         let multi_select_modal_blocks = reference_open
             || ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY)
@@ -12586,8 +13005,32 @@ impl FoveaApp {
             _ => {}
         }
 
+        // `Return` / `Shift+Return` add a row below / above the selected one and `Space` marks
+        // the selection completed or active. A focused text input or button claims these keys;
+        // open popovers and modals do not, so they are excluded explicitly.
+        let row_keys_blocked = multi_select_modal_blocks
+            || self.has_any_focused_text_input()
+            || self.inline_edit.card_popover_open()
+            || !self.drag_drop.is_idle();
+        if !row_keys_blocked {
+            if let Some(above) = return_key_pressed(ui) {
+                if self.stage_edits_titles_inline() && !self.is_searching() {
+                    let _ = self.create_action_from_return(above);
+                    ui.request_repaint();
+                }
+                return;
+            }
+            if plain_key_pressed(ui, Key::Space) && !ui.input().shift {
+                let _ = self.toggle_selection_completion();
+                ui.request_repaint();
+                return;
+            }
+        }
+
         if plain_key_pressed(ui, Key::Delete) {
-            if self.multi_select.is_multi_select() {
+            if self.discard_selected_unnamed_row() {
+                // A row that was only created just goes away, with nothing to undo.
+            } else if self.multi_select.is_multi_select() {
                 let _ = self.batch_soft_delete_selected_tasks();
             } else {
                 let _ = self.soft_delete_selected_task();
@@ -12640,6 +13083,9 @@ impl FoveaApp {
             && !self.tasks.is_empty()
         {
             self.select_adjacent_task(1);
+            // A status circle or chip clicked earlier must not keep `Space` / `Return` for
+            // itself once the keyboard moved the selection to another row.
+            self.inline_edit.request_focus_release();
             ui.request_repaint();
         } else if !self.rail_handled_plain_nav_key
             && !ui.input().shift
@@ -12647,6 +13093,7 @@ impl FoveaApp {
             && !self.tasks.is_empty()
         {
             self.select_adjacent_task(-1);
+            self.inline_edit.request_focus_release();
             ui.request_repaint();
         } else if ui.key_pressed(Key::Escape) {
             if drag_cancelled_by_escape
@@ -12663,6 +13110,8 @@ impl FoveaApp {
             {
                 self.cancel_all_inline_editors();
                 ui.request_repaint();
+            } else if self.discard_selected_unnamed_row() {
+                ui.request_repaint();
             } else if self.multi_select.is_multi_select() && !self.has_any_focused_text_input() {
                 if self.multi_select.collapse_to_primary() {
                     self.selected_task_id = self.multi_select.primary_id();
@@ -12673,6 +13122,139 @@ impl FoveaApp {
                 self.clear_search();
                 ui.request_repaint();
             }
+        }
+    }
+
+    /// `Tab` / `Shift+Tab` while an inline field of the selected row holds keyboard input: commits
+    /// that field and moves keyboard input to its neighbour in the row's visual order (title, the
+    /// Row 2 chips left to right, note). Stepping past either end commits and leaves the row
+    /// selected. Returns whether the key was taken; otherwise CPUI's focus traversal applies.
+    fn step_inline_field_on_tab(&mut self, ui: &Ui<'_>) -> bool {
+        let input = ui.input();
+        let tab_shortcuts = || {
+            input
+                .shortcuts
+                .iter()
+                .filter(|shortcut| shortcut.key == KeyCode::Named(Key::Tab))
+        };
+        if !input.keys.contains(&Key::Tab)
+            || tab_shortcuts().any(|s| s.mods.ctrl || s.mods.alt || s.mods.cmd)
+        {
+            return false;
+        }
+        let backwards = input.shift || tab_shortcuts().any(|s| s.mods.shift);
+        if self.preferences_open
+            || self.perspective_editor.is_open
+            || self.multi_select.is_multi_select()
+        {
+            return false;
+        }
+        let fields: &[InlineField] = if self.is_main_fluid_outline_active() {
+            &InlineField::TAB_ORDER
+        } else if self.stage_edits_titles_inline() {
+            &InlineField::TAB_ORDER_WITHOUT_CARD_CHIPS
+        } else {
+            return false;
+        };
+        let Some(task_id) = self.selected_task_id else {
+            return false;
+        };
+        let Some(current) = self.inline_edit.active_field(task_id) else {
+            return false;
+        };
+        let find_item = |app: &Self| {
+            app.tasks
+                .iter()
+                .find(|item| item.task.id == task_id)
+                .cloned()
+        };
+        let Some(item) = find_item(self) else {
+            return false;
+        };
+        let now_local = self.now_local();
+        let ctx = InlineEditContext::new(
+            &self.all_projects,
+            &self.tags,
+            now_local,
+            self.due_soon_days,
+        );
+        let Some(leave) = self.inline_edit.leave_active_field(&item, &ctx) else {
+            return false;
+        };
+        let InlineFieldLeave::Left { commits } = leave else {
+            // A draft that does not parse keeps its field open; an abandoned new row is removed
+            // by the per-pass upkeep.
+            return true;
+        };
+        let mut saved = commits.is_empty() || self.apply_inline_edit_commits(commits);
+        let planned = self.inline_edit.take_planned_commits();
+        if !planned.is_empty() {
+            saved &= self.apply_inline_planned_commits(planned);
+        }
+        let next = current.neighbour(fields, backwards).filter(|_| saved);
+        let item = find_item(self).filter(|_| self.selected_task_id == Some(task_id));
+        match (next, item) {
+            (Some(field), Some(item)) => self.inline_edit.enter_field(&item, field),
+            _ => self.inline_edit.request_focus_release(),
+        }
+        true
+    }
+
+    /// `Return` / `Shift+Return` on the stage: adds a sibling below (above with `above`) the
+    /// selected task and starts naming it; with no task selected it behaves like `Ctrl+N`.
+    fn create_action_from_return(&mut self, above: bool) -> Option<Uuid> {
+        match self.selected_task_id {
+            Some(anchor_task_id) => self.create_sibling_task(anchor_task_id, above),
+            None => self.create_new_action(),
+        }
+    }
+
+    /// `Space`: marks the selection completed or active. A single task goes through
+    /// [`Self::toggle_task_completion`] like a click on its status circle; a multi-selection is
+    /// completed as one batch, or reactivated as one batch when every selected task is closed.
+    fn toggle_selection_completion(&mut self) -> bool {
+        if !self.multi_select.is_multi_select() {
+            return match self.selected_task_id {
+                Some(task_id) => self.toggle_task_completion(task_id),
+                None => false,
+            };
+        }
+        let all_closed = self.multi_select.selected_ids().iter().all(|id| {
+            self.tasks
+                .iter()
+                .find(|item| item.task.id == *id)
+                .is_some_and(|item| item.task.lifecycle_status().is_closed())
+        });
+        let status = if all_closed {
+            TaskLifecycleStatus::Active
+        } else {
+            TaskLifecycleStatus::Completed
+        };
+        self.batch_set_selected_tasks_status(status)
+    }
+
+    /// `Escape` on the selected row that was created from the keyboard and neither named nor
+    /// changed since removes it, like `Escape` in its title editor.
+    fn discard_selected_unnamed_row(&mut self) -> bool {
+        let Some(task_id) = self.inline_edit.new_row().map(|row| row.task_id) else {
+            return false;
+        };
+        if self.selected_task_id != Some(task_id) || !self.new_row_is_untouched() {
+            return false;
+        }
+        self.discard_new_row(true);
+        true
+    }
+
+    /// Per-pass upkeep of keyboard-driven row state, after every command and click of the pass
+    /// ran: settles the never-named new row and drops the keyboard state of a `时长` / `重复`
+    /// chip whose row lost the selection.
+    fn settle_inline_row_state(&mut self) {
+        self.settle_new_row();
+        if let Some(task_id) = self.inline_edit.card_chip_task()
+            && (self.selected_task_id != Some(task_id) || self.multi_select.is_multi_select())
+        {
+            self.inline_edit.close_card_chip();
         }
     }
 
@@ -12778,6 +13360,14 @@ impl FoveaApp {
                     let _ = self.apply_inline_edit_commits(commits);
                 }
                 self.pending_scroll_to_task = Some(task_id);
+                return true;
+            }
+            if !focused_in_inspector
+                && self.stage_edits_titles_inline()
+                && self.inline_edit.is_editing_title(task_id)
+            {
+                // The Forecast / Review / Perspectives row saw `F2` on this pass and already
+                // opened its title in place: the inspector stays as it is.
                 return true;
             }
             self.hide_quick_entry_preserving_draft();
@@ -16979,6 +17569,7 @@ impl FoveaApp {
                     all_projects: &self.all_projects,
                     all_tags: &self.tags,
                     now_local,
+                    default_times: self.default_times,
                 };
                 let batch_actions =
                     render_batch_inspector(ui, palette, &mut self.batch_inspector, &batch_ctx);
@@ -17102,6 +17693,7 @@ impl FoveaApp {
             journal_mode: &self.journal_mode,
             now_local,
             due_soon_days: self.due_soon_days,
+            default_times: self.default_times,
             can_indent_selected_task,
             can_outdent_selected_task,
         };
@@ -17214,6 +17806,13 @@ impl FoveaApp {
                         let _ = self.set_global_reminder_prefs(prefs);
                     }
                 },
+                DeferredShellAction::PreferencesDateTime(date_time_action) => {
+                    match date_time_action {
+                        PreferencesDateTimeAction::SetDefaultTime { kind, time } => {
+                            let _ = self.set_default_time(kind, time);
+                        }
+                    }
+                }
                 DeferredShellAction::CreateNewAction => {
                     let _ = self.create_new_action();
                 }
@@ -17399,8 +17998,8 @@ impl FoveaApp {
                     ForecastUiAction::ToggleFlag(id) => {
                         let _ = self.toggle_task_flagged(id);
                     }
-                    ForecastUiAction::CreateTaskDueOn(date) => {
-                        let _ = self.create_task_due_on(date);
+                    ForecastUiAction::CreateTaskOnDate { date, kind } => {
+                        let _ = self.create_task_on_forecast_date(date, kind);
                     }
                     ForecastUiAction::OpenInspectorField { task_id, field } => {
                         let switched_ok = if self.selected_task_id != Some(task_id) {
@@ -17848,11 +18447,15 @@ impl FoveaApp {
                     ForecastAdvancedAction::SetShowPlanned(show_planned) => {
                         let _ = self.set_forecast_show_planned(show_planned);
                     }
-                    ForecastAdvancedAction::RescheduleTaskToDate {
+                    ForecastAdvancedAction::SetAssignDateKind(kind) => {
+                        let _ = self.set_forecast_assign_date_kind(kind);
+                    }
+                    ForecastAdvancedAction::AssignTaskDate {
                         task_id,
                         target_date,
+                        kind,
                     } => {
-                        let _ = self.reschedule_task_due_to_date(task_id, target_date);
+                        let _ = self.assign_task_date_on_forecast_day(task_id, target_date, kind);
                     }
                 },
                 DeferredShellAction::RailExtension(rail_action) => match rail_action {
@@ -18180,32 +18783,26 @@ impl FoveaApp {
                 let _ = self.set_task_flagged(task_id, flagged);
             }
             ContextMenuAction::QuickSetTaskDue { task_id, preset } => {
+                let due_on = |date: NaiveDate| {
+                    FloatingLocalDateTime::from_date_and_time_of_day(date, self.default_times.due)
+                        .ok()
+                };
                 let next_due = match preset {
-                    QuickDuePreset::Today => {
-                        normalize_due_at(&today.format("%Y-%m-%d").to_string()).ok()
-                    }
-                    QuickDuePreset::Tomorrow => normalize_due_at(
-                        &(today + TimeDelta::days(1)).format("%Y-%m-%d").to_string(),
-                    )
-                    .ok(),
-                    QuickDuePreset::NextWeek => normalize_due_at(
-                        &(today + TimeDelta::days(7)).format("%Y-%m-%d").to_string(),
-                    )
-                    .ok(),
+                    QuickDuePreset::Today => due_on(today),
+                    QuickDuePreset::Tomorrow => due_on(today + TimeDelta::days(1)),
+                    QuickDuePreset::NextWeek => due_on(today + TimeDelta::days(7)),
                     QuickDuePreset::Clear => None,
                 };
                 let _ = self.set_task_due_at(task_id, next_due);
             }
             ContextMenuAction::QuickSetTaskDefer { task_id, preset } => {
+                let defer_on = |date: NaiveDate| {
+                    FloatingLocalDateTime::from_date_and_time_of_day(date, self.default_times.defer)
+                        .ok()
+                };
                 let next_defer = match preset {
-                    QuickDeferPreset::Tomorrow => normalize_defer_at(
-                        &(today + TimeDelta::days(1)).format("%Y-%m-%d").to_string(),
-                    )
-                    .ok(),
-                    QuickDeferPreset::NextWeek => normalize_defer_at(
-                        &(today + TimeDelta::days(7)).format("%Y-%m-%d").to_string(),
-                    )
-                    .ok(),
+                    QuickDeferPreset::Tomorrow => defer_on(today + TimeDelta::days(1)),
+                    QuickDeferPreset::NextWeek => defer_on(today + TimeDelta::days(7)),
                     QuickDeferPreset::Clear => None,
                 };
                 let _ = self.set_task_defer_at(task_id, next_defer);
@@ -18438,6 +19035,27 @@ fn plain_key_pressed(ui: &Ui<'_>, key: Key) -> bool {
             .any(|shortcut| shortcut.key == KeyCode::Named(key) && shortcut.mods != Mods::default())
 }
 
+/// `Some(shift)` when `Enter` was pressed on its own (`false`) or with `Shift` alone (`true`) and
+/// left unclaimed by the focused widget; `None` otherwise, including for `Ctrl+Enter` and
+/// `Alt+Enter` chords.
+fn return_key_pressed(ui: &Ui<'_>) -> Option<bool> {
+    if !ui.key_pressed(Key::Enter) {
+        return None;
+    }
+    let input = ui.input();
+    let mut shift = input.shift;
+    for shortcut in &input.shortcuts {
+        if shortcut.key != KeyCode::Named(Key::Enter) {
+            continue;
+        }
+        if shortcut.mods.ctrl || shortcut.mods.alt || shortcut.mods.cmd {
+            return None;
+        }
+        shift |= shortcut.mods.shift;
+    }
+    Some(shift)
+}
+
 /// Whether `key` was pressed on `response` as a bare unmodified key (no `Ctrl`, `Alt`, `Shift`,
 /// or `Cmd`), preventing focused rail items from intercepting chords such as `Ctrl+Up/Down` or
 /// `Ctrl+Shift+Up/Down`.
@@ -18565,8 +19183,7 @@ fn render_task_row(
 
         if selected {
             let inline_ctx = InlineEditContext::new(all_projects, tags, now_local, due_soon_days)
-                .with_drag_active(any_drag_active)
-                .with_schedule_parser(&parse_schedule_input_at);
+                .with_drag_active(any_drag_active);
 
             let (
                 (
@@ -18797,6 +19414,17 @@ fn render_task_row(
                                 palette.selected_placeholder_fg
                             };
                             let est_hover_bg = palette.toolbar_hover;
+                            // Outline of the chip `Tab` rests on: CPUI draws no focus ring for
+                            // focus that was moved programmatically.
+                            let chip_keyboard_look = (
+                                palette.toolbar_active_fg.alpha(0.55),
+                                palette
+                                    .toolbar_active_bg
+                                    .mix(palette.toolbar_active_fg, 0.14),
+                            );
+                            let est_keyboard_look = inline_edit
+                                .holds_card_chip(task.id, InlineField::Estimate)
+                                .then_some(chip_keyboard_look);
                             let est_label_paint = est_label.clone();
                             let est_w =
                                 (22.0 + est_label.chars().count() as f32 * 8.0).clamp(48.0, 96.0);
@@ -18810,7 +19438,14 @@ fn render_task_row(
                                         let (w, h) = p.size();
                                         let w = if w > 1.0 { w } else { est_w };
                                         let h = if h > 1.0 { h } else { 22.0 };
-                                        if p.response().hovered() {
+                                        if let Some((ring, fill)) = est_keyboard_look {
+                                            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, ring);
+                                            p.rounded(
+                                                Rect::new(1.0, 1.0, w - 2.0, h - 2.0),
+                                                4.0,
+                                                fill,
+                                            );
+                                        } else if p.response().hovered() {
                                             p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, est_hover_bg);
                                         }
                                         p.icon(
@@ -18866,10 +19501,42 @@ fn render_task_row(
                                     });
                                 })
                                 .is_some();
-                            if est_popover_open {
+                            // Keyboard host (`Tab` chain): `Space` / `Enter` on the focused chip
+                            // open the same editor in an anchored overlay.
+                            let est_overlay_open = inline_edit.sync_card_chip(
+                                ui,
+                                &est_chip_resp,
+                                task.id,
+                                InlineField::Estimate,
+                                est_popover_open,
+                            );
+                            if est_popover_open || est_overlay_open {
                                 extra_chip_interacted = true;
                             } else if *card_popovers.estimate_task_id == Some(task.id) {
                                 *card_popovers.estimate_was_focused = false;
+                            }
+                            if est_overlay_open {
+                                render_card_chip_overlay(
+                                    ui,
+                                    palette,
+                                    inline_edit,
+                                    &est_chip_resp,
+                                    task.id,
+                                    InlineField::Estimate,
+                                    228.0,
+                                    |ui| {
+                                        let est_acts = render_inline_estimate_popover(
+                                            ui,
+                                            palette,
+                                            task.estimated_minutes,
+                                            card_popovers.estimate_draft,
+                                            card_popovers.estimate_was_focused,
+                                        );
+                                        for act in est_acts {
+                                            card_popovers.estimate_actions.push((task.id, act));
+                                        }
+                                    },
+                                );
                             }
                             extra_chip_responses.push(est_chip_resp);
 
@@ -18887,6 +19554,9 @@ fn render_task_row(
                             };
                             let rep_base_bg = rep_has_val.then_some(palette.toolbar_active_bg);
                             let rep_hover_bg = palette.toolbar_hover;
+                            let rep_keyboard_look = inline_edit
+                                .holds_card_chip(task.id, InlineField::Repeat)
+                                .then_some(chip_keyboard_look);
                             let rep_label_paint = rep_label.clone();
                             let rep_w =
                                 (22.0 + rep_label.chars().count() as f32 * 9.0).clamp(54.0, 148.0);
@@ -18900,7 +19570,14 @@ fn render_task_row(
                                         let (w, h) = p.size();
                                         let w = if w > 1.0 { w } else { rep_w };
                                         let h = if h > 1.0 { h } else { 22.0 };
-                                        if p.response().hovered() {
+                                        if let Some((ring, fill)) = rep_keyboard_look {
+                                            p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, ring);
+                                            p.rounded(
+                                                Rect::new(1.0, 1.0, w - 2.0, h - 2.0),
+                                                4.0,
+                                                fill,
+                                            );
+                                        } else if p.response().hovered() {
                                             p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, rep_hover_bg);
                                         } else if let Some(bg) = rep_base_bg {
                                             p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, bg);
@@ -18950,11 +19627,40 @@ fn render_task_row(
                                     });
                                 })
                                 .is_some();
-                            if rep_popover_open {
+                            let rep_overlay_open = inline_edit.sync_card_chip(
+                                ui,
+                                &rep_chip_resp,
+                                task.id,
+                                InlineField::Repeat,
+                                rep_popover_open,
+                            );
+                            if rep_popover_open || rep_overlay_open {
                                 extra_chip_interacted = true;
                             } else if *card_popovers.repeat_task_id == Some(task.id) {
                                 card_popovers.repeat_draft.clear_focus_flags();
                             }
+                            if rep_overlay_open {
+                                render_card_chip_overlay(
+                                    ui,
+                                    palette,
+                                    inline_edit,
+                                    &rep_chip_resp,
+                                    task.id,
+                                    InlineField::Repeat,
+                                    292.0,
+                                    |ui| {
+                                        let rep_acts = render_inline_repeat_popover(
+                                            ui,
+                                            palette,
+                                            card_popovers.repeat_draft,
+                                        );
+                                        for act in rep_acts {
+                                            card_popovers.repeat_actions.push((task.id, act));
+                                        }
+                                    },
+                                );
+                            }
+                            inline_edit.set_card_popover_open(est_popover_open || rep_popover_open);
                             extra_chip_responses.push(rep_chip_resp);
 
                             let mut all_chip_resps = chips_res.responses;
@@ -19013,6 +19719,12 @@ fn render_task_row(
                         chips_any_clicked || any_link_clicked,
                     )
                 });
+
+            // A row lingering in the grace buffer shows no in-place title slot to hand the keys
+            // back to the row, so the card itself takes a pending focus release.
+            if inline_edit.take_focus_release() {
+                ui.focus(&card_resp);
+            }
 
             if let Some(dd) = drag_drop {
                 if allow_intra_list_reorder && !dd.is_idle() {
@@ -19998,6 +20710,9 @@ impl FoveaApp {
         let flushed = self.flush_pending_edits();
         if flushed {
             self.text_edit.clear_predrained_close();
+            // A row that was created from the keyboard and never named does not outlive the
+            // window.
+            self.release_new_row();
         } else {
             // Closing was rejected (e.g. SQLite write lock): replay any preserved main-window
             // messages such as `WM_SYSCOMMAND(SC_RESTORE)` or `WM_TIMER` that were moved aside
@@ -20254,6 +20969,10 @@ impl FoveaApp {
             self.deferred_shell_actions
                 .push(DeferredShellAction::PreferencesReminder(rem_action));
         }
+        for date_time_action in self.preferences.take_date_time_actions() {
+            self.deferred_shell_actions
+                .push(DeferredShellAction::PreferencesDateTime(date_time_action));
+        }
 
         // Dismiss when clicking cleanly outside both the Preferences overlay and its toolbar trigger.
         let input = ui.input();
@@ -20295,7 +21014,8 @@ impl FoveaApp {
         if self.quick_capture_draft != self.last_synced_quick_capture_draft {
             self.quick_entry.title = self.quick_capture_draft.clone();
         }
-        let ctx = QuickEntryRenderContext::new(&self.all_projects, &self.tags, now_local);
+        let ctx = QuickEntryRenderContext::new(&self.all_projects, &self.tags, now_local)
+            .with_default_times(self.default_times);
         let action =
             render_quick_entry_modal_v2_with_palette(ui, palette, &mut self.quick_entry, &ctx);
         self.quick_capture_draft = self.quick_entry.title.clone();
@@ -20767,7 +21487,12 @@ impl App for FoveaApp {
         // pointer input inside the modal overlay so background shortcuts/actions stay inert.
         if editor_was_open {
             self.deferred_shell_actions.clear();
-            render_shortcut_reference_dialog(ui, &palette, &mut self.shortcut_reference_cursor);
+            render_shortcut_reference_dialog(
+                ui,
+                &palette,
+                &mut self.shortcut_reference_cursor,
+                &self.preferences.hotkey_status,
+            );
             self.render_perspective_delete_confirm_dialog(ui, &palette);
             self.render_and_handle_perspective_editor_modal(ui);
         } else {
@@ -20904,6 +21629,7 @@ impl App for FoveaApp {
                 inline_edit_cancelled_by_escape,
                 context_menu_intercepted,
             );
+            self.settle_inline_row_state();
             if self.perspective_editor.is_open {
                 self.close_preferences_panel();
                 self.hide_quick_entry_preserving_draft();
@@ -20947,7 +21673,7 @@ impl App for FoveaApp {
                 );
                 ui.request_repaint();
             } else if !quick_entry_was_open && self.quick_entry.is_open {
-                // Just opened this frame via toolbar button, Ctrl+Shift+N, or global hotkey:
+                // Just opened this frame via toolbar button, Ctrl+Alt+N, or global hotkey:
                 // render the centered modal immediately and focus its input on this same frame.
                 self.context_menu.close();
                 let _ = self.render_quick_entry_modal(ui, &palette, now_local);
@@ -21021,11 +21747,12 @@ impl App for FoveaApp {
                 DropReleaseOutcome::Standard(cmd) => {
                     let _ = self.execute_drop_command(cmd);
                 }
-                DropReleaseOutcome::Forecast(ForecastDropCommand::RescheduleTaskToDate {
+                DropReleaseOutcome::Forecast(ForecastDropCommand::AssignTaskDate {
                     task_id,
                     target_date,
+                    kind,
                 }) => {
-                    let _ = self.reschedule_task_due_to_date(task_id, target_date);
+                    let _ = self.assign_task_date_on_forecast_day(task_id, target_date, kind);
                 }
             }
             ui.request_repaint();
@@ -21056,6 +21783,7 @@ impl App for FoveaApp {
                     crate::tray::CloseIntent::Close,
                 );
                 if self.flush_pending_edits() {
+                    self.release_new_row();
                     if intent == crate::tray::CloseIntent::HideToTray {
                         self.hide_to_tray();
                     } else {
@@ -21309,7 +22037,8 @@ mod tests {
         for (digit, expected) in [
             ('2', BuiltInView::Projects),
             ('3', BuiltInView::Tags),
-            ('4', BuiltInView::Flagged),
+            ('4', BuiltInView::Forecast),
+            ('5', BuiltInView::Flagged),
             ('1', BuiltInView::Inbox),
         ] {
             ctx.input.shortcuts.push(Shortcut::command(digit));
@@ -21460,7 +22189,7 @@ mod tests {
                 title: "转化毒理学 课程论文".to_string(),
                 note: Some("先整理文献综述\n再核对图表".to_string()),
                 defer_at: Some(normalize_defer_at("2026-12-01").unwrap()),
-                due_at: Some(normalize_due_at("2020-01-04").unwrap()),
+                due_at: Some(normalize_due_at("2020-01-04T23:59").unwrap()),
                 flagged: true,
                 tag_ids: vec![tag.id],
                 ..CreateTaskInput::default()
@@ -21670,7 +22399,8 @@ mod tests {
         click_bounds(&mut ctx, &mut target, &mut app, back_btn);
         assert_eq!(app.active_view(), BuiltInView::Inbox);
 
-        // 2. Click `+ 新建动作` -> creates a new task and auto-selects it.
+        // 2. Click `+ 新建动作` -> creates a new task, auto-selects it and opens its title in
+        //    place; SQLite holds the placeholder until the row is named.
         let new_btn = find_node_bounds(&ctx, Role::Button, "新建动作").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, new_btn);
         assert_eq!(app.counts().inbox_tasks, 3);
@@ -21678,10 +22408,34 @@ mod tests {
             app.selected_task().map(|t| t.task.title.as_str()),
             Some("新建动作")
         );
+        let unnamed_id = app.selected_task_id().expect("new task selected");
+        assert!(app.inline_edit().is_editing_title(unnamed_id));
 
-        // Ctrl+N / Mod+N also creates a new task and auto-selects it.
+        // Ctrl+N / Mod+N also creates a new task and auto-selects it. The row that was never
+        // named makes way for it instead of piling up placeholders.
         ctx.input.shortcuts.push(Shortcut::command('n'));
         assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 3);
+        let second_id = app.selected_task_id().expect("second new task selected");
+        assert_ne!(second_id, unnamed_id);
+        assert!(app.storage().get_task(unnamed_id).unwrap().is_none());
+
+        // Naming a row keeps it, so the next Ctrl+N adds a fourth task.
+        for title in ["整理书架", "预约牙医"] {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str(title);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.push_key(Key::Enter);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(
+                app.selected_task().map(|t| t.task.title.as_str()),
+                Some(title)
+            );
+            if title == "整理书架" {
+                ctx.input.shortcuts.push(Shortcut::command('n'));
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+            }
+        }
         assert_eq!(app.counts().inbox_tasks, 4);
 
         // 3. Click `快速入口` -> opens Quick Entry modal and focuses its TextInput (IME enabled),
@@ -22002,7 +22756,8 @@ mod tests {
         for (digit, expected) in [
             ('2', BuiltInView::Projects),
             ('3', BuiltInView::Tags),
-            ('4', BuiltInView::Flagged),
+            ('4', BuiltInView::Forecast),
+            ('5', BuiltInView::Flagged),
             ('1', BuiltInView::Inbox),
         ] {
             ctx.input.shortcuts.push(Shortcut::command(digit));
@@ -22015,6 +22770,67 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.counts().inbox_tasks, 1);
         assert_eq!(app.quick_capture_draft(), "无泄漏草稿");
+    }
+
+    #[test]
+    fn ctrl_alt_chords_run_from_a_focused_text_input_and_altgr_text_is_still_typed_into_it() {
+        let storage = Storage::open_in_memory().expect("in-memory storage should initialize");
+        let mut app = FoveaApp::with_storage(storage).expect("FoveaApp should initialize");
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0)
+            .expect("offscreen software renderer should initialize");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Put the caret in the toolbar search field.
+        ctx.input.shortcuts.push(Shortcut::command('f'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(focused_access_label(&ctx).as_deref(), Some("搜索此处"));
+        let (sidebar, inspector) = (app.show_sidebar(), app.show_inspector());
+
+        // 1. A real AltGr press reaches CPUI as the bare key plus the character it types: winit
+        //    reports neither Ctrl nor Alt for it. So the letters of the Ctrl+Alt chords still type
+        //    their AltGr characters (Polish `ś` / `ń`, US-International `í`, Czech `[`) into the
+        //    field and run no command.
+        for (key, typed) in [('s', "ś"), ('n', "ń"), ('i', "í"), ('f', "[")] {
+            ctx.input.shortcuts.push(Shortcut::new(key));
+            ctx.input.text.push_str(typed);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.search_query(), "śńí[");
+        assert_eq!(app.show_sidebar(), sidebar);
+        assert_eq!(app.show_inspector(), inspector);
+        assert_eq!(app.search_scope(), SearchScope::CurrentView);
+        assert!(!app.is_quick_entry_open());
+
+        // 2. Left Ctrl+Alt+<char> arrives with both modifiers and no text (CPUI types nothing
+        //    while Ctrl is held): the command runs even though a text field has the caret, and
+        //    the field's text is untouched.
+        ctx.input.shortcuts.push(Shortcut::command('s').alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.show_sidebar(),
+            !sidebar,
+            "Ctrl+Alt+S toggles the sidebar"
+        );
+        ctx.input.shortcuts.push(Shortcut::command('i').alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.show_inspector(),
+            !inspector,
+            "Ctrl+Alt+I toggles the inspector"
+        );
+        ctx.input.shortcuts.push(Shortcut::command('f').alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.search_scope(),
+            SearchScope::Everywhere,
+            "Ctrl+Alt+F searches everything"
+        );
+        assert_eq!(app.search_query(), "śńí[");
+        ctx.input.shortcuts.push(Shortcut::command('n').alt());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_quick_entry_open(), "Ctrl+Alt+N opens Quick Entry");
     }
 
     #[test]
@@ -23211,7 +24027,7 @@ mod tests {
             None
         );
 
-        // 2. Due quick bar: Today (23:59) -> +1 day -> +1 week -> +1 month -> Clear.
+        // 2. Due quick bar: Today (17:00) -> +1 day -> +1 week -> +1 month -> Clear.
         let due_today_btn = find_node_bounds(&ctx, Role::Button, "截止：今天").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, due_today_btn);
         assert!(ctx.frame(&mut target, &mut app).drawn);
@@ -23221,7 +24037,7 @@ mod tests {
             app.storage().get_task(task.id).unwrap().unwrap().due_at,
             Some(expected_u0.clone())
         );
-        assert_eq!(expected_u0.time_part(), "23:59");
+        assert_eq!(expected_u0.time_part(), "17:00");
 
         let due_p1d_btn = find_node_bounds(&ctx, Role::Button, "截止：+1 天").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, due_p1d_btn);
@@ -23276,7 +24092,7 @@ mod tests {
             None
         );
 
-        // 3. Manual date-only entry normalizes Defer -> 00:00 and overdue Due -> 23:59 with badge.
+        // 3. Manual date-only entry normalizes Defer -> 00:00 and overdue Due -> 17:00 with badge.
         let defer_input = find_node_bounds(&ctx, Role::TextInput, "检查器推迟日期").unwrap();
         click_bounds(&mut ctx, &mut target, &mut app, defer_input);
         app.inspector.task_drafts.defer_text = "2026-12-20".to_string();
@@ -23309,14 +24125,14 @@ mod tests {
                 .due_at
                 .as_ref()
                 .map(|d| d.as_str()),
-            Some("2020-01-05T23:59")
+            Some("2020-01-05T17:00")
         );
         assert!(
-            find_text_bounds(&ctx, "已逾期 · 2020-01-05 23:59").is_some(),
+            find_text_bounds(&ctx, "已逾期 · 2020-01-05 17:00").is_some(),
             "overdue due date should display red overdue highlight in inspector"
         );
 
-        // 4. Calendar popover picker selects a day and normalizes Due to 23:59!
+        // 4. Calendar popover picker selects a day and normalizes Due to 17:00!
         let cal_btn = find_node_bounds(&ctx, Role::Button, "选择截止日期")
             .expect("due calendar trigger button should exist");
         click_bounds(&mut ctx, &mut target, &mut app, cal_btn);
@@ -23333,7 +24149,7 @@ mod tests {
                 .due_at
                 .as_ref()
                 .map(|d| d.as_str()),
-            Some("2020-01-15T23:59")
+            Some("2020-01-15T17:00")
         );
 
         // 5. Invalid manual date reverts cleanly and reports friendly Chinese validation error.
@@ -23351,7 +24167,7 @@ mod tests {
                 .due_at
                 .as_ref()
                 .map(|d| d.as_str()),
-            Some("2020-01-15T23:59")
+            Some("2020-01-15T17:00")
         );
         assert!(
             app.last_error()
@@ -23776,7 +24592,7 @@ mod tests {
         );
 
         // 2. Switching across all built-in views and search filters never animates existing items.
-        for digit in ['2', '3', '4', '1'] {
+        for digit in ['2', '3', '5', '1'] {
             now += Duration::from_millis(16);
             ctx.input.shortcuts.push(Shortcut::command(digit));
             let switched = frame_at(&mut ctx, &mut target, &mut app, now);
@@ -24255,6 +25071,13 @@ mod tests {
         let new_id = app.selected_task_id().expect("new task should be selected");
         assert_ne!(new_id, original.id);
 
+        // Ctrl+N opened the new row's title in place; name it so it is a regular task from here.
+        assert!(app.inline_edit().is_editing_title(new_id));
+        ctx.input.text.push_str("第二个任务");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
         // Both SQLite and cached view must reflect the flushed title on the original task.
         let persisted = app
             .storage()
@@ -24293,7 +25116,7 @@ mod tests {
             .iter()
             .find(|item| item.task.id == new_id)
             .expect("second task must remain valid");
-        assert_eq!(second_task.task.title, "新建动作");
+        assert_eq!(second_task.task.title, "第二个任务");
     }
 
     #[test]
@@ -24357,14 +25180,14 @@ mod tests {
         let due_soon_task = storage
             .create_task(CreateTaskInput {
                 title: "明天截止任务".to_string(),
-                due_at: Some(normalize_due_at(&tomorrow).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{tomorrow}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .expect("create due-soon task");
         let future_task = storage
             .create_task(CreateTaskInput {
                 title: "远期任务".to_string(),
-                due_at: Some(normalize_due_at(&far_future).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{far_future}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .expect("create future task");
@@ -24372,7 +25195,7 @@ mod tests {
         let overdue_project = storage
             .create_project(CreateProjectInput {
                 title: "历史逾期项目".to_string(),
-                due_at: Some(normalize_due_at("2020-01-01").unwrap()),
+                due_at: Some(normalize_due_at("2020-01-01T23:59").unwrap()),
                 ..CreateProjectInput::default()
             })
             .expect("create overdue project");
@@ -24380,7 +25203,7 @@ mod tests {
             .create_task(CreateTaskInput {
                 title: "子任务自身2030截止".to_string(),
                 project_id: Some(overdue_project.id),
-                due_at: Some(normalize_due_at("2030-01-01").unwrap()),
+                due_at: Some(normalize_due_at("2030-01-01T23:59").unwrap()),
                 ..CreateTaskInput::default()
             })
             .expect("create subtask with later own due");
@@ -24706,8 +25529,9 @@ mod tests {
             "new task should be mid-appear on creation frame"
         );
 
-        let new_bounds = find_label_bounds(&ctx, "新建动作")
-            .expect("newly created task title label must be rendered inside viewport");
+        // The new row's title opens in place, so its editor stands where the title label would.
+        let new_bounds = find_node_bounds(&ctx, Role::TextInput, "行内编辑任务标题")
+            .expect("newly created task title editor must be rendered inside viewport");
         assert!(
             new_bounds.y0 >= 100.0 && new_bounds.y1 <= 740.0,
             "newly created task must auto-scroll into the 740px visible viewport, got y=[{}, {}]",
@@ -24722,8 +25546,8 @@ mod tests {
             !tail.last().unwrap().repaint,
             "animation must converge to repaint == false after >300ms"
         );
-        let settled_bounds = find_label_bounds(&ctx, "新建动作")
-            .expect("settled new task title label must remain visible");
+        let settled_bounds = find_node_bounds(&ctx, Role::TextInput, "行内编辑任务标题")
+            .expect("settled new task title editor must remain visible");
         assert!(
             settled_bounds.y0 >= 100.0 && settled_bounds.y1 <= 740.0,
             "settled new task must remain inside viewport, got y=[{}, {}]",
@@ -25486,7 +26310,8 @@ mod tests {
         let in_4_days_date = (now_local.date() + chrono::Duration::days(4))
             .format("%Y-%m-%d")
             .to_string();
-        let in_4_days = normalize_due_at(&in_4_days_date).expect("normalize +4d due");
+        let in_4_days =
+            normalize_due_at(&format!("{in_4_days_date}T23:59")).expect("normalize +4d due");
 
         let project = storage
             .create_project(CreateProjectInput {
@@ -26314,7 +27139,8 @@ mod tests {
         let in_4_days_date = (now_local.date() + chrono::Duration::days(4))
             .format("%Y-%m-%d")
             .to_string();
-        let in_4_days = normalize_due_at(&in_4_days_date).expect("normalize +4d due");
+        let in_4_days =
+            normalize_due_at(&format!("{in_4_days_date}T23:59")).expect("normalize +4d due");
 
         let project = storage
             .create_project(CreateProjectInput {
@@ -27402,7 +28228,7 @@ mod tests {
         };
 
         // Case A: Due input has "2028-01-0" focused; '8' is queued in input.text; two WM_CLOSE
-        // calls arrive before WM_PAINT -> single redraw frame saves "2028-01-08T23:59" & closes!
+        // calls arrive before WM_PAINT -> single redraw frame saves "2028-01-08T17:00" & closes!
         {
             let mut app = FoveaApp::open(&db_path).expect("open app case A");
             let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
@@ -27468,8 +28294,8 @@ mod tests {
             let t1 = reopened.get_task(due_task_id).unwrap().unwrap();
             assert_eq!(
                 t1.due_at.as_ref().map(|d| d.as_str()),
-                Some("2028-01-08T23:59"),
-                "queued '8' before WM_CLOSE must persist 2028-01-08T23:59 instead of NULL"
+                Some("2028-01-08T17:00"),
+                "queued '8' before WM_CLOSE must persist 2028-01-08T17:00 instead of NULL"
             );
             let t2 = reopened.get_task(title_task_id).unwrap().unwrap();
             assert_eq!(
@@ -29838,7 +30664,7 @@ mod tests {
                     "incomplete drain must NOT flush and roll back partial due_text to empty/NULL"
                 );
 
-                // 2nd minimized close drains the trailing `'8'` completely -> persists 2028-01-08T23:59!
+                // 2nd minimized close drains the trailing `'8'` completely -> persists 2028-01-08T17:00!
                 app.text_edit
                     .set_unconsumed_close_items_for_test(vec![CloseInputItem::Edit(
                         TextEditEvent::Text("8".to_string()),
@@ -29854,8 +30680,8 @@ mod tests {
             let saved = reopened.get_task(task_id).unwrap().unwrap();
             assert_eq!(
                 saved.due_at.as_ref().map(|d| d.as_str()),
-                Some("2028-01-08T23:59"),
-                "due_at must persist 2028-01-08T23:59 without NULL rollback"
+                Some("2028-01-08T17:00"),
+                "due_at must persist 2028-01-08T17:00 without NULL rollback"
             );
         }
 
@@ -30262,7 +31088,7 @@ mod tests {
         let task = storage
             .create_task(CreateTaskInput {
                 title: "每周例会复盘".to_string(),
-                due_at: Some(fovea_core::normalize_due_at(&due_str).unwrap()),
+                due_at: Some(fovea_core::normalize_due_at(&format!("{due_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .unwrap();
@@ -30584,7 +31410,9 @@ mod tests {
         let task = storage
             .create_task(CreateTaskInput {
                 title: "五天后截止的评审任务".to_string(),
-                due_at: Some(fovea_core::normalize_due_at(&in_five_days).unwrap()),
+                due_at: Some(
+                    fovea_core::normalize_due_at(&format!("{in_five_days}T23:59")).unwrap(),
+                ),
                 ..CreateTaskInput::default()
             })
             .unwrap();
@@ -30823,21 +31651,21 @@ mod tests {
         storage
             .create_task(CreateTaskInput {
                 title: "昨日逾期动作".to_string(),
-                due_at: Some(normalize_due_at(&yesterday_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{yesterday_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .unwrap();
         storage
             .create_task(CreateTaskInput {
                 title: "今日截止动作".to_string(),
-                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{today_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .unwrap();
         storage
             .create_task(CreateTaskInput {
                 title: "五天后远期动作".to_string(),
-                due_at: Some(normalize_due_at(&next_week_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{next_week_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .unwrap();
@@ -30895,8 +31723,8 @@ mod tests {
             Some("1")
         );
 
-        // Ctrl+5 -> Forecast, Ctrl+6 -> Review, Alt+Left -> back to Forecast, Alt+Right -> forward to Review.
-        ctx.input.shortcuts.push(Shortcut::command('5'));
+        // Ctrl+4 -> Forecast, Ctrl+6 -> Review, Alt+Left -> back to Forecast, Alt+Right -> forward to Review.
+        ctx.input.shortcuts.push(Shortcut::command('4'));
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.active_view(), BuiltInView::Forecast);
 
@@ -30924,14 +31752,18 @@ mod tests {
         let overdue_task = storage
             .create_task(CreateTaskInput {
                 title: "逾期财务对账".to_string(),
-                due_at: Some(normalize_due_at(&yesterday.format("%Y-%m-%d").to_string()).unwrap()),
+                due_at: Some(
+                    normalize_due_at(&yesterday.format("%Y-%m-%dT23:59").to_string()).unwrap(),
+                ),
                 ..CreateTaskInput::default()
             })
             .unwrap();
         let repeat_today = storage
             .create_task(CreateTaskInput {
                 title: "每日晨会同步".to_string(),
-                due_at: Some(normalize_due_at(&today.format("%Y-%m-%d").to_string()).unwrap()),
+                due_at: Some(
+                    normalize_due_at(&today.format("%Y-%m-%dT23:59").to_string()).unwrap(),
+                ),
                 repeat_rule: Some(fovea_core::RepeatRule {
                     anchor: fovea_core::RepeatAnchor::FixedSchedule,
                     interval: 1,
@@ -30946,14 +31778,18 @@ mod tests {
         let _tomorrow_task = storage
             .create_task(CreateTaskInput {
                 title: "明日需求评审".to_string(),
-                due_at: Some(normalize_due_at(&tomorrow.format("%Y-%m-%d").to_string()).unwrap()),
+                due_at: Some(
+                    normalize_due_at(&tomorrow.format("%Y-%m-%dT23:59").to_string()).unwrap(),
+                ),
                 ..CreateTaskInput::default()
             })
             .unwrap();
         let _future_task = storage
             .create_task(CreateTaskInput {
                 title: "下月季度总结".to_string(),
-                due_at: Some(normalize_due_at(&far_future.format("%Y-%m-%d").to_string()).unwrap()),
+                due_at: Some(
+                    normalize_due_at(&far_future.format("%Y-%m-%dT23:59").to_string()).unwrap(),
+                ),
                 ..CreateTaskInput::default()
             })
             .unwrap();
@@ -31296,8 +32132,8 @@ mod tests {
         let mut target = Offscreen::new(1280.0, 840.0, 1.0).unwrap();
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        // 1. Trigger global search via Ctrl+Shift+F and type Chinese keyword "星辰".
-        ctx.input.shortcuts.push(Shortcut::command('f').shift());
+        // 1. Trigger global search via Ctrl+Alt+F and type Chinese keyword "星辰".
+        ctx.input.shortcuts.push(Shortcut::command('f').alt());
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.search_scope(), SearchScope::Everywhere);
 
@@ -31405,7 +32241,7 @@ mod tests {
             .create_task(CreateTaskInput {
                 title: "发送验收报告".to_string(),
                 project_id: Some(proj.id),
-                due_at: Some(normalize_due_at(&yesterday_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{yesterday_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .unwrap();
@@ -31421,7 +32257,24 @@ mod tests {
         // 1. Banner renders at top of stage; clicking "查看动作" jumps to task's project & opens inspector!
         app.show_inspector = false;
         assert!(ctx.frame(&mut target, &mut app).drawn);
-        let inspect_btn = find_node_bounds(&ctx, Role::Button, "查看动作：发送验收报告").unwrap();
+        // The inspector drawer closes on the wall clock and widens the stage while it does, so
+        // the banner button keeps moving for a few frames. Wait until it stops before clicking;
+        // otherwise a slow frame under a parallel test run clicks where the button used to be.
+        let mut inspect_btn =
+            find_node_bounds(&ctx, Role::Button, "查看动作：发送验收报告").unwrap();
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            let next = find_node_bounds(&ctx, Role::Button, "查看动作：发送验收报告").unwrap();
+            let settled = (next.x0 - inspect_btn.x0).abs() < 0.01
+                && (next.x1 - inspect_btn.x1).abs() < 0.01
+                && (next.y0 - inspect_btn.y0).abs() < 0.01
+                && (next.y1 - inspect_btn.y1).abs() < 0.01;
+            inspect_btn = next;
+            if settled {
+                break;
+            }
+        }
         click_bounds(&mut ctx, &mut target, &mut app, inspect_btn);
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.active_view(), BuiltInView::Projects);
@@ -31513,7 +32366,9 @@ mod tests {
             .create_task(CreateTaskInput {
                 title: "性能零开销任务".to_string(),
                 project_id: Some(proj.id),
-                due_at: Some(normalize_due_at(&today.format("%Y-%m-%d").to_string()).unwrap()),
+                due_at: Some(
+                    normalize_due_at(&today.format("%Y-%m-%dT23:59").to_string()).unwrap(),
+                ),
                 ..CreateTaskInput::default()
             })
             .unwrap();
@@ -33598,8 +34453,9 @@ mod tests {
         );
 
         // 6. With nothing to edit (empty Forecast), F2 does nothing and asks for no focus.
-        ctx.input.shortcuts.push(Shortcut::command('5'));
+        ctx.input.shortcuts.push(Shortcut::command('4'));
         assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Forecast);
         ctx.input.shortcuts.push(Shortcut::new(Key::F2));
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(app.inspector.focus_request, None);
@@ -33618,15 +34474,16 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         let field = crate::text_edit::TextFieldKey::OutlineEditor;
 
-        // 1. Ctrl+Shift+P from the Inbox (sidebar hidden) goes to Projects, reveals the sidebar,
-        //    and focuses the new-project editor.
+        // 1. Ctrl+Shift+N from the Inbox (sidebar hidden) goes to Projects, reveals the sidebar,
+        //    and focuses the new-project editor; it no longer opens Quick Entry.
         ctx.input.shortcuts.push(Shortcut::command('b'));
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert!(!app.show_sidebar);
-        ctx.input.shortcuts.push(Shortcut::command('p').shift());
+        ctx.input.shortcuts.push(Shortcut::command('n').shift());
         assert!(frames_until_focused(&mut ctx, &mut target, &mut app, field));
         assert_eq!(app.active_view(), BuiltInView::Projects);
         assert!(app.show_sidebar);
+        assert!(!app.is_quick_entry_open());
         assert!(matches!(
             app.outline_editor.as_ref().map(|editor| &editor.mode),
             Some(OutlineEditorMode::CreateProject { folder_id: None })
@@ -33872,7 +34729,7 @@ mod tests {
 
     #[test]
     fn offscreen_shortcut_reference_lists_every_binding_blocks_other_keys_and_closes() {
-        use crate::shortcuts_ui::SHORTCUT_DIALOG_TITLE;
+        use crate::shortcuts_ui::{GLOBAL_QUICK_ENTRY_HOTKEY_DESCRIPTION, SHORTCUT_DIALOG_TITLE};
         use crate::views::{AppCommand, SHORTCUT_SPECS};
         use cpui::Action;
 
@@ -33919,6 +34776,27 @@ mod tests {
             }
         }
         assert!(texts.contains(&Shortcut::new(Key::Delete).to_string()));
+        // Keys outside the keymap are listed too: list selection, Quick Entry's continuous
+        // capture, and the system-wide quick-entry hotkey as configured (the default here).
+        for key in [
+            "mod-a",
+            "shift-up",
+            "shift-down",
+            "mod-enter",
+            "shift-enter",
+        ] {
+            let label = Shortcut::parse(key).expect("key parses").to_string();
+            assert!(texts.contains(&label), "reference must show {label}");
+        }
+        assert_eq!(app.configured_global_hotkey(), Some("Ctrl+Alt+Space"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == GLOBAL_QUICK_ENTRY_HOTKEY_DESCRIPTION)
+        );
+        assert!(texts.iter().any(|t| t == "Ctrl+Alt+Space"));
+        // One row per spec line plus the global hotkey row.
+        let total_rows = SHORTCUT_SPECS.len() + 1;
 
         // 2b. Arrow and page keys scroll the list (CPUI scroll areas do not) and never reach the
         //     task list behind it.
@@ -33940,17 +34818,11 @@ mod tests {
             "End must bring the last row into view"
         );
         assert!(!in_window(&ctx, first_row));
-        assert_eq!(
-            app.shortcut_reference_cursor,
-            Some(SHORTCUT_SPECS.len() - 1)
-        );
+        assert_eq!(app.shortcut_reference_cursor, Some(total_rows - 1));
         ctx.input.push_key(Key::PageUp);
         ctx.input.push_key(Key::Up);
         step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 100);
-        assert_eq!(
-            app.shortcut_reference_cursor,
-            Some(SHORTCUT_SPECS.len() - 10)
-        );
+        assert_eq!(app.shortcut_reference_cursor, Some(total_rows - 10));
         ctx.input.push_key(Key::Home);
         step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 100);
         assert!(
@@ -33977,7 +34849,7 @@ mod tests {
         ctx.input.push_key(Key::Escape);
         step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 400);
         assert!(!dialog_shown(&ctx), "Escape must close the reference");
-        ctx.input.shortcuts.push(Shortcut::command('4'));
+        ctx.input.shortcuts.push(Shortcut::command('5'));
         step_virtual_frames(&mut ctx, &mut target, &mut app, &mut now, 16);
         assert_eq!(app.active_view(), BuiltInView::Flagged);
         ctx.input.shortcuts.push(Shortcut::command('1'));
@@ -37554,10 +38426,9 @@ mod tests {
             })
             .unwrap();
         let mut app = FoveaApp::with_storage(storage).unwrap();
-        assert_eq!(
-            app.cleanup_mode(),
-            crate::cleanup_grace::CleanUpMode::GraceWindow
-        );
+        // The 3 s timer is opt-in (`ManualCleanUp` is the default), so select it explicitly.
+        assert!(app.set_cleanup_mode(CleanUpMode::GraceWindow));
+        assert_eq!(app.cleanup_mode(), CleanUpMode::GraceWindow);
 
         let base_mono = Instant::now();
         app.set_test_monotonic_now(Some(base_mono));
@@ -37700,6 +38571,176 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_opt02_fresh_database_defaults_to_manual_clean_up_without_any_timer() {
+        use crate::cleanup_grace::SETTING_CLEANUP_MODE;
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut ids = Vec::new();
+        for title in ["手动清理一", "手动清理二"] {
+            let task = storage
+                .create_task(CreateTaskInput {
+                    title: title.to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap();
+            ids.push(task.id);
+        }
+        // A fresh database has no saved clean-up mode, and starting the app does not write one.
+        assert_eq!(
+            storage.get_setting_string(SETTING_CLEANUP_MODE).unwrap(),
+            None
+        );
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        assert_eq!(app.cleanup_mode(), CleanUpMode::ManualCleanUp);
+        assert_eq!(
+            app.preferences_state().cleanup_mode,
+            CleanUpMode::ManualCleanUp
+        );
+        assert_eq!(
+            app.storage()
+                .get_setting_string(SETTING_CLEANUP_MODE)
+                .unwrap(),
+            None
+        );
+
+        let base_mono = Instant::now();
+        app.set_test_monotonic_now(Some(base_mono));
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 760.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Check off a task: the row stays in place and no expiry is scheduled.
+        let circle = find_node_bounds(&ctx, Role::CheckBox, "完成状态：手动清理一").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, circle);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.cleanup_grace().pending_count(), 1);
+        assert_eq!(app.cleanup_grace().next_expiry_deadline(), None);
+        assert_eq!(app.tasks().len(), 2);
+
+        // 2. Well past the old 3 s timer (3.1 s, one minute, one hour) nothing has left the view.
+        for elapsed in [
+            Duration::from_millis(3100),
+            Duration::from_secs(60),
+            Duration::from_secs(3600),
+        ] {
+            app.set_test_monotonic_now(Some(base_mono + elapsed));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(
+                app.cleanup_grace().pending_count(),
+                1,
+                "the completed row must still be held after {elapsed:?}"
+            );
+            assert_eq!(app.tasks().len(), 2, "no row may leave after {elapsed:?}");
+            assert!(find_node_bounds(&ctx, Role::Button, "撤回：手动清理一").is_some());
+            assert!(find_node_bounds(&ctx, Role::Button, "清理已完成项 (1)").is_some());
+        }
+        assert_eq!(
+            app.storage()
+                .get_task(ids[0])
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+
+        // 3. Ctrl+K (Clean Up) removes it.
+        ctx.input.shortcuts.push(Shortcut::command('k'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.cleanup_grace().pending_count(), 0);
+        assert_eq!(app.tasks().len(), 1);
+        assert_eq!(app.tasks()[0].task.id, ids[1]);
+
+        // 4. The next completed row also outlives the old timer, then leaves on a view switch.
+        let circle = find_node_bounds(&ctx, Role::CheckBox, "完成状态：手动清理二").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, circle);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.set_test_monotonic_now(Some(base_mono + Duration::from_secs(2 * 3600)));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.cleanup_grace().pending_count(), 1);
+        assert_eq!(app.tasks().len(), 1);
+
+        ctx.input.shortcuts.push(Shortcut::command('2'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Projects);
+        assert_eq!(app.cleanup_grace().pending_count(), 0);
+        ctx.input.shortcuts.push(Shortcut::command('1'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert!(app.tasks().is_empty());
+
+        // Using the default never persisted it.
+        assert_eq!(
+            app.storage()
+                .get_setting_string(SETTING_CLEANUP_MODE)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn offscreen_opt02_persisted_clean_up_choice_overrides_the_manual_default() {
+        use crate::cleanup_grace::SETTING_CLEANUP_MODE;
+
+        // Every saved mode is honoured as saved, including the 3 s timer that used to be the
+        // default: existing users are not migrated.
+        for (raw, expected) in [
+            ("grace_window", CleanUpMode::GraceWindow),
+            ("manual_cleanup", CleanUpMode::ManualCleanUp),
+            ("immediate", CleanUpMode::Immediate),
+        ] {
+            let mut storage = Storage::open_in_memory().unwrap();
+            storage
+                .set_setting_string(SETTING_CLEANUP_MODE, raw)
+                .unwrap();
+            let app = FoveaApp::with_storage(storage).unwrap();
+            assert_eq!(app.cleanup_mode(), expected, "saved `{raw}`");
+            assert_eq!(app.preferences_state().cleanup_mode, expected);
+            assert_eq!(
+                app.storage()
+                    .get_setting_string(SETTING_CLEANUP_MODE)
+                    .unwrap()
+                    .as_deref(),
+                Some(raw),
+                "the saved value must not be rewritten"
+            );
+        }
+
+        // A saved `grace_window` still auto-removes the completed row after 3 s.
+        let mut storage = Storage::open_in_memory().unwrap();
+        storage
+            .set_setting_string(SETTING_CLEANUP_MODE, "grace_window")
+            .unwrap();
+        storage
+            .create_task(CreateTaskInput {
+                title: "沿用缓冲计时".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let mut app = FoveaApp::with_storage(storage).unwrap();
+        let base_mono = Instant::now();
+        app.set_test_monotonic_now(Some(base_mono));
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1120.0, 760.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let circle = find_node_bounds(&ctx, Role::CheckBox, "完成状态：沿用缓冲计时").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, circle);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.cleanup_grace().pending_count(), 1);
+        assert!(app.cleanup_grace().next_expiry_deadline().is_some());
+
+        app.set_test_monotonic_now(Some(base_mono + Duration::from_millis(2500)));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.cleanup_grace().pending_count(), 1);
+        assert_eq!(app.tasks().len(), 1);
+
+        app.set_test_monotonic_now(Some(base_mono + Duration::from_millis(3100)));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.cleanup_grace().pending_count(), 0);
+        assert!(app.tasks().is_empty());
+    }
+
+    #[test]
     fn offscreen_opt01_repeating_task_completion_undo_and_redo_without_orphan() {
         let mut storage = Storage::open_in_memory().unwrap();
         let today = Local::now().date_naive();
@@ -37707,7 +38748,7 @@ mod tests {
         let task = storage
             .create_task(CreateTaskInput {
                 title: "每三天巡检服务器".to_string(),
-                due_at: Some(normalize_due_at(&due_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{due_str}T23:59")).unwrap()),
                 repeat_rule: Some(RepeatRule {
                     anchor: fovea_core::RepeatAnchor::FixedSchedule,
                     unit: fovea_core::RepeatUnit::Days,
@@ -37984,7 +39025,7 @@ mod tests {
         hover_context_menu_item(&mut ctx, &mut target, &mut app, "快速设截止日");
         click_context_menu_item(&mut ctx, &mut target, &mut app, "今天截止");
         assert!(!app.context_menu().is_open());
-        let expected_today_due = format!("{}T23:59", Local::now().date_naive().format("%Y-%m-%d"));
+        let expected_today_due = format!("{}T17:00", Local::now().date_naive().format("%Y-%m-%d"));
         assert_eq!(
             app.storage()
                 .get_task(task.id)
@@ -38053,7 +39094,7 @@ mod tests {
             .create_task(CreateTaskInput {
                 title: "跨视图右键目标".to_string(),
                 project_id: Some(proj.id),
-                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{today_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .unwrap();
@@ -38084,7 +39125,7 @@ mod tests {
         hover_context_menu_item(&mut ctx, &mut target, &mut app, "快速设截止日");
         click_context_menu_item(&mut ctx, &mut target, &mut app, "明天截止");
         let expected_tmr = format!(
-            "{}T23:59",
+            "{}T17:00",
             (Local::now().date_naive() + TimeDelta::days(1)).format("%Y-%m-%d")
         );
         assert_eq!(
@@ -38368,24 +39409,57 @@ mod tests {
                 "right-clicking during drag must cancel drag without opening context menu"
             );
 
-            // 2. Open Preferences panel and switch CleanUpMode to `手动清理`.
+            // 2. A fresh database starts in `手动清理`, which Preferences marks as the default and
+            //    lists first; nothing is persisted until the user picks a mode.
+            assert_eq!(app.cleanup_mode(), CleanUpMode::ManualCleanUp);
+            assert_eq!(
+                app.storage()
+                    .get_setting_string(crate::cleanup_grace::SETTING_CLEANUP_MODE)
+                    .unwrap(),
+                None
+            );
             let prefs_btn = find_node_bounds(&ctx, Role::Button, "偏好").unwrap();
             click_bounds(&mut ctx, &mut target, &mut app, prefs_btn);
             assert!(ctx.frame(&mut target, &mut app).drawn);
-            let manual_btn = find_node_bounds(&ctx, Role::Button, "完成后清理方式：手动清理")
-                .expect("Preferences panel should expose CleanUpMode selector");
-            click_bounds(&mut ctx, &mut target, &mut app, manual_btn);
+            let manual_btn =
+                find_node_bounds(&ctx, Role::Button, "完成后清理方式：手动清理（默认）")
+                    .expect("Preferences panel should mark the default CleanUpMode");
+            let immediate_btn = find_node_bounds(&ctx, Role::Button, "完成后清理方式：立即隐藏")
+                .expect("Preferences panel should keep the immediate CleanUpMode");
+            let grace_btn = find_node_bounds(&ctx, Role::Button, "完成后清理方式：3 秒缓冲撤回")
+                .expect("Preferences panel should keep the 3 s timer CleanUpMode");
             assert_eq!(
-                app.cleanup_mode(),
-                crate::cleanup_grace::CleanUpMode::ManualCleanUp
+                find_node_value(&ctx, Role::Button, "完成后清理方式：手动清理（默认）").as_deref(),
+                Some("已选中")
+            );
+            // Reading order of the wrapping pill row: top to bottom, then left to right.
+            let reads_before =
+                |a: &AccessRect, b: &AccessRect| a.y0 < b.y0 || (a.y0 == b.y0 && a.x0 < b.x0);
+            assert!(
+                reads_before(&manual_btn, &immediate_btn)
+                    && reads_before(&immediate_btn, &grace_btn),
+                "the default mode must be listed first and the timer last"
+            );
+
+            // 3. Switch CleanUpMode to the opt-in `3 秒缓冲撤回` timer.
+            click_bounds(&mut ctx, &mut target, &mut app, grace_btn);
+            assert_eq!(app.cleanup_mode(), CleanUpMode::GraceWindow);
+            assert_eq!(
+                app.storage()
+                    .get_setting_string(crate::cleanup_grace::SETTING_CLEANUP_MODE)
+                    .unwrap()
+                    .as_deref(),
+                Some("grace_window")
             );
         }
 
-        // 3. Reopen database and verify `ManualCleanUp` persisted cleanly.
+        // 4. Reopen database and verify the persisted `GraceWindow` choice is honoured rather than
+        //    replaced by the `ManualCleanUp` default.
         let reopened = FoveaApp::open(&db_path).unwrap();
+        assert_eq!(reopened.cleanup_mode(), CleanUpMode::GraceWindow);
         assert_eq!(
-            reopened.cleanup_mode(),
-            crate::cleanup_grace::CleanUpMode::ManualCleanUp
+            reopened.preferences_state().cleanup_mode,
+            CleanUpMode::GraceWindow
         );
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
@@ -38407,6 +39481,9 @@ mod tests {
             })
             .unwrap();
         let mut app = FoveaApp::with_storage(storage).unwrap();
+        // Stage (b) measures the pending 3 s timer, which is opt-in (`ManualCleanUp` is the
+        // default and schedules no wakeup at all).
+        assert!(app.set_cleanup_mode(CleanUpMode::GraceWindow));
         let base_mono = Instant::now();
         app.set_test_monotonic_now(Some(base_mono));
 
@@ -38436,6 +39513,7 @@ mod tests {
         // (b) Active OPT-02 grace waiting state (before 3s expiry): 30 consecutive frames => 0 SQL & repaint == false.
         assert!(app.set_task_status(t1.id, TaskLifecycleStatus::Completed));
         assert_eq!(app.cleanup_grace().pending_count(), 1);
+        assert!(app.cleanup_grace().next_expiry_deadline().is_some());
         for _ in 0..4 {
             now += Duration::from_millis(16);
             app.set_test_monotonic_now(Some(base_mono + Duration::from_millis(100)));
@@ -38624,6 +39702,1374 @@ mod tests {
             app.storage().get_task(task.id).unwrap().unwrap().title,
             "原地双击改名"
         );
+    }
+
+    /// Three Inbox tasks `甲`, `乙`, `丙` with the inspector collapsed, for the keyboard entry tests.
+    fn keyboard_entry_fixture() -> (FoveaApp, [Uuid; 3]) {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let ids = ["键入甲", "键入乙", "键入丙"].map(|title| {
+            storage
+                .create_task(CreateTaskInput {
+                    title: title.to_string(),
+                    ..CreateTaskInput::default()
+                })
+                .expect("create task")
+                .id
+        });
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.show_inspector = false;
+        (app, ids)
+    }
+
+    fn task_titles(app: &FoveaApp) -> Vec<String> {
+        app.tasks()
+            .iter()
+            .map(|item| item.task.title.clone())
+            .collect()
+    }
+
+    /// Presses `Enter` like the desktop runner does: the key plus its shortcut record.
+    fn press_return(ctx: &mut Context, shift: bool) {
+        let shortcut = Shortcut::new(Key::Enter);
+        ctx.input
+            .shortcuts
+            .push(if shift { shortcut.shift() } else { shortcut });
+        ctx.input.shift = shift;
+        ctx.input.push_key(Key::Enter);
+    }
+
+    /// Presses `Tab` / `Shift+Tab` like the desktop runner does.
+    fn press_tab(ctx: &mut Context, shift: bool) {
+        let shortcut = Shortcut::new(Key::Tab);
+        ctx.input
+            .shortcuts
+            .push(if shift { shortcut.shift() } else { shortcut });
+        ctx.input.shift = shift;
+        ctx.input.push_key(Key::Tab);
+    }
+
+    /// Presses the space bar like the desktop runner does: key, shortcut record and typed text.
+    fn press_space(ctx: &mut Context) {
+        ctx.input.shortcuts.push(Shortcut::new(Key::Space));
+        ctx.input.push_key(Key::Space);
+        ctx.input.text.push(' ');
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_return_adds_row_below_and_names_it_as_one_undo_step() {
+        let (mut app, [a, b, c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Return on the selected row: a new sibling right below it, selected, title editing with
+        // an empty draft, and nothing on the undo stack yet.
+        press_return(&mut ctx, false);
+        let created = ctx.frame(&mut target, &mut app);
+        let new_id = app.selected_task_id().expect("new row selected");
+        assert!(![a, b, c].contains(&new_id));
+        assert_eq!(
+            app.tasks()
+                .iter()
+                .map(|item| item.task.id)
+                .collect::<Vec<_>>(),
+            vec![a, new_id, b, c],
+            "the new row sits directly below the selected one"
+        );
+        assert!(app.inline_edit().is_editing_title(new_id));
+        assert_eq!(
+            app.inline_edit().title_session().map(|s| s.draft.as_str()),
+            Some(""),
+            "the title editor starts empty, not on the placeholder"
+        );
+        assert!(created.ime, "the new row's title editor holds the caret");
+        assert_eq!(app.undo_stack().undo_len(), 0);
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "行内编辑任务标题").is_some(),
+            "the new row is scrolled into view with its title editor showing"
+        );
+        assert!(!app.show_inspector(), "naming happens in the row itself");
+
+        // Typing + Return commits and ends editing; it does not chain into another new row.
+        ctx.input.text.push_str("新的一行");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.inline_edit().is_active());
+        assert_eq!(
+            task_titles(&app),
+            ["键入甲", "新的一行", "键入乙", "键入丙"]
+        );
+        assert_eq!(app.selected_task_id(), Some(new_id));
+        assert_eq!(
+            app.undo_stack().undo_len(),
+            1,
+            "creation + naming is one step"
+        );
+        assert_eq!(
+            app.undo_stack().peek_undo_label(),
+            Some("新建任务「新的一行」")
+        );
+
+        // One Ctrl+Z removes the task; one Ctrl+Y brings it back under its name.
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(new_id).unwrap().is_none());
+        assert_eq!(task_titles(&app), ["键入甲", "键入乙", "键入丙"]);
+        assert_eq!(app.undo_stack().undo_len(), 0);
+        ctx.input.shortcuts.push(Shortcut::command('y'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(new_id).unwrap().unwrap().title,
+            "新的一行"
+        );
+
+        // With the row selected and no editor open, the next Return adds the next row below it.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let next_id = app.selected_task_id().expect("second new row selected");
+        assert_eq!(
+            app.tasks()
+                .iter()
+                .map(|item| item.task.id)
+                .collect::<Vec<_>>(),
+            vec![a, new_id, next_id, b, c]
+        );
+        assert!(app.inline_edit().is_editing_title(next_id));
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_escape_or_empty_commit_removes_unnamed_row_and_keeps_undo_stack() {
+        let (mut app, [a, b, _c]) = keyboard_entry_fixture();
+        // One step to undo and one to redo, so both stacks have something to lose.
+        assert!(app.toggle_task_flagged(a));
+        assert!(app.toggle_task_flagged(b));
+        assert!(app.undo());
+        let stacks = |app: &FoveaApp| {
+            (
+                app.undo_stack().undo_len(),
+                app.undo_stack().redo_len(),
+                app.undo_stack().peek_undo_label().map(str::to_string),
+                app.undo_stack().peek_redo_label().map(str::to_string),
+            )
+        };
+        let before = stacks(&app);
+        assert_eq!((before.0, before.1), (1, 1));
+
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Esc on the unnamed row removes it and selects the row Return was pressed on.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let first = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(first));
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(first).unwrap().is_none());
+        assert_eq!(task_titles(&app), ["键入甲", "键入乙", "键入丙"]);
+        assert_eq!(app.selected_task_id(), Some(a));
+        assert!(!app.inline_edit().is_active());
+        assert!(app.inline_edit().new_row().is_none());
+        assert_eq!(
+            stacks(&app),
+            before,
+            "cancelling leaves undo and redo alone"
+        );
+
+        // Return on the empty title removes the row as well.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let second = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(second));
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(second).unwrap().is_none());
+        assert_eq!(app.selected_task_id(), Some(a));
+        assert_eq!(stacks(&app), before);
+
+        // So does a title of blanks only.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let third = app.selected_task_id().expect("new row selected");
+        ctx.input.text.push_str("   ");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(third).unwrap().is_none());
+        assert_eq!(task_titles(&app), ["键入甲", "键入乙", "键入丙"]);
+        assert_eq!(stacks(&app), before);
+        assert_eq!(
+            app.storage().list_inbox_tasks(true).unwrap().len(),
+            3,
+            "no placeholder row is left behind in SQLite"
+        );
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_shift_return_adds_row_above_with_same_project_and_parent() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "键入项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let mut new_task = |title: &str, parent: Option<Uuid>| {
+            storage
+                .create_task(CreateTaskInput {
+                    title: title.to_string(),
+                    project_id: Some(project.id),
+                    parent_task_id: parent,
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+        };
+        let group = new_task("行动组", None);
+        let child_a = new_task("子动作甲", Some(group));
+        let child_b = new_task("子动作乙", Some(group));
+        let tail = new_task("收尾", None);
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.show_inspector = false;
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+        app.set_single_task_selection(Some(child_b));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Shift+Return on a subtask: the new row goes directly above it, under the same parent.
+        press_return(&mut ctx, true);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shift = false;
+        let above_id = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(above_id));
+        let order: Vec<Uuid> = app.tasks().iter().map(|item| item.task.id).collect();
+        assert_eq!(order, vec![group, child_a, above_id, child_b, tail]);
+        let stored = app.storage().get_task(above_id).unwrap().unwrap();
+        assert_eq!(stored.project_id, Some(project.id));
+        assert_eq!(stored.parent_task_id, Some(group));
+        ctx.input.text.push_str("插在上方");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            task_titles(&app),
+            ["行动组", "子动作甲", "插在上方", "子动作乙", "收尾"]
+        );
+
+        // Return on a top-level row of the project: a top-level sibling right below its group.
+        app.set_single_task_selection(Some(group));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let below_id = app.selected_task_id().expect("new row selected");
+        let stored = app.storage().get_task(below_id).unwrap().unwrap();
+        assert_eq!(stored.project_id, Some(project.id));
+        assert_eq!(stored.parent_task_id, None);
+        let order: Vec<Uuid> = app.tasks().iter().map(|item| item.task.id).collect();
+        assert_eq!(
+            order,
+            vec![group, child_a, above_id, child_b, below_id, tail]
+        );
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_return_inherits_tag_flag_and_falls_back_to_ctrl_n_without_selection()
+     {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "键入标签".to_string(),
+                ..CreateTagInput::default()
+            })
+            .unwrap();
+        let tagged = storage
+            .create_task(CreateTaskInput {
+                title: "带标签且标注".to_string(),
+                tag_ids: vec![tag.id],
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.show_inspector = false;
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // Tags view: the new row carries the selected tag, as Ctrl+N does there.
+        app.set_active_view(BuiltInView::Tags);
+        app.select_tag(tag.id);
+        app.set_single_task_selection(Some(tagged.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let in_tag = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(in_tag));
+        ctx.input.text.push_str("标签下的新行");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let row = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.id == in_tag)
+            .expect("the new row shows in the tag");
+        assert!(row.tags.iter().any(|t| t.id == tag.id));
+
+        // Flagged view: the new row is flagged, so it shows there.
+        app.set_active_view(BuiltInView::Flagged);
+        app.set_single_task_selection(Some(tagged.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let in_flagged = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(in_flagged));
+        assert!(app.storage().get_task(in_flagged).unwrap().unwrap().flagged);
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(in_flagged).unwrap().is_none());
+
+        // Nothing selected: Return behaves like Ctrl+N (a new row at the end of the Inbox).
+        app.set_active_view(BuiltInView::Inbox);
+        app.set_single_task_selection(None);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let before = app.tasks().len();
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let appended = app.selected_task_id().expect("new row selected");
+        assert_eq!(app.tasks().len(), before + 1);
+        assert_eq!(app.tasks().last().map(|item| item.task.id), Some(appended));
+        assert!(app.inline_edit().is_editing_title(appended));
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_return_and_space_never_fire_while_typing_or_in_popovers() {
+        let (mut app, [a, _b, _c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let untouched = |app: &FoveaApp| {
+            app.tasks().len() == 3
+                && app
+                    .tasks()
+                    .iter()
+                    .all(|item| item.task.lifecycle_status() == TaskLifecycleStatus::Active)
+                && app.undo_stack().undo_len() == 0
+        };
+
+        // 1. Toolbar search input focused.
+        let search = find_node_bounds(&ctx, Role::TextInput, "搜索此处").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut app, search);
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.clear_search();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(untouched(&app), "typing in the search box reaches no row");
+
+        // 2. Inline note editor: Return is a line break and Space a blank.
+        app.set_single_task_selection(Some(a));
+        let _ = app.inline_edit.begin_note_edit(a, None);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("第一行");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.inline_edit().is_editing_note(a));
+        assert!(untouched(&app), "typing a note reaches no row");
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 3. A chip popover open on the selected row.
+        let _ =
+            app.inline_edit
+                .open_chip_popover(a, crate::inline_edit::InlineChipKind::Tags, None);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            untouched(&app),
+            "Space in a popover filter completes nothing"
+        );
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.inline_edit().has_open_popover());
+
+        // 4. Quick entry open.
+        app.request_focus_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_quick_entry_open());
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(untouched(&app), "keys typed into quick entry reach no row");
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
+
+        // 5. Preferences panel open.
+        app.toggle_preferences_panel();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            untouched(&app),
+            "keys behind the preferences panel reach no row"
+        );
+        app.close_preferences_panel();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // With nothing in the way the same keys do act on the selected row.
+        app.set_single_task_selection(Some(a));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(a)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_space_toggles_one_task_like_its_circle_and_a_selection_as_one_step()
+    {
+        let (mut app, [a, b, c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let status = |app: &FoveaApp, id: Uuid| {
+            app.storage()
+                .get_task(id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status()
+        };
+
+        // Space completes the selected task through the clean-up grace path of a circle click.
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(status(&app, a), TaskLifecycleStatus::Completed);
+        assert_eq!(app.undo_stack().undo_len(), 1);
+        let circle_b = find_node_bounds(&ctx, Role::CheckBox, "完成状态：键入乙")
+            .expect("status circle of 乙");
+        click_bounds(&mut ctx, &mut target, &mut app, circle_b);
+        ctx.input.pointer = None;
+        assert_eq!(status(&app, b), TaskLifecycleStatus::Completed);
+        assert!(
+            app.cleanup_grace().contains(a) && app.cleanup_grace().contains(b),
+            "Space leaves the task in the same grace buffer as a click on its circle"
+        );
+
+        // The click left keyboard focus on 乙's circle. Moving the selection with the arrow keys
+        // hands the keys back to the selected row, so Space acts on it and not on that circle.
+        app.set_single_task_selection(Some(c));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Up);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Up);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(a));
+
+        // Space again on the lingering row reactivates it (the circle's revert path).
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(status(&app, a), TaskLifecycleStatus::Active);
+        assert!(!app.cleanup_grace().contains(a));
+
+        // Multi-selection with one task already closed: Space completes the rest in one step.
+        app.set_single_task_selection(Some(a));
+        app.apply_task_selection_click(b, crate::multi_select::ClickModifiers::ctrl());
+        app.apply_task_selection_click(c, crate::multi_select::ClickModifiers::ctrl());
+        assert_eq!(app.selected_task_ids().len(), 3);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let steps = app.undo_stack().undo_len();
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        for id in [a, b, c] {
+            assert_eq!(status(&app, id), TaskLifecycleStatus::Completed);
+        }
+        assert_eq!(
+            app.undo_stack().undo_len(),
+            steps + 1,
+            "one batch undo step"
+        );
+
+        // Every selected task closed: Space reactivates them all, again as one step.
+        assert_eq!(app.selected_task_ids().len(), 3);
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        for id in [a, b, c] {
+            assert_eq!(status(&app, id), TaskLifecycleStatus::Active);
+        }
+        assert_eq!(app.undo_stack().undo_len(), steps + 2);
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        for id in [a, b, c] {
+            assert_eq!(status(&app, id), TaskLifecycleStatus::Completed);
+        }
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_tab_walks_title_to_note_and_shift_tab_walks_back() {
+        use crate::inline_edit::InlineField;
+
+        let (mut app, [a, b, _c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let stored = |app: &FoveaApp, id: Uuid| app.storage().get_task(id).unwrap().unwrap();
+
+        // F2 opens the title; Tab commits it and moves on to the project popover's filter.
+        ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.inline_edit().active_field(a), Some(InlineField::Title));
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("改过的标题");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(stored(&app, a).title, "改过的标题");
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::Project)
+        );
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内项目筛选"),
+            "keyboard input is in the project popover"
+        );
+
+        // Tab -> tags -> due date.
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.inline_edit().active_field(a), Some(InlineField::Tags));
+        assert_eq!(focused_access_label(&ctx).as_deref(), Some("行内标签筛选"));
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::DueDate)
+        );
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内截止日期输入")
+        );
+
+        // A date that does not parse keeps the field open with its hint.
+        ctx.input.text.push_str("不是日期");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::DueDate)
+        );
+        assert!(
+            app.inline_edit()
+                .popover_session()
+                .is_some_and(|session| session.schedule_error.is_some())
+        );
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内截止日期输入"),
+            "the caret stays in the date input"
+        );
+        assert!(stored(&app, a).due_at.is_none());
+
+        // A valid date commits on Tab, which moves on to the defer date.
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("2031-05-06");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            stored(&app, a).due_at.map(|due| due.date()),
+            NaiveDate::from_ymd_opt(2031, 5, 6)
+        );
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::DeferDate)
+        );
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内推迟日期输入")
+        );
+
+        // Tab -> planned date -> the duration chip -> the repeat chip.
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::PlannedDate)
+        );
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内计划日期输入")
+        );
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::Estimate)
+        );
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内编辑预计时长")
+        );
+
+        // Space on the focused duration chip opens its editor; Esc closes it back to the chip.
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.inline_edit().has_open_popover());
+        assert!(find_node_bounds(&ctx, Role::TextInput, "行内自定义预计时长").is_some());
+        assert_eq!(
+            stored(&app, a).lifecycle_status(),
+            TaskLifecycleStatus::Active,
+            "Space went to the chip, not to the row"
+        );
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.inline_edit().has_open_popover());
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::Estimate)
+        );
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内编辑预计时长")
+        );
+
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.inline_edit().active_field(a), Some(InlineField::Repeat));
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内编辑重复规则")
+        );
+
+        // Tab -> note; Tab past the last field commits it and leaves the row selected.
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.inline_edit().active_field(a), Some(InlineField::Note));
+        assert_eq!(focused_access_label(&ctx).as_deref(), Some("行内任务备注"));
+        ctx.input.text.push_str("走到备注");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(stored(&app, a).note.as_deref(), Some("走到备注"));
+        assert!(!app.inline_edit().is_active());
+        assert_eq!(app.inline_edit().active_field(a), None);
+        assert_eq!(app.selected_task_id(), Some(a));
+
+        // No widget kept the keys: Space now acts on the selected row.
+        press_space(&mut ctx);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            stored(&app, a).lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+
+        // Shift+Tab walks the same fields backwards, from the note to the title.
+        app.set_single_task_selection(Some(b));
+        let _ = app.inline_edit.begin_note_edit(b, None);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        for expected in [
+            InlineField::Repeat,
+            InlineField::Estimate,
+            InlineField::PlannedDate,
+            InlineField::DeferDate,
+            InlineField::DueDate,
+            InlineField::Tags,
+            InlineField::Project,
+            InlineField::Title,
+        ] {
+            press_tab(&mut ctx, true);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(
+                app.inline_edit().active_field(b),
+                Some(expected),
+                "Shift+Tab should reach {expected:?}"
+            );
+        }
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("行内编辑任务标题")
+        );
+        // Shift+Tab before the first field leaves editing with the row still selected.
+        press_tab(&mut ctx, true);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shift = false;
+        assert!(!app.inline_edit().is_active());
+        assert_eq!(app.selected_task_id(), Some(b));
+        assert_eq!(stored(&app, b).title, "键入乙");
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_ne!(
+            app.selected_task_id(),
+            Some(b),
+            "Return reaches the row again and adds one below it"
+        );
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(b));
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_tab_from_a_pointer_opened_chip_popover_moves_to_the_next_field() {
+        use crate::inline_edit::InlineField;
+
+        let (mut app, [a, _b, _c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Click the project chip: CPUI's own popover opens with the filter focused.
+        let chip = find_node_bounds(&ctx, Role::Button, "行内编辑所属项目").expect("project chip");
+        click_bounds(&mut ctx, &mut target, &mut app, chip);
+        ctx.input.pointer = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::Project)
+        );
+        assert!(find_node_bounds(&ctx, Role::TextInput, "行内项目筛选").is_some());
+
+        // Tab closes it and opens the tags popover; Shift+Tab comes back to the project.
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.inline_edit().active_field(a), Some(InlineField::Tags));
+        assert!(
+            find_node_bounds(&ctx, Role::TextInput, "行内项目筛选").is_none(),
+            "the pointer-opened project popover closed"
+        );
+        assert_eq!(focused_access_label(&ctx).as_deref(), Some("行内标签筛选"));
+        press_tab(&mut ctx, true);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shift = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.inline_edit().active_field(a),
+            Some(InlineField::Project)
+        );
+        assert!(find_node_bounds(&ctx, Role::TextInput, "行内标签筛选").is_none());
+        assert_eq!(focused_access_label(&ctx).as_deref(), Some("行内项目筛选"));
+
+        // A later click on a chip still opens its popover normally.
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.inline_edit().is_active());
+        let chip = find_node_bounds(&ctx, Role::Button, "行内编辑标签").expect("tags chip");
+        click_bounds(&mut ctx, &mut target, &mut app, chip);
+        ctx.input.pointer = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.inline_edit().active_field(a), Some(InlineField::Tags));
+        assert!(find_node_bounds(&ctx, Role::TextInput, "行内标签筛选").is_some());
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_tab_elsewhere_keeps_cpui_focus_traversal() {
+        let (mut app, [a, _b, _c]) = keyboard_entry_fixture();
+        app.show_inspector = true;
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Inspector: Tab moves from the title input to the next inspector control.
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.pointer = None;
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("检查器任务标题")
+        );
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let after_tab = focused_access_label(&ctx);
+        assert!(after_tab.is_some(), "focus moved to another control");
+        assert_ne!(after_tab.as_deref(), Some("检查器任务标题"));
+        assert!(!app.inline_edit().is_active(), "no inline field opened");
+        press_tab(&mut ctx, true);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shift = false;
+        assert_eq!(
+            focused_access_label(&ctx).as_deref(),
+            Some("检查器任务标题"),
+            "Shift+Tab goes back to the title input"
+        );
+
+        // Quick entry: Tab stays inside the modal and opens no inline field either.
+        app.request_focus_quick_entry();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(quick_capture_has_caret(&ctx, &app));
+        press_tab(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_quick_entry_open());
+        assert!(!app.inline_edit().is_active());
+        assert_ne!(
+            focused_access_label(&ctx).as_deref(),
+            Some("快速收集任务标题")
+        );
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_f2_in_forecast_review_and_perspectives_opens_only_the_inline_title()
+    {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = fixed_utc.with_timezone(&Local).naive_local().date();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "F2 项目".to_string(),
+                review_interval_days: Some(7),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "F2 原标题".to_string(),
+                project_id: Some(proj.id),
+                due_at: Some(FloatingLocalDateTime::from_date_and_time(today, 18, 0).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_test_clock(Some(fixed_utc));
+        app.due_scheduler.dismiss_all();
+        app.show_inspector = false;
+        let mut target = Offscreen::new(1360.0, 860.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        for view in [
+            BuiltInView::Forecast,
+            BuiltInView::Review,
+            BuiltInView::Perspectives,
+        ] {
+            if view == BuiltInView::Review {
+                app.review_outline_mode = ReviewOutlineMode::AllReviewable;
+            }
+            app.set_active_view(view);
+            app.set_single_task_selection(Some(task.id));
+            app.sync_specialized_view_selection(Some(task.id));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(app.selected_task_id(), Some(task.id), "{view:?}");
+
+            ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(
+                app.inline_edit().is_editing_title(task.id),
+                "{view:?}: F2 opens the title in place"
+            );
+            assert!(
+                !app.show_inspector(),
+                "{view:?}: F2 must not open the inspector as well"
+            );
+            assert!(app.inspector.focus_request.is_none(), "{view:?}");
+            assert_eq!(
+                focused_access_label(&ctx).as_deref(),
+                Some("行内编辑任务标题"),
+                "{view:?}: the caret is in the inline title"
+            );
+            ctx.input.push_key(Key::Escape);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(!app.inline_edit().is_active(), "{view:?}");
+            assert!(!app.show_inspector(), "{view:?}");
+        }
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().title,
+            "F2 原标题"
+        );
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_tab_skips_duration_and_repeat_in_forecast_review_and_perspectives()
+    {
+        use crate::inline_edit::InlineField;
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = fixed_utc.with_timezone(&Local).naive_local().date();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "Tab 项目".to_string(),
+                review_interval_days: Some(7),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "Tab 原标题".to_string(),
+                project_id: Some(proj.id),
+                due_at: Some(FloatingLocalDateTime::from_date_and_time(today, 18, 0).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_test_clock(Some(fixed_utc));
+        app.due_scheduler.dismiss_all();
+        app.show_inspector = false;
+        let mut target = Offscreen::new(1360.0, 860.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        for (view, new_title) in [
+            (BuiltInView::Forecast, "预测里 Tab 改名"),
+            (BuiltInView::Review, "检查里 Tab 改名"),
+            (BuiltInView::Perspectives, "透视里 Tab 改名"),
+        ] {
+            if view == BuiltInView::Review {
+                app.review_outline_mode = ReviewOutlineMode::AllReviewable;
+            }
+            app.set_active_view(view);
+            app.set_single_task_selection(Some(task.id));
+            app.sync_specialized_view_selection(Some(task.id));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.shortcuts.push(Shortcut::new(Key::F2));
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            ctx.input.text.push_str(new_title);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Tab commits the title and walks the chips these rows render, then the note.
+            for (expected, label) in [
+                (InlineField::Project, "行内项目筛选"),
+                (InlineField::Tags, "行内标签筛选"),
+                (InlineField::DueDate, "行内截止日期输入"),
+                (InlineField::DeferDate, "行内推迟日期输入"),
+                (InlineField::PlannedDate, "行内计划日期输入"),
+                (InlineField::Note, "行内任务备注"),
+            ] {
+                press_tab(&mut ctx, false);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+                assert_eq!(
+                    app.inline_edit().active_field(task.id),
+                    Some(expected),
+                    "{view:?}: Tab should reach {expected:?}"
+                );
+                assert_eq!(
+                    focused_access_label(&ctx).as_deref(),
+                    Some(label),
+                    "{view:?}: keyboard input follows to {expected:?}"
+                );
+            }
+            assert_eq!(
+                app.storage().get_task(task.id).unwrap().unwrap().title,
+                new_title,
+                "{view:?}: leaving the title committed it"
+            );
+            // Past the note the row is just selected again, with no inspector opened on the way.
+            press_tab(&mut ctx, false);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(!app.inline_edit().is_active(), "{view:?}");
+            assert_eq!(app.selected_task_id(), Some(task.id), "{view:?}");
+            assert!(!app.show_inspector(), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_ctrl_n_names_in_place_and_takes_chinese_ime_text() {
+        let (mut app, [a, _b, _c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Ctrl+N: a new row at the end of the Inbox, title editing with an empty draft.
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        let created = ctx.frame(&mut target, &mut app);
+        let new_id = app.selected_task_id().expect("new row selected");
+        assert_eq!(app.tasks().last().map(|item| item.task.id), Some(new_id));
+        assert!(app.inline_edit().is_editing_title(new_id));
+        assert_eq!(
+            app.inline_edit().title_session().map(|s| s.draft.as_str()),
+            Some("")
+        );
+        assert!(created.ime, "the input method follows the new row's title");
+        assert_eq!(app.undo_stack().undo_len(), 0);
+
+        // An input method composes, then commits Chinese text into the title.
+        ctx.input.preedit.push_str("zhongwen");
+        let composing = ctx.frame(&mut target, &mut app);
+        assert!(composing.ime);
+        assert!(app.inline_edit().is_editing_title(new_id));
+        ctx.input.preedit.clear();
+        ctx.input.text.push_str("中文输入法标题");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.inline_edit().title_session().map(|s| s.draft.as_str()),
+            Some("中文输入法标题")
+        );
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(new_id).unwrap().unwrap().title,
+            "中文输入法标题"
+        );
+        assert_eq!(app.undo_stack().undo_len(), 1);
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(new_id).unwrap().is_none());
+
+        // Ctrl+N then Esc: the row is gone again, selection and undo stack as before.
+        app.set_single_task_selection(Some(a));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let (undo_len, redo_len) = (app.undo_stack().undo_len(), app.undo_stack().redo_len());
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let cancelled = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(cancelled));
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(cancelled).unwrap().is_none());
+        assert_eq!(app.selected_task_id(), Some(a));
+        assert_eq!(
+            (app.undo_stack().undo_len(), app.undo_stack().redo_len()),
+            (undo_len, redo_len)
+        );
+        assert_eq!(task_titles(&app), ["键入甲", "键入乙", "键入丙"]);
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_unnamed_row_goes_when_left_and_stays_once_changed() {
+        let (mut app, [a, b, _c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Clicking another row while the new row is still unnamed removes it, undo untouched.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let left_behind = app.selected_task_id().expect("new row selected");
+        let row_b = find_label_bounds(&ctx, "键入乙").expect("row 乙");
+        click_bounds(&mut ctx, &mut target, &mut app, row_b);
+        ctx.input.pointer = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(b));
+        assert!(app.storage().get_task(left_behind).unwrap().is_none());
+        assert_eq!(task_titles(&app), ["键入甲", "键入乙", "键入丙"]);
+        assert_eq!(app.undo_stack().undo_len(), 0);
+        assert!(app.inline_edit().new_row().is_none());
+
+        // Changing the unnamed row (here: flagging it) keeps it: its creation is recorded first,
+        // then the change, and leaving the row no longer removes it.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let kept = app.selected_task_id().expect("new row selected");
+        assert!(app.toggle_task_flagged(kept));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.inline_edit().new_row().is_none());
+        assert_eq!(app.undo_stack().undo_len(), 2);
+        app.set_single_task_selection(Some(a));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let stored = app.storage().get_task(kept).unwrap().expect("row kept");
+        assert!(stored.flagged);
+        assert_eq!(stored.title, "新建动作");
+        // Undo takes the two steps back in order: the flag, then the creation.
+        assert!(app.undo());
+        assert!(!app.storage().get_task(kept).unwrap().unwrap().flagged);
+        assert!(app.undo());
+        assert!(app.storage().get_task(kept).unwrap().is_none());
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_unnamed_row_waits_while_selected_and_goes_on_delete_or_close() {
+        let (mut app, [a, _b, _c]) = keyboard_entry_fixture();
+        app.show_inspector = true;
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Moving to the inspector only closes the in-place editor: the unnamed row is still
+        // selected, so it waits, and naming it there is the same single undo step.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let row = app.selected_task_id().expect("new row selected");
+        let title_input = find_node_bounds(&ctx, Role::TextInput, "检查器任务标题")
+            .expect("inspector task title input");
+        click_bounds(&mut ctx, &mut target, &mut app, title_input);
+        ctx.input.pointer = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.inline_edit().is_editing_title(row));
+        assert!(app.inline_edit().is_new_row(row));
+        assert!(app.storage().get_task(row).unwrap().is_some());
+        assert_eq!(app.undo_stack().undo_len(), 0);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("检查器里命名");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(row).unwrap().unwrap().title,
+            "检查器里命名"
+        );
+        assert!(app.inline_edit().new_row().is_none());
+        assert_eq!(app.undo_stack().undo_len(), 1);
+        assert_eq!(
+            app.undo_stack().peek_undo_label(),
+            Some("新建任务「检查器里命名」")
+        );
+
+        // Delete on a row that was only created removes it with nothing to undo.
+        app.show_inspector = false;
+        app.set_single_task_selection(Some(a));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let doomed = app.selected_task_id().expect("new row selected");
+        assert!(app.flush_pending_edits());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.inline_edit().is_new_row(doomed) && !app.inline_edit().is_active(),
+            "the editor closed but the selected row is still waiting for its name"
+        );
+        ctx.input.push_key(Key::Delete);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(doomed).unwrap().is_none());
+        assert_eq!(app.selected_task_id(), Some(a));
+        assert_eq!(app.undo_stack().undo_len(), 1);
+
+        // Closing the window saves a title that was typed but not committed yet...
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let typed = app.selected_task_id().expect("new row selected");
+        ctx.input.text.push_str("关窗前键入");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(simulate_window_close(&mut ctx, &mut target, &mut app));
+        assert_eq!(
+            app.storage().get_task(typed).unwrap().unwrap().title,
+            "关窗前键入"
+        );
+
+        // ...and takes an unnamed row with it.
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let unnamed = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(unnamed));
+        assert!(simulate_window_close(&mut ctx, &mut target, &mut app));
+        assert!(app.storage().get_task(unnamed).unwrap().is_none());
+        assert!(
+            app.storage()
+                .list_inbox_tasks(true)
+                .unwrap()
+                .iter()
+                .all(|item| item.task.title != "新建动作")
+        );
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_return_leaves_no_hidden_placeholder_behind() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "顺序项目".to_string(),
+                project_type: ProjectType::Sequential,
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let first = storage
+            .create_task(CreateTaskInput {
+                title: "第一步".to_string(),
+                project_id: Some(project.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.show_inspector = false;
+        app.set_active_view(BuiltInView::Projects);
+        app.select_project(project.id);
+        app.set_view_filter(TaskViewFilter::AvailableOnly);
+        app.set_single_task_selection(Some(first.id));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let project_task_count = |app: &FoveaApp| {
+            app.storage()
+                .list_project_tasks(project.id, false)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(project_task_count(&app), 1);
+
+        // Below the only available action of a sequential project a new row would be blocked
+        // and hidden by "available only": Return creates nothing rather than a row out of sight.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(project_task_count(&app), 1);
+        assert_eq!(app.selected_task_id(), Some(first.id));
+        assert!(!app.inline_edit().is_active());
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("已取消新建"))
+        );
+        assert_eq!(app.undo_stack().undo_len(), 0);
+
+        // Above it the new row becomes the available one, so it shows and is named in place.
+        press_return(&mut ctx, true);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shift = false;
+        let above = app.selected_task_id().expect("new row selected");
+        assert_ne!(above, first.id);
+        assert!(app.inline_edit().is_editing_title(above));
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(project_task_count(&app), 1);
+
+        // While a search filters the list, Return adds no row at all.
+        app.set_view_filter(TaskViewFilter::Remaining);
+        app.set_search_query("第一");
+        app.set_single_task_selection(Some(first.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_searching());
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(project_task_count(&app), 1);
+        assert!(!app.inline_edit().is_active());
+    }
+
+    #[test]
+    fn offscreen_keyboard_entry_return_in_forecast_and_review_names_a_visible_sibling() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = fixed_utc.with_timezone(&Local).naive_local().date();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "回车项目".to_string(),
+                review_interval_days: Some(7),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "今天到期".to_string(),
+                project_id: Some(proj.id),
+                due_at: Some(FloatingLocalDateTime::from_date_and_time(today, 18, 0).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_test_clock(Some(fixed_utc));
+        app.due_scheduler.dismiss_all();
+        app.show_inspector = false;
+        let mut target = Offscreen::new(1360.0, 860.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // Forecast: the sibling gets the due date Ctrl+N gives there, so it shows and is named.
+        app.set_active_view(BuiltInView::Forecast);
+        app.set_single_task_selection(Some(task.id));
+        app.sync_specialized_view_selection(Some(task.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let in_forecast = app.selected_task_id().expect("new row selected");
+        assert_ne!(in_forecast, task.id);
+        assert!(app.inline_edit().is_editing_title(in_forecast));
+        let stored = app.storage().get_task(in_forecast).unwrap().unwrap();
+        assert_eq!(stored.project_id, Some(proj.id));
+        assert_eq!(stored.due_at.map(|due| due.date()), Some(today));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("预测里新建");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(in_forecast).unwrap().unwrap().title,
+            "预测里新建"
+        );
+        assert!(!app.show_inspector());
+
+        // Review: the sibling stays in the reviewed project; Esc removes it again.
+        app.review_outline_mode = ReviewOutlineMode::AllReviewable;
+        app.set_active_view(BuiltInView::Review);
+        app.set_single_task_selection(Some(task.id));
+        app.sync_specialized_view_selection(Some(task.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(task.id));
+        let undo_len = app.undo_stack().undo_len();
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let in_review = app.selected_task_id().expect("new row selected");
+        assert!(app.inline_edit().is_editing_title(in_review));
+        assert_eq!(
+            app.storage()
+                .get_task(in_review)
+                .unwrap()
+                .unwrap()
+                .project_id,
+            Some(proj.id)
+        );
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.storage().get_task(in_review).unwrap().is_none());
+        assert_eq!(app.selected_task_id(), Some(task.id));
+        assert_eq!(app.undo_stack().undo_len(), undo_len);
+
+        // Perspectives ("today"): a plain sibling has no date and would not match the rules, so
+        // Return creates nothing there instead of a row the perspective cannot show.
+        app.set_active_view(BuiltInView::Perspectives);
+        app.set_single_task_selection(Some(task.id));
+        app.sync_specialized_view_selection(Some(task.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.selected_task_id(), Some(task.id));
+        let project_task_count = |app: &FoveaApp| {
+            app.storage()
+                .list_project_tasks(proj.id, false)
+                .unwrap()
+                .len()
+        };
+        let before = project_task_count(&app);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(project_task_count(&app), before);
+        assert_eq!(app.selected_task_id(), Some(task.id));
+        assert!(!app.inline_edit().is_active());
+        assert!(
+            app.last_error()
+                .is_some_and(|msg| msg.contains("已取消新建"))
+        );
+        assert_eq!(app.undo_stack().undo_len(), undo_len);
     }
 
     #[test]
@@ -39022,7 +41468,7 @@ mod tests {
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert_eq!(
             app.inspector.task_drafts.due_text,
-            format!("{plus_3d_str} 23:59")
+            format!("{plus_3d_str} 17:00")
         );
         assert_eq!(
             app.storage()
@@ -39032,7 +41478,7 @@ mod tests {
                 .due_at
                 .as_ref()
                 .map(FloatingLocalDateTime::as_str),
-            Some(format!("{plus_3d_str}T23:59").as_str())
+            Some(format!("{plus_3d_str}T17:00").as_str())
         );
 
         // 2. Type "下周五 18:00" -> verify live preview -> Enter commits 18:00.
@@ -39081,6 +41527,523 @@ mod tests {
             "calendar preset should preserve date and set wall clock to 09:00, got {}",
             updated_due.as_str()
         );
+    }
+
+    #[test]
+    fn offscreen_e2e_default_due_time_preference_applies_to_inspector_quick_entry_and_inline_chips()
+    {
+        use fovea_core::{DefaultTimes, TimeOfDay};
+
+        fn due_of(app: &FoveaApp, task_id: Uuid) -> Option<String> {
+            app.storage()
+                .get_task(task_id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .map(|due| due.as_str().to_string())
+        }
+
+        /// Replaces the focused-on-click text of the `label` text input with `text`.
+        fn retype(
+            ctx: &mut Context,
+            target: &mut Offscreen,
+            app: &mut FoveaApp,
+            label: &str,
+            text: &str,
+        ) {
+            let input = find_node_bounds(ctx, Role::TextInput, label)
+                .unwrap_or_else(|| panic!("text input '{label}' should exist"));
+            click_bounds(ctx, target, app, input);
+            ctx.input.push_key(Key::SelectAll);
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.text.push_str(text);
+            assert!(ctx.frame(target, app).drawn);
+        }
+
+        fn press_enter(ctx: &mut Context, target: &mut Offscreen, app: &mut FoveaApp) {
+            ctx.input.push_key(Key::Enter);
+            assert!(ctx.frame(target, app).drawn);
+            assert!(ctx.frame(target, app).drawn);
+        }
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "默认时刻检查器任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        // A due date saved at the old end-of-day time must never be rewritten by the preference.
+        let legacy = storage
+            .create_task(CreateTaskInput {
+                title: "历史截止任务".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-31T23:59").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create legacy task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        // 2026-12-08 is a Tuesday.
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        app.set_test_clock(Some(fixed_utc));
+        let base_date = fixed_utc.with_timezone(&Local).naive_local().date();
+        let year = base_date.format("%Y").to_string();
+        let tomorrow = (base_date + TimeDelta::days(1))
+            .format("%Y-%m-%d")
+            .to_string();
+        let plus_3d = (base_date + TimeDelta::days(3))
+            .format("%Y-%m-%d")
+            .to_string();
+        app.selected_task_id = Some(task.id);
+
+        // Tall enough for the whole Preferences panel to fit without scrolling.
+        let mut target = Offscreen::new(1120.0, 1400.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.default_times(), DefaultTimes::FACTORY);
+
+        // 1. Out of the box a date-only due date in the inspector lands on 17:00.
+        retype(&mut ctx, &mut target, &mut app, "检查器截止日期", "+3d");
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            due_of(&app, task.id).as_deref(),
+            Some(format!("{plus_3d}T17:00").as_str())
+        );
+
+        // 2. Preferences「日期与时间」: change the default due time to 09:30 and press Enter.
+        app.toggle_preferences_panel();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_preferences_open());
+        let inbox_before = app.counts().inbox_tasks;
+        retype(&mut ctx, &mut target, &mut app, "截止日期默认时刻", "09:30");
+        assert!(
+            app.has_any_focused_text_input(),
+            "typing a default time must keep global single-key shortcuts away"
+        );
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(app.default_times().due.to_string(), "09:30");
+        assert_eq!(app.default_times().defer, DefaultTimes::FACTORY.defer);
+        assert_eq!(app.default_times().planned, DefaultTimes::FACTORY.planned);
+        assert_eq!(
+            app.storage().get_default_times().unwrap(),
+            app.default_times(),
+            "the new default due time must be persisted immediately"
+        );
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert_eq!(app.counts().inbox_tasks, inbox_before);
+        assert_eq!(app.last_error(), None);
+
+        // An invalid time is rejected inline and leaves the saved default untouched.
+        retype(&mut ctx, &mut target, &mut app, "截止日期默认时刻", "7pm");
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert!(
+            all_access_texts(&ctx)
+                .iter()
+                .any(|t| t.contains("默认时刻格式无效")),
+            "an invalid default time should show the inline validation banner"
+        );
+        assert_eq!(app.default_times().due.to_string(), "09:30");
+
+        // A time typed just before the panel is dismissed still applies (planned -> 18:45),
+        // while the rejected due draft falls back to the saved 09:30.
+        retype(&mut ctx, &mut target, &mut app, "计划日期默认时刻", "18:45");
+        app.close_preferences_panel();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_preferences_open());
+        let saved = app.storage().get_default_times().unwrap();
+        assert_eq!(saved, app.default_times());
+        assert_eq!(saved.defer.to_string(), "00:00");
+        assert_eq!(saved.planned.to_string(), "18:45");
+        assert_eq!(saved.due.to_string(), "09:30");
+        assert_eq!(
+            app.preferences_state().default_time_inputs,
+            ["00:00", "18:45", "09:30"]
+        );
+
+        // Changing the preference rewrote neither the task edited in step 1 nor the legacy one.
+        assert_eq!(
+            due_of(&app, task.id).as_deref(),
+            Some(format!("{plus_3d}T17:00").as_str())
+        );
+        assert_eq!(due_of(&app, legacy.id).as_deref(), Some("2026-12-31T23:59"));
+
+        // 3. Inspector: a date-only due date now previews and saves with 09:30...
+        retype(&mut ctx, &mut target, &mut app, "检查器截止日期", "明天");
+        let preview = all_access_texts(&ctx);
+        assert!(
+            preview
+                .iter()
+                .any(|t| t.starts_with("→ ") && t.contains(&tomorrow) && t.ends_with("09:30")),
+            "inspector preview should resolve 明天 with the configured default; texts={preview:?}"
+        );
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            due_of(&app, task.id).as_deref(),
+            Some(format!("{tomorrow}T09:30").as_str())
+        );
+        assert_eq!(
+            app.inspector.task_drafts.due_text,
+            format!("{tomorrow} 09:30")
+        );
+
+        // ...a typed time always wins over the default...
+        retype(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "检查器截止日期",
+            "明天 20:15",
+        );
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            due_of(&app, task.id).as_deref(),
+            Some(format!("{tomorrow}T20:15").as_str())
+        );
+
+        // ...and the planned field uses its own default (18:45).
+        retype(&mut ctx, &mut target, &mut app, "检查器计划日期", "+3d");
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .planned_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some(format!("{plus_3d}T18:45").as_str())
+        );
+
+        // 4. Quick Entry: a date-only due date typed in the due capsule picker gets 09:30 too.
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").expect("toolbar 快速入口");
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
+        ctx.input.text.push_str("快速入口默认时刻任务");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let due_capsule = find_node_bounds(&ctx, Role::Button, "快速入口设置截止日期")
+            .expect("quick entry due capsule");
+        click_bounds(&mut ctx, &mut target, &mut app, due_capsule);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("12/20");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let qe_preview = all_access_texts(&ctx);
+        assert!(
+            qe_preview
+                .iter()
+                .any(|t| t.starts_with("→ ") && t.contains("-12-20") && t.ends_with("09:30")),
+            "quick entry preview should resolve 12/20 with the default; texts={qe_preview:?}"
+        );
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            app.quick_entry()
+                .due_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some(format!("{year}-12-20T09:30").as_str())
+        );
+        let save_btn = find_node_bounds(&ctx, Role::Button, "添加任务")
+            .or_else(|| find_node_bounds(&ctx, Role::Button, "添加到收件箱"))
+            .expect("quick entry primary submit button");
+        click_bounds(&mut ctx, &mut target, &mut app, save_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
+        let created_id = app
+            .tasks()
+            .iter()
+            .find(|item| item.task.title == "快速入口默认时刻任务")
+            .expect("quick entry task should be created in Inbox")
+            .task
+            .id;
+        assert_eq!(
+            due_of(&app, created_id).as_deref(),
+            Some(format!("{year}-12-20T09:30").as_str())
+        );
+
+        // 5. Inline chip popovers on the selected card follow the preference as well, including
+        //    a defer default changed through the app API rather than the panel.
+        assert!(app.set_default_time(ScheduleKind::Defer, TimeOfDay::new(8, 15).unwrap()));
+        app.selected_task_id = Some(task.id);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let due_chip =
+            find_node_bounds(&ctx, Role::Button, "行内编辑截止日期").expect("inline due chip");
+        click_bounds(&mut ctx, &mut target, &mut app, due_chip);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.push_key(Key::SelectAll);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("+3d");
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            due_of(&app, task.id).as_deref(),
+            Some(format!("{plus_3d}T09:30").as_str())
+        );
+
+        let defer_chip =
+            find_node_bounds(&ctx, Role::Button, "行内编辑推迟日期").expect("inline defer chip");
+        click_bounds(&mut ctx, &mut target, &mut app, defer_chip);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("明天");
+        press_enter(&mut ctx, &mut target, &mut app);
+        assert_eq!(
+            app.storage()
+                .get_task(task.id)
+                .unwrap()
+                .unwrap()
+                .defer_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some(format!("{tomorrow}T08:15").as_str())
+        );
+
+        // 6. The inspector's calendar popover offers the configured default as a time pill
+        //    in place of the old hard-coded 23:59.
+        let cal_btn = find_node_bounds(&ctx, Role::Button, "选择截止日期")
+            .expect("inspector due calendar trigger");
+        click_bounds(&mut ctx, &mut target, &mut app, cal_btn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(find_node_bounds(&ctx, Role::Button, "截止时刻：09:30").is_some());
+        assert!(find_node_bounds(&ctx, Role::Button, "截止时刻：23:59").is_none());
+        assert!(find_node_bounds(&ctx, Role::Button, "截止时刻：17:00").is_none());
+
+        assert_eq!(
+            due_of(&app, legacy.id).as_deref(),
+            Some("2026-12-31T23:59"),
+            "stored date-times must survive every preference change"
+        );
+    }
+
+    #[test]
+    fn default_times_preference_reaches_app_level_date_only_paths_and_survives_reopen() {
+        use fovea_core::storage::OutlineImportTarget;
+        use fovea_core::{DefaultTimes, TimeOfDay};
+
+        use crate::multi_select::BatchPlannedAction;
+
+        fn stamp(dt: Option<&FloatingLocalDateTime>) -> Option<String> {
+            dt.map(|value| value.as_str().to_string())
+        }
+
+        let dir = std::env::temp_dir().join(format!("fovea-default-times-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+        let custom = DefaultTimes {
+            defer: TimeOfDay::new(8, 15).unwrap(),
+            planned: TimeOfDay::new(10, 45).unwrap(),
+            due: TimeOfDay::new(18, 40).unwrap(),
+        };
+
+        let (undated_id, timed_id, batch_a_id, batch_b_id) = {
+            let mut init = Storage::open(&db_path).expect("init storage");
+            let mut create = |title: &str, due_at: Option<&str>| {
+                init.create_task(CreateTaskInput {
+                    title: title.to_string(),
+                    due_at: due_at.map(|raw| FloatingLocalDateTime::parse_datetime(raw).unwrap()),
+                    ..CreateTaskInput::default()
+                })
+                .unwrap()
+                .id
+            };
+            (
+                create("拖拽无截止", None),
+                create("拖拽保留时刻", Some("2026-12-09T07:05")),
+                create("批量空白 A", None),
+                create("批量已有时刻 B", Some("2026-12-10T06:30")),
+            )
+        };
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open app");
+            let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T04:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc);
+            app.set_test_clock(Some(fixed_utc));
+            let today = app.now_local().date();
+            let day = |offset: i64| (today + TimeDelta::days(offset)).format("%Y-%m-%d");
+            assert_eq!(app.default_times(), DefaultTimes::FACTORY);
+
+            // Setting one kind keeps the other two; setting all three replaces them together.
+            assert!(app.set_default_time(ScheduleKind::Due, custom.due));
+            assert_eq!(
+                app.default_times(),
+                DefaultTimes::FACTORY.with_kind(ScheduleKind::Due, custom.due)
+            );
+            assert!(app.set_default_times(custom));
+            assert_eq!(app.default_times(), custom);
+            assert_eq!(app.storage().get_default_times().unwrap(), custom);
+            assert_eq!(app.inline_edit().default_times(), custom);
+            assert_eq!(app.preferences_state().default_times, custom);
+            assert_eq!(
+                app.preferences_state().default_time_inputs,
+                ["08:15", "10:45", "18:40"]
+            );
+
+            // 1. Forecast「新建当日截止」.
+            let target_date = today + TimeDelta::days(4);
+            let new_on_day = app
+                .create_task_on_forecast_date(target_date, crate::drag_drop::ForecastDateKind::Due)
+                .expect("create task due on a forecast day");
+            assert_eq!(
+                stamp(
+                    app.storage()
+                        .get_task(new_on_day)
+                        .unwrap()
+                        .unwrap()
+                        .due_at
+                        .as_ref()
+                ),
+                Some(format!("{}T18:40", day(4)))
+            );
+
+            // 2. New action while the Forecast view is active (due on the focused day).
+            app.navigate_to_view(BuiltInView::Forecast);
+            let quick_add_date = app.forecast_model.quick_add_target_date();
+            let quick_added = app.create_new_action().expect("forecast quick add");
+            assert_eq!(
+                stamp(
+                    app.storage()
+                        .get_task(quick_added)
+                        .unwrap()
+                        .unwrap()
+                        .due_at
+                        .as_ref()
+                ),
+                Some(format!("{}T18:40", quick_add_date.format("%Y-%m-%d")))
+            );
+            app.navigate_to_view(BuiltInView::Inbox);
+
+            // 3. Dropping a task on a Forecast date tile: no due date yet -> default due time;
+            //    an existing due date keeps its own time of day.
+            assert!(app.assign_task_date_on_forecast_day(
+                undated_id,
+                target_date,
+                crate::drag_drop::ForecastDateKind::Due
+            ));
+            assert_eq!(
+                stamp(
+                    app.storage()
+                        .get_task(undated_id)
+                        .unwrap()
+                        .unwrap()
+                        .due_at
+                        .as_ref()
+                ),
+                Some(format!("{}T18:40", day(4)))
+            );
+            assert!(app.assign_task_date_on_forecast_day(
+                timed_id,
+                target_date,
+                crate::drag_drop::ForecastDateKind::Due
+            ));
+            assert_eq!(
+                stamp(
+                    app.storage()
+                        .get_task(timed_id)
+                        .unwrap()
+                        .unwrap()
+                        .due_at
+                        .as_ref()
+                ),
+                Some(format!("{}T07:05", day(4)))
+            );
+
+            // 4. Batch quick-shift buttons: an empty field takes the default of its own kind,
+            //    a field that already has a value keeps its time.
+            app.multi_select.select_single(batch_a_id);
+            app.multi_select.toggle_select(batch_b_id);
+            assert!(app.apply_batch_inspector_actions(vec![
+                BatchInspectorAction::OffsetDefer(ScheduleQuickOffset::PlusDays(1)),
+                BatchInspectorAction::OffsetDue(ScheduleQuickOffset::PlusWeeks(1)),
+            ]));
+            assert!(
+                app.apply_batch_planned_actions(vec![BatchPlannedAction::OffsetPlanned(
+                    ScheduleQuickOffset::Today
+                )])
+            );
+            let batch_a = app.storage().get_task(batch_a_id).unwrap().unwrap();
+            assert_eq!(
+                stamp(batch_a.defer_at.as_ref()),
+                Some(format!("{}T08:15", day(1)))
+            );
+            assert_eq!(
+                stamp(batch_a.planned_at.as_ref()),
+                Some(format!("{}T10:45", day(0)))
+            );
+            assert_eq!(
+                stamp(batch_a.due_at.as_ref()),
+                Some(format!("{}T18:40", day(7)))
+            );
+            let batch_b = app.storage().get_task(batch_b_id).unwrap().unwrap();
+            assert_eq!(
+                stamp(batch_b.due_at.as_ref()),
+                Some("2026-12-17T06:30".to_string())
+            );
+            app.multi_select.select_single(batch_a_id);
+
+            // 5. Structured-outline paste: date-only directives get the defaults, explicit
+            //    times are kept verbatim.
+            app.outline_import.open(
+                OutlineImportTarget::Inbox,
+                "收件箱",
+                Some(
+                    "- [ ] 大纲仅日期 @due(2026-12-20) @defer(2026-12-18) @planned(2026-12-19)\n\
+                     - [ ] 大纲写明时刻 @due(2026-12-20 09:00) @defer(2026-12-18 00:00)"
+                        .to_string(),
+                ),
+            );
+            let now_local = app.now_local();
+            let doc = app.outline_import.ensure_parsed(now_local).0.clone();
+            let outcome = app
+                .import_structured_outline(&doc, OutlineImportTarget::Inbox)
+                .expect("import pasted outline");
+            assert_eq!(outcome.created_root_task_ids.len(), 2);
+            let pasted: Vec<_> = outcome
+                .created_root_task_ids
+                .iter()
+                .map(|id| app.storage().get_task(*id).unwrap().unwrap())
+                .collect();
+            let date_only = pasted
+                .iter()
+                .find(|task| task.title == "大纲仅日期")
+                .expect("date-only outline task");
+            assert_eq!(
+                stamp(date_only.defer_at.as_ref()),
+                Some("2026-12-18T08:15".to_string())
+            );
+            assert_eq!(
+                stamp(date_only.planned_at.as_ref()),
+                Some("2026-12-19T10:45".to_string())
+            );
+            assert_eq!(
+                stamp(date_only.due_at.as_ref()),
+                Some("2026-12-20T18:40".to_string())
+            );
+            let explicit = pasted
+                .iter()
+                .find(|task| task.title == "大纲写明时刻")
+                .expect("explicit-time outline task");
+            assert_eq!(
+                stamp(explicit.defer_at.as_ref()),
+                Some("2026-12-18T00:00".to_string())
+            );
+            assert_eq!(
+                stamp(explicit.due_at.as_ref()),
+                Some("2026-12-20T09:00".to_string())
+            );
+        }
+
+        // The preference survives a restart and is pushed into the editors again on startup.
+        {
+            let app = FoveaApp::open(&db_path).expect("reopen app");
+            assert_eq!(app.default_times(), custom);
+            assert_eq!(app.inline_edit().default_times(), custom);
+            assert_eq!(
+                app.preferences_state().default_time_inputs,
+                ["08:15", "10:45", "18:40"]
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -40272,8 +43235,8 @@ mod tests {
         let mut ctx = headless_context(Theme::light());
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        // Open Quick Entry via Ctrl+Shift+N.
-        ctx.input.shortcuts.push(Shortcut::command('n').shift());
+        // Open Quick Entry via Ctrl+Alt+N.
+        ctx.input.shortcuts.push(Shortcut::command('n').alt());
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert!(app.is_quick_entry_open());
         assert!(quick_capture_has_caret(&ctx, &app));
@@ -40336,7 +43299,7 @@ mod tests {
 
         // Open Quick Entry -> typing/focusing inside Quick Entry must protect background task from
         // global Ctrl+Z, Ctrl+A, and Delete!
-        ctx.input.shortcuts.push(Shortcut::command('n').shift());
+        ctx.input.shortcuts.push(Shortcut::command('n').alt());
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert!(app.is_quick_entry_open());
         assert!(app.has_any_focused_text_input());
@@ -40423,7 +43386,7 @@ mod tests {
                 title: "引擎性能调优".to_string(),
                 project_id: Some(proj_work.id),
                 flagged: true,
-                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{today_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .expect("create work task");
@@ -40432,7 +43395,7 @@ mod tests {
                 title: "买灯具性能款".to_string(),
                 project_id: Some(proj_personal.id),
                 flagged: true,
-                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{today_str}T23:59")).unwrap()),
                 ..CreateTaskInput::default()
             })
             .expect("create personal task");
@@ -40607,11 +43570,13 @@ mod tests {
         app.context_menu.close();
         assert!(ctx.frame(&mut target, &mut app).drawn);
 
-        // 3. Ctrl+Shift+U (`AppCommand::ToggleFocus`) exits active Focus cleanly!
-        ctx.input.shortcuts.push(Shortcut::command('u').shift());
+        // 3. Ctrl+Shift+F (`AppCommand::ToggleFocus`) exits active Focus cleanly, and no longer
+        //    switches the search box to the Everywhere scope.
+        ctx.input.shortcuts.push(Shortcut::command('f').shift());
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert!(!app.is_focus_active());
         assert_eq!(app.projects().len(), 2);
+        assert_eq!(app.search_scope(), SearchScope::CurrentView);
 
         // 4. Open folder context menu -> "聚焦此文件夹" activates folder Focus!
         app.open_folder_context_menu(folder.id, Point::new(140.0, 140.0));
@@ -40622,6 +43587,12 @@ mod tests {
         assert!(app.is_focus_active());
         assert!(app.focus().contains_target(FocusTarget::Folder(folder.id)));
         assert_eq!(app.projects().len(), 1);
+
+        // 5. The earlier Ctrl+Shift+U binding still toggles Focus.
+        ctx.input.shortcuts.push(Shortcut::command('u').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_focus_active());
+        assert_eq!(app.projects().len(), 2);
     }
 
     #[test]
@@ -40813,7 +43784,7 @@ mod tests {
         let due_today_and_tagged = storage
             .create_task(CreateTaskInput {
                 title: "今日硬截止且带预测标签".to_string(),
-                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                due_at: Some(normalize_due_at(&format!("{today_str}T23:59")).unwrap()),
                 flagged: true,
                 ..CreateTaskInput::default()
             })
@@ -40974,6 +43945,639 @@ mod tests {
         );
     }
 
+    // -------------------------------------------------------------------------
+    // Forecast "添加或拖拽时设置": the date field a day drop / add assigns
+    // -------------------------------------------------------------------------
+
+    /// Fixed "now" shared by the Forecast assign-date tests, and the local date it falls on.
+    fn forecast_assign_fixed_clock() -> (chrono::DateTime<Utc>, NaiveDate) {
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        (fixed_utc, fixed_utc.with_timezone(&Local).date_naive())
+    }
+
+    /// Opens Forecast on `storage` at the fixed clock and settles two frames.
+    fn forecast_assign_app(storage: Storage, width: f32) -> (FoveaApp, Context, Offscreen) {
+        let (fixed_utc, _) = forecast_assign_fixed_clock();
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_test_clock(Some(fixed_utc));
+        app.due_scheduler.dismiss_all();
+        app.set_active_view(BuiltInView::Forecast);
+        let mut target = Offscreen::new(width, 860.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        (app, ctx, target)
+    }
+
+    /// Drags the Forecast timeline row titled `title` onto the Forecast day target labelled
+    /// `target_label`, presses `mods` once the pointer rests on it, and releases there.
+    ///
+    /// Returns the drag ghost hint shown just before the release.
+    fn forecast_drag_task_row_onto(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut FoveaApp,
+        title: &str,
+        target_label: &str,
+        mods: crate::drag_drop::DropModifiers,
+    ) -> Option<String> {
+        let center = |b: AccessRect| (((b.x0 + b.x1) * 0.5) as f32, ((b.y0 + b.y1) * 0.5) as f32);
+        let today_tile =
+            find_node_bounds(ctx, Role::Button, "预测日期：今天").expect("forecast today tile");
+        let dest_bounds = find_node_bounds(ctx, Role::Button, target_label)
+            .unwrap_or_else(|| panic!("forecast drop target `{target_label}`"));
+        // Skip any notification banner naming the task: take the timeline row below the strip.
+        let row_bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.role() == Role::Label && node.value() == Some(title))
+            .filter_map(|(_, node)| node.bounds())
+            .find(|b| b.y0 > today_tile.y1)
+            .unwrap_or_else(|| panic!("forecast task row `{title}` below the date strip"));
+
+        ctx.input.pointer = Some(center(row_bounds));
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(target, app).drawn);
+        assert!(app.drag_drop.is_pending());
+
+        ctx.input.pointer = Some(center(dest_bounds));
+        assert!(ctx.frame(target, app).drawn);
+        assert!(app.drag_drop.is_dragging());
+
+        // The modifier keys go down only now, with the pointer already resting on the target.
+        ctx.input.command = mods.ctrl;
+        ctx.input.shift = mods.shift;
+        app.drag_drop.set_alt_held_override(Some(mods.alt));
+        assert!(ctx.frame(target, app).drawn);
+        let hint = app.drag_drop.action_hint();
+
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(target, app).drawn);
+        ctx.input.command = false;
+        ctx.input.shift = false;
+        app.drag_drop.set_alt_held_override(None);
+        ctx.input.pointer = None;
+        assert!(ctx.frame(target, app).drawn);
+        hint
+    }
+
+    fn forecast_strip_tile_label(date: NaiveDate) -> String {
+        format!("预测日期：{}", date.format("%Y-%m-%d"))
+    }
+
+    #[test]
+    fn offscreen_forecast_default_drop_sets_due_only_names_the_field_and_one_undo_restores() {
+        use crate::drag_drop::{DropModifiers, ForecastDateKind};
+
+        let (_, today) = forecast_assign_fixed_clock();
+        let target_date = today + TimeDelta::days(2);
+        let due = FloatingLocalDateTime::from_date_and_time(today, 14, 30).unwrap();
+        let defer =
+            FloatingLocalDateTime::from_date_and_time(today - TimeDelta::days(3), 9, 0).unwrap();
+        let planned = FloatingLocalDateTime::from_date_and_time(today, 10, 15).unwrap();
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "默认拖拽改截止".to_string(),
+                due_at: Some(due.clone()),
+                defer_at: Some(defer.clone()),
+                planned_at: Some(planned.clone()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let (mut app, mut ctx, mut target) = forecast_assign_app(storage, 1240.0);
+        assert_eq!(app.forecast_assign_date_kind(), ForecastDateKind::Due);
+
+        let hint = forecast_drag_task_row_onto(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "默认拖拽改截止",
+            &forecast_strip_tile_label(target_date),
+            DropModifiers::default(),
+        );
+        assert_eq!(
+            hint,
+            Some(format!("截止 → {}", target_date.format("%-m月%-d日")))
+        );
+
+        // Only the due date moved; it kept its 14:30 time of day.
+        let moved = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(
+            moved.due_at,
+            Some(FloatingLocalDateTime::from_date_and_time(target_date, 14, 30).unwrap())
+        );
+        assert_eq!(moved.defer_at, Some(defer.clone()));
+        assert_eq!(moved.planned_at, Some(planned.clone()));
+        assert_eq!(
+            app.undo_toast().active().map(|e| e.message.clone()),
+            Some(format!(
+                "已将「默认拖拽改截止」的截止日期改为 {}",
+                target_date.format("%m/%d")
+            ))
+        );
+        assert_eq!(
+            app.undo_stack().peek_undo_label(),
+            Some("改截止日期「默认拖拽改截止」")
+        );
+
+        // One Ctrl+Z restores the previous value exactly and empties the undo stack.
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let restored = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(restored.due_at, Some(due));
+        assert_eq!(restored.defer_at, Some(defer));
+        assert_eq!(restored.planned_at, Some(planned));
+        assert!(!app.undo_stack().can_undo());
+        assert_eq!(
+            app.undo_toast().active().map(|e| e.message.as_str()),
+            Some("已撤销：改截止日期「默认拖拽改截止」")
+        );
+    }
+
+    #[test]
+    fn offscreen_forecast_planned_setting_drop_moves_planned_date_and_leaves_due_untouched() {
+        use crate::drag_drop::{DropModifiers, ForecastDateKind};
+
+        let (_, today) = forecast_assign_fixed_clock();
+        let target_date = today + TimeDelta::days(3);
+        let due = FloatingLocalDateTime::from_date_and_time(today, 14, 30).unwrap();
+        let planned = FloatingLocalDateTime::from_date_and_time(today, 10, 15).unwrap();
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "按计划日期拖拽".to_string(),
+                due_at: Some(due.clone()),
+                planned_at: Some(planned.clone()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let (mut app, mut ctx, mut target) = forecast_assign_app(storage, 1240.0);
+        assert!(app.set_forecast_assign_date_kind(ForecastDateKind::Planned));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let hint = forecast_drag_task_row_onto(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "按计划日期拖拽",
+            &forecast_strip_tile_label(target_date),
+            DropModifiers::default(),
+        );
+        assert_eq!(
+            hint,
+            Some(format!("计划 → {}", target_date.format("%-m月%-d日")))
+        );
+
+        // The planned date moved (keeping 10:15); the due date stays where it was and no defer
+        // date appears.
+        let moved = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(
+            moved.planned_at,
+            Some(FloatingLocalDateTime::from_date_and_time(target_date, 10, 15).unwrap())
+        );
+        assert_eq!(moved.due_at, Some(due.clone()));
+        assert_eq!(moved.defer_at, None);
+        assert_eq!(
+            app.undo_toast().active().map(|e| e.message.clone()),
+            Some(format!(
+                "已将「按计划日期拖拽」的计划日期改为 {}",
+                target_date.format("%m/%d")
+            ))
+        );
+
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let restored = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(restored.planned_at, Some(planned));
+        assert_eq!(restored.due_at, Some(due));
+        assert_eq!(restored.defer_at, None);
+        assert_eq!(
+            app.undo_toast().active().map(|e| e.message.as_str()),
+            Some("已撤销：改计划日期「按计划日期拖拽」")
+        );
+    }
+
+    #[test]
+    fn offscreen_forecast_shift_drop_sets_planned_whatever_the_setting() {
+        use crate::drag_drop::{DropModifiers, ForecastDateKind};
+
+        let (_, today) = forecast_assign_fixed_clock();
+        let target_date = today + TimeDelta::days(4);
+        let due = FloatingLocalDateTime::from_date_and_time(today, 14, 30).unwrap();
+        let (planned_hour, planned_minute) = ForecastDateKind::Planned.default_time();
+
+        for setting in ForecastDateKind::ALL {
+            let mut storage = Storage::open_in_memory().expect("in-memory storage");
+            let task = storage
+                .create_task(CreateTaskInput {
+                    title: "按住上档键拖拽".to_string(),
+                    due_at: Some(due.clone()),
+                    ..CreateTaskInput::default()
+                })
+                .expect("create task");
+            let (mut app, mut ctx, mut target) = forecast_assign_app(storage, 1240.0);
+            assert!(app.set_forecast_assign_date_kind(setting));
+            assert_eq!(app.forecast_assign_date_kind(), setting);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            let hint = forecast_drag_task_row_onto(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                "按住上档键拖拽",
+                &forecast_strip_tile_label(target_date),
+                DropModifiers {
+                    shift: true,
+                    ..DropModifiers::default()
+                },
+            );
+            assert_eq!(
+                hint,
+                Some(format!("计划 → {}", target_date.format("%-m月%-d日"))),
+                "setting {setting:?}"
+            );
+
+            // The task had no planned date, so it gets the planned default time.
+            let moved = app.storage().get_task(task.id).unwrap().unwrap();
+            assert_eq!(
+                moved.planned_at,
+                Some(
+                    FloatingLocalDateTime::from_date_and_time(
+                        target_date,
+                        planned_hour,
+                        planned_minute
+                    )
+                    .unwrap()
+                ),
+                "setting {setting:?}"
+            );
+            assert_eq!(moved.due_at, Some(due.clone()), "setting {setting:?}");
+            assert_eq!(moved.defer_at, None, "setting {setting:?}");
+            // The modifier is a one-off override; the stored setting is unchanged.
+            assert_eq!(app.forecast_assign_date_kind(), setting);
+        }
+    }
+
+    #[test]
+    fn offscreen_forecast_alt_drop_sets_defer_and_ctrl_drop_forces_due() {
+        use crate::drag_drop::{DropModifiers, ForecastDateKind};
+
+        let (_, today) = forecast_assign_fixed_clock();
+        let defer_target = today + TimeDelta::days(2);
+        let due_target = today + TimeDelta::days(5);
+        let due =
+            FloatingLocalDateTime::from_date_and_time(today + TimeDelta::days(4), 14, 30).unwrap();
+        let planned = FloatingLocalDateTime::from_date_and_time(today, 10, 15).unwrap();
+        let (defer_hour, defer_minute) = ForecastDateKind::Defer.default_time();
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "按住修饰键拖拽".to_string(),
+                due_at: Some(due.clone()),
+                planned_at: Some(planned.clone()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let (mut app, mut ctx, mut target) = forecast_assign_app(storage, 1240.0);
+        // Neither modifier result matches the configured field.
+        assert!(app.set_forecast_assign_date_kind(ForecastDateKind::Planned));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Alt: defer date (empty before, so it gets the defer default time).
+        let hint = forecast_drag_task_row_onto(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "按住修饰键拖拽",
+            &forecast_strip_tile_label(defer_target),
+            DropModifiers {
+                alt: true,
+                ..DropModifiers::default()
+            },
+        );
+        assert_eq!(
+            hint,
+            Some(format!("推迟 → {}", defer_target.format("%-m月%-d日")))
+        );
+        let expected_defer =
+            FloatingLocalDateTime::from_date_and_time(defer_target, defer_hour, defer_minute)
+                .unwrap();
+        let after_alt = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(after_alt.defer_at, Some(expected_defer.clone()));
+        assert_eq!(after_alt.due_at, Some(due.clone()));
+        assert_eq!(after_alt.planned_at, Some(planned.clone()));
+        assert_eq!(
+            app.undo_stack().peek_undo_label(),
+            Some("改推迟日期「按住修饰键拖拽」")
+        );
+
+        // Ctrl: due date, keeping its 14:30 time of day.
+        let hint = forecast_drag_task_row_onto(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "按住修饰键拖拽",
+            &forecast_strip_tile_label(due_target),
+            DropModifiers {
+                ctrl: true,
+                ..DropModifiers::default()
+            },
+        );
+        assert_eq!(
+            hint,
+            Some(format!("截止 → {}", due_target.format("%-m月%-d日")))
+        );
+        let after_ctrl = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(
+            after_ctrl.due_at,
+            Some(FloatingLocalDateTime::from_date_and_time(due_target, 14, 30).unwrap())
+        );
+        assert_eq!(after_ctrl.defer_at, Some(expected_defer.clone()));
+        assert_eq!(after_ctrl.planned_at, Some(planned.clone()));
+
+        // Each drop is its own undo step.
+        assert!(app.undo());
+        let undone_ctrl = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(undone_ctrl.due_at, Some(due.clone()));
+        assert_eq!(undone_ctrl.defer_at, Some(expected_defer));
+        assert!(app.undo());
+        let undone_alt = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(undone_alt.defer_at, None);
+        assert_eq!(undone_alt.due_at, Some(due));
+        assert_eq!(undone_alt.planned_at, Some(planned));
+        assert!(!app.undo_stack().can_undo());
+    }
+
+    #[test]
+    fn offscreen_forecast_defer_drop_after_due_is_saved_like_the_inspector_defer_field() {
+        use crate::drag_drop::{DropModifiers, ForecastDateKind};
+
+        // The inspector applies no "defer must not be later than due" rule, so a Forecast drop
+        // (which must not invent one) saves the same value the inspector path would.
+        let (_, today) = forecast_assign_fixed_clock();
+        let target_date = today + TimeDelta::days(2);
+        let due = FloatingLocalDateTime::from_date_and_time(today, 14, 30).unwrap();
+        let (defer_hour, defer_minute) = ForecastDateKind::Defer.default_time();
+        let late_defer =
+            FloatingLocalDateTime::from_date_and_time(target_date, defer_hour, defer_minute)
+                .unwrap();
+        assert!(late_defer > due);
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let dropped = storage
+            .create_task(CreateTaskInput {
+                title: "推迟晚于截止的拖拽".to_string(),
+                due_at: Some(due.clone()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create dropped task");
+        let edited = storage
+            .create_task(CreateTaskInput {
+                title: "推迟晚于截止的检查器编辑".to_string(),
+                due_at: Some(due.clone()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create edited task");
+        let (mut app, mut ctx, mut target) = forecast_assign_app(storage, 1240.0);
+
+        // Inspector path.
+        assert!(app.set_task_defer_at(edited.id, Some(late_defer.clone())));
+        assert!(app.last_error().is_none());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Forecast Alt-drop path.
+        forecast_drag_task_row_onto(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "推迟晚于截止的拖拽",
+            &forecast_strip_tile_label(target_date),
+            DropModifiers {
+                alt: true,
+                ..DropModifiers::default()
+            },
+        );
+        assert!(app.last_error().is_none());
+
+        let via_inspector = app.storage().get_task(edited.id).unwrap().unwrap();
+        let via_drop = app.storage().get_task(dropped.id).unwrap().unwrap();
+        assert_eq!(via_inspector.defer_at, Some(late_defer.clone()));
+        assert_eq!(via_drop.defer_at, Some(late_defer));
+        assert_eq!(via_drop.due_at, Some(due.clone()));
+        assert_eq!(via_inspector.due_at, Some(due));
+    }
+
+    #[test]
+    fn offscreen_forecast_drop_on_mini_calendar_cell_in_another_month_assigns_configured_field() {
+        use crate::drag_drop::{DropModifiers, ForecastDateKind};
+
+        let (_, today) = forecast_assign_fixed_clock();
+        let other_month_day = NaiveDate::from_ymd_opt(2027, 1, 15).unwrap();
+        let cell_label = format!("迷你月历日期：{}", other_month_day.format("%Y-%m-%d"));
+        let due = FloatingLocalDateTime::from_date_and_time(today, 18, 0).unwrap();
+        let planned = FloatingLocalDateTime::from_date_and_time(today, 8, 45).unwrap();
+
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "跨月月历拖拽".to_string(),
+                due_at: Some(due.clone()),
+                planned_at: Some(planned.clone()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let (mut app, mut ctx, mut target) = forecast_assign_app(storage, 1360.0);
+        assert_eq!(app.forecast_mini_calendar().display_month, 12);
+
+        // Page the mini calendar to January 2027; the timeline still lists today's task.
+        let next_month = find_node_bounds(&ctx, Role::Button, "下个月").expect("next month button");
+        click_bounds(&mut ctx, &mut target, &mut app, next_month);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            (
+                app.forecast_mini_calendar().display_year,
+                app.forecast_mini_calendar().display_month
+            ),
+            (2027, 1)
+        );
+
+        // Default setting: the due date jumps to the other month and keeps 18:00.
+        let hint = forecast_drag_task_row_onto(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "跨月月历拖拽",
+            &cell_label,
+            DropModifiers::default(),
+        );
+        assert_eq!(hint.as_deref(), Some("截止 → 1月15日"));
+        let after_due_drop = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(
+            after_due_drop.due_at,
+            Some(FloatingLocalDateTime::from_date_and_time(other_month_day, 18, 0).unwrap())
+        );
+        assert_eq!(after_due_drop.planned_at, Some(planned.clone()));
+        assert!(app.undo());
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            Some(due.clone())
+        );
+
+        // Setting = planned: the same cell now moves the planned date and leaves due alone.
+        assert!(app.set_forecast_assign_date_kind(ForecastDateKind::Planned));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let hint = forecast_drag_task_row_onto(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "跨月月历拖拽",
+            &cell_label,
+            DropModifiers::default(),
+        );
+        assert_eq!(hint.as_deref(), Some("计划 → 1月15日"));
+        let after_planned_drop = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(
+            after_planned_drop.planned_at,
+            Some(FloatingLocalDateTime::from_date_and_time(other_month_day, 8, 45).unwrap())
+        );
+        assert_eq!(after_planned_drop.due_at, Some(due.clone()));
+        assert_eq!(after_planned_drop.defer_at, None);
+
+        // Ctrl+Z restores the planned date exactly.
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let restored = app.storage().get_task(task.id).unwrap().unwrap();
+        assert_eq!(restored.planned_at, Some(planned));
+        assert_eq!(restored.due_at, Some(due));
+    }
+
+    #[test]
+    fn forecast_add_creates_a_task_with_only_the_configured_date_field() {
+        use crate::drag_drop::ForecastDateKind;
+
+        let (_, today) = forecast_assign_fixed_clock();
+        let date = today + TimeDelta::days(6);
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let (mut app, _ctx, _target) = forecast_assign_app(storage, 1240.0);
+
+        for kind in ForecastDateKind::ALL {
+            let (hour, minute) = kind.default_time();
+            let expected = FloatingLocalDateTime::from_date_and_time(date, hour, minute).unwrap();
+            let id = app
+                .create_task_on_forecast_date(date, kind)
+                .expect("create forecast task");
+            let created = app.storage().get_task(id).unwrap().unwrap();
+            let dates = [
+                (ForecastDateKind::Due, created.due_at),
+                (ForecastDateKind::Defer, created.defer_at),
+                (ForecastDateKind::Planned, created.planned_at),
+            ];
+            for (field, value) in dates {
+                let want = (field == kind).then(|| expected.clone());
+                assert_eq!(value, want, "{field:?} field after adding with {kind:?}");
+            }
+            assert_eq!(app.selected_task_id(), Some(id));
+        }
+    }
+
+    #[test]
+    fn offscreen_forecast_assign_date_kind_setting_survives_reopening_the_storage() {
+        use crate::drag_drop::ForecastDateKind;
+        use crate::forecast_ui::SETTING_FORECAST_ASSIGN_DATE_KIND;
+
+        let dir =
+            std::env::temp_dir().join(format!("fovea-forecast-assign-kind-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("fovea.db");
+        let (fixed_utc, today) = forecast_assign_fixed_clock();
+
+        {
+            let mut app = FoveaApp::open(&db_path).expect("open file-backed FoveaApp");
+            app.set_test_clock(Some(fixed_utc));
+            app.set_active_view(BuiltInView::Forecast);
+            let mut target = Offscreen::new(1240.0, 860.0, 1.0).expect("offscreen");
+            let mut ctx = headless_context(Theme::light());
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            // Default: due date, with nothing stored yet.
+            assert_eq!(app.forecast_assign_date_kind(), ForecastDateKind::Due);
+            assert_eq!(
+                app.storage()
+                    .get_setting_string(SETTING_FORECAST_ASSIGN_DATE_KIND)
+                    .unwrap(),
+                None
+            );
+            assert!(find_node_bounds(&ctx, Role::Button, "新建当日截止动作").is_some());
+
+            // Pick 计划日期 in the Forecast options popover.
+            let options =
+                find_node_bounds(&ctx, Role::Button, "预测选项").expect("forecast options");
+            click_bounds(&mut ctx, &mut target, &mut app, options);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            assert_eq!(
+                find_node_value(&ctx, Role::Button, "添加或拖拽时设置：截止日期").as_deref(),
+                Some("已选中")
+            );
+            let planned_option = find_node_bounds(&ctx, Role::Button, "添加或拖拽时设置：计划日期")
+                .expect("planned option in the forecast options popover");
+            click_bounds(&mut ctx, &mut target, &mut app, planned_option);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+
+            assert_eq!(app.forecast_assign_date_kind(), ForecastDateKind::Planned);
+            assert_eq!(
+                app.storage()
+                    .get_setting_string(SETTING_FORECAST_ASSIGN_DATE_KIND)
+                    .unwrap()
+                    .as_deref(),
+                Some("planned")
+            );
+            assert_eq!(
+                find_node_value(&ctx, Role::Button, "添加或拖拽时设置：计划日期").as_deref(),
+                Some("已选中")
+            );
+            assert!(find_node_bounds(&ctx, Role::Button, "新建当日计划动作").is_some());
+            assert!(find_node_bounds(&ctx, Role::Button, "新建当日截止动作").is_none());
+        }
+
+        // Reopen the same database: the choice is back before Forecast is even shown.
+        let mut app = FoveaApp::open(&db_path).expect("reopen FoveaApp");
+        app.set_test_clock(Some(fixed_utc));
+        assert_eq!(app.forecast_assign_date_kind(), ForecastDateKind::Planned);
+        app.set_active_view(BuiltInView::Forecast);
+        let mut target = Offscreen::new(1240.0, 860.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.forecast_assign_date_kind(), ForecastDateKind::Planned);
+
+        // The quick-add control follows the restored setting in label and in the field it fills.
+        let quick_add = find_node_bounds(&ctx, Role::Button, "新建当日计划动作")
+            .expect("quick add follows the restored setting");
+        click_bounds(&mut ctx, &mut target, &mut app, quick_add);
+        let new_id = app.selected_task_id().expect("new task should be selected");
+        let created = app.storage().get_task(new_id).unwrap().unwrap();
+        let (hour, minute) = ForecastDateKind::Planned.default_time();
+        assert_eq!(
+            created.planned_at,
+            Some(FloatingLocalDateTime::from_date_and_time(today, hour, minute).unwrap())
+        );
+        assert_eq!(created.due_at, None);
+        assert_eq!(created.defer_at, None);
+
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn offscreen_wave2_e2e_30_frame_steady_state_zero_sql_and_zero_repaint() {
         let mut storage = Storage::open_in_memory().expect("in-memory storage");
@@ -41075,7 +44679,7 @@ mod tests {
         );
 
         // (b) Enhanced Quick Entry v2 modal open -> 30 steady frames with 0 SQL & repaint == false.
-        ctx.input.shortcuts.push(Shortcut::command('n').shift());
+        ctx.input.shortcuts.push(Shortcut::command('n').alt());
         now += Duration::from_millis(16);
         assert!(frame_at(&mut ctx, &mut target, &mut app, now).drawn);
         assert!(app.is_quick_entry_open());

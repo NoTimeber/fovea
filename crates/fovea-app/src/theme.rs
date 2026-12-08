@@ -416,7 +416,7 @@ mod tests {
 
     #[test]
     fn formats_compact_dates_and_preserves_custom_times() {
-        let same_year_due = normalize_due_at("2026-12-05").unwrap();
+        let same_year_due = normalize_due_at("2026-12-05T23:59").unwrap();
         assert_eq!(
             format_compact_schedule(&same_year_due, "23:59", 2026),
             "12/5"
@@ -428,7 +428,7 @@ mod tests {
             "12/5 14:30"
         );
 
-        let next_year_due = normalize_due_at("2027-01-04").unwrap();
+        let next_year_due = normalize_due_at("2027-01-04T23:59").unwrap();
         assert_eq!(
             format_compact_schedule(&next_year_due, "23:59", 2026),
             "1/4/27"

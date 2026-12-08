@@ -1177,7 +1177,7 @@ mod tests {
         .unwrap();
 
         // Mon 2026-12-07 -> Thu 2026-12-10 (same week)
-        let d1 = normalize_due_at("2026-12-07").unwrap();
+        let d1 = normalize_due_at("2026-12-07T23:59").unwrap();
         let n1 = rule
             .compute_next_schedule(None, Some(&d1), dt(2026, 12, 7, 10, 0))
             .unwrap();
@@ -1194,7 +1194,7 @@ mod tests {
     fn fixed_schedule_monthly_and_yearly_prevent_month_end_and_leap_day_drift() {
         // Monthly on the 31st across common year Feb (28) and back to Mar (31).
         let rule = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Months, 1).unwrap();
-        let jan31 = normalize_due_at("2026-01-31").unwrap();
+        let jan31 = normalize_due_at("2026-01-31T23:59").unwrap();
 
         let feb = rule
             .compute_next_schedule(None, Some(&jan31), dt(2026, 1, 31, 12, 0))
@@ -1210,7 +1210,7 @@ mod tests {
         assert_eq!(mar.next_rule.anchor_day, Some(31));
 
         // Leap year Jan 31 -> Feb 29 -> Mar 31.
-        let jan31_leap = normalize_due_at("2028-01-31").unwrap();
+        let jan31_leap = normalize_due_at("2028-01-31T23:59").unwrap();
         let feb_leap = rule
             .compute_next_schedule(None, Some(&jan31_leap), dt(2028, 1, 31, 12, 0))
             .unwrap();
@@ -1229,7 +1229,7 @@ mod tests {
 
         // Yearly leap day: 2028-02-29 -> 2029-02-28 -> ... -> 2032-02-29!
         let yearly = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Years, 1).unwrap();
-        let leap_day = normalize_due_at("2028-02-29").unwrap();
+        let leap_day = normalize_due_at("2028-02-29T23:59").unwrap();
         let y2029 = yearly
             .compute_next_schedule(None, Some(&leap_day), dt(2028, 2, 29, 10, 0))
             .unwrap();

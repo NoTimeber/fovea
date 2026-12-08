@@ -15,6 +15,7 @@ pub use domain::models::{
     TaskNotificationConfig, format_reminder_lead_short, format_reminder_lead_zh,
 };
 pub use domain::repeat::RepeatEndCondition;
+pub use domain::time::{DefaultTimes, TimeOfDay, apply_quick_offset_with_default};
 pub use domain::{
     BlockReason, ComputedTaskState, ContainerEvalOutput, CoreHealth, DEFAULT_DUE_SOON_DAYS,
     DEFAULT_FORECAST_HORIZON_DAYS, DOABLE_TODAY_TITLE, DateBucket, DateCondition,

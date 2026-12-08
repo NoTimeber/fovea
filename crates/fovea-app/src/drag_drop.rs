@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use cpui::{Color, CursorIcon, Font, IconName, Key, Place, Rect, Response, Style, Ui};
-use fovea_core::Folder;
+use fovea_core::{Folder, ScheduleKind};
 use uuid::Uuid;
 
 /// Minimum Euclidean pointer travel (in logical pixels) required to promote a press into an
@@ -238,18 +238,125 @@ impl DropCommand {
     }
 }
 
-/// Companion drag-and-drop command enum for Forecast date-tile rescheduling (`OPT-15`).
+/// Which of a task's three date fields a Forecast day assigns when a task is dropped on it or
+/// added from it (OmniFocus 4 Forecast setting "Add or Drag to Assign").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ForecastDateKind {
+    /// Due date (`due_at`), the OmniFocus default.
+    #[default]
+    Due,
+    /// Defer date (`defer_at`).
+    Defer,
+    /// Planned date (`planned_at`).
+    Planned,
+}
+
+impl ForecastDateKind {
+    /// All kinds in settings display order (`截止日期 / 推迟日期 / 计划日期`).
+    pub const ALL: [Self; 3] = [Self::Due, Self::Defer, Self::Planned];
+
+    /// Canonical wire string persisted in the SQLite `settings` table.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Due => "due",
+            Self::Defer => "defer",
+            Self::Planned => "planned",
+        }
+    }
+
+    /// Strict case-insensitive parser for the canonical wire strings.
+    pub fn from_str_strict(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "due" => Some(Self::Due),
+            "defer" => Some(Self::Defer),
+            "planned" => Some(Self::Planned),
+            _ => None,
+        }
+    }
+
+    /// Parser for persisted settings that falls back to [`ForecastDateKind::Due`] on empty or
+    /// unrecognized strings.
+    pub fn from_persisted_lossy(raw: &str) -> Self {
+        Self::from_str_strict(raw).unwrap_or_default()
+    }
+
+    /// Full Simplified Chinese name of the date field (`截止日期`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Due => "截止日期",
+            Self::Defer => "推迟日期",
+            Self::Planned => "计划日期",
+        }
+    }
+
+    /// Short Simplified Chinese name of the date field for compact hints and buttons (`截止`).
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Due => "截止",
+            Self::Defer => "推迟",
+            Self::Planned => "计划",
+        }
+    }
+
+    /// The core schedule field this kind assigns.
+    pub const fn schedule_kind(self) -> ScheduleKind {
+        match self {
+            Self::Due => ScheduleKind::Due,
+            Self::Defer => ScheduleKind::Defer,
+            Self::Planned => ScheduleKind::Planned,
+        }
+    }
+
+    /// Factory default `(hour, minute)` wall-clock time for this kind. Hosts that know the
+    /// user's configured default times pass an explicit time instead (see
+    /// [`apply_forecast_drop_date`]).
+    pub const fn default_time(self) -> (u32, u32) {
+        self.schedule_kind().default_time()
+    }
+}
+
+/// Modifier keys held while a drag is in progress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct DropModifiers {
+    /// Ctrl (Command on macOS).
+    pub ctrl: bool,
+    /// Alt (Option on macOS).
+    pub alt: bool,
+    /// Shift.
+    pub shift: bool,
+}
+
+/// Resolves which date field a Forecast day drop assigns: a held modifier overrides the
+/// configured `setting` (`Ctrl` = due, `Alt` = defer, `Shift` = planned, matching OmniFocus 4's
+/// Command / Option / Shift). When several modifiers are held the first in that order wins.
+pub const fn resolve_forecast_drop_kind(
+    setting: ForecastDateKind,
+    modifiers: DropModifiers,
+) -> ForecastDateKind {
+    if modifiers.ctrl {
+        ForecastDateKind::Due
+    } else if modifiers.alt {
+        ForecastDateKind::Defer
+    } else if modifiers.shift {
+        ForecastDateKind::Planned
+    } else {
+        setting
+    }
+}
+
+/// Companion drag-and-drop command enum for Forecast date-tile drops (`OPT-15`).
 ///
 /// Kept alongside [`DropCommand`] so existing exhaustive callers of [`DropCommand`] remain
 /// source-compatible while [`DragDropState::end_frame_with_forecast`] delivers both standard and
 /// Forecast commands via [`DropReleaseOutcome`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForecastDropCommand {
-    /// Reschedule `task_id`'s due date to `target_date` (preserving existing `HH:MM` or
-    /// defaulting to `23:59` via [`apply_forecast_drop_date`]).
-    RescheduleTaskToDate {
+    /// Move `task_id`'s `kind` date field to `target_date`, leaving its other dates untouched
+    /// (the time of day comes from [`apply_forecast_drop_date`]).
+    AssignTaskDate {
         task_id: Uuid,
         target_date: NaiveDate,
+        kind: ForecastDateKind,
     },
 }
 
@@ -259,23 +366,25 @@ pub enum ForecastDropCommand {
 pub enum DropReleaseOutcome {
     /// Standard workspace reorder or cross-container move command (`F-13`).
     Standard(DropCommand),
-    /// Forecast date-tile rescheduling command (`OPT-15`).
+    /// Forecast date-tile date assignment command (`OPT-15`).
     Forecast(ForecastDropCommand),
 }
 
-/// Computes the rescheduled local due timestamp when a task is dropped onto a Forecast date tile
-/// (`OPT-15`).
+/// Computes the new local timestamp of the `kind` date field when a task is dropped onto a
+/// Forecast date tile (`OPT-15`).
 ///
-/// - When `existing_due` is `Some(dt)`, preserves its original time-of-day (`HH:MM:SS`, e.g.
-///   `18:00`) and replaces only the calendar date with `target_date`.
-/// - When `existing_due` is `None`, defaults to `target_date` at `23:59:00`.
+/// - When `existing` (the task's current value of that same field) is `Some(dt)`, preserves its
+///   time-of-day (`HH:MM:SS`, e.g. `18:00`) and replaces only the calendar date with `target_date`.
+/// - When `existing` is `None`, uses `target_date` at [`ForecastDateKind::default_time`].
 pub fn apply_forecast_drop_date(
-    existing_due: Option<NaiveDateTime>,
+    existing: Option<NaiveDateTime>,
     target_date: NaiveDate,
+    kind: ForecastDateKind,
 ) -> NaiveDateTime {
-    let time = existing_due
-        .map(|dt| dt.time())
-        .unwrap_or_else(|| NaiveTime::from_hms_opt(23, 59, 0).expect("valid 23:59:00"));
+    let time = existing.map(|dt| dt.time()).unwrap_or_else(|| {
+        let (hour, minute) = kind.default_time();
+        NaiveTime::from_hms_opt(hour, minute, 0).unwrap_or(NaiveTime::MIN)
+    });
     target_date.and_time(time)
 }
 
@@ -339,8 +448,13 @@ pub enum DropZoneKind {
         title: String,
         list_index: usize,
     },
-    /// A specific calendar date tile in the Forecast date strip (`OPT-15`, accepts dragged tasks).
-    ForecastDateTile(NaiveDate),
+    /// A specific calendar day in Forecast (date-strip tile, mini-calendar cell or the `今天`
+    /// shortcut row; `OPT-15`, accepts dragged tasks). `assign` is the configured date field a
+    /// drop sets when no modifier key overrides it.
+    ForecastDateTile {
+        date: NaiveDate,
+        assign: ForecastDateKind,
+    },
 }
 
 /// A logical-pixel hit region registered during a frame's UI pass.
@@ -377,7 +491,7 @@ pub enum ActiveDropTarget {
         label: String,
         command: DropCommand,
     },
-    /// Highlighted Forecast date tile receiving a dragged task to reschedule its due date (`OPT-15`).
+    /// Highlighted Forecast date tile receiving a dragged task to set one of its dates (`OPT-15`).
     ForecastDateTile {
         date: NaiveDate,
         rect: Rect,
@@ -395,7 +509,7 @@ impl ActiveDropTarget {
         }
     }
 
-    /// Returns the [`ForecastDropCommand`] if releasing here reschedules a task onto a Forecast date tile.
+    /// Returns the [`ForecastDropCommand`] if releasing here assigns a Forecast date tile's date.
     pub const fn forecast_command(&self) -> Option<&ForecastDropCommand> {
         match self {
             Self::ForecastDateTile { command, .. } => Some(command),
@@ -441,7 +555,10 @@ impl ActiveDropTarget {
                 } => "→ 移至顶层".to_string(),
                 _ => "↕ 调整顺序".to_string(),
             },
-            Self::ForecastDateTile { label, .. } => format!("→ 改期至 {label}"),
+            Self::ForecastDateTile { label, command, .. } => {
+                let ForecastDropCommand::AssignTaskDate { kind, .. } = command;
+                format!("{} → {label}", kind.short_label())
+            }
         }
     }
 }
@@ -488,6 +605,11 @@ pub struct DragDropState {
     folder_parents: HashMap<Uuid, Option<Uuid>>,
     /// Most recent known pointer coordinates (logical pixels).
     last_pointer: Option<(f32, f32)>,
+    /// Modifier keys held during the current drag; they pick the date field a Forecast day drop
+    /// assigns (see [`resolve_forecast_drop_kind`]).
+    held_modifiers: DropModifiers,
+    /// Replaces the OS Alt-key probe when set (see [`Self::set_alt_held_override`]).
+    alt_held_override: Option<bool>,
 }
 
 impl DragDropState {
@@ -586,6 +708,34 @@ impl DragDropState {
             ActiveDropTarget::ForecastDateTile { date, .. } => Some(*date),
             _ => None,
         }
+    }
+
+    /// Returns the date field that releasing over the hovered Forecast date tile would assign,
+    /// with the held modifier keys already applied.
+    pub fn hovered_forecast_date_kind(&self) -> Option<ForecastDateKind> {
+        match self.hovered_target()?.forecast_command()? {
+            ForecastDropCommand::AssignTaskDate { kind, .. } => Some(*kind),
+        }
+    }
+
+    /// Returns the modifier keys recorded for the current drag.
+    pub const fn held_modifiers(&self) -> DropModifiers {
+        self.held_modifiers
+    }
+
+    /// Records the held modifier keys and refreshes the hovered drop target (for headless
+    /// callers and unit tests; [`Self::begin_frame`] and [`Self::end_frame_with_forecast`] read
+    /// them from the live input on every pass of a pending or active drag).
+    pub fn set_held_modifiers(&mut self, modifiers: DropModifiers) {
+        self.held_modifiers = modifiers;
+        self.refresh_active_target();
+    }
+
+    /// Overrides whether Alt counts as held instead of asking the OS (`None` restores the OS
+    /// probe). CPUI 0.1.3's `Input` reports only Shift and Ctrl/Cmd as held state, so headless
+    /// hosts and tests inject Alt here.
+    pub fn set_alt_held_override(&mut self, alt_held: Option<bool>) {
+        self.alt_held_override = alt_held;
     }
 
     /// Returns the live Simplified Chinese action hint for the active drag ghost card.
@@ -735,6 +885,7 @@ impl DragDropState {
             return;
         }
 
+        self.held_modifiers = self.read_held_modifiers(ui);
         if let Some(pos) = input.pointer {
             self.advance_pointer_position(pos);
         }
@@ -772,6 +923,9 @@ impl DragDropState {
             return None;
         }
 
+        // Read the modifiers before resolving the target so a release on this pass assigns the
+        // date field chosen by the keys held at drop time.
+        self.held_modifiers = self.read_held_modifiers(ui);
         if let Some(pos) = pointer {
             self.advance_pointer_position(pos);
         } else {
@@ -837,6 +991,17 @@ impl DragDropState {
     /// Pure keyboard Escape handler: cancels any pending/active drag without side effects.
     pub fn on_escape_key(&mut self) -> bool {
         self.cancel()
+    }
+
+    /// Reads the modifier keys held on this pass: Ctrl/Cmd and Shift from CPUI's input, Alt from
+    /// [`Self::set_alt_held_override`] or else the OS.
+    fn read_held_modifiers(&self, ui: &Ui<'_>) -> DropModifiers {
+        let input = ui.input();
+        DropModifiers {
+            ctrl: input.command,
+            alt: self.alt_held_override.unwrap_or_else(os_alt_key_held),
+            shift: input.shift,
+        }
     }
 
     fn active_zones(&self) -> &[DropZone] {
@@ -970,14 +1135,18 @@ impl DragDropState {
                         },
                     });
                 }
-                DropZoneKind::ForecastDateTile(target_date) => {
+                DropZoneKind::ForecastDateTile {
+                    date: target_date,
+                    assign,
+                } => {
                     return Some(ActiveDropTarget::ForecastDateTile {
                         date: *target_date,
                         rect: zone.rect,
                         label: format!("{}月{}日", target_date.month(), target_date.day()),
-                        command: ForecastDropCommand::RescheduleTaskToDate {
+                        command: ForecastDropCommand::AssignTaskDate {
                             task_id: dragged_id,
                             target_date: *target_date,
+                            kind: resolve_forecast_drop_kind(*assign, self.held_modifiers),
                         },
                     });
                 }
@@ -1637,6 +1806,30 @@ fn pointer_distance(a: (f32, f32), b: (f32, f32)) -> f32 {
     (b.0 - a.0).hypot(b.1 - a.1)
 }
 
+/// Returns whether the Alt key is currently held, asking the OS because CPUI 0.1.3's `Input`
+/// reports only Shift and Ctrl/Cmd as held state.
+///
+/// Compiled out of unit tests so they never depend on the physical keyboard.
+#[cfg(all(target_os = "windows", not(test)))]
+fn os_alt_key_held() -> bool {
+    const VK_MENU: i32 = 0x12;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetKeyState(n_virt_key: i32) -> i16;
+    }
+
+    // SAFETY: `GetKeyState` takes a plain virtual-key code and only reads the calling (UI)
+    // thread's keyboard state.
+    unsafe { GetKeyState(VK_MENU) < 0 }
+}
+
+/// Alt cannot be observed on this target, so an Alt-drop falls back to the configured date field.
+#[cfg(not(all(target_os = "windows", not(test))))]
+fn os_alt_key_held() -> bool {
+    false
+}
+
 fn is_noop_reorder(
     dragged_id: Uuid,
     dragged_index: Option<usize>,
@@ -1677,10 +1870,10 @@ mod tests {
 
     use super::{
         ActiveDropTarget, ContainerTargetId, DRAG_THRESHOLD_PX, DROP_ACCENT_DARK,
-        DROP_ACCENT_LIGHT, DragDropState, DragPayload, DragPhase, DropCommand, DropZoneKind,
-        TaskDropPlacement, drop_accent_color, drop_container_highlight_colors,
-        drop_container_highlight_style, folder_would_create_cycle, render_drag_ghost_overlay,
-        render_drop_insertion_line,
+        DROP_ACCENT_LIGHT, DragDropState, DragPayload, DragPhase, DropCommand, DropModifiers,
+        DropZoneKind, ForecastDateKind, TaskDropPlacement, drop_accent_color,
+        drop_container_highlight_colors, drop_container_highlight_style, folder_would_create_cycle,
+        render_drag_ghost_overlay, render_drop_insertion_line, resolve_forecast_drop_kind,
     };
 
     fn task_payload(id: Uuid, title: &str, project_id: Option<Uuid>) -> DragPayload {
@@ -1691,6 +1884,29 @@ mod tests {
             parent_task_id: None,
         }
     }
+
+    /// Forecast day drop zone whose configured "添加或拖拽时设置" field is `assign`.
+    fn forecast_tile(date: chrono::NaiveDate, assign: ForecastDateKind) -> DropZoneKind {
+        DropZoneKind::ForecastDateTile { date, assign }
+    }
+
+    const NO_MODIFIERS: DropModifiers = DropModifiers {
+        ctrl: false,
+        alt: false,
+        shift: false,
+    };
+    const CTRL: DropModifiers = DropModifiers {
+        ctrl: true,
+        ..NO_MODIFIERS
+    };
+    const ALT: DropModifiers = DropModifiers {
+        alt: true,
+        ..NO_MODIFIERS
+    };
+    const SHIFT: DropModifiers = DropModifiers {
+        shift: true,
+        ..NO_MODIFIERS
+    };
 
     fn register_three_task_rows(
         state: &mut DragDropState,
@@ -2812,40 +3028,194 @@ mod tests {
     }
 
     #[test]
-    fn opt15_apply_forecast_drop_date_preserves_existing_time_and_defaults_to_2359() {
-        use chrono::NaiveDate;
-
-        let target_date = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
-
-        // Preserves existing 18:00 time component
-        let existing_1800 = NaiveDate::from_ymd_opt(2026, 12, 4)
-            .unwrap()
-            .and_hms_opt(18, 0, 0)
-            .unwrap();
+    fn forecast_date_kind_wire_strings_round_trip_and_unknown_values_fall_back_to_due() {
+        assert_eq!(ForecastDateKind::default(), ForecastDateKind::Due);
+        for kind in ForecastDateKind::ALL {
+            assert_eq!(ForecastDateKind::from_str_strict(kind.as_str()), Some(kind));
+            assert_eq!(ForecastDateKind::from_persisted_lossy(kind.as_str()), kind);
+        }
         assert_eq!(
-            super::apply_forecast_drop_date(Some(existing_1800), target_date),
-            target_date.and_hms_opt(18, 0, 0).unwrap()
+            ForecastDateKind::from_str_strict("  Planned "),
+            Some(ForecastDateKind::Planned)
         );
-
-        // Preserves arbitrary HH:MM:SS component
-        let existing_0930 = NaiveDate::from_ymd_opt(2026, 12, 3)
-            .unwrap()
-            .and_hms_opt(9, 30, 15)
-            .unwrap();
+        assert_eq!(ForecastDateKind::from_str_strict("someday"), None);
         assert_eq!(
-            super::apply_forecast_drop_date(Some(existing_0930), target_date),
-            target_date.and_hms_opt(9, 30, 15).unwrap()
+            ForecastDateKind::from_persisted_lossy(""),
+            ForecastDateKind::Due
         );
-
-        // Defaults to 23:59:00 when task previously had no due date
         assert_eq!(
-            super::apply_forecast_drop_date(None, target_date),
-            target_date.and_hms_opt(23, 59, 0).unwrap()
+            ForecastDateKind::from_persisted_lossy("someday"),
+            ForecastDateKind::Due
+        );
+        assert_eq!(
+            ForecastDateKind::ALL.map(ForecastDateKind::label),
+            ["截止日期", "推迟日期", "计划日期"]
+        );
+        assert_eq!(
+            ForecastDateKind::ALL.map(ForecastDateKind::short_label),
+            ["截止", "推迟", "计划"]
         );
     }
 
     #[test]
-    fn opt15_drag_task_to_forecast_date_tile_highlights_and_emits_reschedule_command() {
+    fn forecast_drop_kind_resolution_covers_every_setting_and_modifier() {
+        use ForecastDateKind::{Defer, Due, Planned};
+
+        for setting in ForecastDateKind::ALL {
+            // No modifier: the configured "添加或拖拽时设置" field.
+            assert_eq!(resolve_forecast_drop_kind(setting, NO_MODIFIERS), setting);
+            // A single modifier overrides the setting: Ctrl = due, Alt = defer, Shift = planned.
+            assert_eq!(resolve_forecast_drop_kind(setting, CTRL), Due);
+            assert_eq!(resolve_forecast_drop_kind(setting, ALT), Defer);
+            assert_eq!(resolve_forecast_drop_kind(setting, SHIFT), Planned);
+            // Several modifiers: the first of Ctrl, Alt, Shift wins.
+            let ctrl_alt = DropModifiers { alt: true, ..CTRL };
+            let ctrl_shift = DropModifiers {
+                shift: true,
+                ..CTRL
+            };
+            let alt_shift = DropModifiers { shift: true, ..ALT };
+            let all = DropModifiers {
+                ctrl: true,
+                alt: true,
+                shift: true,
+            };
+            assert_eq!(resolve_forecast_drop_kind(setting, ctrl_alt), Due);
+            assert_eq!(resolve_forecast_drop_kind(setting, ctrl_shift), Due);
+            assert_eq!(resolve_forecast_drop_kind(setting, alt_shift), Defer);
+            assert_eq!(resolve_forecast_drop_kind(setting, all), Due);
+        }
+    }
+
+    #[test]
+    fn opt15_apply_forecast_drop_date_preserves_existing_time_and_uses_kind_default_time() {
+        use chrono::NaiveDate;
+        use fovea_core::ScheduleKind;
+
+        let target_date = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+        let existing_1800 = NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap();
+        let existing_0930 = NaiveDate::from_ymd_opt(2026, 12, 3)
+            .unwrap()
+            .and_hms_opt(9, 30, 15)
+            .unwrap();
+
+        for kind in ForecastDateKind::ALL {
+            // Preserves the existing time component of the field being set, whatever the kind.
+            assert_eq!(
+                super::apply_forecast_drop_date(Some(existing_1800), target_date, kind),
+                target_date.and_hms_opt(18, 0, 0).unwrap()
+            );
+            assert_eq!(
+                super::apply_forecast_drop_date(Some(existing_0930), target_date, kind),
+                target_date.and_hms_opt(9, 30, 15).unwrap()
+            );
+
+            // An empty field gets the kind's default time.
+            let (hour, minute) = kind.default_time();
+            assert_eq!(
+                super::apply_forecast_drop_date(None, target_date, kind),
+                target_date.and_hms_opt(hour, minute, 0).unwrap()
+            );
+        }
+
+        // Default times come from the core schedule defaults; planned shares the defer default.
+        assert_eq!(
+            ForecastDateKind::Due.default_time(),
+            ScheduleKind::Due.default_time()
+        );
+        assert_eq!(
+            ForecastDateKind::Defer.default_time(),
+            ScheduleKind::Defer.default_time()
+        );
+        assert_eq!(
+            ForecastDateKind::Planned.default_time(),
+            ScheduleKind::Defer.default_time()
+        );
+        assert_ne!(
+            ForecastDateKind::Due.default_time(),
+            ForecastDateKind::Defer.default_time()
+        );
+    }
+
+    #[test]
+    fn forecast_tile_drop_assigns_configured_kind_and_held_modifiers_override_it_live() {
+        use ForecastDateKind::{Defer, Due, Planned};
+        use chrono::NaiveDate;
+
+        let day = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let task_id = Uuid::new_v4();
+        let tile_pos = (130.0, 50.0);
+        let release = |setting: ForecastDateKind, modifiers: DropModifiers| {
+            let mut state = DragDropState::new();
+            state.register_drop_zone(
+                Rect::new(100.0, 20.0, 62.0, 62.0),
+                forecast_tile(day, setting),
+            );
+            state.commit_registered_zones();
+            state.begin_pending(task_payload(task_id, "按类型改期", None), (200.0, 200.0));
+            state.on_pointer_move(tile_pos, true);
+            // Modifiers pressed after the pointer already rests on the tile still apply.
+            state.set_held_modifiers(modifiers);
+            let hint = state.action_hint();
+            let hovered_kind = state.hovered_forecast_date_kind();
+            (
+                state.on_pointer_up_with_forecast(tile_pos),
+                hint,
+                hovered_kind,
+            )
+        };
+        let expect = |kind: ForecastDateKind| {
+            Some(super::DropReleaseOutcome::Forecast(
+                super::ForecastDropCommand::AssignTaskDate {
+                    task_id,
+                    target_date: day,
+                    kind,
+                },
+            ))
+        };
+
+        for (setting, modifiers, kind, hint) in [
+            (Due, NO_MODIFIERS, Due, "截止 → 12月10日"),
+            (Defer, NO_MODIFIERS, Defer, "推迟 → 12月10日"),
+            (Planned, NO_MODIFIERS, Planned, "计划 → 12月10日"),
+            (Planned, CTRL, Due, "截止 → 12月10日"),
+            (Due, ALT, Defer, "推迟 → 12月10日"),
+            (Due, SHIFT, Planned, "计划 → 12月10日"),
+        ] {
+            let (outcome, shown_hint, hovered_kind) = release(setting, modifiers);
+            assert_eq!(outcome, expect(kind), "{setting:?} + {modifiers:?}");
+            assert_eq!(shown_hint.as_deref(), Some(hint));
+            assert_eq!(hovered_kind, Some(kind));
+        }
+
+        // Releasing the modifier before the drop returns to the configured field.
+        let mut state = DragDropState::new();
+        state.register_drop_zone(
+            Rect::new(100.0, 20.0, 62.0, 62.0),
+            forecast_tile(day, ForecastDateKind::Due),
+        );
+        state.commit_registered_zones();
+        state.begin_pending(task_payload(task_id, "按类型改期", None), (200.0, 200.0));
+        state.set_held_modifiers(SHIFT);
+        state.on_pointer_move(tile_pos, true);
+        assert_eq!(
+            state.hovered_forecast_date_kind(),
+            Some(ForecastDateKind::Planned)
+        );
+        assert_eq!(state.held_modifiers(), SHIFT);
+        state.set_held_modifiers(NO_MODIFIERS);
+        assert_eq!(state.action_hint().as_deref(), Some("截止 → 12月10日"));
+        assert_eq!(
+            state.on_pointer_up_with_forecast(tile_pos),
+            expect(ForecastDateKind::Due)
+        );
+    }
+
+    #[test]
+    fn opt15_drag_task_to_forecast_date_tile_highlights_and_emits_assign_command() {
         use chrono::NaiveDate;
 
         let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
@@ -2855,11 +3225,11 @@ mod tests {
         let mut state = DragDropState::new();
         state.register_drop_zone(
             Rect::new(100.0, 20.0, 62.0, 62.0),
-            DropZoneKind::ForecastDateTile(tomorrow),
+            forecast_tile(tomorrow, ForecastDateKind::Due),
         );
         state.register_drop_zone(
             Rect::new(170.0, 20.0, 62.0, 62.0),
-            DropZoneKind::ForecastDateTile(next_week),
+            forecast_tile(next_week, ForecastDateKind::Due),
         );
         state.commit_registered_zones();
 
@@ -2875,16 +3245,21 @@ mod tests {
         assert!(state.is_container_highlighted(ContainerTargetId::ForecastDateTile(tomorrow)));
         assert!(!state.is_container_highlighted(ContainerTargetId::ForecastDateTile(next_week)));
         assert_eq!(state.hovered_forecast_date(), Some(tomorrow));
-        assert_eq!(state.action_hint().as_deref(), Some("→ 改期至 12月5日"));
+        assert_eq!(
+            state.hovered_forecast_date_kind(),
+            Some(ForecastDateKind::Due)
+        );
+        assert_eq!(state.action_hint().as_deref(), Some("截止 → 12月5日"));
 
-        // Release over tomorrow tile -> emits ForecastDropCommand::RescheduleTaskToDate
+        // Release over tomorrow tile -> emits ForecastDropCommand::AssignTaskDate
         let outcome = state.on_pointer_up_with_forecast((130.0, 50.0));
         assert_eq!(
             outcome,
             Some(super::DropReleaseOutcome::Forecast(
-                super::ForecastDropCommand::RescheduleTaskToDate {
+                super::ForecastDropCommand::AssignTaskDate {
                     task_id,
                     target_date: tomorrow,
+                    kind: ForecastDateKind::Due,
                 }
             ))
         );
@@ -2899,7 +3274,7 @@ mod tests {
         let mut state = DragDropState::new();
         state.register_drop_zone(
             Rect::new(100.0, 20.0, 62.0, 62.0),
-            DropZoneKind::ForecastDateTile(tomorrow),
+            forecast_tile(tomorrow, ForecastDateKind::Due),
         );
         state.commit_registered_zones();
 
@@ -2926,7 +3301,7 @@ mod tests {
         let mut state = DragDropState::new();
         state.register_drop_zone(
             Rect::new(100.0, 20.0, 62.0, 62.0),
-            DropZoneKind::ForecastDateTile(tomorrow),
+            forecast_tile(tomorrow, ForecastDateKind::Due),
         );
         state.commit_registered_zones();
 
@@ -2943,78 +3318,165 @@ mod tests {
         assert_eq!(state.on_pointer_up_with_forecast((130.0, 50.0)), None);
     }
 
-    #[test]
-    fn opt15_offscreen_end_frame_with_forecast_emits_reschedule_and_settles_30_idle_frames() {
-        use chrono::NaiveDate;
+    /// Minimal CPUI app with one Forecast day tile and one draggable task row.
+    struct ForecastTileDropHarness {
+        task_id: Uuid,
+        target_date: chrono::NaiveDate,
+        /// Configured "添加或拖拽时设置" field the tile registers with.
+        assign: ForecastDateKind,
+        drag_drop: DragDropState,
+        tile_rect: Rect,
+        row_rect: Rect,
+        outcomes: Vec<super::DropReleaseOutcome>,
+        ghost_rendered: bool,
+    }
 
-        struct ForecastTileDropHarness {
-            task_id: Uuid,
-            target_date: NaiveDate,
-            drag_drop: DragDropState,
-            tile_rect: Rect,
-            row_rect: Rect,
-            outcomes: Vec<super::DropReleaseOutcome>,
-            ghost_rendered: bool,
-        }
-
-        impl App for ForecastTileDropHarness {
-            fn ui(&mut self, ui: &mut Ui<'_>) {
-                let is_dark = ui.theme().is_dark();
-                self.drag_drop.begin_frame(ui);
-
-                ui.column().fill().p(16).gap(16).children(|ui| {
-                    let highlighted = self.drag_drop.is_container_highlighted(
-                        ContainerTargetId::ForecastDateTile(self.target_date),
-                    );
-                    let base = Style::default().w(80).h(62).rounded(9);
-                    let tile_style = if highlighted {
-                        drop_container_highlight_style(base, is_dark)
-                    } else {
-                        base.bg(Color::hex(0xF8FAFC))
-                    };
-                    let (_, tile_resp) = ui.container(tile_style).children_with_response(|_| {});
-                    self.tile_rect = tile_resp.rect();
-                    self.drag_drop.register_drop_zone(
-                        self.tile_rect,
-                        DropZoneKind::ForecastDateTile(self.target_date),
-                    );
-
-                    let (_, row_resp) = ui
-                        .row()
-                        .w(320)
-                        .h(42)
-                        .px(12)
-                        .items_center()
-                        .bg(Color::hex(0xFFFFFF))
-                        .rounded(8)
-                        .children_with_response(|ui| {
-                            ui.text("拖到顶部改期的预测任务");
-                        });
-                    self.row_rect = row_resp.rect();
-                    let task_id = self.task_id;
-                    self.drag_drop.track_draggable(ui, &row_resp, || {
-                        task_payload(task_id, "拖到顶部改期的预测任务", None)
-                    });
-                });
-
-                if let Some(outcome) = self.drag_drop.end_frame_with_forecast(ui) {
-                    self.outcomes.push(outcome);
-                }
-                self.ghost_rendered = render_drag_ghost_overlay(ui, &self.drag_drop, is_dark);
+    impl ForecastTileDropHarness {
+        fn new(task_id: Uuid, target_date: chrono::NaiveDate, assign: ForecastDateKind) -> Self {
+            Self {
+                task_id,
+                target_date,
+                assign,
+                drag_drop: DragDropState::new(),
+                tile_rect: Rect::default(),
+                row_rect: Rect::default(),
+                outcomes: Vec::new(),
+                ghost_rendered: false,
             }
         }
+    }
+
+    impl App for ForecastTileDropHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let is_dark = ui.theme().is_dark();
+            self.drag_drop.begin_frame(ui);
+
+            ui.column().fill().p(16).gap(16).children(|ui| {
+                let highlighted =
+                    self.drag_drop
+                        .is_container_highlighted(ContainerTargetId::ForecastDateTile(
+                            self.target_date,
+                        ));
+                let base = Style::default().w(80).h(62).rounded(9);
+                let tile_style = if highlighted {
+                    drop_container_highlight_style(base, is_dark)
+                } else {
+                    base.bg(Color::hex(0xF8FAFC))
+                };
+                let (_, tile_resp) = ui.container(tile_style).children_with_response(|_| {});
+                self.tile_rect = tile_resp.rect();
+                self.drag_drop.register_drop_zone(
+                    self.tile_rect,
+                    forecast_tile(self.target_date, self.assign),
+                );
+
+                let (_, row_resp) = ui
+                    .row()
+                    .w(320)
+                    .h(42)
+                    .px(12)
+                    .items_center()
+                    .bg(Color::hex(0xFFFFFF))
+                    .rounded(8)
+                    .children_with_response(|ui| {
+                        ui.text("拖到顶部改期的预测任务");
+                    });
+                self.row_rect = row_resp.rect();
+                let task_id = self.task_id;
+                self.drag_drop.track_draggable(ui, &row_resp, || {
+                    task_payload(task_id, "拖到顶部改期的预测任务", None)
+                });
+            });
+
+            if let Some(outcome) = self.drag_drop.end_frame_with_forecast(ui) {
+                self.outcomes.push(outcome);
+            }
+            self.ghost_rendered = render_drag_ghost_overlay(ui, &self.drag_drop, is_dark);
+        }
+    }
+
+    #[test]
+    fn offscreen_forecast_tile_drop_reads_ctrl_alt_shift_at_release_time() {
+        use chrono::NaiveDate;
+
+        use ForecastDateKind::{Defer, Due, Planned};
+
+        let target_date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        // (configured field, modifiers held at release) -> field the drop assigns
+        let cases = [
+            (Due, NO_MODIFIERS, Due),
+            (Planned, NO_MODIFIERS, Planned),
+            (Planned, CTRL, Due),
+            (Due, ALT, Defer),
+            (Due, SHIFT, Planned),
+            (Defer, SHIFT, Planned),
+        ];
+
+        for (assign, mods, expected) in cases {
+            let task_id = Uuid::new_v4();
+            let mut harness = ForecastTileDropHarness::new(task_id, target_date, assign);
+            let mut target = Offscreen::new(640.0, 320.0, 1.0).unwrap();
+            let mut ctx = Context::new(Theme::light());
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+            let row_center = rect_center(harness.row_rect);
+            let tile_center = rect_center(harness.tile_rect);
+
+            // Press and drag onto the tile with no modifier held: the configured field shows.
+            ctx.input.pointer = Some(row_center);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+            ctx.input.pointer = Some(tile_center);
+            ctx.input.down = true;
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+            assert_eq!(harness.drag_drop.hovered_forecast_date_kind(), Some(assign));
+
+            // The modifier goes down only now, while the pointer rests on the tile: the live
+            // hint follows it on the next frame.
+            ctx.input.command = mods.ctrl;
+            ctx.input.shift = mods.shift;
+            harness.drag_drop.set_alt_held_override(Some(mods.alt));
+            ctx.input.pointer = Some(tile_center);
+            ctx.input.down = true;
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+            assert_eq!(harness.drag_drop.held_modifiers(), mods);
+            assert_eq!(
+                harness.drag_drop.hovered_forecast_date_kind(),
+                Some(expected),
+                "live hint for {assign:?} + {mods:?}"
+            );
+            assert_eq!(
+                harness.drag_drop.action_hint(),
+                Some(format!("{} → 12月7日", expected.short_label()))
+            );
+
+            // Release with the modifier still held.
+            ctx.input.pointer = Some(tile_center);
+            ctx.input.released = true;
+            ctx.input.down = false;
+            let _ = ctx.frame(&mut target, &mut harness);
+            assert!(harness.drag_drop.is_idle());
+            assert_eq!(
+                harness.outcomes,
+                vec![super::DropReleaseOutcome::Forecast(
+                    super::ForecastDropCommand::AssignTaskDate {
+                        task_id,
+                        target_date,
+                        kind: expected,
+                    }
+                )],
+                "drop for {assign:?} + {mods:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt15_offscreen_end_frame_with_forecast_emits_assign_and_settles_30_idle_frames() {
+        use chrono::NaiveDate;
 
         let target_date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
         let task_id = Uuid::new_v4();
-        let mut harness = ForecastTileDropHarness {
-            task_id,
-            target_date,
-            drag_drop: DragDropState::new(),
-            tile_rect: Rect::default(),
-            row_rect: Rect::default(),
-            outcomes: Vec::new(),
-            ghost_rendered: false,
-        };
+        let mut harness = ForecastTileDropHarness::new(task_id, target_date, ForecastDateKind::Due);
         let mut target = Offscreen::new(640.0, 320.0, 1.0).unwrap();
         let mut ctx = Context::new(Theme::light());
 
@@ -3043,7 +3505,7 @@ mod tests {
                 .is_container_highlighted(ContainerTargetId::ForecastDateTile(target_date))
         );
 
-        // Release -> emits RescheduleTaskToDate
+        // Release -> emits AssignTaskDate for the configured (due) field
         ctx.input.pointer = Some(tile_center);
         ctx.input.released = true;
         ctx.input.down = false;
@@ -3053,9 +3515,10 @@ mod tests {
         assert_eq!(
             harness.outcomes,
             vec![super::DropReleaseOutcome::Forecast(
-                super::ForecastDropCommand::RescheduleTaskToDate {
+                super::ForecastDropCommand::AssignTaskDate {
                     task_id,
                     target_date,
+                    kind: ForecastDateKind::Due,
                 }
             )]
         );
