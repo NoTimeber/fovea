@@ -18,6 +18,7 @@ mod drawer;
 pub mod error;
 pub mod forecast_ui;
 pub mod global_hotkey;
+pub mod inline_edit;
 mod inspector;
 pub mod notifier;
 mod outline;
