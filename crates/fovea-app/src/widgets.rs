@@ -1,11 +1,14 @@
 //! Custom OmniFocus 4-styled immediate-mode widgets built on CPUI's `Canvas` and `Painter`.
 
+use std::hash::Hash;
+
 use cpui::accesskit::Role;
 use cpui::{
     Canvas, Color, CursorIcon, Font, FontWeight, IconName, Key, Painter, Rect, Response, Sizing, Ui,
 };
 use fovea_core::{
-    EffectiveTaskAttributes, InheritanceSource, Task, TaskLifecycleStatus, TaskUrgency,
+    EffectiveTaskAttributes, InheritanceSource, Task, TaskItemView, TaskLifecycleStatus,
+    TaskUrgency,
 };
 
 use crate::theme::Palette;
@@ -468,6 +471,368 @@ pub fn rail_nav_item_with_drop_highlight(
     resp
 }
 
+/// Semantic alias matching `OPT-09` terminology for task lifecycle status.
+pub type TaskStatus = TaskLifecycleStatus;
+
+/// Semantic alias matching `OPT-09` terminology for due-date urgency.
+pub type DueUrgency = TaskUrgency;
+
+/// Fixed logical square size (`22×22`) of the unified task status circle button.
+pub const STATUS_CIRCLE_SIZE: f32 = 22.0;
+
+/// Unified visual specification for Fovea's OmniFocus 4-styled task status circle (`OPT-09`).
+///
+/// Consumed by all task-list views (main stage, Forecast, Custom Perspectives, Review, and Search)
+/// so repeating dots (`•••`), dual urgency+flagged semantics, action-group container rings, and
+/// closed states stay 100% consistent across the entire application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StatusCircleSpec {
+    pub status: TaskStatus,
+    pub urgency: DueUrgency,
+    pub effective_flagged: bool,
+    pub is_repeating: bool,
+    pub is_action_group: bool,
+}
+
+impl StatusCircleSpec {
+    /// Constructs a [`StatusCircleSpec`] directly from all semantic flags.
+    pub const fn new(
+        status: TaskStatus,
+        urgency: DueUrgency,
+        effective_flagged: bool,
+        is_repeating: bool,
+        is_action_group: bool,
+    ) -> Self {
+        Self {
+            status,
+            urgency,
+            effective_flagged,
+            is_repeating,
+            is_action_group,
+        }
+    }
+
+    /// Builds a [`StatusCircleSpec`] from a core [`Task`] plus resolved flag/urgency/group flags.
+    pub fn from_task(
+        task: &Task,
+        effective_flagged: bool,
+        urgency: DueUrgency,
+        is_action_group: bool,
+    ) -> Self {
+        Self {
+            status: task.lifecycle_status(),
+            urgency,
+            effective_flagged,
+            is_repeating: task.repeat_rule.is_some(),
+            is_action_group,
+        }
+    }
+
+    /// Builds a [`StatusCircleSpec`] directly from a hydrated [`TaskItemView`] and `urgency`.
+    #[allow(dead_code)]
+    pub fn from_task_item(item: &TaskItemView, urgency: DueUrgency) -> Self {
+        Self::from_task(
+            &item.task,
+            item.effective.effective_flagged,
+            urgency,
+            item.subtask_count > 0,
+        )
+    }
+
+    /// Returns `true` when an active task carries both deadline urgency (`Overdue` / `DueSoon`)
+    /// and an active flag (`effective_flagged == true`), requiring the dual-state overlay badge.
+    pub const fn is_dual_urgency_flagged(self) -> bool {
+        matches!(self.status, TaskLifecycleStatus::Active)
+            && matches!(self.urgency, TaskUrgency::Overdue | TaskUrgency::DueSoon)
+            && self.effective_flagged
+    }
+
+    /// Builds the Simplified Chinese AccessKit `aria_value` summarizing active semantic modifiers.
+    pub fn aria_value(self) -> String {
+        match self.status {
+            TaskLifecycleStatus::Completed => "已完成".to_string(),
+            TaskLifecycleStatus::Dropped => "已放弃".to_string(),
+            TaskLifecycleStatus::Active => {
+                let mut parts: Vec<&'static str> = Vec::with_capacity(5);
+                parts.push("活跃");
+                match self.urgency {
+                    TaskUrgency::Overdue => parts.push("逾期"),
+                    TaskUrgency::DueSoon => parts.push("即将到期"),
+                    TaskUrgency::None => {}
+                }
+                if self.effective_flagged {
+                    parts.push("已标注");
+                }
+                if self.is_repeating {
+                    parts.push("重复任务");
+                }
+                if self.is_action_group {
+                    parts.push("行动组");
+                }
+                parts.join(" · ")
+            }
+        }
+    }
+
+    /// Returns the hover tooltip text describing the circle's semantic click action.
+    pub const fn tooltip(self) -> &'static str {
+        match self.status {
+            TaskLifecycleStatus::Completed => "点击恢复为未完成",
+            TaskLifecycleStatus::Dropped => "点击恢复为活跃任务",
+            TaskLifecycleStatus::Active => {
+                if self.is_repeating {
+                    "重复任务 · 点击完成并生成下一次实例"
+                } else if self.is_action_group {
+                    "行动组 · 点击标记为已完成"
+                } else {
+                    "点击标记为已完成"
+                }
+            }
+        }
+    }
+}
+
+/// Geometry and ink for the subtle inner concentric ring rendered on Action Group status circles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InnerRingVisual {
+    pub radius: f32,
+    pub stroke_width: f32,
+    pub color: Color,
+}
+
+/// Geometry and ink for the upper-right 45° flag corner badge on dual urgency+flagged circles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DualFlagBadgeVisual {
+    pub center: (f32, f32),
+    pub dot_radius: f32,
+    pub halo_radius: f32,
+    pub halo_color: Color,
+    pub dot_color: Color,
+}
+
+/// Geometry and ink for the three centered horizontal repeat dots (`•••`) inside repeating circles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RepeatDotsVisual {
+    pub centers: [(f32, f32); 3],
+    pub radius: f32,
+    pub color: Color,
+}
+
+/// Resolved paint parameters for an active [`StatusCircleSpec`], exposed for deterministic
+/// unit verification across Light and Dark palettes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StatusCircleVisual {
+    pub ring_color: Color,
+    pub outer_stroke_width: f32,
+    /// Optional subtle inner concentric ring for action groups.
+    pub inner_action_group_ring: Option<InnerRingVisual>,
+    /// Optional soft warm inner wash when `(Overdue || DueSoon) && effective_flagged`.
+    pub dual_flag_tint_fill: Option<Color>,
+    /// Optional upper-right 45° flag corner badge.
+    pub dual_flag_badge: Option<DualFlagBadgeVisual>,
+    /// Optional three centered horizontal repeat dots (`•••`).
+    pub repeat_dots: Option<RepeatDotsVisual>,
+}
+
+/// Resolves exact stroke colors, double-ring container geometry, dual urgency+flagged badge
+/// overlay, and repeating `•••` dot geometry for an active [`StatusCircleSpec`].
+pub fn resolve_status_circle_visual(
+    spec: StatusCircleSpec,
+    palette: &Palette,
+    hovered: bool,
+) -> StatusCircleVisual {
+    let center = (STATUS_CIRCLE_SIZE / 2.0, STATUS_CIRCLE_SIZE / 2.0);
+    let ring_color = match spec.urgency {
+        TaskUrgency::Overdue => palette.overdue,
+        TaskUrgency::DueSoon => palette.due_soon,
+        TaskUrgency::None => {
+            if spec.effective_flagged {
+                palette.flag_active
+            } else if hovered {
+                palette.toolbar_active_fg
+            } else {
+                palette.circle_stroke
+            }
+        }
+    };
+
+    let outer_stroke_width = if spec.is_action_group { 1.9 } else { 1.6 };
+
+    let inner_action_group_ring = if spec.is_action_group {
+        let (radius, stroke_width) = if spec.is_repeating {
+            (5.45, 0.9)
+        } else {
+            (5.0, 1.0)
+        };
+        let alpha = if palette.is_dark { 0.44 } else { 0.34 };
+        Some(InnerRingVisual {
+            radius,
+            stroke_width,
+            color: ring_color.alpha(alpha),
+        })
+    } else {
+        None
+    };
+
+    let (dual_flag_tint_fill, dual_flag_badge) = if spec.is_dual_urgency_flagged() {
+        let wash = palette
+            .flag_active
+            .alpha(if palette.is_dark { 0.16 } else { 0.11 });
+        // Placed on the upper-right 45° quadrant of the 7.5px outer ring so urgency ring color and
+        // orange flag badge stay simultaneously legible without crowding inner repeat dots.
+        let badge = DualFlagBadgeVisual {
+            center: (center.0 + 5.6, center.1 - 5.6),
+            dot_radius: 2.45,
+            halo_radius: 3.35,
+            halo_color: palette.stage_bg,
+            dot_color: palette.flag_active,
+        };
+        (Some(wash), Some(badge))
+    } else {
+        (None, None)
+    };
+
+    let repeat_dots = if spec.is_repeating {
+        Some(RepeatDotsVisual {
+            centers: [
+                (center.0 - 3.2, center.1),
+                (center.0, center.1),
+                (center.0 + 3.2, center.1),
+            ],
+            radius: 1.2,
+            color: ring_color,
+        })
+    } else {
+        None
+    };
+
+    StatusCircleVisual {
+        ring_color,
+        outer_stroke_width,
+        inner_action_group_ring,
+        dual_flag_tint_fill,
+        dual_flag_badge,
+        repeat_dots,
+    }
+}
+
+/// Unified OmniFocus 4-styled completion circle button (`OPT-09`) supporting:
+/// - Repeating tasks (`Active && is_repeating`): three horizontal micro-dots (`•••`) inside the circle.
+/// - Dual urgency + flag (`(Overdue | DueSoon) && effective_flagged`): red/amber urgency ring
+///   paired with a crisp orange upper-right 45° corner badge + subtle inner wash.
+/// - Action group containers (`Active && is_action_group`): slightly bolder outer ring + refined
+///   concentric inner ring.
+/// - `Completed` (solid accent fill + check) and `Dropped` (soft muted circle + minus).
+pub fn completion_circle_button_with_spec(
+    ui: &mut Ui<'_>,
+    id: impl Hash,
+    aria_title: &str,
+    spec: StatusCircleSpec,
+    palette: &Palette,
+) -> (bool, Response) {
+    let aria_val = spec.aria_value();
+    let tip = spec.tooltip();
+
+    ui.key(("status_circle", id), |ui| {
+        let resp = focusable_button_canvas(
+            ui,
+            STATUS_CIRCLE_SIZE,
+            STATUS_CIRCLE_SIZE,
+            &[Key::Space, Key::Enter],
+        )
+        .aria_role(Role::CheckBox)
+        .aria_label(format!("完成状态：{aria_title}"))
+        .aria_value(&aria_val)
+        .rounded(11)
+        .paint(|p| {
+            let hovered = p.response().hovered();
+            let center = (STATUS_CIRCLE_SIZE / 2.0, STATUS_CIRCLE_SIZE / 2.0);
+            match spec.status {
+                TaskLifecycleStatus::Completed => {
+                    let fill = if hovered {
+                        palette
+                            .circle_done_fill
+                            .mix(palette.circle_done_check, 0.14)
+                    } else {
+                        palette.circle_done_fill
+                    };
+                    p.rounded(Rect::new(3.0, 3.0, 16.0, 16.0), 8.0, fill);
+                    p.icon(
+                        IconName::Check,
+                        Rect::new(6.0, 6.0, 10.0, 10.0),
+                        palette.circle_done_check,
+                    );
+                }
+                TaskLifecycleStatus::Dropped => {
+                    p.rounded(
+                        Rect::new(3.0, 3.0, 16.0, 16.0),
+                        8.0,
+                        palette
+                            .text_muted
+                            .alpha(if palette.is_dark { 0.36 } else { 0.30 }),
+                    );
+                    p.circle(center, 7.5, 1.1, palette.text_muted.alpha(0.55));
+                    p.icon(
+                        IconName::Minus,
+                        Rect::new(6.0, 6.0, 10.0, 10.0),
+                        palette.text_secondary,
+                    );
+                }
+                TaskLifecycleStatus::Active => {
+                    let visual = resolve_status_circle_visual(spec, palette, hovered);
+                    if let Some(wash) = visual.dual_flag_tint_fill {
+                        p.rounded(Rect::new(4.0, 4.0, 14.0, 14.0), 7.0, wash);
+                    }
+                    if hovered {
+                        p.rounded(
+                            Rect::new(3.0, 3.0, 16.0, 16.0),
+                            8.0,
+                            palette.circle_hover_fill,
+                        );
+                    }
+                    if let Some(inner) = visual.inner_action_group_ring {
+                        p.circle(center, inner.radius, inner.stroke_width, inner.color);
+                    }
+                    p.circle(center, 7.5, visual.outer_stroke_width, visual.ring_color);
+
+                    if let Some(dots) = visual.repeat_dots {
+                        let dot_r = dots.radius;
+                        for (cx, cy) in dots.centers {
+                            p.rounded(
+                                Rect::new(cx - dot_r, cy - dot_r, dot_r * 2.0, dot_r * 2.0),
+                                dot_r,
+                                dots.color,
+                            );
+                        }
+                    }
+
+                    if let Some(badge) = visual.dual_flag_badge {
+                        let (bx, by) = badge.center;
+                        let halo_r = badge.halo_radius;
+                        let dot_r = badge.dot_radius;
+                        p.rounded(
+                            Rect::new(bx - halo_r, by - halo_r, halo_r * 2.0, halo_r * 2.0),
+                            halo_r,
+                            badge.halo_color,
+                        );
+                        p.rounded(
+                            Rect::new(bx - dot_r, by - dot_r, dot_r * 2.0, dot_r * 2.0),
+                            dot_r,
+                            badge.dot_color,
+                        );
+                    }
+                }
+            }
+        });
+
+        if resp.hovered() {
+            ui.set_cursor(CursorIcon::Pointer);
+        }
+        ui.tooltip(&resp, tip);
+        (canvas_activated(ui, &resp, false), resp)
+    })
+}
+
 /// Clickable completion circle (`○` active / solid check completed / minus dropped) on task rows.
 pub fn completion_circle_button(
     ui: &mut Ui<'_>,
@@ -488,86 +853,8 @@ pub fn completion_circle_button_with_response(
     effective_flagged: bool,
     urgency: TaskUrgency,
 ) -> (bool, Response) {
-    const SIZE: f32 = 22.0;
-    let status = task.lifecycle_status();
-    let status_text = match status {
-        TaskLifecycleStatus::Active => "活跃",
-        TaskLifecycleStatus::Completed => "已完成",
-        TaskLifecycleStatus::Dropped => "已放弃",
-    };
-
-    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
-        .aria_role(Role::CheckBox)
-        .aria_label(format!("完成状态：{}", task.title))
-        .aria_value(status_text)
-        .rounded(11)
-        .paint(|p| {
-            let hovered = p.response().hovered();
-            let center = (SIZE / 2.0, SIZE / 2.0);
-            match status {
-                TaskLifecycleStatus::Completed => {
-                    let fill = if hovered {
-                        palette
-                            .circle_done_fill
-                            .mix(palette.circle_done_check, 0.14)
-                    } else {
-                        palette.circle_done_fill
-                    };
-                    p.rounded(Rect::new(3.0, 3.0, 16.0, 16.0), 8.0, fill);
-                    p.icon(
-                        IconName::Check,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.circle_done_check,
-                    );
-                }
-                TaskLifecycleStatus::Dropped => {
-                    p.rounded(
-                        Rect::new(3.0, 3.0, 16.0, 16.0),
-                        8.0,
-                        palette.text_muted.alpha(0.32),
-                    );
-                    p.icon(
-                        IconName::Minus,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.text_secondary,
-                    );
-                }
-                TaskLifecycleStatus::Active => {
-                    if hovered {
-                        p.rounded(
-                            Rect::new(3.0, 3.0, 16.0, 16.0),
-                            8.0,
-                            palette.circle_hover_fill,
-                        );
-                    }
-                    let ring_color = match urgency {
-                        TaskUrgency::Overdue => palette.overdue,
-                        TaskUrgency::DueSoon => palette.due_soon,
-                        TaskUrgency::None => {
-                            if effective_flagged {
-                                palette.flag_active
-                            } else if hovered {
-                                palette.toolbar_active_fg
-                            } else {
-                                palette.circle_stroke
-                            }
-                        }
-                    };
-                    p.circle(center, 7.5, 1.6, ring_color);
-                }
-            }
-        });
-
-    if resp.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-    }
-    let tip = match status {
-        TaskLifecycleStatus::Completed => "点击恢复为未完成",
-        TaskLifecycleStatus::Dropped => "点击恢复为活跃任务",
-        TaskLifecycleStatus::Active => "点击标记为已完成",
-    };
-    ui.tooltip(&resp, tip);
-    (canvas_activated(ui, &resp, false), resp)
+    let spec = StatusCircleSpec::from_task(task, effective_flagged, urgency, false);
+    completion_circle_button_with_spec(ui, task.id, &task.title, spec, palette)
 }
 
 /// Draws a crisp OmniFocus-style solid filled flag inside `rect`.
@@ -1073,4 +1360,581 @@ pub fn clickable_meta_inline_item(
     }
     ui.tooltip(&row_resp, tooltip);
     icon_clicked || row_resp.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use cpui::accesskit::{Rect as AccessRect, Role};
+    use cpui::{App, Context, Key, Locale, Offscreen, Theme, Ui};
+    use fovea_core::{
+        EffectiveTaskAttributes, OrderMode, RepeatAnchor, RepeatRule, RepeatUnit, Task,
+        TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency, UtcTimestamp,
+    };
+    use uuid::Uuid;
+
+    use super::{
+        STATUS_CIRCLE_SIZE, StatusCircleSpec, completion_circle_button,
+        completion_circle_button_with_response, completion_circle_button_with_spec,
+        resolve_status_circle_visual,
+    };
+    use crate::theme::Palette;
+
+    fn sample_task(title: &str, repeating: bool) -> Task {
+        let now = UtcTimestamp::now();
+        Task {
+            id: Uuid::new_v4(),
+            title: title.to_string(),
+            note: None,
+            project_id: None,
+            parent_task_id: None,
+            order_mode: OrderMode::Parallel,
+            sort_key: "a0".to_string(),
+            flagged: false,
+            defer_at: None,
+            due_at: None,
+            estimated_minutes: None,
+            repeat_rule: repeating.then(|| RepeatRule {
+                unit: RepeatUnit::Days,
+                interval: 1,
+                anchor: RepeatAnchor::FixedSchedule,
+                weekdays: Vec::new(),
+                anchor_day: None,
+            }),
+            completed_at: None,
+            dropped_at: None,
+            created_at: now.clone(),
+            modified_at: now,
+            deleted_at: None,
+        }
+    }
+
+    fn find_node(ctx: &Context, role: Role, label: &str) -> Option<(AccessRect, Option<String>)> {
+        ctx.accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.role() == role && node.label() == Some(label))
+            .and_then(|(_, node)| {
+                let bounds = node.bounds()?;
+                Some((bounds, node.value().map(str::to_string)))
+            })
+    }
+
+    fn click_bounds<A: App>(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut A,
+        bounds: AccessRect,
+    ) {
+        let center = (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(target, app).drawn);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(target, app).drawn);
+        ctx.input.released = false;
+    }
+
+    #[test]
+    fn status_circle_visual_resolves_repeating_three_dots_in_light_and_dark() {
+        for is_dark in [false, true] {
+            let palette = Palette::for_dark_mode(is_dark);
+            let normal = resolve_status_circle_visual(
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::None,
+                    false,
+                    false,
+                    false,
+                ),
+                &palette,
+                false,
+            );
+            assert_eq!(normal.ring_color, palette.circle_stroke);
+            assert!(normal.repeat_dots.is_none());
+            assert!(normal.dual_flag_badge.is_none());
+            assert!(normal.inner_action_group_ring.is_none());
+
+            let repeating = resolve_status_circle_visual(
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::None,
+                    false,
+                    true,
+                    false,
+                ),
+                &palette,
+                false,
+            );
+            let dots = repeating
+                .repeat_dots
+                .expect("repeating active task must render 3 horizontal inner dots");
+            let centers = dots.centers;
+            let radius = dots.radius;
+            assert_eq!(dots.color, palette.circle_stroke);
+            assert!((1.1..=1.4).contains(&radius));
+            assert!((centers[0].1 - centers[1].1).abs() < f32::EPSILON);
+            assert!((centers[1].1 - centers[2].1).abs() < f32::EPSILON);
+            assert!(centers[0].0 < centers[1].0 && centers[1].0 < centers[2].0);
+            let left_gap = centers[1].0 - centers[0].0;
+            let right_gap = centers[2].0 - centers[1].0;
+            assert!((left_gap - right_gap).abs() < 1e-4);
+            assert!(left_gap > radius * 2.0, "repeat dots must not overlap");
+        }
+    }
+
+    #[test]
+    fn status_circle_visual_preserves_urgency_and_flag_dual_overlay() {
+        for is_dark in [false, true] {
+            let palette = Palette::for_dark_mode(is_dark);
+
+            // Overdue + Flagged: red outer ring + upper-right orange corner badge + warm tint
+            let overdue_flagged = resolve_status_circle_visual(
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::Overdue,
+                    true,
+                    false,
+                    false,
+                ),
+                &palette,
+                false,
+            );
+            assert_eq!(overdue_flagged.ring_color, palette.overdue);
+            assert!(overdue_flagged.dual_flag_tint_fill.is_some());
+            let badge = overdue_flagged
+                .dual_flag_badge
+                .expect("overdue + flagged must render dual flag overlay badge");
+            let (bx, by) = badge.center;
+            assert_eq!(badge.dot_color, palette.flag_active);
+            assert_eq!(badge.halo_color, palette.stage_bg);
+            assert!(badge.halo_radius > badge.dot_radius);
+            // Upper-right quadrant relative to center (11, 11), staying cleanly within 0..22.
+            let mid = STATUS_CIRCLE_SIZE / 2.0;
+            assert!(bx > mid && by < mid);
+            assert!(bx + badge.halo_radius <= STATUS_CIRCLE_SIZE && by - badge.halo_radius >= 0.0);
+
+            // DueSoon + Flagged: amber outer ring + orange corner badge
+            let due_soon_flagged = resolve_status_circle_visual(
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::DueSoon,
+                    true,
+                    false,
+                    false,
+                ),
+                &palette,
+                false,
+            );
+            assert_eq!(due_soon_flagged.ring_color, palette.due_soon);
+            assert!(due_soon_flagged.dual_flag_badge.is_some());
+
+            // Flagged only (no urgency): orange outer ring without redundant corner badge
+            let flagged_only = resolve_status_circle_visual(
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::None,
+                    true,
+                    false,
+                    false,
+                ),
+                &palette,
+                false,
+            );
+            assert_eq!(flagged_only.ring_color, palette.flag_active);
+            assert!(flagged_only.dual_flag_badge.is_none());
+            assert!(flagged_only.dual_flag_tint_fill.is_none());
+        }
+    }
+
+    #[test]
+    fn status_circle_visual_distinguishes_action_group_and_combined_modifiers() {
+        let palette = Palette::for_dark_mode(false);
+        let leaf = resolve_status_circle_visual(
+            StatusCircleSpec::new(
+                TaskLifecycleStatus::Active,
+                TaskUrgency::None,
+                false,
+                false,
+                false,
+            ),
+            &palette,
+            false,
+        );
+        let group = resolve_status_circle_visual(
+            StatusCircleSpec::new(
+                TaskLifecycleStatus::Active,
+                TaskUrgency::None,
+                false,
+                false,
+                true,
+            ),
+            &palette,
+            false,
+        );
+        assert!(group.outer_stroke_width > leaf.outer_stroke_width);
+        let inner = group
+            .inner_action_group_ring
+            .expect("action group must render inner ring cue");
+        assert!(inner.radius > 0.0 && inner.radius < 7.5 && inner.stroke_width > 0.0);
+
+        // Combined: Overdue + Flagged + Repeating + ActionGroup
+        let combined = resolve_status_circle_visual(
+            StatusCircleSpec::new(
+                TaskLifecycleStatus::Active,
+                TaskUrgency::Overdue,
+                true,
+                true,
+                true,
+            ),
+            &palette,
+            false,
+        );
+        let g_inner = combined.inner_action_group_ring.unwrap();
+        let dots = combined.repeat_dots.unwrap();
+        let mid = STATUS_CIRCLE_SIZE / 2.0;
+        let max_dot_extent = (dots.centers[2].0 - mid).abs() + dots.radius;
+        let inner_ring_clearance = g_inner.radius - g_inner.stroke_width / 2.0;
+        assert!(
+            inner_ring_clearance > max_dot_extent,
+            "inner action group ring ({inner_ring_clearance}) must clear repeating dots ({max_dot_extent})"
+        );
+        assert!(combined.dual_flag_badge.is_some());
+    }
+
+    #[test]
+    fn status_circle_spec_from_task_item_aria_and_tooltips() {
+        let task = sample_task("每周例会汇总", true);
+        let item = TaskItemView {
+            task,
+            project_title: Some("研发".to_string()),
+            project_type: None,
+            project_status: None,
+            has_closed_ancestor: false,
+            tags: Vec::new(),
+            effective: EffectiveTaskAttributes {
+                effective_flagged: true,
+                ..EffectiveTaskAttributes::default()
+            },
+            due_soon_days: 2,
+            availability: TaskAvailability::Available,
+            block_reason: None,
+            is_next_action: true,
+            subtask_count: 3,
+            completed_subtask_count: 1,
+            depth: 0,
+        };
+        let spec = StatusCircleSpec::from_task_item(&item, TaskUrgency::Overdue);
+        assert!(spec.is_repeating);
+        assert!(spec.is_action_group);
+        assert!(spec.effective_flagged);
+        assert!(spec.is_dual_urgency_flagged());
+        let aria = spec.aria_value();
+        assert!(aria.contains("活跃"));
+        assert!(aria.contains("逾期"));
+        assert!(aria.contains("已标注"));
+        assert!(aria.contains("重复任务"));
+        assert!(aria.contains("行动组"));
+        assert!(spec.tooltip().contains("重复任务"));
+
+        let done_spec = StatusCircleSpec::new(
+            TaskLifecycleStatus::Completed,
+            TaskUrgency::Overdue,
+            true,
+            true,
+            true,
+        );
+        assert!(!done_spec.is_dual_urgency_flagged());
+        assert_eq!(done_spec.aria_value(), "已完成");
+        assert_eq!(done_spec.tooltip(), "点击恢复为未完成");
+
+        let dropped_spec = StatusCircleSpec::new(
+            TaskLifecycleStatus::Dropped,
+            TaskUrgency::None,
+            false,
+            false,
+            false,
+        );
+        assert_eq!(dropped_spec.aria_value(), "已放弃");
+        assert_eq!(dropped_spec.tooltip(), "点击恢复为活跃任务");
+    }
+
+    struct CircleGalleryHarness {
+        specs: Vec<(Uuid, &'static str, StatusCircleSpec)>,
+        clicked: Vec<Uuid>,
+    }
+
+    impl App for CircleGalleryHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let palette = Palette::from_theme(&ui.theme());
+            ui.row().p(16).gap(12).items_center().children(|ui| {
+                for &(id, title, spec) in &self.specs {
+                    let (activated, _) =
+                        completion_circle_button_with_spec(ui, id, title, spec, &palette);
+                    if activated {
+                        self.clicked.push(id);
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn offscreen_status_circles_render_and_click_hit_all_variants_light_and_dark() {
+        let variants: Vec<(Uuid, &'static str, StatusCircleSpec, &'static str)> = vec![
+            (
+                Uuid::new_v4(),
+                "普通动作",
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::None,
+                    false,
+                    false,
+                    false,
+                ),
+                "活跃",
+            ),
+            (
+                Uuid::new_v4(),
+                "重复动作",
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::None,
+                    false,
+                    true,
+                    false,
+                ),
+                "重复任务",
+            ),
+            (
+                Uuid::new_v4(),
+                "逾期且标旗",
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::Overdue,
+                    true,
+                    false,
+                    false,
+                ),
+                "逾期 · 已标注",
+            ),
+            (
+                Uuid::new_v4(),
+                "即将到期且标旗",
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::DueSoon,
+                    true,
+                    false,
+                    false,
+                ),
+                "即将到期 · 已标注",
+            ),
+            (
+                Uuid::new_v4(),
+                "行动组容器",
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Active,
+                    TaskUrgency::None,
+                    false,
+                    false,
+                    true,
+                ),
+                "行动组",
+            ),
+            (
+                Uuid::new_v4(),
+                "已完成任务",
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Completed,
+                    TaskUrgency::None,
+                    false,
+                    false,
+                    false,
+                ),
+                "已完成",
+            ),
+            (
+                Uuid::new_v4(),
+                "已放弃任务",
+                StatusCircleSpec::new(
+                    TaskLifecycleStatus::Dropped,
+                    TaskUrgency::None,
+                    false,
+                    false,
+                    false,
+                ),
+                "已放弃",
+            ),
+        ];
+
+        for (theme, scale) in [(Theme::light(), 1.0f32), (Theme::dark(), 1.5f32)] {
+            let mut harness = CircleGalleryHarness {
+                specs: variants.iter().map(|&(id, t, s, _)| (id, t, s)).collect(),
+                clicked: Vec::new(),
+            };
+            let mut ctx = Context::new(theme);
+            ctx.set_locale(Locale::zh_cn());
+            let mut target = Offscreen::new(640.0, 120.0, scale).unwrap();
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+            for &(id, title, _, expected_val_part) in &variants {
+                let label = format!("完成状态：{title}");
+                let (bounds, value) = find_node(&ctx, Role::CheckBox, &label)
+                    .unwrap_or_else(|| panic!("missing checkbox node for {title}"));
+                assert!(
+                    value
+                        .as_deref()
+                        .is_some_and(|v| v.contains(expected_val_part)),
+                    "expected aria_value for {title} to contain '{expected_val_part}', got {value:?}"
+                );
+                harness.clicked.clear();
+                click_bounds(&mut ctx, &mut target, &mut harness, bounds);
+                assert_eq!(
+                    harness.clicked,
+                    vec![id],
+                    "clicking {title} must hit only its own status circle"
+                );
+            }
+        }
+    }
+
+    struct CompatHarness {
+        task: Task,
+        compat_clicks: usize,
+        with_resp_clicks: usize,
+    }
+
+    impl App for CompatHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let palette = Palette::from_theme(&ui.theme());
+            ui.row().p(16).gap(16).items_center().children(|ui| {
+                if ui.key("compat_a", |ui| {
+                    completion_circle_button(ui, &palette, &self.task, true, TaskUrgency::Overdue)
+                }) {
+                    self.compat_clicks += 1;
+                }
+                let (clicked, _) = ui.key("compat_b", |ui| {
+                    completion_circle_button_with_response(
+                        ui,
+                        &palette,
+                        &self.task,
+                        false,
+                        TaskUrgency::None,
+                    )
+                });
+                if clicked {
+                    self.with_resp_clicks += 1;
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn offscreen_compat_wrappers_delegate_and_stay_repaint_idle_for_30_frames() {
+        let mut harness = CompatHarness {
+            task: sample_task("每日巡检", true),
+            compat_clicks: 0,
+            with_resp_clicks: 0,
+        };
+        let mut ctx = Context::new(Theme::light());
+        ctx.set_locale(Locale::zh_cn());
+        let mut target = Offscreen::new(400.0, 100.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Both wrappers inherit repeating semantics from `Task`.
+        let matching: Vec<(AccessRect, Option<String>)> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("完成状态：每日巡检"))
+            .filter_map(|(_, n)| Some((n.bounds()?, n.value().map(str::to_string))))
+            .collect();
+        assert_eq!(matching.len(), 2);
+        assert!(
+            matching
+                .iter()
+                .all(|(_, v)| v.as_deref().is_some_and(|s| s.contains("重复任务")))
+        );
+
+        click_bounds(&mut ctx, &mut target, &mut harness, matching[0].0);
+        assert_eq!(harness.compat_clicks, 1);
+        assert_eq!(harness.with_resp_clicks, 0);
+
+        click_bounds(&mut ctx, &mut target, &mut harness, matching[1].0);
+        assert_eq!(harness.compat_clicks, 1);
+        assert_eq!(harness.with_resp_clicks, 1);
+
+        // Move pointer away and verify 30 consecutive steady-state frames emit repaint == false.
+        ctx.input.pointer = None;
+        let _ = ctx.frame(&mut target, &mut harness);
+        let _ = ctx.frame(&mut target, &mut harness);
+        for frame_idx in 0..30 {
+            let outcome = ctx.frame(&mut target, &mut harness);
+            assert!(
+                !outcome.repaint,
+                "status circle steady-state frame {frame_idx} unexpectedly requested repaint"
+            );
+        }
+    }
+
+    struct KeyboardCircleHarness {
+        id: Uuid,
+        spec: StatusCircleSpec,
+        activations: usize,
+    }
+
+    impl App for KeyboardCircleHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let palette = Palette::from_theme(&ui.theme());
+            ui.row().p(12).children(|ui| {
+                let (activated, _) = completion_circle_button_with_spec(
+                    ui,
+                    self.id,
+                    "键盘激活任务",
+                    self.spec,
+                    &palette,
+                );
+                if activated {
+                    self.activations += 1;
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn offscreen_status_circle_activates_via_keyboard_space_after_focus() {
+        let mut harness = KeyboardCircleHarness {
+            id: Uuid::new_v4(),
+            spec: StatusCircleSpec::new(
+                TaskLifecycleStatus::Active,
+                TaskUrgency::DueSoon,
+                true,
+                true,
+                true,
+            ),
+            activations: 0,
+        };
+        let mut ctx = Context::new(Theme::dark());
+        ctx.set_locale(Locale::zh_cn());
+        let mut target = Offscreen::new(300.0, 90.0, 1.5).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let (bounds, _) = find_node(&ctx, Role::CheckBox, "完成状态：键盘激活任务").unwrap();
+        click_bounds(&mut ctx, &mut target, &mut harness, bounds);
+        assert_eq!(harness.activations, 1);
+
+        // Now focused: pressing Space activates it a second time via keyboard.
+        ctx.input.push_key(Key::Space);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(harness.activations, 2);
+    }
 }

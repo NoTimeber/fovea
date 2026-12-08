@@ -24,8 +24,9 @@ use crate::theme::{
     project_type_short_label, task_urgency,
 };
 use crate::widgets::{
-    canvas_activated, focusable_button_canvas, inherited_flag_chip, meta_inline_item,
-    note_indicator_icon, paint_solid_flag,
+    StatusCircleSpec, canvas_activated, completion_circle_button_with_spec,
+    focusable_button_canvas, inherited_flag_chip, meta_inline_item, note_indicator_icon,
+    paint_solid_flag,
 };
 
 /// Semantic Review purple-blue accent in Light theme (`#6172F3`).
@@ -248,6 +249,8 @@ pub struct ReviewTaskRow {
     pub urgency: TaskUrgency,
     pub is_available: bool,
     pub is_next_action: bool,
+    pub is_repeating: bool,
+    pub is_action_group: bool,
 }
 
 impl ReviewTaskRow {
@@ -275,12 +278,25 @@ impl ReviewTaskRow {
             urgency,
             is_available,
             is_next_action,
+            is_repeating: item.task.repeat_rule.is_some(),
+            is_action_group: item.subtask_count > 0,
         }
     }
 
     /// Returns whether this row is effectively flagged (directly or inherited).
     pub const fn effective_flagged(&self) -> bool {
         self.flagged || self.inherited_flagged
+    }
+
+    /// Builds the unified [`StatusCircleSpec`] for this Review task row (`OPT-09`).
+    pub(crate) const fn status_circle_spec(&self) -> StatusCircleSpec {
+        StatusCircleSpec::new(
+            self.lifecycle_status,
+            self.urgency,
+            self.effective_flagged(),
+            self.is_repeating,
+            self.is_action_group,
+        )
     }
 }
 
@@ -1977,7 +1993,15 @@ fn render_review_task_row(
             .children_with_response(|ui| {
                 let mut bubble = false;
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    if review_completion_circle(ui, palette, row) {
+                    if completion_circle_button_with_spec(
+                        ui,
+                        row.task_id,
+                        &row.title,
+                        row.status_circle_spec(),
+                        palette,
+                    )
+                    .0
+                    {
                         row_action = Some(ReviewUiAction::ToggleTaskComplete(row.task_id));
                     }
 
@@ -2092,7 +2116,15 @@ fn render_review_task_row(
             .children_with_response(|ui| {
                 let mut bubble = false;
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
-                    if review_completion_circle(ui, palette, row) {
+                    if completion_circle_button_with_spec(
+                        ui,
+                        row.task_id,
+                        &row.title,
+                        row.status_circle_spec(),
+                        palette,
+                    )
+                    .0
+                    {
                         row_action = Some(ReviewUiAction::ToggleTaskComplete(row.task_id));
                     }
 
@@ -2189,80 +2221,6 @@ fn render_task_availability_pill(
                     .text_color(palette.text_muted);
             });
     }
-}
-
-fn review_completion_circle(ui: &mut Ui<'_>, palette: &Palette, row: &ReviewTaskRow) -> bool {
-    const SIZE: f32 = 22.0;
-    let status = row.lifecycle_status;
-    let status_text = match status {
-        TaskLifecycleStatus::Active => "活跃",
-        TaskLifecycleStatus::Completed => "已完成",
-        TaskLifecycleStatus::Dropped => "已放弃",
-    };
-
-    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
-        .aria_role(Role::CheckBox)
-        .aria_label(format!("完成状态：{}", row.title))
-        .aria_value(status_text)
-        .rounded(11)
-        .paint(|p| {
-            let hovered = p.response().hovered();
-            let center = (SIZE / 2.0, SIZE / 2.0);
-            match status {
-                TaskLifecycleStatus::Completed => {
-                    p.rounded(
-                        Rect::new(3.0, 3.0, 16.0, 16.0),
-                        8.0,
-                        palette.circle_done_fill,
-                    );
-                    p.icon(
-                        IconName::Check,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.circle_done_check,
-                    );
-                }
-                TaskLifecycleStatus::Dropped => {
-                    p.rounded(
-                        Rect::new(3.0, 3.0, 16.0, 16.0),
-                        8.0,
-                        palette.text_muted.alpha(0.32),
-                    );
-                    p.icon(
-                        IconName::Minus,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.text_secondary,
-                    );
-                }
-                TaskLifecycleStatus::Active => {
-                    if hovered {
-                        p.rounded(
-                            Rect::new(3.0, 3.0, 16.0, 16.0),
-                            8.0,
-                            palette.circle_hover_fill,
-                        );
-                    }
-                    let ring_color = match row.urgency {
-                        TaskUrgency::Overdue => palette.overdue,
-                        TaskUrgency::DueSoon => palette.due_soon,
-                        TaskUrgency::None => {
-                            if row.effective_flagged() {
-                                palette.flag_active
-                            } else if hovered {
-                                palette.toolbar_active_fg
-                            } else {
-                                palette.circle_stroke
-                            }
-                        }
-                    };
-                    p.circle(center, 7.5, 1.6, ring_color);
-                }
-            }
-        });
-
-    if resp.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-    }
-    canvas_activated(ui, &resp, false)
 }
 
 fn review_flag_button(ui: &mut Ui<'_>, palette: &Palette, row: &ReviewTaskRow) -> bool {
@@ -2474,6 +2432,8 @@ mod tests {
             urgency: TaskUrgency::DueSoon,
             is_available,
             is_next_action,
+            is_repeating: false,
+            is_action_group: false,
         }
     }
 
@@ -3133,6 +3093,8 @@ mod tests {
                 urgency: TaskUrgency::None,
                 is_available: true,
                 is_next_action: i == 0,
+                is_repeating: false,
+                is_action_group: false,
             })
             .collect();
 
