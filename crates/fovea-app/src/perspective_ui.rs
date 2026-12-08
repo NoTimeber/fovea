@@ -38,8 +38,9 @@ use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
 };
 use crate::widgets::{
-    canvas_activated, chevron_toggle_button, due_soon_schedule_chip, focusable_button_canvas,
-    inherited_flag_chip, meta_inline_item, note_indicator_icon, paint_solid_flag,
+    StatusCircleSpec, canvas_activated, chevron_toggle_button, completion_circle_button_with_spec,
+    due_soon_schedule_chip, focusable_button_canvas, inherited_flag_chip, meta_inline_item,
+    note_indicator_icon, paint_solid_flag,
 };
 
 /// Signature cyan-blue accent for custom perspectives in Light theme (`#0BA5EC`).
@@ -238,6 +239,7 @@ pub struct PerspectiveTaskRow {
     pub inherited_flagged: bool,
     pub flag_inheritance_source: Option<InheritanceSource>,
     pub urgency: TaskUrgency,
+    pub is_action_group: bool,
 }
 
 impl PerspectiveTaskRow {
@@ -268,6 +270,7 @@ impl PerspectiveTaskRow {
             inherited_flagged: item.effective.inherited_flagged,
             flag_inheritance_source: item.effective.flag_inheritance_source,
             urgency: task_urgency(item, now_local, due_soon_days),
+            is_action_group: item.subtask_count > 0,
         }
     }
 
@@ -279,6 +282,17 @@ impl PerspectiveTaskRow {
     /// Returns whether this row has a configured repeat rule.
     pub const fn is_repeating(&self) -> bool {
         self.repeat_rule.is_some()
+    }
+
+    /// Builds the unified [`StatusCircleSpec`] for this Perspective task row (`OPT-09`).
+    pub(crate) const fn status_circle_spec(&self) -> StatusCircleSpec {
+        StatusCircleSpec::new(
+            self.lifecycle_status,
+            self.urgency,
+            self.effective_flagged(),
+            self.is_repeating(),
+            self.is_action_group,
+        )
     }
 }
 
@@ -2547,7 +2561,16 @@ fn render_perspective_task_row(
                         ui.row().w_fill().gap(10).items_center().children(|ui| {
                             if ui.key(
                                 ("persp_complete", group_id, row_in_group, row.task_id),
-                                |ui| perspective_completion_circle(ui, palette, row),
+                                |ui| {
+                                    completion_circle_button_with_spec(
+                                        ui,
+                                        (group_id, row_in_group, row.task_id),
+                                        &row.title,
+                                        row.status_circle_spec(),
+                                        palette,
+                                    )
+                                    .0
+                                },
                             ) {
                                 row_action =
                                     Some(PerspectiveUiAction::ToggleTaskComplete(row.task_id));
@@ -2735,7 +2758,16 @@ fn render_perspective_task_row(
                         ui.row().w_fill().gap(10).items_center().children(|ui| {
                             if ui.key(
                                 ("persp_complete", group_id, row_in_group, row.task_id),
-                                |ui| perspective_completion_circle(ui, palette, row),
+                                |ui| {
+                                    completion_circle_button_with_spec(
+                                        ui,
+                                        (group_id, row_in_group, row.task_id),
+                                        &row.title,
+                                        row.status_circle_spec(),
+                                        palette,
+                                    )
+                                    .0
+                                },
                             ) {
                                 row_action =
                                     Some(PerspectiveUiAction::ToggleTaskComplete(row.task_id));
@@ -2924,114 +2956,6 @@ fn render_availability_badge(
             ui.tooltip(&resp, reason.label_zh());
         }
     }
-}
-
-/// OmniFocus 4-styled completion circle supporting active/completed/dropped states, urgency rings
-/// (overdue red / due-soon amber / flagged orange / default), and an inner repeating-task marker.
-fn perspective_completion_circle(
-    ui: &mut Ui<'_>,
-    palette: &Palette,
-    row: &PerspectiveTaskRow,
-) -> bool {
-    const SIZE: f32 = 22.0;
-    let status = row.lifecycle_status;
-    let status_text = match (status, row.is_repeating()) {
-        (TaskLifecycleStatus::Active, true) => "活跃 · 重复任务",
-        (TaskLifecycleStatus::Active, false) => "活跃",
-        (TaskLifecycleStatus::Completed, _) => "已完成",
-        (TaskLifecycleStatus::Dropped, _) => "已放弃",
-    };
-    let repeating = row.is_repeating();
-
-    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
-        .aria_role(Role::CheckBox)
-        .aria_label(format!("完成状态：{}", row.title))
-        .aria_value(status_text)
-        .rounded(11)
-        .paint(|p| {
-            let hovered = p.response().hovered();
-            let center = (SIZE / 2.0, SIZE / 2.0);
-            match status {
-                TaskLifecycleStatus::Completed => {
-                    let fill = if hovered {
-                        palette
-                            .circle_done_fill
-                            .mix(palette.circle_done_check, 0.14)
-                    } else {
-                        palette.circle_done_fill
-                    };
-                    p.rounded(Rect::new(3.0, 3.0, 16.0, 16.0), 8.0, fill);
-                    p.icon(
-                        IconName::Check,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.circle_done_check,
-                    );
-                }
-                TaskLifecycleStatus::Dropped => {
-                    p.rounded(
-                        Rect::new(3.0, 3.0, 16.0, 16.0),
-                        8.0,
-                        palette.text_muted.alpha(0.32),
-                    );
-                    p.icon(
-                        IconName::Minus,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.text_secondary,
-                    );
-                }
-                TaskLifecycleStatus::Active => {
-                    if hovered {
-                        p.rounded(
-                            Rect::new(3.0, 3.0, 16.0, 16.0),
-                            8.0,
-                            palette.circle_hover_fill,
-                        );
-                    }
-                    let ring_color = match row.urgency {
-                        TaskUrgency::Overdue => palette.overdue,
-                        TaskUrgency::DueSoon => palette.due_soon,
-                        TaskUrgency::None => {
-                            if row.effective_flagged() {
-                                palette.flag_active
-                            } else if hovered {
-                                palette.toolbar_active_fg
-                            } else {
-                                palette.circle_stroke
-                            }
-                        }
-                    };
-                    p.circle(center, 7.5, 1.6, ring_color);
-                    // OmniFocus-style repeating indicator: three crisp horizontal micro-dots inside the circle.
-                    if repeating {
-                        let dot_r = 1.15;
-                        for dx in [-3.0f32, 0.0, 3.0] {
-                            p.rounded(
-                                Rect::new(
-                                    center.0 + dx - dot_r,
-                                    center.1 - dot_r,
-                                    dot_r * 2.0,
-                                    dot_r * 2.0,
-                                ),
-                                dot_r,
-                                ring_color,
-                            );
-                        }
-                    }
-                }
-            }
-        });
-
-    if resp.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-    }
-    let tip = match (status, repeating) {
-        (TaskLifecycleStatus::Completed, _) => "点击恢复为未完成",
-        (TaskLifecycleStatus::Dropped, _) => "点击恢复为活跃任务",
-        (TaskLifecycleStatus::Active, true) => "重复任务 · 点击完成并生成下一次实例",
-        (TaskLifecycleStatus::Active, false) => "点击标记为已完成",
-    };
-    ui.tooltip(&resp, tip);
-    canvas_activated(ui, &resp, false)
 }
 
 fn perspective_flag_button(ui: &mut Ui<'_>, palette: &Palette, row: &PerspectiveTaskRow) -> bool {
@@ -3344,6 +3268,7 @@ mod tests {
             inherited_flagged: false,
             flag_inheritance_source: None,
             urgency: TaskUrgency::DueSoon,
+            is_action_group: false,
         }
     }
 
@@ -4141,6 +4066,7 @@ mod tests {
                     inherited_flagged: false,
                     flag_inheritance_source: None,
                     urgency: TaskUrgency::None,
+                    is_action_group: false,
                 });
             }
             groups.push(PerspectiveGroupView {

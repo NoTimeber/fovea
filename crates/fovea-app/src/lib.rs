@@ -30,6 +30,7 @@ pub mod review_ui;
 pub mod search_ui;
 pub mod shortcuts_ui;
 mod single_instance;
+pub mod subtask_tree;
 mod text_edit;
 mod theme;
 mod tray;

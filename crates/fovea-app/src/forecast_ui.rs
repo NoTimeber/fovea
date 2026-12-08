@@ -22,7 +22,8 @@ use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
 };
 use crate::widgets::{
-    canvas_activated, clickable_meta_inline_item, focusable_button_canvas, inherited_flag_chip,
+    StatusCircleSpec, canvas_activated, clickable_meta_inline_item,
+    completion_circle_button_with_spec, focusable_button_canvas, inherited_flag_chip,
     meta_inline_item, note_indicator_icon, paint_solid_flag,
 };
 
@@ -165,6 +166,8 @@ pub struct ForecastTaskRow {
     pub inherited_flagged: bool,
     pub flag_inheritance_source: Option<InheritanceSource>,
     pub urgency: TaskUrgency,
+    pub is_repeating: bool,
+    pub is_action_group: bool,
 }
 
 impl ForecastTaskRow {
@@ -193,12 +196,25 @@ impl ForecastTaskRow {
             inherited_flagged: item.effective.inherited_flagged,
             flag_inheritance_source: item.effective.flag_inheritance_source,
             urgency,
+            is_repeating: item.task.repeat_rule.is_some(),
+            is_action_group: item.subtask_count > 0,
         }
     }
 
     /// Returns whether this row is effectively flagged (directly or inherited).
     pub const fn effective_flagged(&self) -> bool {
         self.flagged || self.inherited_flagged
+    }
+
+    /// Builds the unified [`StatusCircleSpec`] for this Forecast task row (`OPT-09`).
+    pub(crate) const fn status_circle_spec(&self) -> StatusCircleSpec {
+        StatusCircleSpec::new(
+            self.lifecycle_status,
+            self.urgency,
+            self.effective_flagged(),
+            self.is_repeating,
+            self.is_action_group,
+        )
     }
 }
 
@@ -1688,7 +1704,14 @@ fn render_forecast_task_row(
                     // Row 1: completion circle, bold title, note indicator, flag
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
                         if ui.key(("forecast_complete", row_key), |ui| {
-                            forecast_completion_circle(ui, palette, row)
+                            completion_circle_button_with_spec(
+                                ui,
+                                row_key,
+                                &row.title,
+                                row.status_circle_spec(),
+                                palette,
+                            )
+                            .0
                         }) {
                             row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
                         }
@@ -1855,7 +1878,14 @@ fn render_forecast_task_row(
                     let mut bubble = false;
                     ui.row().w_fill().gap(10).items_center().children(|ui| {
                         if ui.key(("forecast_complete", row_key), |ui| {
-                            forecast_completion_circle(ui, palette, row)
+                            completion_circle_button_with_spec(
+                                ui,
+                                row_key,
+                                &row.title,
+                                row.status_circle_spec(),
+                                palette,
+                            )
+                            .0
                         }) {
                             row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
                         }
@@ -2048,83 +2078,6 @@ fn schedule_capsule_pill(
             ic
         });
     icon_clicked || resp.clicked()
-}
-
-fn forecast_completion_circle(ui: &mut Ui<'_>, palette: &Palette, row: &ForecastTaskRow) -> bool {
-    const SIZE: f32 = 22.0;
-    let status = row.lifecycle_status;
-    let status_text = match status {
-        TaskLifecycleStatus::Active => "活跃",
-        TaskLifecycleStatus::Completed => "已完成",
-        TaskLifecycleStatus::Dropped => "已放弃",
-    };
-
-    let resp = focusable_button_canvas(ui, SIZE, SIZE, &[Key::Space, Key::Enter])
-        .aria_role(Role::CheckBox)
-        .aria_label(format!("完成状态：{}", row.title))
-        .aria_value(status_text)
-        .rounded(11)
-        .paint(|p| {
-            let hovered = p.response().hovered();
-            let center = (SIZE / 2.0, SIZE / 2.0);
-            match status {
-                TaskLifecycleStatus::Completed => {
-                    let fill = if hovered {
-                        palette
-                            .circle_done_fill
-                            .mix(palette.circle_done_check, 0.14)
-                    } else {
-                        palette.circle_done_fill
-                    };
-                    p.rounded(Rect::new(3.0, 3.0, 16.0, 16.0), 8.0, fill);
-                    p.icon(
-                        IconName::Check,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.circle_done_check,
-                    );
-                }
-                TaskLifecycleStatus::Dropped => {
-                    p.rounded(
-                        Rect::new(3.0, 3.0, 16.0, 16.0),
-                        8.0,
-                        palette.text_muted.alpha(0.32),
-                    );
-                    p.icon(
-                        IconName::Minus,
-                        Rect::new(6.0, 6.0, 10.0, 10.0),
-                        palette.text_secondary,
-                    );
-                }
-                TaskLifecycleStatus::Active => {
-                    if hovered {
-                        p.rounded(
-                            Rect::new(3.0, 3.0, 16.0, 16.0),
-                            8.0,
-                            palette.circle_hover_fill,
-                        );
-                    }
-                    let ring_color = match row.urgency {
-                        TaskUrgency::Overdue => palette.overdue,
-                        TaskUrgency::DueSoon => palette.due_soon,
-                        TaskUrgency::None => {
-                            if row.effective_flagged() {
-                                palette.flag_active
-                            } else if hovered {
-                                palette.toolbar_active_fg
-                            } else {
-                                palette.circle_stroke
-                            }
-                        }
-                    };
-                    p.circle(center, 7.5, 1.6, ring_color);
-                }
-            }
-        });
-
-    if resp.hovered() {
-        ui.set_cursor(CursorIcon::Pointer);
-    }
-    canvas_activated(ui, &resp, false)
 }
 
 fn forecast_flag_button(ui: &mut Ui<'_>, palette: &Palette, row: &ForecastTaskRow) -> bool {
@@ -2390,6 +2343,8 @@ mod tests {
             inherited_flagged: false,
             flag_inheritance_source: None,
             urgency,
+            is_repeating: false,
+            is_action_group: false,
         }
     }
 
@@ -2902,6 +2857,8 @@ mod tests {
             inherited_flagged: false,
             flag_inheritance_source: None,
             urgency: TaskUrgency::Overdue,
+            is_repeating: false,
+            is_action_group: false,
         };
         let deferred_row = ForecastTaskRow {
             entry_kind: ForecastEntryKind::DeferredOnDate,
