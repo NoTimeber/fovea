@@ -76,12 +76,12 @@ pub const GLOBAL_HOTKEY_PRESETS: [HotkeyPreset; 5] = [
     HotkeyPreset {
         combo: Some("Ctrl+Alt+N"),
         label: "Ctrl+Alt+N",
-        description: "新建语义组合，接近窗口内快捷键 Ctrl+Shift+N",
+        description: "新建语义组合，与窗口内快速入口快捷键 Ctrl+Alt+N 相同",
     },
     HotkeyPreset {
         combo: None,
         label: "停用",
-        description: "停用系统级全局热键，窗口内仍可按 Ctrl+Shift+N 快速收集",
+        description: "停用系统级全局热键，窗口内仍可按 Ctrl+Alt+N 快速收集",
     },
 ];
 
@@ -1666,7 +1666,7 @@ fn hotkey_status_banner(
                 .border(1, palette.inspector_border)
                 .rounded(6)
                 .children(|ui| {
-                    ui.text("已停用全局快速录入热键，窗口内仍可使用 Ctrl+Shift+N。")
+                    ui.text("已停用全局快速录入热键，窗口内仍可使用 Ctrl+Alt+N。")
                         .w_fill()
                         .text_size(11)
                         .text_color(palette.text_secondary);
