@@ -22,6 +22,7 @@ pub mod global_hotkey;
 pub mod inline_edit;
 mod inspector;
 pub mod multi_select;
+pub mod note_links;
 pub mod notifier;
 mod outline;
 pub mod paths;
