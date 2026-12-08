@@ -6,19 +6,46 @@
 //! cadence or project lifecycle status, add inline next actions, and click `✓ 标记已检查` to
 //! advance smoothly to the next project in queue.
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
-use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, TimeZone};
+use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveDateTime, TimeZone};
 use cpui::accesskit::Role;
-use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui};
+use cpui::{
+    Align, Color, CursorIcon, Date, Font, FontWeight, IconName, Key, KeyCode, Rect, Sizing, Style,
+    Ui,
+};
 use fovea_core::{
-    FloatingLocalDateTime, InheritanceSource, ProjectStatus, ProjectType, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, UtcTimestamp,
+    DefaultClockPolicy, EffectiveTaskAttributes, FloatingLocalDateTime, InheritanceSource,
+    OrderMode, ProjectStatus, ProjectSummary, ProjectType, ScheduleKind, ScheduleQuickOffset, Tag,
+    TagStatus, TagSummary, Task, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
+    UtcTimestamp, apply_quick_offset, format_smart_datetime_preview, parse_smart_datetime,
 };
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
+use crate::cleanup_grace::{
+    CleanUpGraceState, CleanUpUiAction, GraceEntry, grace_row_style_with_palette,
+    render_cleanup_bar_pill_with_palette, render_grace_row_controls_with_palette,
+    render_grace_title_with_palette,
+};
 use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
+use crate::display_popover::RowFieldVisibility;
+use crate::inline_edit::{
+    InlineEditCommit, InlineEditContext, InlineOutlineState, InlinePlannedCommit,
+    render_inline_meta_chips, render_inline_note_slot, render_inline_title_slot,
+};
+use crate::inspector::parse_schedule_input_at;
+use crate::multi_select::ClickModifiers;
+use crate::note_links::{
+    DEFAULT_EXPANDED_NOTE_INDENT, ExpandedNoteCardAction, ExpandedNotesState, extract_note_urls,
+    note_expand_toggle_button, render_inline_expanded_note_card_with_palette,
+    render_note_link_pills_with_palette,
+};
+use crate::subtask_tree::{
+    SubtaskTreeState, TreeKeyDirection, render_subtask_disclosure_chevron_with_title,
+    render_subtask_progress_pill,
+};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, project_status_icon,
     project_type_short_label, task_urgency,
@@ -115,6 +142,9 @@ pub struct ReviewProjectItem {
     /// disabled for this project).
     pub review_interval_days: u32,
     pub next_review_date: NaiveDate,
+    /// `true` when `next_review_date` comes from an explicit `project.next_review_at` override
+    /// rather than `last_reviewed_at + review_interval_days` (`OPT-29`).
+    pub has_explicit_next_review: bool,
     pub is_due: bool,
     pub remaining_task_count: usize,
     pub available_next_count: usize,
@@ -154,15 +184,18 @@ impl ReviewProjectItem {
             flagged,
             last_reviewed_at,
             review_interval_days: interval,
-            next_review_date: if has_cadence {
-                next_review_date.unwrap_or(today)
-            } else {
-                today
-            },
+            next_review_date: next_review_date.unwrap_or(today),
+            has_explicit_next_review: false,
             is_due: has_cadence && is_due,
             remaining_task_count,
             available_next_count,
         }
+    }
+
+    /// Marks whether this project currently uses an explicit `next_review_at` override (`OPT-29`).
+    pub const fn with_explicit_next_review(mut self, has_explicit: bool) -> Self {
+        self.has_explicit_next_review = has_explicit;
+        self
     }
 
     /// Returns `true` when this project has an active periodic review cadence (`>= 1` day).
@@ -170,15 +203,21 @@ impl ReviewProjectItem {
         self.review_interval_days > 0
     }
 
-    /// Returns `true` when this project both has periodic review enabled and is currently due.
-    pub const fn is_effectively_due(&self) -> bool {
-        self.has_review_cadence() && self.is_due
+    /// Returns `true` when this project has a scheduled next review date (either periodic cadence
+    /// or an explicit `next_review_at` override).
+    pub const fn has_scheduled_review(&self) -> bool {
+        self.has_review_cadence() || self.has_explicit_next_review
     }
 
-    /// Returns the next scheduled review date when periodic review is enabled, or `None` when
-    /// periodic review is disabled.
+    /// Returns `true` when this project both has periodic/explicit review enabled and is currently due.
+    pub const fn is_effectively_due(&self) -> bool {
+        self.has_scheduled_review() && self.is_due
+    }
+
+    /// Returns the next scheduled review date when periodic review (or explicit override) is enabled,
+    /// or `None` when review scheduling is disabled.
     pub const fn effective_next_review_date(&self) -> Option<NaiveDate> {
-        if self.has_review_cadence() {
+        if self.has_scheduled_review() {
             Some(self.next_review_date)
         } else {
             None
@@ -186,9 +225,9 @@ impl ReviewProjectItem {
     }
 
     /// Signed days past `next_review_date` relative to `today` (`> 0` overdue, `0` due today,
-    /// `< 0` scheduled in the future). Returns `0` when periodic review is disabled.
+    /// `< 0` scheduled in the future). Returns `0` when review scheduling is disabled.
     pub fn overdue_days(&self, today: NaiveDate) -> i64 {
-        if !self.has_review_cadence() {
+        if !self.has_scheduled_review() {
             return 0;
         }
         (today - self.next_review_date).num_days()
@@ -197,7 +236,7 @@ impl ReviewProjectItem {
     /// Formats a concise Simplified Chinese review due hint (`未开启检查` / `已超期 3 天` /
     /// `今日待检查` / `5 天后`).
     pub fn due_status_label(&self, today: NaiveDate) -> String {
-        if !self.has_review_cadence() {
+        if !self.has_scheduled_review() {
             return "未开启检查".to_string();
         }
         let delta = self.overdue_days(today);
@@ -240,6 +279,7 @@ pub struct ReviewTaskRow {
     pub note: Option<String>,
     pub tag_titles: Vec<String>,
     pub effective_due_at: Option<FloatingLocalDateTime>,
+    pub effective_planned_at: Option<FloatingLocalDateTime>,
     pub effective_defer_at: Option<FloatingLocalDateTime>,
     pub estimated_minutes: Option<u32>,
     pub lifecycle_status: TaskLifecycleStatus,
@@ -251,6 +291,14 @@ pub struct ReviewTaskRow {
     pub is_next_action: bool,
     pub is_repeating: bool,
     pub is_action_group: bool,
+    /// Optional direct parent action-group task ID for outline hierarchy (`OPT-25`).
+    pub parent_task_id: Option<Uuid>,
+    /// Zero-based outline nesting depth (`0` for top-level tasks, `OPT-25`).
+    pub depth: u32,
+    /// Total subtask count owned by this action group (`OPT-25`).
+    pub subtask_count: u32,
+    /// Completed subtask count rendered inside the `m/n` progress pill (`OPT-25`).
+    pub completed_subtask_count: u32,
 }
 
 impl ReviewTaskRow {
@@ -269,6 +317,7 @@ impl ReviewTaskRow {
             note: item.task.note.clone(),
             tag_titles: item.tags.iter().map(|t| t.title.clone()).collect(),
             effective_due_at: item.effective.effective_due_at.clone(),
+            effective_planned_at: item.effective.effective_planned_at.clone(),
             effective_defer_at: item.effective.effective_defer_at.clone(),
             estimated_minutes: item.task.estimated_minutes,
             lifecycle_status: item.task.lifecycle_status(),
@@ -280,7 +329,59 @@ impl ReviewTaskRow {
             is_next_action,
             is_repeating: item.task.repeat_rule.is_some(),
             is_action_group: item.subtask_count > 0,
+            parent_task_id: item.task.parent_task_id,
+            depth: item.depth,
+            subtask_count: item.subtask_count,
+            completed_subtask_count: item.completed_subtask_count,
         }
+    }
+
+    /// Compatible builder for a flat top-level [`ReviewTaskRow`] (depth `0`, no subtasks).
+    pub fn new_flat(
+        task_id: Uuid,
+        title: impl Into<String>,
+        is_available: bool,
+        is_next_action: bool,
+    ) -> Self {
+        Self {
+            task_id,
+            title: title.into(),
+            note: None,
+            tag_titles: Vec::new(),
+            effective_due_at: None,
+            effective_planned_at: None,
+            effective_defer_at: None,
+            estimated_minutes: None,
+            lifecycle_status: TaskLifecycleStatus::Active,
+            flagged: false,
+            inherited_flagged: false,
+            flag_inheritance_source: None,
+            urgency: TaskUrgency::None,
+            is_available,
+            is_next_action,
+            is_repeating: false,
+            is_action_group: false,
+            parent_task_id: None,
+            depth: 0,
+            subtask_count: 0,
+            completed_subtask_count: 0,
+        }
+    }
+
+    /// Attaches parent/depth/subtask progress metadata for hierarchical action-group display (`OPT-25`).
+    pub const fn with_hierarchy(
+        mut self,
+        parent_task_id: Option<Uuid>,
+        depth: u32,
+        subtask_count: u32,
+        completed_subtask_count: u32,
+    ) -> Self {
+        self.parent_task_id = parent_task_id;
+        self.depth = depth;
+        self.subtask_count = subtask_count;
+        self.completed_subtask_count = completed_subtask_count;
+        self.is_action_group = subtask_count > 0;
+        self
     }
 
     /// Returns whether this row is effectively flagged (directly or inherited).
@@ -295,8 +396,98 @@ impl ReviewTaskRow {
             self.urgency,
             self.effective_flagged(),
             self.is_repeating,
-            self.is_action_group,
+            self.is_action_group || self.subtask_count > 0,
         )
+    }
+
+    /// Builds a fallback [`TaskItemView`] when the host did not supply a hydrated `task_items`
+    /// slice, enabling Fluid Outline inline editing (`OPT-24`) in standalone tests.
+    fn fallback_task_item_view(
+        &self,
+        project_id: Uuid,
+        project_title: &str,
+        all_tags: &[TagSummary],
+        due_soon_days: u32,
+    ) -> TaskItemView {
+        let now_utc = UtcTimestamp::now();
+        let completed_at =
+            (self.lifecycle_status == TaskLifecycleStatus::Completed).then(|| now_utc.clone());
+        let dropped_at =
+            (self.lifecycle_status == TaskLifecycleStatus::Dropped).then(|| now_utc.clone());
+        let resolved_tags: Vec<Tag> = self
+            .tag_titles
+            .iter()
+            .map(|title| {
+                all_tags
+                    .iter()
+                    .find(|summary| summary.tag.title == *title)
+                    .map(|summary| summary.tag.clone())
+                    .unwrap_or_else(|| Tag {
+                        id: Uuid::nil(),
+                        title: title.clone(),
+                        parent_tag_id: None,
+                        status: TagStatus::Active,
+                        sort_key: String::new(),
+                        children_mutually_exclusive: false,
+                        created_at: now_utc.clone(),
+                        modified_at: now_utc.clone(),
+                        deleted_at: None,
+                    })
+            })
+            .collect();
+
+        TaskItemView {
+            task: Task {
+                id: self.task_id,
+                title: self.title.clone(),
+                note: self.note.clone(),
+                project_id: Some(project_id),
+                parent_task_id: self.parent_task_id,
+                order_mode: OrderMode::Parallel,
+                sort_key: String::new(),
+                flagged: self.flagged,
+                defer_at: self.effective_defer_at.clone(),
+                planned_at: self.effective_planned_at.clone(),
+                due_at: self.effective_due_at.clone(),
+                estimated_minutes: self.estimated_minutes,
+                repeat_rule: None,
+                notification_offsets_json: None,
+                completed_at,
+                dropped_at,
+                created_at: now_utc.clone(),
+                modified_at: now_utc,
+                deleted_at: None,
+            },
+            project_title: Some(project_title.to_string()),
+            project_type: None,
+            project_status: None,
+            has_closed_ancestor: false,
+            tags: resolved_tags,
+            effective: EffectiveTaskAttributes {
+                effective_defer_at: self.effective_defer_at.clone(),
+                effective_planned_at: self.effective_planned_at.clone(),
+                effective_due_at: self.effective_due_at.clone(),
+                effective_flagged: self.effective_flagged(),
+                inherited_flagged: self.inherited_flagged,
+                flag_inheritance_source: self.flag_inheritance_source,
+                ..EffectiveTaskAttributes::default()
+            },
+            due_soon_days,
+            availability: if self.lifecycle_status == TaskLifecycleStatus::Completed {
+                TaskAvailability::Completed
+            } else if self.lifecycle_status == TaskLifecycleStatus::Dropped {
+                TaskAvailability::Dropped
+            } else if self.is_available {
+                TaskAvailability::Available
+            } else {
+                TaskAvailability::Blocked
+            },
+            block_reason: None,
+            is_next_action: self.is_next_action,
+            subtask_count: self.subtask_count,
+            completed_subtask_count: self.completed_subtask_count,
+            depth: self.depth,
+        }
     }
 }
 
@@ -404,6 +595,276 @@ pub enum ReviewUiAction {
     ContextMenuTask { task_id: Uuid, anchor: Point },
 }
 
+/// Quick offset presets inside the Review summary card's "修改下次检查日期" popover (`OPT-29`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NextReviewQuickOffset {
+    /// Tomorrow (`today + 1d` at `00:00`).
+    Tomorrow,
+    /// Three days from today (`today + 3d` at `00:00`).
+    PlusThreeDays,
+    /// One week from today (`today + 7d` at `00:00`).
+    PlusOneWeek,
+    /// One calendar month from today (month-end clamped, `00:00`).
+    PlusOneMonth,
+    /// Clear explicit override (`next_review_at = None`) to resume periodic calculation.
+    ResetToCadence,
+}
+
+impl NextReviewQuickOffset {
+    /// Display order inside the popover quick-offset bar (`OPT-29`).
+    pub const ALL: [Self; 5] = [
+        Self::Tomorrow,
+        Self::PlusThreeDays,
+        Self::PlusOneWeek,
+        Self::PlusOneMonth,
+        Self::ResetToCadence,
+    ];
+
+    /// Concise Simplified Chinese button label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Tomorrow => "明天",
+            Self::PlusThreeDays => "+3 天",
+            Self::PlusOneWeek => "+1 周",
+            Self::PlusOneMonth => "+1 个月",
+            Self::ResetToCadence => "恢复按周期计算",
+        }
+    }
+
+    /// Accessibility button label.
+    pub const fn aria_label(self) -> &'static str {
+        match self {
+            Self::Tomorrow => "下次检查日期设为明天",
+            Self::PlusThreeDays => "下次检查日期设为 3 天后",
+            Self::PlusOneWeek => "下次检查日期设为 1 周后",
+            Self::PlusOneMonth => "下次检查日期设为 1 个月后",
+            Self::ResetToCadence => "恢复按周期计算下次检查日期",
+        }
+    }
+}
+
+/// Computes the target local `Option<NaiveDateTime>` for a [`NextReviewQuickOffset`] preset relative
+/// to `today` (`OPT-29`).
+pub fn compute_next_review_quick_date(
+    today: NaiveDate,
+    offset: NextReviewQuickOffset,
+) -> Option<NaiveDateTime> {
+    let target_date = match offset {
+        NextReviewQuickOffset::Tomorrow => today.checked_add_signed(ChronoDuration::days(1))?,
+        NextReviewQuickOffset::PlusThreeDays => {
+            today.checked_add_signed(ChronoDuration::days(3))?
+        }
+        NextReviewQuickOffset::PlusOneWeek => today.checked_add_signed(ChronoDuration::days(7))?,
+        NextReviewQuickOffset::PlusOneMonth => apply_quick_offset(
+            None,
+            today,
+            ScheduleQuickOffset::PlusMonths(1),
+            ScheduleKind::Defer,
+        )
+        .ok()?
+        .date(),
+        NextReviewQuickOffset::ResetToCadence => return None,
+    };
+    target_date.and_hms_opt(0, 0, 0)
+}
+
+/// Parses a smart/natural-language or ISO date string for the Review workbench's Next Review Date
+/// picker (`OPT-29`). Supports inputs such as `"2026-12-20"`, `"下周五"`, `"+2w"`, `"明天"`,
+/// `"+3d"`, `"12/25"`. Empty input resolves to `Ok(None)` (restore periodic calculation).
+pub fn parse_next_review_date_input(
+    raw: &str,
+    now_local: NaiveDateTime,
+) -> Result<Option<NaiveDateTime>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_smart_datetime(trimmed, now_local, DefaultClockPolicy::DeferStartOfDay)
+        .map(|dt| Some(dt.to_naive()))
+        .map_err(|_| {
+            "无法识别日期，支持 YYYY-MM-DD 或简写（如 下周五、+2w、明天、+3d、12/25）。".to_string()
+        })
+}
+
+/// O(N) pre-order visible row filter for the Review project task checklist under `subtask_tree`
+/// (`OPT-25`). Descendants of collapsed parents present in `tasks` are pruned; orphan subtasks
+/// whose collapsed parent is absent remain safely visible.
+pub fn filter_visible_review_task_indices(
+    tasks: &[ReviewTaskRow],
+    subtask_tree: &SubtaskTreeState,
+) -> Vec<usize> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    if subtask_tree.collapsed_count() == 0 {
+        return (0..tasks.len()).collect();
+    }
+
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut hidden_ancestor_of: Option<HashMap<Uuid, Uuid>> = None;
+
+    for (idx, row) in tasks.iter().enumerate() {
+        let hidden_by = row.parent_task_id.and_then(|pid| {
+            hidden_ancestor_of
+                .as_ref()
+                .and_then(|map| map.get(&pid).copied())
+        });
+        if let Some(ancestor_id) = hidden_by {
+            if let Some(map) = hidden_ancestor_of.as_mut() {
+                map.insert(row.task_id, ancestor_id);
+            }
+            continue;
+        }
+
+        out.push(idx);
+        if subtask_tree.is_collapsed(row.task_id) {
+            hidden_ancestor_of
+                .get_or_insert_with(HashMap::new)
+                .insert(row.task_id, row.task_id);
+        }
+    }
+
+    out
+}
+
+/// Extended cross-view & OPT-29 user actions emitted by [`render_review_stage_enhanced`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ReviewEnhancedAction {
+    /// Task row clicked with pointer selection modifiers (`Ctrl/Cmd+Click`, `Shift+Click`, plain, `OPT-23`).
+    SelectTaskWithModifiers {
+        task_id: Uuid,
+        modifiers: ClickModifiers,
+    },
+    /// User clicked the row-end `[撤回]` micro-capsule on a post-completion grace row (`OPT-23`).
+    RevertGraceTask(Uuid),
+    /// User clicked the header Clean Up capsule (`清理 (N) · Ctrl+K`, `OPT-23`).
+    CleanUpGraceNow,
+    /// Fluid Outline in-place title, note, project, tag, due, or defer commit (`OPT-24`).
+    InlineCommit(InlineEditCommit),
+    /// Fluid Outline in-place planned-date commit (`OPT-24` / `OPT-17`).
+    InlinePlannedCommit(InlinePlannedCommit),
+    /// Toggle inline expanded multiline note reading card for `task_id` (`OPT-24`).
+    ToggleExpandedNote(Uuid),
+    /// Open a validated `http://` / `https://` hyperlink capsule extracted from a task note (`OPT-24`).
+    OpenNoteUrl(String),
+    /// Toggle action-group collapse/expand state (`▸/▾` button, `m/n` pill, or `Left`/`Right`, `OPT-25`).
+    ToggleSubtaskCollapse(Uuid),
+    /// Move focus via `Left`/`Right` outline keyboard navigation to parent or first child (`OPT-25`).
+    SelectTaskFromTreeKey(Uuid),
+    /// Directly set (`Some(dt)`) or clear (`None` = restore periodic calculation) a project's explicit
+    /// `next_review_at` override from the Review summary card (`OPT-29`).
+    SetNextReviewDate {
+        project_id: Uuid,
+        next_review_at: Option<NaiveDateTime>,
+    },
+}
+
+/// Combined frame output returned by [`render_review_stage_enhanced`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ReviewStageOutput {
+    /// Legacy/base review stage actions (100% compatible with [`render_review_stage`]).
+    pub actions: Vec<ReviewUiAction>,
+    /// Enhanced cross-view & OPT-29 actions (`OPT-23/24/25/29`).
+    pub enhanced_actions: Vec<ReviewEnhancedAction>,
+}
+
+/// Optional borrowed workspace UI state passed into [`render_review_stage_enhanced`] to light up
+/// multi-select highlights, Clean Up grace rows, Fluid Outline inline editing, note expansion &
+/// URL pills, row field visibility, and action-group hierarchy (`OPT-23/24/25/29`).
+pub struct ReviewStageEnhancedCtx<'a> {
+    /// Multi-selected task IDs for main-stage-consistent blue highlight & fine border (`OPT-23`).
+    pub selected_task_ids: Option<&'a HashSet<Uuid>>,
+    /// Post-completion Clean Up grace buffer for dimmed strikethrough rows + `[撤回]` pill (`OPT-23`).
+    pub cleanup_grace: Option<&'a CleanUpGraceState>,
+    /// Shared Fluid Outline inline editing state machine (`OPT-24`).
+    pub inline_edit: Option<&'a mut InlineOutlineState>,
+    /// Workspace projects slice for inline Project chip picker (`OPT-24`).
+    pub projects: &'a [ProjectSummary],
+    /// Workspace tags slice for inline Tags chip picker (`OPT-24`).
+    pub tags: &'a [TagSummary],
+    /// Hydrated workspace [`TaskItemView`] slice for accurate own-vs-inherited inline editing (`OPT-24`).
+    pub task_items: &'a [TaskItemView],
+    /// Due-soon highlight threshold in days (default `2`).
+    pub due_soon_days: u32,
+    /// Shared expanded multiline note reading state (`OPT-24`).
+    pub expanded_notes: Option<&'a ExpandedNotesState>,
+    /// Optional unselected row field visibility overrides (`OPT-24` / `OPT-11`).
+    pub row_field_visibility: Option<RowFieldVisibility>,
+    /// Shared action-group collapse/expand tree state (`OPT-25`).
+    pub subtask_tree: Option<&'a SubtaskTreeState>,
+}
+
+impl Default for ReviewStageEnhancedCtx<'_> {
+    fn default() -> Self {
+        Self {
+            selected_task_ids: None,
+            cleanup_grace: None,
+            inline_edit: None,
+            projects: &[],
+            tags: &[],
+            task_items: &[],
+            due_soon_days: 2,
+            expanded_notes: None,
+            row_field_visibility: None,
+            subtask_tree: None,
+        }
+    }
+}
+
+impl<'a> ReviewStageEnhancedCtx<'a> {
+    /// Creates an empty enhanced context with `due_soon_days = 2`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attaches the active multi-selection set (`OPT-23`).
+    pub fn with_selected_task_ids(mut self, ids: &'a HashSet<Uuid>) -> Self {
+        self.selected_task_ids = Some(ids);
+        self
+    }
+
+    /// Attaches the post-completion Clean Up grace state (`OPT-23`).
+    pub fn with_cleanup_grace(mut self, grace: &'a CleanUpGraceState) -> Self {
+        self.cleanup_grace = Some(grace);
+        self
+    }
+
+    /// Attaches Fluid Outline inline editing state and reference slices (`OPT-24`).
+    pub fn with_inline_edit(
+        mut self,
+        inline_edit: &'a mut InlineOutlineState,
+        projects: &'a [ProjectSummary],
+        tags: &'a [TagSummary],
+        task_items: &'a [TaskItemView],
+        due_soon_days: u32,
+    ) -> Self {
+        self.inline_edit = Some(inline_edit);
+        self.projects = projects;
+        self.tags = tags;
+        self.task_items = task_items;
+        self.due_soon_days = due_soon_days;
+        self
+    }
+
+    /// Attaches the inline expanded notes state (`OPT-24`).
+    pub fn with_expanded_notes(mut self, expanded_notes: &'a ExpandedNotesState) -> Self {
+        self.expanded_notes = Some(expanded_notes);
+        self
+    }
+
+    /// Attaches custom unselected row field visibility settings (`OPT-24`).
+    pub const fn with_row_field_visibility(mut self, visibility: RowFieldVisibility) -> Self {
+        self.row_field_visibility = Some(visibility);
+        self
+    }
+
+    /// Attaches the shared action-group collapse/expand tree state (`OPT-25`).
+    pub fn with_subtask_tree(mut self, subtask_tree: &'a SubtaskTreeState) -> Self {
+        self.subtask_tree = Some(subtask_tree);
+        self
+    }
+}
+
 /// Transient UI-only draft and viewport virtualization state for [`render_review_stage`].
 #[derive(Debug, Clone)]
 pub struct ReviewUiState {
@@ -418,7 +879,18 @@ pub struct ReviewUiState {
     synced_interval_days: Option<u32>,
     /// Inline validation feedback when a custom interval entry is invalid.
     pub custom_interval_error: Option<String>,
-    /// Whether any Review workbench `TextInput` held focus on the most recent pass (`OPT-01`).
+    /// Whether the Next Review Date picker popover is currently open (`OPT-29`).
+    next_review_popover_open: bool,
+    /// Editable smart date input buffer inside the Next Review Date popover (`OPT-29`).
+    pub next_review_date_draft: String,
+    /// Inline validation error inside the Next Review Date popover (`OPT-29`).
+    pub next_review_date_error: Option<String>,
+    /// Requests initial keyboard focus for the Next Review Date input when the popover opens.
+    next_review_focus_requested: bool,
+    /// Local fallback subtask collapse state used when the caller does not pass an external
+    /// [`SubtaskTreeState`] (`OPT-25`).
+    local_subtask_tree: SubtaskTreeState,
+    /// Whether any Review workbench `TextInput` or inline editor held focus on the most recent pass (`OPT-01`).
     pub has_focused_input: bool,
     viewport_rect: Rect,
     tasks_anchor_rect: Rect,
@@ -438,6 +910,11 @@ impl Default for ReviewUiState {
             custom_interval_project_id: None,
             synced_interval_days: None,
             custom_interval_error: None,
+            next_review_popover_open: false,
+            next_review_date_draft: String::new(),
+            next_review_date_error: None,
+            next_review_focus_requested: false,
+            local_subtask_tree: SubtaskTreeState::new(),
             has_focused_input: false,
             viewport_rect: Rect::default(),
             tasks_anchor_rect: Rect::default(),
@@ -460,6 +937,11 @@ impl ReviewUiState {
         self.scroll_epoch = self.scroll_epoch.wrapping_add(1);
     }
 
+    /// Returns whether the Next Review Date popover is currently open (`OPT-29`).
+    pub const fn is_next_review_popover_open(&self) -> bool {
+        self.next_review_popover_open
+    }
+
     /// Number of project task rows materialized during the most recent render pass.
     pub const fn last_rendered_tasks(&self) -> usize {
         self.last_rendered_range
@@ -472,7 +954,7 @@ impl ReviewUiState {
         self.last_rendered_range.clone()
     }
 
-    /// Total number of task rows in the selected project during the most recent render pass.
+    /// Total number of visible task rows in the selected project during the most recent render pass.
     pub const fn last_total_tasks(&self) -> usize {
         self.last_total_tasks
     }
@@ -493,6 +975,10 @@ impl ReviewUiState {
         if project_changed {
             self.custom_interval_project_id = Some(project.project_id);
             self.new_action_draft.clear();
+            self.next_review_popover_open = false;
+            self.next_review_date_draft.clear();
+            self.next_review_date_error = None;
+            self.next_review_focus_requested = false;
             self.reset_scroll();
         }
         if project_changed || interval_changed {
@@ -929,11 +1415,52 @@ pub(crate) fn render_review_stage_with_appear(
     appear: Option<&mut AppearTracker>,
     context_menu: Option<&ContextMenuState>,
 ) -> Vec<ReviewUiAction> {
+    render_review_stage_internal(ui, model, state, appear, context_menu, None).actions
+}
+
+/// Enhanced Review workbench stage entry point integrating multi-select + Clean Up grace (`OPT-23`),
+/// Fluid Outline inline editing + note expansion/URL pills + `RowFieldVisibility` (`OPT-24`),
+/// hierarchical subtask folding + `m/n` progress pills (`OPT-25`), and clickable direct editing of
+/// "下次检查日期" (`OPT-29`).
+pub fn render_review_stage_enhanced(
+    ui: &mut Ui<'_>,
+    model: &ReviewUiModel,
+    state: &mut ReviewUiState,
+    enhanced: &mut ReviewStageEnhancedCtx<'_>,
+) -> ReviewStageOutput {
+    render_review_stage_internal(ui, model, state, None, None, Some(enhanced))
+}
+
+/// Crate-internal enhanced Review workbench stage entry point accepting [`AppearTracker`],
+/// [`ContextMenuState`], and [`ReviewStageEnhancedCtx`] for one-step `app.rs` integration.
+#[allow(dead_code)]
+pub(crate) fn render_review_stage_with_appear_and_enhanced(
+    ui: &mut Ui<'_>,
+    model: &ReviewUiModel,
+    state: &mut ReviewUiState,
+    appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
+    enhanced: &mut ReviewStageEnhancedCtx<'_>,
+) -> ReviewStageOutput {
+    render_review_stage_internal(ui, model, state, appear, context_menu, Some(enhanced))
+}
+
+fn render_review_stage_internal(
+    ui: &mut Ui<'_>,
+    model: &ReviewUiModel,
+    state: &mut ReviewUiState,
+    appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
+    mut enhanced: Option<&mut ReviewStageEnhancedCtx<'_>>,
+) -> ReviewStageOutput {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
     let accent = review_accent(palette.is_dark);
     let mut actions = Vec::new();
+    let mut enhanced_actions = Vec::new();
     state.has_focused_input = false;
+
+    let cleanup_grace = enhanced.as_deref().and_then(|e| e.cleanup_grace);
 
     ui.column().fill().bg(palette.stage_bg).children(|ui| {
         let Some(project) = model.selected_project() else {
@@ -945,8 +1472,17 @@ pub(crate) fn render_review_stage_with_appear(
 
         state.sync_project(project);
 
-        // 1. Top purple-blue Review progress banner + primary "✓ 标记已检查" button
-        render_review_header_banner(ui, &palette, accent, model, project, &mut actions);
+        // 1. Top purple-blue Review progress banner + optional Clean Up pill + primary "✓ 标记已检查" button
+        render_review_header_banner(
+            ui,
+            &palette,
+            accent,
+            model,
+            project,
+            cleanup_grace,
+            &mut actions,
+            &mut enhanced_actions,
+        );
 
         ui.container(Style::default().w_fill().h(1).bg(palette.row_divider));
 
@@ -971,6 +1507,7 @@ pub(crate) fn render_review_stage_with_appear(
         let mut live_scroll_y = state.last_scroll_y;
         let mut new_tasks_anchor_rect = Rect::default();
         let mut rendered_range = 0..0;
+        let mut visible_total_tasks = 0usize;
         let mut measured_unselected_h: Option<f32> = None;
         let mut measured_selected_h: Option<f32> = None;
 
@@ -998,15 +1535,18 @@ pub(crate) fn render_review_stage_with_appear(
                             .pb(24)
                             .gap(12)
                             .children(|ui| {
-                                // 2. Project review summary card (last reviewed, interval presets + custom, status)
+                                // 2. Project review summary card (last reviewed, clickable next review date,
+                                // interval presets + custom, status)
                                 render_review_summary_card(
                                     ui,
                                     &palette,
                                     accent,
                                     model.today,
+                                    model.now_local,
                                     project,
                                     state,
                                     &mut actions,
+                                    &mut enhanced_actions,
                                 );
 
                                 // 3. GTD next-action health diagnostic banner (when active & available_next == 0)
@@ -1029,13 +1569,14 @@ pub(crate) fn render_review_stage_with_appear(
                                     &mut actions,
                                 );
 
-                                // 5. Virtualized project task checklist
+                                // 5. Virtualized hierarchical project task checklist
                                 let metrics = render_review_project_tasks(
                                     ui,
                                     &palette,
                                     accent,
                                     model,
                                     project,
+                                    state,
                                     ReviewTaskListVirtualCtx {
                                         prev_viewport,
                                         prev_tasks_anchor,
@@ -1046,10 +1587,13 @@ pub(crate) fn render_review_stage_with_appear(
                                     },
                                     appear,
                                     context_menu,
+                                    enhanced.as_deref_mut(),
                                     &mut actions,
+                                    &mut enhanced_actions,
                                 );
                                 new_tasks_anchor_rect = metrics.tasks_anchor_rect;
                                 rendered_range = metrics.rendered_range;
+                                visible_total_tasks = metrics.visible_total_tasks;
                                 measured_unselected_h = metrics.measured_unselected_h;
                                 measured_selected_h = metrics.measured_selected_h;
                             });
@@ -1062,7 +1606,7 @@ pub(crate) fn render_review_stage_with_appear(
         state.tasks_anchor_rect = new_tasks_anchor_rect;
         state.last_scroll_y = live_scroll_y;
         state.last_rendered_range = rendered_range;
-        state.last_total_tasks = model.selected_project_tasks.len();
+        state.last_total_tasks = visible_total_tasks;
         if let Some(h) = measured_unselected_h
             && (h - state.unselected_row_h).abs() > 1.0
         {
@@ -1075,7 +1619,14 @@ pub(crate) fn render_review_stage_with_appear(
         }
     });
 
-    actions
+    if let Some(ie) = enhanced.as_deref().and_then(|e| e.inline_edit.as_deref()) {
+        state.has_focused_input |= ie.has_active_text_editor();
+    }
+
+    ReviewStageOutput {
+        actions,
+        enhanced_actions,
+    }
 }
 
 fn render_stage_celebration_or_empty(
@@ -1143,13 +1694,16 @@ fn render_stage_celebration_or_empty(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_review_header_banner(
     ui: &mut Ui<'_>,
     palette: &Palette,
     accent: Color,
     model: &ReviewUiModel,
     project: &ReviewProjectItem,
+    cleanup_grace: Option<&CleanUpGraceState>,
     actions: &mut Vec<ReviewUiAction>,
+    enhanced_actions: &mut Vec<ReviewEnhancedAction>,
 ) {
     let visible = model.visible_outline_projects();
     let queue_position = visible
@@ -1199,7 +1753,7 @@ fn render_review_header_banner(
                         .truncate();
                 });
 
-            // Project breadcrumb + bold title + primary "✓ 标记已检查" CTA
+            // Project breadcrumb + bold title + optional Clean Up pill + primary "✓ 标记已检查" CTA
             ui.row().w_fill().gap(12).items_center().children(|ui| {
                 ui.column().w_fill().gap(3).children(|ui| {
                     if !project.folder_path.is_empty() {
@@ -1235,9 +1789,26 @@ fn render_review_header_banner(
                     });
                 });
 
-                if render_mark_reviewed_button(ui, palette, accent) {
-                    actions.push(ReviewUiAction::MarkReviewed(project.project_id));
-                }
+                ui.row().gap(8).items_center().children(|ui| {
+                    if let Some(grace) = cleanup_grace
+                        && grace.pending_count() > 0
+                        && matches!(
+                            render_cleanup_bar_pill_with_palette(
+                                ui,
+                                palette,
+                                grace.pending_count(),
+                                grace.mode(),
+                            ),
+                            Some(CleanUpUiAction::CleanUpNow)
+                        )
+                    {
+                        enhanced_actions.push(ReviewEnhancedAction::CleanUpGraceNow);
+                    }
+
+                    if render_mark_reviewed_button(ui, palette, accent) {
+                        actions.push(ReviewUiAction::MarkReviewed(project.project_id));
+                    }
+                });
             });
         });
 }
@@ -1291,26 +1862,34 @@ fn render_mark_reviewed_button(ui: &mut Ui<'_>, palette: &Palette, accent: Color
     canvas_activated(ui, &resp, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_review_summary_card(
     ui: &mut Ui<'_>,
     palette: &Palette,
     accent: Color,
     today: NaiveDate,
+    now_local: NaiveDateTime,
     project: &ReviewProjectItem,
     state: &mut ReviewUiState,
     actions: &mut Vec<ReviewUiAction>,
+    enhanced_actions: &mut Vec<ReviewEnhancedAction>,
 ) {
     let last_reviewed = project.last_reviewed_label();
     let has_cadence = project.has_review_cadence();
+    let has_scheduled = project.has_scheduled_review();
     let is_due = project.is_effectively_due();
-    let next_review_meta = if has_cadence {
+    let next_review_meta = if has_scheduled {
         let due_hint = project.due_status_label(today);
         let next_date_str = project.next_review_date.format("%Y-%m-%d").to_string();
-        format!("下次检查：{next_date_str}（{due_hint}）")
+        if project.has_explicit_next_review {
+            format!("下次检查：{next_date_str}（{due_hint} · 已自定义）")
+        } else {
+            format!("下次检查：{next_date_str}（{due_hint}）")
+        }
     } else {
         "无下次检查计划".to_string()
     };
-    let next_review_color = if !has_cadence {
+    let next_review_color = if !has_scheduled {
         palette.text_muted
     } else if project.overdue_days(today) > 0 {
         palette.overdue
@@ -1333,7 +1912,7 @@ fn render_review_summary_card(
         .border(1, palette.inspector_border)
         .rounded(10)
         .children(|ui| {
-            // Row 1: Review metadata summary
+            // Row 1: Review metadata summary (with clickable Next Review Date capsule + popover, OPT-29)
             ui.flow()
                 .w_fill()
                 .gap_x(16)
@@ -1347,12 +1926,18 @@ fn render_review_summary_card(
                         palette.text_secondary,
                         false,
                     );
-                    let _ = meta_inline_item(
+                    render_next_review_date_picker_capsule(
                         ui,
-                        IconName::Calendar,
+                        palette,
+                        accent,
+                        today,
+                        now_local,
+                        project,
                         &next_review_meta,
                         next_review_color,
                         is_due,
+                        state,
+                        enhanced_actions,
                     );
                     let _ = meta_inline_item(
                         ui,
@@ -1518,6 +2103,301 @@ fn render_review_summary_card(
                     });
             });
         });
+}
+
+fn estimate_review_capsule_width(label: &str, min_width: f32) -> f32 {
+    let text_px: f32 = label
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                7.2
+            } else if ch == '·' {
+                6.5
+            } else {
+                12.5
+            }
+        })
+        .sum();
+    // Left pad (9) + calendar icon (13) + gap (5) + text + gap (5) + chevron (10) + right pad (9)
+    (text_px + 54.0).ceil().max(min_width)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_next_review_date_picker_capsule(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    accent: Color,
+    today: NaiveDate,
+    now_local: NaiveDateTime,
+    project: &ReviewProjectItem,
+    next_review_meta: &str,
+    next_review_color: Color,
+    is_due: bool,
+    state: &mut ReviewUiState,
+    enhanced_actions: &mut Vec<ReviewEnhancedAction>,
+) {
+    const CAPSULE_H: f32 = 24.0;
+    let width = estimate_review_capsule_width(next_review_meta, 128.0);
+    let open_now = state.next_review_popover_open;
+    let label_owned = next_review_meta.to_string();
+    let is_explicit = project.has_explicit_next_review;
+
+    let trigger = ui.key(("review_next_date_capsule", project.project_id), |ui| {
+        focusable_button_canvas(ui, width, CAPSULE_H, &[Key::Space, Key::Enter])
+            .aria_role(Role::Button)
+            .aria_label("修改下次检查日期")
+            .aria_value(&label_owned)
+            .rounded(999)
+            .paint(move |p| {
+                let (raw_w, raw_h) = p.size();
+                let w = if raw_w > 1.0 { raw_w } else { width };
+                let h = if raw_h > 1.0 { raw_h } else { CAPSULE_H };
+                let radius = h / 2.0;
+                let hovered = p.response().hovered();
+                let pressed = p.response().pressed();
+
+                let border = if open_now || pressed {
+                    accent.alpha(if palette.is_dark { 0.72 } else { 0.58 })
+                } else if hovered {
+                    accent.alpha(if palette.is_dark { 0.52 } else { 0.42 })
+                } else if is_explicit || is_due {
+                    next_review_color.alpha(if palette.is_dark { 0.44 } else { 0.32 })
+                } else {
+                    palette.inspector_border
+                };
+                let bg = if open_now || pressed {
+                    accent.alpha(if palette.is_dark { 0.24 } else { 0.14 })
+                } else if hovered {
+                    accent.alpha(if palette.is_dark { 0.16 } else { 0.09 })
+                } else if is_explicit {
+                    accent.alpha(if palette.is_dark { 0.12 } else { 0.07 })
+                } else {
+                    palette.inspector_field_bg
+                };
+
+                p.rounded(Rect::new(0.0, 0.0, w, h), radius, border);
+                p.rounded(
+                    Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0)),
+                    (radius - 1.0).max(1.0),
+                    bg,
+                );
+
+                let icon_y = ((h - 12.0) / 2.0).max(1.0);
+                p.icon(
+                    IconName::Calendar,
+                    Rect::new(9.0, icon_y, 12.0, 12.0),
+                    next_review_color,
+                );
+
+                let font = if is_due || is_explicit {
+                    Font::ui(12.0).weight(FontWeight::SEMIBOLD)
+                } else {
+                    Font::ui(12.0)
+                };
+                let text_x = 26.0;
+                let text_y = ((h - 14.0) / 2.0).max(1.0);
+                p.text(font, (text_x, text_y), &label_owned, next_review_color);
+
+                let chev_x = (w - 18.0).max(text_x + 12.0);
+                let chev_y = ((h - 10.0) / 2.0).max(1.0);
+                p.icon(
+                    IconName::ChevronDown,
+                    Rect::new(chev_x, chev_y, 10.0, 10.0),
+                    next_review_color.alpha(0.75),
+                );
+            })
+    });
+
+    if trigger.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(
+        &trigger,
+        "点击修改下次检查日期（可点选日历、输入「下周五」「+2w」或恢复按周期计算）",
+    );
+
+    let mut should_close = false;
+    let native_open = ui
+        .popover(&trigger)
+        .w(316.0)
+        .align(Align::Start)
+        .children(|ui| {
+            if !state.next_review_popover_open {
+                state.next_review_popover_open = true;
+                state.next_review_date_draft = project
+                    .effective_next_review_date()
+                    .map(|d| d.format("%Y-%m-%d").to_string())
+                    .unwrap_or_default();
+                state.next_review_date_error = None;
+                state.next_review_focus_requested = true;
+            }
+
+            ui.column().w_fill().gap(8).children(|ui| {
+                // Header
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.text("修改下次检查日期")
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(palette.text_primary);
+                        if project.has_explicit_next_review {
+                            ui.row()
+                                .px(6)
+                                .py(1)
+                                .bg(accent.alpha(if palette.is_dark { 0.24 } else { 0.13 }))
+                                .rounded(999)
+                                .children(|ui| {
+                                    ui.text("已自定义")
+                                        .text_size(10)
+                                        .font_semibold()
+                                        .text_color(accent);
+                                });
+                        }
+                    });
+
+                // Smart date input + Apply button
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    let mut input_el = ui
+                        .text_input(&mut state.next_review_date_draft)
+                        .small()
+                        .placeholder("YYYY-MM-DD 或 下周五 / +2w…")
+                        .aria_label("下次检查日期输入")
+                        .w_fill();
+                    if state.next_review_focus_requested {
+                        input_el = input_el.autofocus();
+                    }
+                    let input_resp = input_el.response();
+                    if std::mem::take(&mut state.next_review_focus_requested) {
+                        ui.focus(&input_resp);
+                    }
+                    state.has_focused_input |= input_resp.focused();
+                    if input_resp.changed() {
+                        state.next_review_date_error = None;
+                    }
+
+                    let apply_clicked = ui
+                        .button("应用")
+                        .primary()
+                        .small()
+                        .aria_label("应用下次检查日期")
+                        .clicked();
+
+                    if input_resp.submitted() || apply_clicked {
+                        match parse_next_review_date_input(&state.next_review_date_draft, now_local)
+                        {
+                            Ok(parsed) => {
+                                state.next_review_date_error = None;
+                                enhanced_actions.push(ReviewEnhancedAction::SetNextReviewDate {
+                                    project_id: project.project_id,
+                                    next_review_at: parsed,
+                                });
+                                should_close = true;
+                            }
+                            Err(msg) => {
+                                state.next_review_date_error = Some(msg);
+                            }
+                        }
+                    }
+                });
+
+                if should_close {
+                    ui.close_popover();
+                    return;
+                }
+
+                // Live smart-date preview or validation error
+                if let Some(err) = &state.next_review_date_error {
+                    ui.text(err)
+                        .text_size(11)
+                        .text_color(palette.overdue)
+                        .truncate();
+                } else {
+                    let trimmed = state.next_review_date_draft.trim();
+                    if !trimmed.is_empty()
+                        && let Ok(Some(preview_dt)) =
+                            parse_next_review_date_input(trimmed, now_local)
+                    {
+                        let preview_text = format_smart_datetime_preview(preview_dt, now_local);
+                        ui.text(format!("→ {preview_text}"))
+                            .text_size(11)
+                            .text_color(accent)
+                            .truncate();
+                    }
+                }
+
+                // Quick buttons: 明天 | +3 天 | +1 周 | +1 个月 | 恢复按周期计算
+                ui.flow()
+                    .w_fill()
+                    .gap_x(5)
+                    .gap_y(5)
+                    .items_center()
+                    .children(|ui| {
+                        for offset in NextReviewQuickOffset::ALL {
+                            let clicked = ui.key(("review_quick_next", offset), |ui| {
+                                ui.button(offset.label())
+                                    .outline()
+                                    .small()
+                                    .aria_label(offset.aria_label())
+                                    .clicked()
+                            });
+                            if clicked {
+                                let target_dt = compute_next_review_quick_date(today, offset);
+                                enhanced_actions.push(ReviewEnhancedAction::SetNextReviewDate {
+                                    project_id: project.project_id,
+                                    next_review_at: target_dt,
+                                });
+                                should_close = true;
+                            }
+                        }
+                    });
+
+                if should_close {
+                    ui.close_popover();
+                    return;
+                }
+
+                // Embedded CPUI Calendar
+                let current_date = project.effective_next_review_date().unwrap_or(today);
+                let mut picked = Date::new(
+                    current_date.year(),
+                    u8::try_from(current_date.month()).unwrap_or(1),
+                    u8::try_from(current_date.day()).unwrap_or(1),
+                );
+                ui.row().w_fill().justify_center().children(|ui| {
+                    if ui.calendar(&mut picked).changed()
+                        && let Some(date) = picked
+                        && let Some(naive) = NaiveDate::from_ymd_opt(
+                            date.year(),
+                            u32::from(date.month()),
+                            u32::from(date.day()),
+                        )
+                        && let Some(dt) = naive.and_hms_opt(0, 0, 0)
+                    {
+                        enhanced_actions.push(ReviewEnhancedAction::SetNextReviewDate {
+                            project_id: project.project_id,
+                            next_review_at: Some(dt),
+                        });
+                        should_close = true;
+                    }
+                });
+
+                if should_close {
+                    ui.close_popover();
+                }
+            });
+        })
+        .is_some();
+
+    if should_close || !native_open {
+        state.next_review_popover_open = false;
+        if !native_open {
+            state.next_review_date_error = None;
+        }
+    }
 }
 
 fn cadence_segment_button(
@@ -1700,8 +2580,96 @@ struct ReviewTaskListVirtualCtx {
 struct ReviewTaskListMetrics {
     tasks_anchor_rect: Rect,
     rendered_range: Range<usize>,
+    visible_total_tasks: usize,
     measured_unselected_h: Option<f32>,
     measured_selected_h: Option<f32>,
+}
+
+fn is_review_f2_pressed(ui: &Ui<'_>) -> bool {
+    ui.input().keys.contains(&Key::F2)
+        || ui.input().shortcuts.iter().any(|s| {
+            s.key == KeyCode::Named(Key::F2)
+                && !s.mods.ctrl
+                && !s.mods.cmd
+                && !s.mods.alt
+                && !s.mods.shift
+        })
+}
+
+fn detect_review_tree_key_direction(ui: &Ui<'_>) -> Option<TreeKeyDirection> {
+    let input = ui.input();
+    if input.command || input.shift {
+        return None;
+    }
+    for &key in &[Key::Left, Key::Right] {
+        let has_mod = input.shortcuts.iter().any(|s| {
+            s.key == KeyCode::Named(key)
+                && (s.mods.ctrl || s.mods.cmd || s.mods.alt || s.mods.shift)
+        });
+        if !has_mod && input.keys.contains(&key) {
+            return TreeKeyDirection::from_cpui_key(key);
+        }
+    }
+    None
+}
+
+fn handle_review_horizontal_tree_key(
+    tasks: &[ReviewTaskRow],
+    visible_indices: &[usize],
+    tree: &SubtaskTreeState,
+    selected_task_id: Uuid,
+    direction: TreeKeyDirection,
+    local_toggles: &mut Vec<Uuid>,
+    enhanced_actions: &mut Vec<ReviewEnhancedAction>,
+) {
+    let Some(vis_pos) = visible_indices
+        .iter()
+        .position(|&raw_i| tasks[raw_i].task_id == selected_task_id)
+    else {
+        return;
+    };
+    let raw_idx = visible_indices[vis_pos];
+    let selected = &tasks[raw_idx];
+
+    match direction {
+        TreeKeyDirection::Left => {
+            if selected.subtask_count > 0 && !tree.is_collapsed(selected_task_id) {
+                let has_present_child = tasks[raw_idx + 1..]
+                    .iter()
+                    .any(|r| r.parent_task_id == Some(selected_task_id));
+                if has_present_child {
+                    local_toggles.push(selected_task_id);
+                    enhanced_actions.push(ReviewEnhancedAction::ToggleSubtaskCollapse(
+                        selected_task_id,
+                    ));
+                    return;
+                }
+            }
+            if let Some(parent_id) = selected.parent_task_id
+                && visible_indices
+                    .iter()
+                    .any(|&i| tasks[i].task_id == parent_id)
+            {
+                enhanced_actions.push(ReviewEnhancedAction::SelectTaskFromTreeKey(parent_id));
+            }
+        }
+        TreeKeyDirection::Right => {
+            if selected.subtask_count > 0 {
+                if tree.is_collapsed(selected_task_id) {
+                    local_toggles.push(selected_task_id);
+                    enhanced_actions.push(ReviewEnhancedAction::ToggleSubtaskCollapse(
+                        selected_task_id,
+                    ));
+                } else if let Some(&next_raw) = visible_indices.get(vis_pos + 1)
+                    && tasks[next_raw].parent_task_id == Some(selected_task_id)
+                {
+                    enhanced_actions.push(ReviewEnhancedAction::SelectTaskFromTreeKey(
+                        tasks[next_raw].task_id,
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn review_row_top_y(
@@ -1808,17 +2776,60 @@ fn render_review_project_tasks(
     accent: Color,
     model: &ReviewUiModel,
     project: &ReviewProjectItem,
+    state: &mut ReviewUiState,
     vctx: ReviewTaskListVirtualCtx,
     mut appear: Option<&mut AppearTracker>,
     context_menu: Option<&ContextMenuState>,
+    mut enhanced: Option<&mut ReviewStageEnhancedCtx<'_>>,
     actions: &mut Vec<ReviewUiAction>,
+    enhanced_actions: &mut Vec<ReviewEnhancedAction>,
 ) -> ReviewTaskListMetrics {
     let mut metrics = ReviewTaskListMetrics {
         tasks_anchor_rect: Rect::default(),
         rendered_range: 0..0,
+        visible_total_tasks: 0,
         measured_unselected_h: None,
         measured_selected_h: None,
     };
+
+    let has_external_tree = enhanced
+        .as_deref()
+        .is_some_and(|e| e.subtask_tree.is_some());
+    let active_tree: &SubtaskTreeState = enhanced
+        .as_deref()
+        .and_then(|e| e.subtask_tree)
+        .unwrap_or(&state.local_subtask_tree);
+    let visible_indices =
+        filter_visible_review_task_indices(&model.selected_project_tasks, active_tree);
+    let has_any_hierarchy = model
+        .selected_project_tasks
+        .iter()
+        .any(|r| r.subtask_count > 0 || r.depth > 0);
+    let mut local_toggles: Vec<Uuid> = Vec::new();
+
+    // Keyboard Left/Right outline folding when no text editor is focused (`OPT-25`).
+    let inline_editor_active = enhanced
+        .as_deref()
+        .and_then(|e| e.inline_edit.as_deref())
+        .is_some_and(InlineOutlineState::has_active_text_editor);
+    if has_any_hierarchy
+        && !state.has_focused_input
+        && !inline_editor_active
+        && let Some(sel_id) = model.selected_task_id
+        && let Some(dir) = detect_review_tree_key_direction(ui)
+    {
+        handle_review_horizontal_tree_key(
+            &model.selected_project_tasks,
+            &visible_indices,
+            active_tree,
+            sel_id,
+            dir,
+            &mut local_toggles,
+            enhanced_actions,
+        );
+    }
+
+    let collapsed_snapshot: HashSet<Uuid> = active_tree.collapsed_ids().clone();
 
     ui.column().w_fill().gap(4).children(|ui| {
         ui.row()
@@ -1881,12 +2892,12 @@ fn render_review_project_tasks(
             vctx.wheel_dy
         };
 
-        let total = model.selected_project_tasks.len();
+        let total = visible_indices.len();
+        metrics.visible_total_tasks = total;
         let selected_idx = model.selected_task_id.and_then(|sel_id| {
-            model
-                .selected_project_tasks
+            visible_indices
                 .iter()
-                .position(|r| r.task_id == sel_id)
+                .position(|&raw_i| model.selected_project_tasks[raw_i].task_id == sel_id)
         });
         let slice = compute_review_virtual_slice(
             total,
@@ -1905,13 +2916,14 @@ fn render_review_project_tasks(
                 ui.container(Style::default().w_fill().h(slice.top_spacer_h));
             }
 
-            for idx in slice.start_idx..slice.end_idx {
-                let row = &model.selected_project_tasks[idx];
+            for vis_idx in slice.start_idx..slice.end_idx {
+                let raw_idx = visible_indices[vis_idx];
+                let row = &model.selected_project_tasks[raw_idx];
                 let selected = model.selected_task_id == Some(row.task_id);
-                let next_selected = model
-                    .selected_project_tasks
-                    .get(idx + 1)
-                    .is_some_and(|next| model.selected_task_id == Some(next.task_id));
+                let next_selected = visible_indices.get(vis_idx + 1).is_some_and(|&next_raw| {
+                    model.selected_task_id == Some(model.selected_project_tasks[next_raw].task_id)
+                });
+                let is_subtask_collapsed = collapsed_snapshot.contains(&row.task_id);
                 let appear_progress = appear.as_deref_mut().map_or(1.0, |tracker| {
                     tracker.progress(ui, AppearEntity::Task(row.task_id))
                 });
@@ -1928,19 +2940,25 @@ fn render_review_project_tasks(
                                 ui,
                                 palette,
                                 accent,
+                                project,
                                 row,
                                 selected,
+                                has_any_hierarchy,
+                                is_subtask_collapsed,
                                 model.now_local,
                                 context_menu,
+                                enhanced.as_deref_mut(),
+                                &mut local_toggles,
                                 actions,
+                                enhanced_actions,
                             );
-                            if !selected && idx + 1 < total && !next_selected {
+                            if !selected && vis_idx + 1 < total && !next_selected {
                                 ui.row().w_fill().px(12).children(|ui| {
                                     ui.container(
                                         Style::default().w_fill().h(1).bg(palette.row_divider),
                                     );
                                 });
-                            } else if idx + 1 < total {
+                            } else if vis_idx + 1 < total {
                                 ui.container(Style::default().w_fill().h(3));
                             }
                         });
@@ -1949,9 +2967,9 @@ fn render_review_project_tasks(
                     })
                 });
                 if slot_h.is_finite() && slot_h > 10.0 {
-                    if selected && (54.0..=240.0).contains(&slot_h) {
+                    if selected && (54.0..=360.0).contains(&slot_h) {
                         metrics.measured_selected_h = Some(slot_h);
-                    } else if !selected && (24.0..=120.0).contains(&slot_h) {
+                    } else if !selected && (24.0..=160.0).contains(&slot_h) {
                         metrics.measured_unselected_h = Some(slot_h);
                     }
                 }
@@ -1963,6 +2981,12 @@ fn render_review_project_tasks(
         });
     });
 
+    if !has_external_tree {
+        for tid in local_toggles {
+            state.local_subtask_tree.toggle(tid);
+        }
+    }
+
     metrics
 }
 
@@ -1971,28 +2995,113 @@ fn render_review_task_row(
     ui: &mut Ui<'_>,
     palette: &Palette,
     accent: Color,
+    project: &ReviewProjectItem,
     row: &ReviewTaskRow,
     selected: bool,
+    show_hierarchy_gutter: bool,
+    is_subtask_collapsed: bool,
     now_local: NaiveDateTime,
     context_menu: Option<&ContextMenuState>,
+    mut enhanced: Option<&mut ReviewStageEnhancedCtx<'_>>,
+    local_toggles: &mut Vec<Uuid>,
     actions: &mut Vec<ReviewUiAction>,
+    enhanced_actions: &mut Vec<ReviewEnhancedAction>,
 ) {
     let is_closed = row.lifecycle_status.is_closed();
+    let is_blocked = !is_closed && !row.is_available;
     let has_note = first_note_line(row.note.as_deref()).is_some();
+    let indent_px = (row.depth.min(8) as f32) * 18.0;
+
+    let is_enhanced = enhanced.is_some();
+    let selected_task_ids = enhanced.as_deref().and_then(|e| e.selected_task_ids);
+    let is_multi_selected = selected_task_ids.is_some_and(|set| {
+        (set.len() >= 2 && set.contains(&row.task_id)) || (!selected && set.contains(&row.task_id))
+    });
+    let grace_entry: Option<&GraceEntry> = enhanced
+        .as_deref()
+        .and_then(|e| e.cleanup_grace)
+        .and_then(|g| g.get(row.task_id));
+    let expanded_notes_enabled = enhanced
+        .as_deref()
+        .is_some_and(|e| e.expanded_notes.is_some());
+    let is_note_expanded = enhanced
+        .as_deref()
+        .and_then(|e| e.expanded_notes)
+        .is_some_and(|notes| notes.is_expanded(row.task_id));
+    let row_field_visibility = enhanced.as_deref().and_then(|e| e.row_field_visibility);
+
+    let multi_select_border =
+        palette
+            .toolbar_active_fg
+            .alpha(if palette.is_dark { 0.45 } else { 0.32 });
+
     let mut row_action: Option<ReviewUiAction> = None;
+    let mut interacted_control = false;
 
     if selected {
+        let resolved_item: Option<TaskItemView> = enhanced
+            .as_deref()
+            .filter(|e| e.inline_edit.is_some())
+            .map(|e| {
+                e.task_items
+                    .iter()
+                    .find(|it| it.task.id == row.task_id)
+                    .cloned()
+                    .unwrap_or_else(|| {
+                        row.fallback_task_item_view(
+                            project.project_id,
+                            &project.title,
+                            e.tags,
+                            e.due_soon_days,
+                        )
+                    })
+            });
+
+        // Handle `F2` in-place title editing when selected and no text editor is active (`OPT-24`).
+        if grace_entry.is_none()
+            && let Some(e) = enhanced.as_deref_mut()
+            && let Some(ie) = e.inline_edit.as_deref_mut()
+            && !ie.has_active_text_editor()
+            && is_review_f2_pressed(ui)
+        {
+            for commit in ie.handle_f2_shortcut(row.task_id, row.title.clone()) {
+                enhanced_actions.push(ReviewEnhancedAction::InlineCommit(commit));
+            }
+        }
+
+        let row2_pl = if show_hierarchy_gutter { 52.0 } else { 32.0 };
+        let note_extra_pl = if show_hierarchy_gutter { 20.0 } else { 0.0 };
+
         let (bubble_clicked, card_resp) = ui
             .column()
             .w_fill()
-            .px(14)
+            .pl(14.0 + indent_px)
+            .pr(14)
             .py(10)
             .gap(6)
             .bg(palette.selected_card_bg)
+            .when(is_multi_selected, |s| s.border(1, multi_select_border))
             .rounded(10)
             .children_with_response(|ui| {
                 let mut bubble = false;
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if show_hierarchy_gutter {
+                        let (chev_toggled, _) = render_subtask_disclosure_chevron_with_title(
+                            ui,
+                            row.task_id,
+                            &row.title,
+                            row.subtask_count > 0,
+                            is_subtask_collapsed,
+                            palette,
+                        );
+                        if chev_toggled {
+                            interacted_control = true;
+                            local_toggles.push(row.task_id);
+                            enhanced_actions
+                                .push(ReviewEnhancedAction::ToggleSubtaskCollapse(row.task_id));
+                        }
+                    }
+
                     if completion_circle_button_with_spec(
                         ui,
                         row.task_id,
@@ -2002,46 +3111,199 @@ fn render_review_task_row(
                     )
                     .0
                     {
+                        interacted_control = true;
                         row_action = Some(ReviewUiAction::ToggleTaskComplete(row.task_id));
                     }
 
-                    ui.text(&row.title)
-                        .text_size(14)
-                        .font_medium()
-                        .text_color(if is_closed {
-                            palette.selected_meta_fg
-                        } else {
-                            palette.selected_card_fg
-                        })
-                        .w_fill()
-                        .truncate();
+                    if let Some(entry) = grace_entry {
+                        let title_resp = render_grace_title_with_palette(
+                            ui,
+                            palette,
+                            &row.title,
+                            entry.closed_status,
+                            true,
+                            true,
+                        );
+                        if title_resp.clicked() {
+                            bubble = true;
+                        }
+                    } else if let (Some(e), Some(item_view)) =
+                        (enhanced.as_deref_mut(), resolved_item.as_ref())
+                        && let Some(ie) = e.inline_edit.as_deref_mut()
+                    {
+                        let title_res = render_inline_title_slot(
+                            ui, palette, ie, item_view, is_closed, is_blocked,
+                        );
+                        for commit in title_res.commits {
+                            enhanced_actions.push(ReviewEnhancedAction::InlineCommit(commit));
+                        }
+                        if title_res.editing || title_res.double_clicked {
+                            interacted_control = true;
+                        } else if title_res.clicked {
+                            bubble = true;
+                        }
+                    } else {
+                        ui.text(&row.title)
+                            .text_size(14)
+                            .font_medium()
+                            .text_color(if is_closed {
+                                palette.selected_meta_fg
+                            } else {
+                                palette.selected_card_fg
+                            })
+                            .w_fill()
+                            .truncate();
+                    }
 
-                    render_task_availability_pill(ui, palette, accent, row);
+                    if row.subtask_count > 0
+                        && render_subtask_progress_pill(
+                            ui,
+                            row.completed_subtask_count,
+                            row.subtask_count,
+                            is_subtask_collapsed,
+                            palette,
+                        )
+                    {
+                        interacted_control = true;
+                        local_toggles.push(row.task_id);
+                        enhanced_actions
+                            .push(ReviewEnhancedAction::ToggleSubtaskCollapse(row.task_id));
+                    }
 
-                    if note_indicator_icon(ui, palette, has_note, true) {
+                    if let Some(entry) = grace_entry {
+                        let (grace_act, _) = render_grace_row_controls_with_palette(
+                            ui, palette, entry, &row.title, true,
+                        );
+                        if matches!(grace_act, Some(CleanUpUiAction::RevertTask(_))) {
+                            interacted_control = true;
+                            enhanced_actions
+                                .push(ReviewEnhancedAction::RevertGraceTask(row.task_id));
+                        }
+                    } else {
+                        render_task_availability_pill(ui, palette, accent, row);
+                    }
+
+                    if expanded_notes_enabled {
+                        let (note_toggled, _) = note_expand_toggle_button(
+                            ui,
+                            palette,
+                            row.task_id,
+                            has_note,
+                            is_note_expanded,
+                            true,
+                            false,
+                        );
+                        if note_toggled {
+                            interacted_control = true;
+                            enhanced_actions
+                                .push(ReviewEnhancedAction::ToggleExpandedNote(row.task_id));
+                        }
+                    } else if note_indicator_icon(ui, palette, has_note, true) {
                         bubble = true;
                     }
+
                     if review_flag_button(ui, palette, row) {
+                        interacted_control = true;
                         row_action = Some(ReviewUiAction::ToggleTaskFlag(row.task_id));
                     }
                 });
 
+                // Row 2: Fluid Outline interactive metadata chips (when inline_edit is wired)
+                // or legacy static metadata row.
                 ui.flow()
                     .w_fill()
-                    .pl(32)
+                    .pl(row2_pl)
                     .gap_x(10)
                     .gap_y(4)
                     .items_center()
                     .children(|ui| {
-                        if !row.tag_titles.is_empty() {
-                            bubble |= meta_inline_item(
+                        if let (Some(e), Some(item_view)) =
+                            (enhanced.as_deref_mut(), resolved_item.as_ref())
+                            && let Some(ie) = e.inline_edit.as_deref_mut()
+                        {
+                            let inline_ctx = InlineEditContext::new(
+                                e.projects,
+                                e.tags,
+                                now_local,
+                                e.due_soon_days,
+                            )
+                            .with_schedule_parser(&parse_schedule_input_at);
+                            let chips_res = render_inline_meta_chips(
                                 ui,
-                                IconName::Tag,
-                                &row.tag_titles.join(" · "),
-                                palette.selected_meta_fg,
-                                false,
+                                palette,
+                                ie,
+                                item_view,
+                                &inline_ctx,
+                                row.urgency,
                             );
+                            if chips_res.any_clicked {
+                                interacted_control = true;
+                            }
+                            for commit in chips_res.commits {
+                                enhanced_actions.push(ReviewEnhancedAction::InlineCommit(commit));
+                            }
+                            for planned_commit in ie.take_planned_commits() {
+                                enhanced_actions.push(ReviewEnhancedAction::InlinePlannedCommit(
+                                    planned_commit,
+                                ));
+                            }
+                        } else {
+                            if !row.tag_titles.is_empty() {
+                                bubble |= meta_inline_item(
+                                    ui,
+                                    IconName::Tag,
+                                    &row.tag_titles.join(" · "),
+                                    palette.selected_meta_fg,
+                                    false,
+                                );
+                            }
+                            let ref_year = now_local.year();
+                            if let Some(due) = &row.effective_due_at {
+                                let label = format!(
+                                    "截止 {}",
+                                    format_compact_schedule(due, "23:59", ref_year)
+                                );
+                                let color = match row.urgency {
+                                    TaskUrgency::Overdue => palette.overdue,
+                                    TaskUrgency::DueSoon => palette.due_soon,
+                                    TaskUrgency::None => palette.selected_meta_fg,
+                                };
+                                bubble |= meta_inline_item(
+                                    ui,
+                                    IconName::Calendar,
+                                    &label,
+                                    color,
+                                    row.urgency != TaskUrgency::None,
+                                );
+                            }
+                            if let Some(planned) = &row.effective_planned_at {
+                                let label = format!(
+                                    "计划 {}",
+                                    format_compact_schedule(planned, "00:00", ref_year)
+                                );
+                                bubble |= meta_inline_item(
+                                    ui,
+                                    IconName::Calendar,
+                                    &label,
+                                    palette.selected_meta_fg,
+                                    false,
+                                );
+                            }
+                            if let Some(defer) = &row.effective_defer_at {
+                                let label = format!(
+                                    "推迟 {}",
+                                    format_compact_schedule(defer, "00:00", ref_year)
+                                );
+                                bubble |= meta_inline_item(
+                                    ui,
+                                    IconName::Clock,
+                                    &label,
+                                    palette.selected_meta_fg,
+                                    false,
+                                );
+                            }
                         }
+
                         if let Some(mins) = row.estimated_minutes {
                             bubble |= meta_inline_item(
                                 ui,
@@ -2051,40 +3313,27 @@ fn render_review_task_row(
                                 false,
                             );
                         }
-                        let ref_year = now_local.year();
-                        if let Some(due) = &row.effective_due_at {
-                            let label =
-                                format!("截止 {}", format_compact_schedule(due, "23:59", ref_year));
-                            let color = match row.urgency {
-                                TaskUrgency::Overdue => palette.overdue,
-                                TaskUrgency::DueSoon => palette.due_soon,
-                                TaskUrgency::None => palette.selected_meta_fg,
-                            };
-                            bubble |= meta_inline_item(
-                                ui,
-                                IconName::Calendar,
-                                &label,
-                                color,
-                                row.urgency != TaskUrgency::None,
-                            );
-                        }
-                        if let Some(defer) = &row.effective_defer_at {
-                            let label = format!(
-                                "推迟 {}",
-                                format_compact_schedule(defer, "00:00", ref_year)
-                            );
-                            bubble |= meta_inline_item(
-                                ui,
-                                IconName::Clock,
-                                &label,
-                                palette.selected_meta_fg,
-                                false,
-                            );
-                        }
                     });
 
-                if let Some(preview) = first_note_line(row.note.as_deref()) {
-                    ui.row().w_fill().pl(32).children(|ui| {
+                // Row 3: Fluid Outline in-place multiline note editor or single-line preview
+                let mut is_editing_note = false;
+                if let (Some(e), Some(item_view)) =
+                    (enhanced.as_deref_mut(), resolved_item.as_ref())
+                    && let Some(ie) = e.inline_edit.as_deref_mut()
+                {
+                    let note_res =
+                        ui.row().w_fill().pl(note_extra_pl).children(|ui| {
+                            render_inline_note_slot(ui, palette, ie, item_view, false)
+                        });
+                    for commit in note_res.commits {
+                        enhanced_actions.push(ReviewEnhancedAction::InlineCommit(commit));
+                    }
+                    is_editing_note = note_res.editing;
+                    if note_res.editing || note_res.response.clicked() {
+                        interacted_control = true;
+                    }
+                } else if let Some(preview) = first_note_line(row.note.as_deref()) {
+                    ui.row().w_fill().pl(row2_pl).children(|ui| {
                         ui.text(preview)
                             .text_size(12)
                             .text_color(palette.selected_meta_fg)
@@ -2092,30 +3341,141 @@ fn render_review_task_row(
                     });
                 }
 
+                // Row 3B: Clickable URL hyperlink capsules on selected card (`OPT-24` / `OPT-08`)
+                if is_enhanced && !is_note_expanded {
+                    let active_note_text = enhanced
+                        .as_deref()
+                        .and_then(|e| e.inline_edit.as_deref())
+                        .and_then(|ie| ie.note_session())
+                        .filter(|s| s.task_id == row.task_id)
+                        .map(|s| s.draft.as_str())
+                        .or(row.note.as_deref());
+                    let note_urls = active_note_text.map(extract_note_urls).unwrap_or_default();
+                    if !note_urls.is_empty() {
+                        ui.row().w_fill().pl(row2_pl).children(|ui| {
+                            let pills = render_note_link_pills_with_palette(
+                                ui,
+                                palette,
+                                ("review_selected_note_links", row.task_id),
+                                &note_urls,
+                                true,
+                                false,
+                            );
+                            if let Some(url) = pills.clicked_url {
+                                interacted_control = true;
+                                enhanced_actions.push(ReviewEnhancedAction::OpenNoteUrl(url));
+                            }
+                        });
+                    }
+                }
+
+                // Row 4: Expanded multiline note reading card when toggled via note icon
+                if is_note_expanded
+                    && !is_editing_note
+                    && let Some(note_text) = row.note.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let card_res = render_inline_expanded_note_card_with_palette(
+                        ui,
+                        palette,
+                        row.task_id,
+                        note_text,
+                        true,
+                        note_extra_pl + DEFAULT_EXPANDED_NOTE_INDENT,
+                        false,
+                    );
+                    if card_res.card_response.clicked() || card_res.action.is_some() {
+                        interacted_control = true;
+                    }
+                    if let Some(note_act) = card_res.action {
+                        match note_act {
+                            ExpandedNoteCardAction::OpenUrl(url) => {
+                                enhanced_actions.push(ReviewEnhancedAction::OpenNoteUrl(url));
+                            }
+                            ExpandedNoteCardAction::Collapse(tid) => {
+                                enhanced_actions
+                                    .push(ReviewEnhancedAction::ToggleExpandedNote(tid));
+                            }
+                            ExpandedNoteCardAction::EditNote(tid) => {
+                                if let Some(e) = enhanced.as_deref_mut()
+                                    && let Some(ie) = e.inline_edit.as_deref_mut()
+                                {
+                                    for commit in ie.begin_note_edit(tid, row.note.as_deref()) {
+                                        enhanced_actions
+                                            .push(ReviewEnhancedAction::InlineCommit(commit));
+                                    }
+                                }
+                                enhanced_actions
+                                    .push(ReviewEnhancedAction::ToggleExpandedNote(tid));
+                            }
+                        }
+                    }
+                }
+
                 bubble
             });
 
         if let Some(cm) = context_menu
+            && !interacted_control
             && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
         {
             row_action = Some(ReviewUiAction::ContextMenuTask {
                 task_id: row.task_id,
                 anchor,
             });
-        } else if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
-            row_action = Some(ReviewUiAction::SelectTask(row.task_id));
+        } else if row_action.is_none()
+            && !interacted_control
+            && (card_resp.clicked() || bubble_clicked)
+        {
+            if is_enhanced {
+                let modifiers = ClickModifiers {
+                    ctrl_or_cmd: ui.input().command,
+                    shift: ui.input().shift,
+                };
+                enhanced_actions.push(ReviewEnhancedAction::SelectTaskWithModifiers {
+                    task_id: row.task_id,
+                    modifiers,
+                });
+            } else {
+                row_action = Some(ReviewUiAction::SelectTask(row.task_id));
+            }
         }
     } else {
+        let grace_tint = grace_entry.map(|entry| {
+            grace_row_style_with_palette(palette, entry.closed_status, false).row_tint
+        });
+        let multi_select_bg = is_multi_selected.then_some(palette.selected_card_bg);
+        let row_bg = multi_select_bg.or(grace_tint);
+
         let (bubble_clicked, row_resp) = ui
             .column()
             .w_fill()
-            .px(14)
+            .pl(14.0 + indent_px)
+            .pr(14)
             .py(9)
             .rounded(8)
-            .hover(|s| s.bg(palette.row_hover))
+            .when_some(row_bg, |s, bg| s.bg(bg))
+            .when(is_multi_selected, |s| s.border(1, multi_select_border))
+            .when(!is_multi_selected, |s| s.hover(|h| h.bg(palette.row_hover)))
             .children_with_response(|ui| {
                 let mut bubble = false;
-                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                ui.row().w_fill().gap(8).items_center().children(|ui| {
+                    if show_hierarchy_gutter {
+                        let (chev_toggled, _) = render_subtask_disclosure_chevron_with_title(
+                            ui,
+                            row.task_id,
+                            &row.title,
+                            row.subtask_count > 0,
+                            is_subtask_collapsed,
+                            palette,
+                        );
+                        if chev_toggled {
+                            interacted_control = true;
+                            local_toggles.push(row.task_id);
+                            enhanced_actions
+                                .push(ReviewEnhancedAction::ToggleSubtaskCollapse(row.task_id));
+                        }
+                    }
+
                     if completion_circle_button_with_spec(
                         ui,
                         row.task_id,
@@ -2125,45 +3485,198 @@ fn render_review_task_row(
                     )
                     .0
                     {
+                        interacted_control = true;
                         row_action = Some(ReviewUiAction::ToggleTaskComplete(row.task_id));
                     }
 
-                    ui.text(&row.title)
-                        .text_size(14)
-                        .text_color(if is_closed || !row.is_available {
-                            palette.text_muted
-                        } else {
-                            palette.text_primary
-                        })
-                        .w_fill()
-                        .truncate();
+                    if let Some(entry) = grace_entry {
+                        let title_resp = render_grace_title_with_palette(
+                            ui,
+                            palette,
+                            &row.title,
+                            entry.closed_status,
+                            false,
+                            false,
+                        );
+                        if title_resp.clicked() {
+                            bubble = true;
+                        }
+                    } else {
+                        ui.text(&row.title)
+                            .text_size(14)
+                            .text_color(if is_closed || !row.is_available {
+                                palette.text_muted
+                            } else {
+                                palette.text_primary
+                            })
+                            .w_fill()
+                            .truncate();
+                    }
 
-                    render_task_availability_pill(ui, palette, accent, row);
+                    if row.subtask_count > 0
+                        && render_subtask_progress_pill(
+                            ui,
+                            row.completed_subtask_count,
+                            row.subtask_count,
+                            is_subtask_collapsed,
+                            palette,
+                        )
+                    {
+                        interacted_control = true;
+                        local_toggles.push(row.task_id);
+                        enhanced_actions
+                            .push(ReviewEnhancedAction::ToggleSubtaskCollapse(row.task_id));
+                    }
 
-                    if !is_closed && let Some(due) = &row.effective_due_at {
-                        let formatted = format_compact_schedule(due, "23:59", now_local.year());
-                        let color = match row.urgency {
-                            TaskUrgency::Overdue => palette.overdue,
-                            TaskUrgency::DueSoon => palette.due_soon,
-                            TaskUrgency::None => palette.text_muted,
-                        };
-                        ui.text(&formatted)
-                            .text_size(12)
-                            .when(row.urgency != TaskUrgency::None, |t| t.font_semibold())
-                            .text_color(color);
+                    if let Some(entry) = grace_entry {
+                        let (grace_act, _) = render_grace_row_controls_with_palette(
+                            ui, palette, entry, &row.title, false,
+                        );
+                        if matches!(grace_act, Some(CleanUpUiAction::RevertTask(_))) {
+                            interacted_control = true;
+                            enhanced_actions
+                                .push(ReviewEnhancedAction::RevertGraceTask(row.task_id));
+                        }
+                    } else {
+                        render_task_availability_pill(ui, palette, accent, row);
+
+                        if let Some(vis) = row_field_visibility {
+                            if vis.show_tags && !row.tag_titles.is_empty() {
+                                let label = if row.tag_titles.len() <= 2 {
+                                    row.tag_titles.join(" · ")
+                                } else {
+                                    format!(
+                                        "{} · {} +{}",
+                                        row.tag_titles[0],
+                                        row.tag_titles[1],
+                                        row.tag_titles.len() - 2
+                                    )
+                                };
+                                ui.row()
+                                    .px(5)
+                                    .py(1)
+                                    .bg(palette.outline_badge_bg)
+                                    .rounded(999)
+                                    .children(|ui| {
+                                        ui.text(&label)
+                                            .text_size(10.5)
+                                            .text_color(palette.text_secondary);
+                                    });
+                            }
+                            if vis.show_estimated_minutes
+                                && let Some(mins) = row.estimated_minutes
+                            {
+                                ui.text(format_duration_short(mins))
+                                    .text_size(11)
+                                    .text_color(palette.text_muted);
+                            }
+                            if vis.show_defer_date
+                                && let Some(defer) = &row.effective_defer_at
+                            {
+                                ui.text(format!(
+                                    "推迟 {}",
+                                    format_compact_schedule(defer, "00:00", now_local.year())
+                                ))
+                                .text_size(11)
+                                .text_color(palette.text_muted);
+                            }
+                        }
+
+                        if !is_closed && let Some(due) = &row.effective_due_at {
+                            let formatted = format_compact_schedule(due, "23:59", now_local.year());
+                            let color = match row.urgency {
+                                TaskUrgency::Overdue => palette.overdue,
+                                TaskUrgency::DueSoon => palette.due_soon,
+                                TaskUrgency::None => palette.text_muted,
+                            };
+                            ui.text(&formatted)
+                                .text_size(12)
+                                .when(row.urgency != TaskUrgency::None, |t| t.font_semibold())
+                                .text_color(color);
+                        }
                     }
 
                     if !row.flagged && row.inherited_flagged {
                         bubble |=
                             inherited_flag_chip(ui, palette, false, row.flag_inheritance_source);
                     }
-                    if has_note && note_indicator_icon(ui, palette, true, false) {
-                        bubble = true;
+                    if has_note {
+                        if expanded_notes_enabled {
+                            let (note_toggled, _) = note_expand_toggle_button(
+                                ui,
+                                palette,
+                                row.task_id,
+                                true,
+                                is_note_expanded,
+                                false,
+                                false,
+                            );
+                            if note_toggled {
+                                interacted_control = true;
+                                enhanced_actions
+                                    .push(ReviewEnhancedAction::ToggleExpandedNote(row.task_id));
+                            }
+                        } else if note_indicator_icon(ui, palette, true, false) {
+                            bubble = true;
+                        }
                     }
                     if review_flag_button(ui, palette, row) {
+                        interacted_control = true;
                         row_action = Some(ReviewUiAction::ToggleTaskFlag(row.task_id));
                     }
                 });
+
+                // Inline expanded multiline note reading card on unselected row (`OPT-24` / `OPT-08`)
+                if is_note_expanded
+                    && let Some(note_text) = row.note.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let card_res = render_inline_expanded_note_card_with_palette(
+                        ui,
+                        palette,
+                        row.task_id,
+                        note_text,
+                        false,
+                        if show_hierarchy_gutter {
+                            DEFAULT_EXPANDED_NOTE_INDENT + 20.0
+                        } else {
+                            DEFAULT_EXPANDED_NOTE_INDENT
+                        },
+                        false,
+                    );
+                    if card_res.card_response.clicked() || card_res.action.is_some() {
+                        interacted_control = true;
+                    }
+                    if let Some(note_act) = card_res.action {
+                        match note_act {
+                            ExpandedNoteCardAction::OpenUrl(url) => {
+                                enhanced_actions.push(ReviewEnhancedAction::OpenNoteUrl(url));
+                            }
+                            ExpandedNoteCardAction::Collapse(tid) => {
+                                enhanced_actions
+                                    .push(ReviewEnhancedAction::ToggleExpandedNote(tid));
+                            }
+                            ExpandedNoteCardAction::EditNote(tid) => {
+                                if let Some(e) = enhanced
+                                    && let Some(ie) = e.inline_edit.as_deref_mut()
+                                {
+                                    for commit in ie.begin_note_edit(tid, row.note.as_deref()) {
+                                        enhanced_actions
+                                            .push(ReviewEnhancedAction::InlineCommit(commit));
+                                    }
+                                }
+                                enhanced_actions.push(
+                                    ReviewEnhancedAction::SelectTaskWithModifiers {
+                                        task_id: tid,
+                                        modifiers: ClickModifiers::plain(),
+                                    },
+                                );
+                                enhanced_actions
+                                    .push(ReviewEnhancedAction::ToggleExpandedNote(tid));
+                            }
+                        }
+                    }
+                }
+
                 bubble
             });
 
@@ -2171,14 +3684,29 @@ fn render_review_task_row(
             ui.set_cursor(CursorIcon::Pointer);
         }
         if let Some(cm) = context_menu
+            && !interacted_control
             && let Some(anchor) = context_menu_trigger_point(ui, &row_resp, cm, false)
         {
             row_action = Some(ReviewUiAction::ContextMenuTask {
                 task_id: row.task_id,
                 anchor,
             });
-        } else if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
-            row_action = Some(ReviewUiAction::SelectTask(row.task_id));
+        } else if row_action.is_none()
+            && !interacted_control
+            && (row_resp.clicked() || bubble_clicked)
+        {
+            if is_enhanced {
+                let modifiers = ClickModifiers {
+                    ctrl_or_cmd: ui.input().command,
+                    shift: ui.input().shift,
+                };
+                enhanced_actions.push(ReviewEnhancedAction::SelectTaskWithModifiers {
+                    task_id: row.task_id,
+                    modifiers,
+                });
+            } else {
+                row_action = Some(ReviewUiAction::SelectTask(row.task_id));
+            }
         }
     }
 
@@ -2303,18 +3831,24 @@ fn parse_custom_interval_days(raw: &str) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use chrono::{Duration, NaiveDate};
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{App, Context, Key, Locale, Offscreen, Style, Theme, Ui};
     use fovea_core::{
-        ProjectStatus, ProjectType, TaskLifecycleStatus, TaskUrgency, UtcTimestamp,
-        normalize_due_at,
+        CreateProjectInput, CreateTaskInput, ProjectStatus, ProjectType, Storage,
+        TaskLifecycleStatus, TaskUrgency, TaskViewFilter, UtcTimestamp, normalize_due_at,
     };
     use uuid::Uuid;
 
     use super::{
-        ReviewOutlineMode, ReviewProjectItem, ReviewTaskRow, ReviewUiAction, ReviewUiModel,
-        ReviewUiState, render_review_outline, render_review_stage,
+        CleanUpGraceState, ClickModifiers, ExpandedNotesState, GraceEntry, InlineEditCommit,
+        InlineOutlineState, NextReviewQuickOffset, ReviewEnhancedAction, ReviewOutlineMode,
+        ReviewProjectItem, ReviewStageEnhancedCtx, ReviewTaskRow, ReviewUiAction, ReviewUiModel,
+        ReviewUiState, RowFieldVisibility, SubtaskTreeState, compute_next_review_quick_date,
+        filter_visible_review_task_indices, parse_next_review_date_input, render_review_outline,
+        render_review_stage, render_review_stage_enhanced,
     };
 
     struct ReviewHarness {
@@ -2410,6 +3944,7 @@ mod tests {
             last_reviewed_at: Some(UtcTimestamp::parse("2026-11-27T08:00:00.000Z").unwrap()),
             review_interval_days: interval_days,
             next_review_date,
+            has_explicit_next_review: false,
             is_due,
             remaining_task_count: remaining,
             available_next_count: available_next,
@@ -2423,6 +3958,7 @@ mod tests {
             note: Some("确认接口文档已更新".to_string()),
             tag_titles: vec!["电脑".to_string()],
             effective_due_at: Some(normalize_due_at("2026-12-06").unwrap()),
+            effective_planned_at: None,
             effective_defer_at: None,
             estimated_minutes: Some(25),
             lifecycle_status: TaskLifecycleStatus::Active,
@@ -2434,6 +3970,10 @@ mod tests {
             is_next_action,
             is_repeating: false,
             is_action_group: false,
+            parent_task_id: None,
+            depth: 0,
+            subtask_count: 0,
+            completed_subtask_count: 0,
         }
     }
 
@@ -3084,6 +4624,7 @@ mod tests {
                 note: None,
                 tag_titles: Vec::new(),
                 effective_due_at: None,
+                effective_planned_at: None,
                 effective_defer_at: None,
                 estimated_minutes: None,
                 lifecycle_status: TaskLifecycleStatus::Active,
@@ -3095,6 +4636,10 @@ mod tests {
                 is_next_action: i == 0,
                 is_repeating: false,
                 is_action_group: false,
+                parent_task_id: None,
+                depth: 0,
+                subtask_count: 0,
+                completed_subtask_count: 0,
             })
             .collect();
 
@@ -3190,5 +4735,1086 @@ mod tests {
             harness.state.last_scroll_y()
         );
         assert!(has_text(&ctx, "项目 B 动作 #00"));
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-23 / OPT-24 / OPT-25 / OPT-29 Enhanced Review Workbench Tests
+    // -----------------------------------------------------------------------
+
+    struct EnhancedReviewHarness {
+        model: ReviewUiModel,
+        state: ReviewUiState,
+        selected_task_ids: HashSet<Uuid>,
+        cleanup_grace: CleanUpGraceState,
+        inline_edit: InlineOutlineState,
+        projects: Vec<fovea_core::ProjectSummary>,
+        tags: Vec<fovea_core::TagSummary>,
+        task_items: Vec<fovea_core::TaskItemView>,
+        expanded_notes: ExpandedNotesState,
+        row_field_visibility: Option<RowFieldVisibility>,
+        subtask_tree: SubtaskTreeState,
+        actions: Vec<ReviewUiAction>,
+        enhanced_actions: Vec<ReviewEnhancedAction>,
+    }
+
+    impl EnhancedReviewHarness {
+        fn new(model: ReviewUiModel) -> Self {
+            Self {
+                model,
+                state: ReviewUiState::default(),
+                selected_task_ids: HashSet::new(),
+                cleanup_grace: CleanUpGraceState::default(),
+                inline_edit: InlineOutlineState::new(),
+                projects: Vec::new(),
+                tags: Vec::new(),
+                task_items: Vec::new(),
+                expanded_notes: ExpandedNotesState::new(),
+                row_field_visibility: None,
+                subtask_tree: SubtaskTreeState::new(),
+                actions: Vec::new(),
+                enhanced_actions: Vec::new(),
+            }
+        }
+    }
+
+    impl App for EnhancedReviewHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let mut ctx = ReviewStageEnhancedCtx::new()
+                .with_selected_task_ids(&self.selected_task_ids)
+                .with_cleanup_grace(&self.cleanup_grace)
+                .with_inline_edit(
+                    &mut self.inline_edit,
+                    &self.projects,
+                    &self.tags,
+                    &self.task_items,
+                    2,
+                )
+                .with_expanded_notes(&self.expanded_notes)
+                .with_subtask_tree(&self.subtask_tree);
+            if let Some(vis) = self.row_field_visibility {
+                ctx = ctx.with_row_field_visibility(vis);
+            }
+            let out = render_review_stage_enhanced(ui, &self.model, &mut self.state, &mut ctx);
+            self.actions.extend(out.actions);
+            self.enhanced_actions.extend(out.enhanced_actions);
+        }
+    }
+
+    fn click_review_enhanced_with_mods(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        harness: &mut EnhancedReviewHarness,
+        bounds: AccessRect,
+        command: bool,
+        shift: bool,
+    ) {
+        let center = (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.command = command;
+        ctx.input.shift = shift;
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(target, harness).drawn);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(target, harness).drawn);
+        ctx.input.released = false;
+        ctx.input.command = false;
+        ctx.input.shift = false;
+    }
+
+    fn double_click_review_enhanced(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        harness: &mut EnhancedReviewHarness,
+        bounds: AccessRect,
+    ) {
+        let center = (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        for _ in 0..2 {
+            ctx.input.pointer = Some(center);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            assert!(ctx.frame(target, harness).drawn);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(target, harness).drawn);
+            ctx.input.released = false;
+        }
+    }
+
+    #[test]
+    fn next_review_date_smart_parser_and_quick_offsets_unit_checks() {
+        // 2026-12-04 is Friday.
+        let today = NaiveDate::from_ymd_opt(2026, 12, 4).unwrap();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+
+        // Smart natural language inputs (`OPT-29`)
+        assert_eq!(
+            parse_next_review_date_input("下周五", now).unwrap(),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 11)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            parse_next_review_date_input("+2w", now).unwrap(),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 18)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            parse_next_review_date_input("2026-12-25", now).unwrap(),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 25)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(parse_next_review_date_input("   ", now).unwrap(), None);
+        assert!(parse_next_review_date_input("不是合法日期", now).is_err());
+
+        // Quick offset presets
+        assert_eq!(
+            compute_next_review_quick_date(today, NextReviewQuickOffset::Tomorrow),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 5)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            compute_next_review_quick_date(today, NextReviewQuickOffset::PlusThreeDays),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 7)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            compute_next_review_quick_date(today, NextReviewQuickOffset::PlusOneWeek),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 12, 11)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            compute_next_review_quick_date(today, NextReviewQuickOffset::PlusOneMonth),
+            Some(
+                NaiveDate::from_ymd_opt(2027, 1, 4)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            compute_next_review_quick_date(today, NextReviewQuickOffset::ResetToCadence),
+            None
+        );
+
+        // Month-end clamping: Jan 31 + 1 month -> Feb 28
+        let jan31 = NaiveDate::from_ymd_opt(2026, 1, 31).unwrap();
+        assert_eq!(
+            compute_next_review_quick_date(jan31, NextReviewQuickOffset::PlusOneMonth),
+            Some(
+                NaiveDate::from_ymd_opt(2026, 2, 28)
+                    .unwrap()
+                    .and_hms_opt(0, 0, 0)
+                    .unwrap()
+            )
+        );
+    }
+
+    #[test]
+    fn review_subtask_tree_pruning_and_from_task_item_hierarchy_unit_checks() {
+        let p_id = Uuid::new_v4();
+        let c1_id = Uuid::new_v4();
+        let gc_id = Uuid::new_v4();
+        let missing_p = Uuid::new_v4();
+        let orphan_id = Uuid::new_v4();
+
+        let rows = vec![
+            ReviewTaskRow::new_flat(p_id, "父行动组", true, false).with_hierarchy(None, 0, 2, 1),
+            ReviewTaskRow::new_flat(c1_id, "子行动 1", true, true).with_hierarchy(
+                Some(p_id),
+                1,
+                1,
+                0,
+            ),
+            ReviewTaskRow::new_flat(gc_id, "孙行动 1-1", true, true).with_hierarchy(
+                Some(c1_id),
+                2,
+                0,
+                0,
+            ),
+            ReviewTaskRow::new_flat(orphan_id, "父缺席孤儿", true, true).with_hierarchy(
+                Some(missing_p),
+                1,
+                0,
+                0,
+            ),
+        ];
+
+        let mut tree = SubtaskTreeState::new();
+        tree.collapse(p_id);
+        tree.collapse(missing_p);
+        assert_eq!(filter_visible_review_task_indices(&rows, &tree), vec![0, 3]);
+
+        // Hydrated storage task preserves depth, parent_task_id, subtask_count, completed_subtask_count
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "层级检查项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let parent = storage
+            .create_task(CreateTaskInput {
+                title: "核心交付组".to_string(),
+                project_id: Some(proj.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let c1 = storage
+            .create_task(CreateTaskInput {
+                title: "子项完成".to_string(),
+                project_id: Some(proj.id),
+                parent_task_id: Some(parent.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        storage
+            .set_task_status(c1.id, TaskLifecycleStatus::Completed)
+            .unwrap();
+        let c2 = storage
+            .create_task(CreateTaskInput {
+                title: "子项未完成".to_string(),
+                project_id: Some(proj.id),
+                parent_task_id: Some(parent.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let now = sample_today().and_hms_opt(10, 0, 0).unwrap();
+        let items = storage
+            .list_project_tasks_filtered(proj.id, TaskViewFilter::All, now)
+            .unwrap();
+        let p_item = items.iter().find(|it| it.task.id == parent.id).unwrap();
+        let c2_item = items.iter().find(|it| it.task.id == c2.id).unwrap();
+        let p_row = ReviewTaskRow::from_task_item(p_item, true, false, now, 2);
+        let c2_row = ReviewTaskRow::from_task_item(c2_item, true, true, now, 2);
+
+        assert_eq!(p_row.depth, 0);
+        assert_eq!(p_row.subtask_count, 2);
+        assert_eq!(p_row.completed_subtask_count, 1);
+        assert!(p_row.is_action_group);
+        assert_eq!(c2_row.parent_task_id, Some(parent.id));
+        assert_eq!(c2_row.depth, 1);
+    }
+
+    #[test]
+    fn headless_review_multi_select_modifiers_and_grace_undo() {
+        let today = sample_today();
+        let project = sample_project(
+            "多选与缓冲验证项目",
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            7,
+            today,
+            true,
+            3,
+            2,
+        );
+        let pid = project.project_id;
+        let t1 = sample_task("检查任务一", true, true);
+        let t2 = sample_task("检查任务二", true, false);
+        let mut t_done = sample_task("刚完成的检查任务", true, false);
+        t_done.lifecycle_status = TaskLifecycleStatus::Completed;
+        let t1_id = t1.task_id;
+        let t2_id = t2.task_id;
+        let done_id = t_done.task_id;
+
+        let model = ReviewUiModel {
+            today,
+            now_local: today.and_hms_opt(10, 0, 0).unwrap(),
+            outline_mode: ReviewOutlineMode::DueOnly,
+            projects: vec![project],
+            selected_project_id: Some(pid),
+            selected_project_tasks: vec![t1, t2, t_done],
+            selected_task_id: Some(t1_id),
+        };
+
+        let mut harness = EnhancedReviewHarness::new(model);
+        harness.selected_task_ids.insert(t1_id);
+        harness.selected_task_ids.insert(t2_id);
+        harness.cleanup_grace.record_closed(
+            GraceEntry::new(
+                done_id,
+                TaskLifecycleStatus::Completed,
+                std::time::Instant::now(),
+            ),
+            TaskViewFilter::Remaining,
+        );
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1020.0, 720.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Ctrl+Click on task 2 emits SelectTaskWithModifiers { ctrl_or_cmd: true }
+        let t2_bounds = find_text_bounds(&ctx, "检查任务二").expect("task 2");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            t2_bounds,
+            true,
+            false,
+        );
+        assert!(harness.enhanced_actions.contains(
+            &ReviewEnhancedAction::SelectTaskWithModifiers {
+                task_id: t2_id,
+                modifiers: ClickModifiers::ctrl(),
+            }
+        ));
+
+        // Shift+Click on task 2 emits SelectTaskWithModifiers { shift: true }
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            t2_bounds,
+            false,
+            true,
+        );
+        assert!(harness.enhanced_actions.contains(
+            &ReviewEnhancedAction::SelectTaskWithModifiers {
+                task_id: t2_id,
+                modifiers: ClickModifiers::shift(),
+            }
+        ));
+
+        // Grace row `[撤回]` button emits RevertGraceTask(done_id)
+        let undo_bounds = find_node_bounds(&ctx, Role::Button, "撤回：刚完成的检查任务")
+            .expect("review grace undo button");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            undo_bounds,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::RevertGraceTask(done_id))
+        );
+
+        // Header Clean Up pill emits CleanUpGraceNow
+        let cleanup_bounds =
+            find_node_bounds(&ctx, Role::Button, "清理已完成项 (1)").expect("header cleanup pill");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            cleanup_bounds,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::CleanUpGraceNow)
+        );
+    }
+
+    #[test]
+    fn headless_review_inline_edit_title_note_and_chips() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let p_main = storage
+            .create_project(CreateProjectInput {
+                title: "检查内联项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let p_other = storage
+            .create_project(CreateProjectInput {
+                title: "改派目标项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let created = storage
+            .create_task(CreateTaskInput {
+                title: "检查台可内联任务".to_string(),
+                note: Some("检查台初始备注".to_string()),
+                project_id: Some(p_main.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let items = storage
+            .list_project_tasks_filtered(p_main.id, TaskViewFilter::Remaining, now)
+            .unwrap();
+        let all_projects = storage.list_projects(false).unwrap();
+        let all_tags = storage.list_tags(true).unwrap();
+
+        let ui_proj = ReviewProjectItem::with_optional_cadence(
+            p_main.id,
+            p_main.title.clone(),
+            None,
+            Vec::new(),
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            false,
+            None,
+            Some(7),
+            Some(today),
+            true,
+            1,
+            1,
+            today,
+        );
+        let row = ReviewTaskRow::from_task_item(&items[0], true, true, now, 2);
+
+        let model = ReviewUiModel {
+            today,
+            now_local: now,
+            outline_mode: ReviewOutlineMode::DueOnly,
+            projects: vec![ui_proj],
+            selected_project_id: Some(p_main.id),
+            selected_project_tasks: vec![row],
+            selected_task_id: Some(created.id),
+        };
+
+        let mut harness = EnhancedReviewHarness::new(model);
+        harness.projects = all_projects;
+        harness.tags = all_tags;
+        harness.task_items = items;
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1040.0, 740.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // 1. Double-click title -> inline TextInput -> Enter commits Title
+        let title_bounds = find_text_bounds(&ctx, "检查台可内联任务").expect("selected title");
+        double_click_review_enhanced(&mut ctx, &mut target, &mut harness, title_bounds);
+        assert!(harness.inline_edit.is_editing_title(created.id));
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.state.has_focused_input);
+
+        harness.inline_edit.title_session_mut().unwrap().draft = "检查台已重命名任务".to_string();
+        harness.enhanced_actions.clear();
+        ctx.input.keys.push(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        ctx.input.keys.clear();
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::InlineCommit(
+                    InlineEditCommit::Title {
+                        task_id: created.id,
+                        title: "检查台已重命名任务".to_string(),
+                    }
+                ))
+        );
+
+        // 2. Click note preview -> inline Textarea -> 完成 commits Note
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let note_bounds = find_text_bounds(&ctx, "检查台初始备注").expect("collapsed note");
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            note_bounds,
+            false,
+            false,
+        );
+        assert!(harness.inline_edit.is_editing_note(created.id));
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        harness.inline_edit.note_session_mut().unwrap().draft =
+            "更新后的多行检查备注\n附：确认部署窗".to_string();
+        let done_btn = find_node_bounds(&ctx, Role::Button, "完成行内备注编辑")
+            .expect("inline note done button");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            done_btn,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::InlineCommit(
+                    InlineEditCommit::Note {
+                        task_id: created.id,
+                        note: "更新后的多行检查备注\n附：确认部署窗".to_string(),
+                    }
+                ))
+        );
+
+        // 3. Click inline Project chip -> choose target project -> emits InlineCommit::Project
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let proj_chip =
+            find_node_bounds(&ctx, Role::Button, "行内编辑所属项目").expect("project chip");
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            proj_chip,
+            false,
+            false,
+        );
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let proj_opt =
+            find_node_bounds(&ctx, Role::Button, "选择项目：改派目标项目").expect("project opt");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            proj_opt,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::InlineCommit(
+                    InlineEditCommit::Project {
+                        task_id: created.id,
+                        project_id: Some(p_other.id),
+                    }
+                ))
+        );
+    }
+
+    #[test]
+    fn headless_review_note_expand_reading_card_and_url_pill() {
+        let today = sample_today();
+        let project = sample_project(
+            "备注链接检查项目",
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            7,
+            today,
+            true,
+            1,
+            1,
+        );
+        let pid = project.project_id;
+        let mut row = sample_task("核对架构设计稿", true, true);
+        row.note = Some("设计地址：https://docs.rs/cpui\n重点核对虚拟列表".to_string());
+        row.tag_titles = vec!["设计".to_string()];
+        row.estimated_minutes = Some(45);
+        let tid = row.task_id;
+
+        let model = ReviewUiModel {
+            today,
+            now_local: today.and_hms_opt(10, 0, 0).unwrap(),
+            outline_mode: ReviewOutlineMode::DueOnly,
+            projects: vec![project],
+            selected_project_id: Some(pid),
+            selected_project_tasks: vec![row],
+            selected_task_id: None,
+        };
+
+        let mut harness = EnhancedReviewHarness::new(model);
+        harness.row_field_visibility = Some(RowFieldVisibility::default());
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1020.0, 720.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        assert!(has_text(&ctx, "设计"));
+        assert!(has_text(&ctx, "45m"));
+
+        // Click note expand toggle button -> emits ToggleExpandedNote(tid)
+        let toggle_btn =
+            find_node_bounds(&ctx, Role::Button, "展开行内备注").expect("note expand button");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            toggle_btn,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::ToggleExpandedNote(tid))
+        );
+
+        // Expand note -> full multiline note & clickable URL pill appear
+        harness.expanded_notes.expand(tid);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(has_text(&ctx, "重点核对虚拟列表"));
+        let link_bounds = find_node_bounds(&ctx, Role::Link, "打开链接：docs.rs/cpui")
+            .expect("review URL link pill");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            link_bounds,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::OpenNoteUrl(
+                    "https://docs.rs/cpui".to_string()
+                ))
+        );
+    }
+
+    #[test]
+    fn headless_review_subtask_hierarchy_indent_chevron_collapse_keyboard_and_progress_pill() {
+        let today = sample_today();
+        let project = sample_project(
+            "多层级行动组检查项目",
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            7,
+            today,
+            true,
+            3,
+            1,
+        );
+        let pid = project.project_id;
+        let p_id = Uuid::new_v4();
+        let c_id = Uuid::new_v4();
+        let gc_id = Uuid::new_v4();
+
+        let parent = ReviewTaskRow::new_flat(p_id, "里程碑父行动组", true, false)
+            .with_hierarchy(None, 0, 5, 2);
+        let child = ReviewTaskRow::new_flat(c_id, "二级子行动组", true, false).with_hierarchy(
+            Some(p_id),
+            1,
+            2,
+            1,
+        );
+        let grandchild = ReviewTaskRow::new_flat(gc_id, "三级叶子动作", true, true).with_hierarchy(
+            Some(c_id),
+            2,
+            0,
+            0,
+        );
+
+        let model = ReviewUiModel {
+            today,
+            now_local: today.and_hms_opt(10, 0, 0).unwrap(),
+            outline_mode: ReviewOutlineMode::DueOnly,
+            projects: vec![project],
+            selected_project_id: Some(pid),
+            selected_project_tasks: vec![parent, child, grandchild],
+            selected_task_id: Some(p_id),
+        };
+
+        let mut harness = EnhancedReviewHarness::new(model);
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1040.0, 740.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Progress pill `2/5` and `1/2` render cleanly.
+        assert!(has_text(&ctx, "2/5"));
+        assert!(has_text(&ctx, "1/2"));
+
+        // Verify progressive 18px horizontal indentation via completion checkboxes.
+        let p_cb = find_node_bounds(&ctx, Role::CheckBox, "完成状态：里程碑父行动组")
+            .expect("parent checkbox");
+        let c_cb = find_node_bounds(&ctx, Role::CheckBox, "完成状态：二级子行动组")
+            .expect("child checkbox");
+        let gc_cb = find_node_bounds(&ctx, Role::CheckBox, "完成状态：三级叶子动作")
+            .expect("grandchild checkbox");
+        assert!(
+            c_cb.x0 - p_cb.x0 >= 16.0,
+            "child should be indented ~18px past parent: parent={p_cb:?}, child={c_cb:?}"
+        );
+        assert!(
+            gc_cb.x0 - c_cb.x0 >= 16.0,
+            "grandchild should be indented ~18px past child: child={c_cb:?}, gc={gc_cb:?}"
+        );
+
+        // Clicking disclosure chevron emits ToggleSubtaskCollapse(p_id).
+        let chev = find_node_bounds(&ctx, Role::Button, "折叠子任务：里程碑父行动组")
+            .expect("parent chevron");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(&mut ctx, &mut target, &mut harness, chev, false, false);
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::ToggleSubtaskCollapse(p_id))
+        );
+
+        // Collapsing parent in SubtaskTreeState prunes both child and grandchild.
+        harness.subtask_tree.collapse(p_id);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(harness.state.last_total_tasks(), 1);
+        assert!(has_text(&ctx, "2/5"));
+        assert!(!has_text(&ctx, "二级子行动组"));
+        assert!(!has_text(&ctx, "三级叶子动作"));
+
+        // Pressing Right arrow on collapsed parent emits ToggleSubtaskCollapse(p_id) to expand.
+        harness.enhanced_actions.clear();
+        ctx.input.keys.push(Key::Right);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        ctx.input.keys.clear();
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::ToggleSubtaskCollapse(p_id))
+        );
+
+        // Expanding again and pressing Left arrow emits ToggleSubtaskCollapse(p_id) to collapse.
+        harness.subtask_tree.expand(p_id);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(harness.state.last_total_tasks(), 3);
+        harness.enhanced_actions.clear();
+        ctx.input.keys.push(Key::Left);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        ctx.input.keys.clear();
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::ToggleSubtaskCollapse(p_id))
+        );
+    }
+
+    #[test]
+    fn headless_review_virtualizes_5000_hierarchical_tasks_with_subtask_collapse() {
+        let today = sample_today();
+        let huge_proj = sample_project(
+            "5000 层级任务虚拟化检查",
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            7,
+            today,
+            true,
+            5_000,
+            500,
+        );
+        let pid = huge_proj.project_id;
+
+        // Build 50 action groups × 100 rows (1 parent + 99 subtasks each) = 5,000 rows.
+        let mut tasks = Vec::with_capacity(5_000);
+        let mut first_parent_id = Uuid::nil();
+        for g in 0..50usize {
+            let parent_id = Uuid::new_v4();
+            if g == 0 {
+                first_parent_id = parent_id;
+            }
+            tasks.push(
+                ReviewTaskRow::new_flat(parent_id, format!("海量行动组 #{g:02}"), true, false)
+                    .with_hierarchy(None, 0, 99, 20),
+            );
+            for c in 0..99usize {
+                tasks.push(
+                    ReviewTaskRow::new_flat(
+                        Uuid::new_v4(),
+                        format!("海量行动组 #{g:02}-子任务 #{c:02}"),
+                        true,
+                        c == 0,
+                    )
+                    .with_hierarchy(Some(parent_id), 1, 0, 0),
+                );
+            }
+        }
+
+        let model = ReviewUiModel {
+            today,
+            now_local: today.and_hms_opt(10, 0, 0).unwrap(),
+            outline_mode: ReviewOutlineMode::DueOnly,
+            projects: vec![huge_proj],
+            selected_project_id: Some(pid),
+            selected_project_tasks: tasks,
+            selected_task_id: None,
+        };
+
+        let mut harness = EnhancedReviewHarness::new(model);
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1040.0, 740.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        assert_eq!(harness.state.last_total_tasks(), 5_000);
+        assert!(
+            ctx.accessibility().nodes.len() < 350,
+            "5,000 hierarchical review tasks must stay < 350 AccessKit nodes, got {}",
+            ctx.accessibility().nodes.len()
+        );
+        assert!(has_text(&ctx, "20/99"));
+        assert!(has_text(&ctx, "海量行动组 #00-子任务 #00"));
+
+        // Collapse first action group -> 99 descendants pruned, group #01 immediately rises into view!
+        harness.subtask_tree.collapse(first_parent_id);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(harness.state.last_total_tasks(), 4_901);
+        assert!(!has_text(&ctx, "海量行动组 #00-子任务 #00"));
+        assert!(has_text(&ctx, "海量行动组 #01"));
+        assert!(ctx.accessibility().nodes.len() < 350);
+    }
+
+    #[test]
+    fn headless_review_next_review_date_popover_smart_input_quick_offsets_and_reset() {
+        let today = sample_today(); // Friday 2026-12-04
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let project = sample_project(
+            "灵活改期检查项目",
+            ProjectStatus::Active,
+            ProjectType::Parallel,
+            7,
+            today,
+            true,
+            2,
+            1,
+        )
+        .with_explicit_next_review(true);
+        let pid = project.project_id;
+
+        let model = ReviewUiModel {
+            today,
+            now_local: now,
+            outline_mode: ReviewOutlineMode::DueOnly,
+            projects: vec![project],
+            selected_project_id: Some(pid),
+            selected_project_tasks: vec![sample_task("示例下一步", true, true)],
+            selected_task_id: None,
+        };
+
+        let mut harness = EnhancedReviewHarness::new(model);
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1040.0, 760.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // 1. Click Next Review Date capsule -> popover opens -> enter "下周五" -> Apply
+        let capsule = find_node_bounds(&ctx, Role::Button, "修改下次检查日期")
+            .expect("clickable next review date capsule");
+        click_review_enhanced_with_mods(&mut ctx, &mut target, &mut harness, capsule, false, false);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.state.is_next_review_popover_open());
+        assert!(has_text(&ctx, "修改下次检查日期"));
+
+        harness.state.next_review_date_draft = "下周五".to_string();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let apply_btn = find_node_bounds(&ctx, Role::Button, "应用下次检查日期")
+            .expect("apply next review date button");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            apply_btn,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::SetNextReviewDate {
+                    project_id: pid,
+                    next_review_at: Some(
+                        NaiveDate::from_ymd_opt(2026, 12, 11)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap()
+                    ),
+                }),
+            "expected 下周五 -> 2026-12-11, got {:?}",
+            harness.enhanced_actions
+        );
+
+        // 2. Re-open popover -> enter "+2w" -> Apply
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let capsule =
+            find_node_bounds(&ctx, Role::Button, "修改下次检查日期").expect("capsule reopen 1");
+        click_review_enhanced_with_mods(&mut ctx, &mut target, &mut harness, capsule, false, false);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        harness.state.next_review_date_draft = "+2w".to_string();
+        let apply_btn =
+            find_node_bounds(&ctx, Role::Button, "应用下次检查日期").expect("apply button +2w");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            apply_btn,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::SetNextReviewDate {
+                    project_id: pid,
+                    next_review_at: Some(
+                        NaiveDate::from_ymd_opt(2026, 12, 18)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap()
+                    ),
+                })
+        );
+
+        // 3. Re-open popover -> click "+3 天" quick button
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let capsule =
+            find_node_bounds(&ctx, Role::Button, "修改下次检查日期").expect("capsule reopen 2");
+        click_review_enhanced_with_mods(&mut ctx, &mut target, &mut harness, capsule, false, false);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let plus3_btn = find_node_bounds(&ctx, Role::Button, "下次检查日期设为 3 天后")
+            .expect("+3 天 quick button");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            plus3_btn,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::SetNextReviewDate {
+                    project_id: pid,
+                    next_review_at: Some(
+                        NaiveDate::from_ymd_opt(2026, 12, 7)
+                            .unwrap()
+                            .and_hms_opt(0, 0, 0)
+                            .unwrap()
+                    ),
+                })
+        );
+
+        // 4. Re-open popover -> click "恢复按周期计算" -> emits next_review_at: None
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let capsule =
+            find_node_bounds(&ctx, Role::Button, "修改下次检查日期").expect("capsule reopen 3");
+        click_review_enhanced_with_mods(&mut ctx, &mut target, &mut harness, capsule, false, false);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let reset_btn = find_node_bounds(&ctx, Role::Button, "恢复按周期计算下次检查日期")
+            .expect("reset to cadence button");
+        harness.enhanced_actions.clear();
+        click_review_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            reset_btn,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&ReviewEnhancedAction::SetNextReviewDate {
+                    project_id: pid,
+                    next_review_at: None,
+                })
+        );
+    }
+
+    #[test]
+    fn headless_review_enhanced_150dpi_light_dark_and_30_frame_zero_repaint() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+
+        for theme in [Theme::light(), Theme::dark()] {
+            let project = sample_project(
+                "150% DPI 稳态检查项目",
+                ProjectStatus::Active,
+                ProjectType::Parallel,
+                7,
+                today,
+                true,
+                3,
+                1,
+            )
+            .with_explicit_next_review(true);
+            let pid = project.project_id;
+            let p_id = Uuid::new_v4();
+            let c_id = Uuid::new_v4();
+            let g_id = Uuid::new_v4();
+
+            let mut parent = ReviewTaskRow::new_flat(p_id, "稳态检查行动组", true, false)
+                .with_hierarchy(None, 0, 5, 2);
+            parent.note = Some("参考链接 https://omnigroup.com/omnifocus\n第二行".to_string());
+            let child = ReviewTaskRow::new_flat(c_id, "稳态检查子动作", true, true).with_hierarchy(
+                Some(p_id),
+                1,
+                0,
+                0,
+            );
+            let mut grace = ReviewTaskRow::new_flat(g_id, "缓冲完成动作", true, false);
+            grace.lifecycle_status = TaskLifecycleStatus::Completed;
+
+            let model = ReviewUiModel {
+                today,
+                now_local: now,
+                outline_mode: ReviewOutlineMode::DueOnly,
+                projects: vec![project],
+                selected_project_id: Some(pid),
+                selected_project_tasks: vec![parent, child, grace],
+                selected_task_id: Some(p_id),
+            };
+
+            let mut harness = EnhancedReviewHarness::new(model);
+            harness.selected_task_ids.insert(p_id);
+            harness.selected_task_ids.insert(c_id);
+            harness.expanded_notes.expand(p_id);
+            harness.cleanup_grace.record_closed(
+                GraceEntry::new(
+                    g_id,
+                    TaskLifecycleStatus::Completed,
+                    std::time::Instant::now(),
+                ),
+                TaskViewFilter::Remaining,
+            );
+
+            let mut ctx = headless_context(theme);
+            let mut target = Offscreen::new(1080.0, 760.0, 1.5).unwrap();
+            for _ in 0..4 {
+                assert!(ctx.frame(&mut target, &mut harness).drawn);
+            }
+            ctx.input.pointer = None;
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut harness);
+                assert!(
+                    !out.repaint,
+                    "expected repaint == false on steady-state review frame {frame_idx}"
+                );
+            }
+        }
     }
 }

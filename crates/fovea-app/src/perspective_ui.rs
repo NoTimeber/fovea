@@ -20,23 +20,47 @@ use std::time::Duration;
 
 use chrono::{Datelike, NaiveDateTime, TimeZone};
 use cpui::accesskit::Role;
-use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Response, Style, Ui};
+use cpui::{
+    Color, CursorIcon, Font, FontWeight, IconName, Key, KeyCode, Rect, Response, Style, Ui,
+};
 use fovea_core::{
     BlockReason, CoreResult, CreatePerspectiveInput, DOABLE_TODAY_TITLE, DateBucket, DateCondition,
-    EstimateCondition, FloatingLocalDateTime, InheritanceSource, InsertPosition, Perspective,
-    PerspectiveContext, PerspectiveGroup, PerspectiveGroupBy, PerspectiveGroupKey,
-    PerspectiveResult, PerspectiveRule, PerspectiveSortBy, PerspectiveSpec, ProjectCondition,
-    RepeatRule, SortOrder, StatusCondition, TagCondition, TaskAvailability, TaskDateField,
-    TaskItemView, TaskLifecycleStatus, TaskUrgency, evaluate_perspective,
+    EffectiveTaskAttributes, EstimateCondition, FloatingLocalDateTime, InheritanceSource,
+    InsertPosition, OrderMode, Perspective, PerspectiveContext, PerspectiveGroup,
+    PerspectiveGroupBy, PerspectiveGroupKey, PerspectiveResult, PerspectiveRule, PerspectiveSortBy,
+    PerspectiveSpec, ProjectCondition, ProjectSummary, RepeatRule, SortOrder, StatusCondition, Tag,
+    TagCondition, TagStatus, TagSummary, Task, TaskAvailability, TaskDateField, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency, UtcTimestamp, evaluate_perspective,
 };
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_motion, appear_reveal};
+use crate::cleanup_grace::{
+    CleanUpGraceState, CleanUpUiAction, GraceEntry, grace_row_style_with_palette,
+    render_cleanup_bar_pill_with_palette, render_grace_row_controls_with_palette,
+    render_grace_title_with_palette,
+};
 use crate::context_menu::{ContextMenuState, PerspectiveTarget, Point, context_menu_trigger_point};
+use crate::display_popover::RowFieldVisibility;
+use crate::inline_edit::{
+    InlineEditCommit, InlineEditContext, InlineOutlineState, InlinePlannedCommit,
+    render_inline_meta_chips, render_inline_note_slot, render_inline_title_slot,
+};
+use crate::inspector::parse_schedule_input_at;
+use crate::multi_select::ClickModifiers;
+use crate::note_links::{
+    DEFAULT_EXPANDED_NOTE_INDENT, ExpandedNoteCardAction, ExpandedNotesState, extract_note_urls,
+    note_expand_toggle_button, render_inline_expanded_note_card_with_palette,
+    render_note_link_pills_with_palette,
+};
 use crate::rail_and_archive::{
     PinnedPerspectiveId, PinnedRailState, render_perspective_pin_star_button,
 };
 use crate::repeat_ui::{RepeatRuleSpec, format_repeat_chip_label};
+use crate::subtask_tree::{
+    SubtaskTreeState, TreeKeyDirection, render_subtask_disclosure_chevron_with_title,
+    render_subtask_progress_pill,
+};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
 };
@@ -244,6 +268,14 @@ pub struct PerspectiveTaskRow {
     pub flag_inheritance_source: Option<InheritanceSource>,
     pub urgency: TaskUrgency,
     pub is_action_group: bool,
+    /// Optional direct parent action-group task ID for hierarchical display (`OPT-25`).
+    pub parent_task_id: Option<Uuid>,
+    /// Zero-based outline nesting depth (`0` for top-level tasks, `OPT-25`).
+    pub depth: u32,
+    /// Total direct/descendant subtask count owned by this action group (`OPT-25`).
+    pub subtask_count: u32,
+    /// Completed subtask count for the `m/n` progress pill (`OPT-25`).
+    pub completed_subtask_count: u32,
 }
 
 impl PerspectiveTaskRow {
@@ -276,7 +308,27 @@ impl PerspectiveTaskRow {
             flag_inheritance_source: item.effective.flag_inheritance_source,
             urgency: task_urgency(item, now_local, due_soon_days),
             is_action_group: item.subtask_count > 0,
+            parent_task_id: item.task.parent_task_id,
+            depth: item.depth,
+            subtask_count: item.subtask_count,
+            completed_subtask_count: item.completed_subtask_count,
         }
+    }
+
+    /// Builder helper to attach action-group hierarchy and subtask progress metadata (`OPT-25`).
+    pub const fn with_subtask_hierarchy(
+        mut self,
+        parent_task_id: Option<Uuid>,
+        depth: u32,
+        subtask_count: u32,
+        completed_subtask_count: u32,
+    ) -> Self {
+        self.parent_task_id = parent_task_id;
+        self.depth = depth;
+        self.subtask_count = subtask_count;
+        self.completed_subtask_count = completed_subtask_count;
+        self.is_action_group = subtask_count > 0;
+        self
     }
 
     /// Returns whether this row is effectively flagged (directly or inherited).
@@ -296,8 +348,84 @@ impl PerspectiveTaskRow {
             self.urgency,
             self.effective_flagged(),
             self.is_repeating(),
-            self.is_action_group,
+            self.is_action_group || self.subtask_count > 0,
         )
+    }
+
+    /// Builds a fallback [`TaskItemView`] from this row when the host did not pass a hydrated
+    /// `task_items` slice, enabling Fluid Outline inline editing (`OPT-24`) in standalone tests.
+    fn fallback_task_item_view(&self, all_tags: &[TagSummary], due_soon_days: u32) -> TaskItemView {
+        let now_utc = UtcTimestamp::now();
+        let completed_at =
+            (self.lifecycle_status == TaskLifecycleStatus::Completed).then(|| now_utc.clone());
+        let dropped_at =
+            (self.lifecycle_status == TaskLifecycleStatus::Dropped).then(|| now_utc.clone());
+        let resolved_tags: Vec<Tag> = self
+            .tag_titles
+            .iter()
+            .map(|title| {
+                all_tags
+                    .iter()
+                    .find(|summary| summary.tag.title == *title)
+                    .map(|summary| summary.tag.clone())
+                    .unwrap_or_else(|| Tag {
+                        id: Uuid::nil(),
+                        title: title.clone(),
+                        parent_tag_id: None,
+                        status: TagStatus::Active,
+                        sort_key: String::new(),
+                        children_mutually_exclusive: false,
+                        created_at: now_utc.clone(),
+                        modified_at: now_utc.clone(),
+                        deleted_at: None,
+                    })
+            })
+            .collect();
+
+        TaskItemView {
+            task: Task {
+                id: self.task_id,
+                title: self.title.clone(),
+                note: self.note.clone(),
+                project_id: self.project_id,
+                parent_task_id: self.parent_task_id,
+                order_mode: OrderMode::Parallel,
+                sort_key: String::new(),
+                flagged: self.flagged,
+                defer_at: self.effective_defer_at.clone(),
+                planned_at: self.effective_planned_at.clone(),
+                due_at: self.effective_due_at.clone(),
+                estimated_minutes: self.estimated_minutes,
+                repeat_rule: self.repeat_rule.clone(),
+                notification_offsets_json: None,
+                completed_at,
+                dropped_at,
+                created_at: now_utc.clone(),
+                modified_at: now_utc,
+                deleted_at: None,
+            },
+            project_title: self.project_path.clone(),
+            project_type: None,
+            project_status: None,
+            has_closed_ancestor: false,
+            tags: resolved_tags,
+            effective: EffectiveTaskAttributes {
+                effective_defer_at: self.effective_defer_at.clone(),
+                effective_planned_at: self.effective_planned_at.clone(),
+                effective_due_at: self.effective_due_at.clone(),
+                effective_flagged: self.effective_flagged(),
+                inherited_flagged: self.inherited_flagged,
+                flag_inheritance_source: self.flag_inheritance_source,
+                ..EffectiveTaskAttributes::default()
+            },
+            due_soon_days,
+            availability: self.availability,
+            block_reason: self.block_reason,
+            is_next_action: self.is_next_action,
+            subtask_count: self.subtask_count,
+            completed_subtask_count: self.completed_subtask_count,
+            depth: self.depth,
+        }
     }
 }
 
@@ -628,6 +756,208 @@ pub enum PerspectiveUiAction {
     TogglePinPerspective(PinnedPerspectiveId),
 }
 
+/// Extended cross-view consistency actions emitted by [`render_perspective_stage_enhanced`]
+/// (`OPT-23`, `OPT-24`, `OPT-25`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PerspectiveEnhancedAction {
+    /// Task row clicked with pointer selection modifiers (`Ctrl/Cmd+Click`, `Shift+Click`, plain).
+    SelectTaskWithModifiers {
+        task_id: Uuid,
+        modifiers: ClickModifiers,
+    },
+    /// User clicked the row-end `[撤回]` micro-capsule on a post-completion grace row (`OPT-23`).
+    RevertGraceTask(Uuid),
+    /// User clicked the header Clean Up capsule (`清理 (N) · Ctrl+K`, `OPT-23`).
+    CleanUpGraceNow,
+    /// Fluid Outline in-place title, note, project, tag, due, or defer commit (`OPT-24`).
+    InlineCommit(InlineEditCommit),
+    /// Fluid Outline in-place planned-date commit (`OPT-24` / `OPT-17`).
+    InlinePlannedCommit(InlinePlannedCommit),
+    /// Toggle inline expanded multiline note reading card for `task_id` (`OPT-24`).
+    ToggleExpandedNote(Uuid),
+    /// Open a validated `http://` / `https://` hyperlink capsule extracted from a task note (`OPT-24`).
+    OpenNoteUrl(String),
+    /// Toggle action-group collapse/expand state (`▸/▾` button, `m/n` pill, or `Left`/`Right`, `OPT-25`).
+    ToggleSubtaskCollapse(Uuid),
+    /// Move focus via `Left`/`Right` outline keyboard navigation to parent or first child (`OPT-25`).
+    SelectTaskFromTreeKey(Uuid),
+}
+
+/// Combined frame output returned by [`render_perspective_stage_enhanced`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PerspectiveStageOutput {
+    /// Legacy/base perspective stage actions (100% compatible with [`render_perspective_stage`]).
+    pub actions: Vec<PerspectiveUiAction>,
+    /// Enhanced cross-view actions (`OPT-23` / `OPT-24` / `OPT-25`).
+    pub enhanced_actions: Vec<PerspectiveEnhancedAction>,
+}
+
+/// Optional borrowed workspace UI state passed into [`render_perspective_stage_enhanced`] to light
+/// up multi-select highlights, Clean Up grace rows, Fluid Outline inline editing, note expansion &
+/// URL pills, row field visibility, and action-group hierarchy (`OPT-23/24/25`).
+pub struct PerspectiveStageEnhancedCtx<'a> {
+    /// Multi-selected task IDs for main-stage-consistent blue highlight & fine border (`OPT-23`).
+    pub selected_task_ids: Option<&'a HashSet<Uuid>>,
+    /// Post-completion Clean Up grace buffer for dimmed strikethrough rows + `[撤回]` pill (`OPT-23`).
+    pub cleanup_grace: Option<&'a CleanUpGraceState>,
+    /// Shared Fluid Outline inline editing state machine (`OPT-24`).
+    pub inline_edit: Option<&'a mut InlineOutlineState>,
+    /// Workspace projects slice for inline Project chip picker (`OPT-24`).
+    pub projects: &'a [ProjectSummary],
+    /// Workspace tags slice for inline Tags chip picker (`OPT-24`).
+    pub tags: &'a [TagSummary],
+    /// Hydrated workspace [`TaskItemView`] slice for accurate own-vs-inherited inline editing (`OPT-24`).
+    pub task_items: &'a [TaskItemView],
+    /// Due-soon highlight threshold in days (default `2`).
+    pub due_soon_days: u32,
+    /// Shared expanded multiline note reading state (`OPT-24`).
+    pub expanded_notes: Option<&'a ExpandedNotesState>,
+    /// Optional unselected row field visibility overrides (`OPT-24` / `OPT-11`).
+    pub row_field_visibility: Option<RowFieldVisibility>,
+    /// Shared action-group collapse/expand tree state (`OPT-25`).
+    pub subtask_tree: Option<&'a SubtaskTreeState>,
+}
+
+impl Default for PerspectiveStageEnhancedCtx<'_> {
+    fn default() -> Self {
+        Self {
+            selected_task_ids: None,
+            cleanup_grace: None,
+            inline_edit: None,
+            projects: &[],
+            tags: &[],
+            task_items: &[],
+            due_soon_days: 2,
+            expanded_notes: None,
+            row_field_visibility: None,
+            subtask_tree: None,
+        }
+    }
+}
+
+impl<'a> PerspectiveStageEnhancedCtx<'a> {
+    /// Creates an empty enhanced context with `due_soon_days = 2`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Attaches the active multi-selection set (`OPT-23`).
+    pub fn with_selected_task_ids(mut self, ids: &'a HashSet<Uuid>) -> Self {
+        self.selected_task_ids = Some(ids);
+        self
+    }
+
+    /// Attaches the post-completion Clean Up grace state (`OPT-23`).
+    pub fn with_cleanup_grace(mut self, grace: &'a CleanUpGraceState) -> Self {
+        self.cleanup_grace = Some(grace);
+        self
+    }
+
+    /// Attaches Fluid Outline inline editing state and reference slices (`OPT-24`).
+    pub fn with_inline_edit(
+        mut self,
+        inline_edit: &'a mut InlineOutlineState,
+        projects: &'a [ProjectSummary],
+        tags: &'a [TagSummary],
+        task_items: &'a [TaskItemView],
+        due_soon_days: u32,
+    ) -> Self {
+        self.inline_edit = Some(inline_edit);
+        self.projects = projects;
+        self.tags = tags;
+        self.task_items = task_items;
+        self.due_soon_days = due_soon_days;
+        self
+    }
+
+    /// Attaches the inline expanded notes state (`OPT-24`).
+    pub fn with_expanded_notes(mut self, expanded_notes: &'a ExpandedNotesState) -> Self {
+        self.expanded_notes = Some(expanded_notes);
+        self
+    }
+
+    /// Attaches custom unselected row field visibility settings (`OPT-24`).
+    pub const fn with_row_field_visibility(mut self, visibility: RowFieldVisibility) -> Self {
+        self.row_field_visibility = Some(visibility);
+        self
+    }
+
+    /// Attaches the shared action-group collapse/expand tree state (`OPT-25`).
+    pub fn with_subtask_tree(mut self, subtask_tree: &'a SubtaskTreeState) -> Self {
+        self.subtask_tree = Some(subtask_tree);
+        self
+    }
+}
+
+/// Returns `true` when `spec` preserves manual container outline order (`Manual` sort with
+/// `None` or `Project` grouping) where subtask indentation and collapse disclosure are meaningful,
+/// safely degrading flatly when tasks are reordered by date/estimate or scattered across tags (`OPT-25`).
+pub const fn perspective_allows_hierarchy(spec: &PerspectiveSpec) -> bool {
+    matches!(spec.sort_by, PerspectiveSortBy::Manual)
+        && matches!(
+            spec.group_by,
+            PerspectiveGroupBy::None | PerspectiveGroupBy::Project
+        )
+}
+
+/// O(N) pre-order visible row filter for a single perspective group when hierarchical folding is
+/// active (`OPT-25`). Descendants whose collapsed parent is absent from `tasks` are never falsely
+/// hidden.
+pub fn filter_visible_perspective_group_indices(
+    tasks: &[PerspectiveTaskRow],
+    subtask_tree: &SubtaskTreeState,
+) -> Vec<usize> {
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    if subtask_tree.collapsed_count() == 0 {
+        return (0..tasks.len()).collect();
+    }
+
+    let mut out = Vec::with_capacity(tasks.len());
+    let mut hidden_ancestor_of: Option<HashMap<Uuid, Uuid>> = None;
+
+    for (idx, row) in tasks.iter().enumerate() {
+        let hidden_by_ancestor = row.parent_task_id.and_then(|pid| {
+            hidden_ancestor_of
+                .as_ref()
+                .and_then(|map| map.get(&pid).copied())
+        });
+        if let Some(ancestor_id) = hidden_by_ancestor {
+            if let Some(map) = hidden_ancestor_of.as_mut() {
+                map.insert(row.task_id, ancestor_id);
+            }
+            continue;
+        }
+
+        out.push(idx);
+        if subtask_tree.is_collapsed(row.task_id) {
+            hidden_ancestor_of
+                .get_or_insert_with(HashMap::new)
+                .insert(row.task_id, row.task_id);
+        }
+    }
+
+    out
+}
+
+/// Computes safe per-row visual nesting depth within a perspective group so filtered-out parents
+/// never produce orphan pseudo-indentation (`OPT-25`).
+fn compute_group_visual_depths(tasks: &[PerspectiveTaskRow]) -> Vec<u32> {
+    let mut depths = Vec::with_capacity(tasks.len());
+    let mut depth_by_id: HashMap<Uuid, u32> = HashMap::with_capacity(tasks.len());
+    for row in tasks {
+        let visual_depth = row
+            .parent_task_id
+            .and_then(|pid| depth_by_id.get(&pid).copied())
+            .map(|parent_d| (parent_d + 1).min(8))
+            .unwrap_or(0);
+        depth_by_id.insert(row.task_id, visual_depth);
+        depths.push(visual_depth);
+    }
+    depths
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutlineAppearPhase {
     Pending,
@@ -657,6 +987,8 @@ pub struct PerspectiveUiState {
     selected_row_h: f32,
     last_rendered_range: Range<usize>,
     last_total_rows: usize,
+    /// Whether any inline editor inside the Perspective stage held keyboard focus on the last pass.
+    pub has_focused_input: bool,
     appearing_perspectives: HashMap<Uuid, OutlineAppearEntry>,
     outline_pass_seq: u64,
     outline_now_elapsed: Duration,
@@ -676,6 +1008,7 @@ impl Default for PerspectiveUiState {
             selected_row_h: DEFAULT_SELECTED_ROW_H,
             last_rendered_range: 0..0,
             last_total_rows: 0,
+            has_focused_input: false,
             appearing_perspectives: HashMap::new(),
             outline_pass_seq: 0,
             outline_now_elapsed: Duration::ZERO,
@@ -1768,6 +2101,7 @@ impl GroupedVirtualIndex {
     fn build(
         groups: &[PerspectiveGroupView],
         collapsed_groups: &HashSet<String>,
+        visible_group_tasks: Option<&[Vec<usize>]>,
         selected_task_id: Option<Uuid>,
         header_h: f32,
         unselected_h: f32,
@@ -1786,16 +2120,32 @@ impl GroupedVirtualIndex {
             let (row_count, selected_positions, height) = if collapsed {
                 (1usize, Vec::new(), header_h)
             } else {
-                let selected_positions: Vec<usize> = match selected_task_id {
-                    Some(sel_id) => group
-                        .tasks
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, row)| (row.task_id == sel_id).then_some(i))
-                        .collect(),
-                    None => Vec::new(),
-                };
-                let task_count = group.tasks.len();
+                let (task_count, selected_positions): (usize, Vec<usize>) =
+                    if let Some(vis_lists) = visible_group_tasks {
+                        let vis = &vis_lists[group_index];
+                        let sel_pos = match selected_task_id {
+                            Some(sel_id) => vis
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(vis_i, &raw_i)| {
+                                    (group.tasks[raw_i].task_id == sel_id).then_some(vis_i)
+                                })
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        (vis.len(), sel_pos)
+                    } else {
+                        let sel_pos = match selected_task_id {
+                            Some(sel_id) => group
+                                .tasks
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, row)| (row.task_id == sel_id).then_some(i))
+                                .collect(),
+                            None => Vec::new(),
+                        };
+                        (group.tasks.len(), sel_pos)
+                    };
                 let sel_count = selected_positions.len();
                 let h = header_h
                     + (task_count - sel_count) as f32 * unselected_h
@@ -1940,6 +2290,7 @@ pub fn compute_perspective_virtual_slice(
     let index = GroupedVirtualIndex::build(
         groups,
         collapsed_groups,
+        None,
         selected_task_id,
         header_h,
         unselected_h,
@@ -1967,6 +2318,44 @@ pub(crate) fn render_perspective_stage_with_appear(
     appear: Option<&mut AppearTracker>,
     context_menu: Option<&ContextMenuState>,
 ) -> Vec<PerspectiveUiAction> {
+    render_perspective_stage_internal(ui, model, state, appear, context_menu, None).actions
+}
+
+/// Enhanced Perspective main stage entry point integrating cross-view multi-select highlights &
+/// Clean Up grace rows (`OPT-23`), Fluid Outline inline editing + note expansion/URL pills +
+/// `RowFieldVisibility` (`OPT-24`), and action-group `m/n` progress pills & hierarchical folding
+/// (`OPT-25`).
+pub fn render_perspective_stage_enhanced(
+    ui: &mut Ui<'_>,
+    model: &PerspectiveUiModel,
+    state: &mut PerspectiveUiState,
+    enhanced: &mut PerspectiveStageEnhancedCtx<'_>,
+) -> PerspectiveStageOutput {
+    render_perspective_stage_internal(ui, model, state, None, None, Some(enhanced))
+}
+
+/// Crate-internal enhanced Perspective stage entry point accepting both [`AppearTracker`] /
+/// [`ContextMenuState`] and [`PerspectiveStageEnhancedCtx`] for one-step `app.rs` wiring.
+#[allow(dead_code)]
+pub(crate) fn render_perspective_stage_with_appear_and_enhanced(
+    ui: &mut Ui<'_>,
+    model: &PerspectiveUiModel,
+    state: &mut PerspectiveUiState,
+    appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
+    enhanced: &mut PerspectiveStageEnhancedCtx<'_>,
+) -> PerspectiveStageOutput {
+    render_perspective_stage_internal(ui, model, state, appear, context_menu, Some(enhanced))
+}
+
+fn render_perspective_stage_internal(
+    ui: &mut Ui<'_>,
+    model: &PerspectiveUiModel,
+    state: &mut PerspectiveUiState,
+    appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
+    mut enhanced: Option<&mut PerspectiveStageEnhancedCtx<'_>>,
+) -> PerspectiveStageOutput {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
     let accent = if model.active_selection.is_built_in() {
@@ -1975,6 +2364,8 @@ pub(crate) fn render_perspective_stage_with_appear(
         perspective_accent(palette.is_dark)
     };
     let mut actions = Vec::new();
+    let mut enhanced_actions = Vec::new();
+    state.has_focused_input = false;
 
     if state.last_selection != Some(model.active_selection) {
         if state.last_selection.is_some() {
@@ -1984,9 +2375,20 @@ pub(crate) fn render_perspective_stage_with_appear(
         state.last_selection = Some(model.active_selection);
     }
 
+    let cleanup_grace = enhanced.as_deref().and_then(|e| e.cleanup_grace);
+
     ui.column().fill().bg(palette.stage_bg).children(|ui| {
-        // 1. Perspective header + counts + quick actions + rule/layout summary strip
-        render_perspective_header(ui, &palette, accent, model, state, &mut actions);
+        // 1. Perspective header + counts + Clean Up pill + quick actions + rule/layout summary strip
+        render_perspective_header(
+            ui,
+            &palette,
+            accent,
+            model,
+            state,
+            cleanup_grace,
+            &mut actions,
+            &mut enhanced_actions,
+        );
 
         ui.container(Style::default().w_fill().h(1).bg(palette.row_divider));
 
@@ -1999,20 +2401,32 @@ pub(crate) fn render_perspective_stage_with_appear(
             state,
             appear,
             context_menu,
+            enhanced.as_deref_mut(),
             &mut actions,
+            &mut enhanced_actions,
         );
     });
 
-    actions
+    if let Some(ie) = enhanced.as_deref().and_then(|e| e.inline_edit.as_deref()) {
+        state.has_focused_input |= ie.has_active_text_editor();
+    }
+
+    PerspectiveStageOutput {
+        actions,
+        enhanced_actions,
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_perspective_header(
     ui: &mut Ui<'_>,
     palette: &Palette,
     accent: Color,
     model: &PerspectiveUiModel,
     state: &mut PerspectiveUiState,
+    cleanup_grace: Option<&CleanUpGraceState>,
     actions: &mut Vec<PerspectiveUiAction>,
+    enhanced_actions: &mut Vec<PerspectiveEnhancedAction>,
 ) {
     let is_built_in = model.active_selection.is_built_in();
     let counts_subtitle = if model.total_matched_tasks == 0 {
@@ -2089,6 +2503,21 @@ fn render_perspective_header(
 
                 // Right-aligned quick actions
                 ui.row().gap(6).items_center().children(|ui| {
+                    if let Some(grace) = cleanup_grace
+                        && grace.pending_count() > 0
+                        && matches!(
+                            render_cleanup_bar_pill_with_palette(
+                                ui,
+                                palette,
+                                grace.pending_count(),
+                                grace.mode(),
+                            ),
+                            Some(CleanUpUiAction::CleanUpNow)
+                        )
+                    {
+                        enhanced_actions.push(PerspectiveEnhancedAction::CleanUpGraceNow);
+                    }
+
                     if !model.groups.is_empty() {
                         if any_collapsed
                             && ui
@@ -2245,6 +2674,34 @@ fn render_stage_accent_button(
     canvas_activated(ui, &resp, false)
 }
 
+fn is_f2_key_pressed(ui: &Ui<'_>) -> bool {
+    ui.input().keys.contains(&Key::F2)
+        || ui.input().shortcuts.iter().any(|s| {
+            s.key == KeyCode::Named(Key::F2)
+                && !s.mods.ctrl
+                && !s.mods.cmd
+                && !s.mods.alt
+                && !s.mods.shift
+        })
+}
+
+fn detect_tree_key_direction(ui: &Ui<'_>) -> Option<TreeKeyDirection> {
+    let input = ui.input();
+    if input.command || input.shift {
+        return None;
+    }
+    for &key in &[Key::Left, Key::Right] {
+        let has_mod = input.shortcuts.iter().any(|s| {
+            s.key == KeyCode::Named(key)
+                && (s.mods.ctrl || s.mods.cmd || s.mods.alt || s.mods.shift)
+        });
+        if !has_mod && input.keys.contains(&key) {
+            return TreeKeyDirection::from_cpui_key(key);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_perspective_grouped_list(
     ui: &mut Ui<'_>,
@@ -2254,13 +2711,86 @@ fn render_perspective_grouped_list(
     state: &mut PerspectiveUiState,
     mut appear: Option<&mut AppearTracker>,
     context_menu: Option<&ContextMenuState>,
+    mut enhanced: Option<&mut PerspectiveStageEnhancedCtx<'_>>,
     actions: &mut Vec<PerspectiveUiAction>,
+    enhanced_actions: &mut Vec<PerspectiveEnhancedAction>,
 ) {
     if model.groups.is_empty() {
         state.last_total_rows = 0;
         state.last_rendered_range = 0..0;
         render_perspective_empty_state(ui, palette, accent, model, actions);
         return;
+    }
+
+    let allow_hierarchy = perspective_allows_hierarchy(&model.active_spec);
+    let subtask_tree_ref = enhanced.as_deref().and_then(|e| e.subtask_tree);
+    let has_any_collapsed_subtask =
+        allow_hierarchy && subtask_tree_ref.is_some_and(|tree| tree.collapsed_count() > 0);
+    let visible_group_tasks: Option<Vec<Vec<usize>>> = if has_any_collapsed_subtask {
+        let tree = subtask_tree_ref.expect("checked is_some");
+        Some(
+            model
+                .groups
+                .iter()
+                .map(|g| filter_visible_perspective_group_indices(&g.tasks, tree))
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    let group_has_hierarchy: Vec<bool> = if allow_hierarchy {
+        model
+            .groups
+            .iter()
+            .map(|g| {
+                g.tasks
+                    .iter()
+                    .any(|r| r.subtask_count > 0 || r.parent_task_id.is_some())
+            })
+            .collect()
+    } else {
+        vec![false; model.groups.len()]
+    };
+    let group_visual_depths: Option<Vec<Vec<u32>>> = if group_has_hierarchy.iter().any(|&h| h) {
+        Some(
+            model
+                .groups
+                .iter()
+                .enumerate()
+                .map(|(gi, g)| {
+                    if group_has_hierarchy[gi] {
+                        compute_group_visual_depths(&g.tasks)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        None
+    };
+
+    // Keyboard Left/Right outline collapse/expand in hierarchical perspective views (`OPT-25`).
+    let inline_editor_active = enhanced
+        .as_deref()
+        .and_then(|e| e.inline_edit.as_deref())
+        .is_some_and(InlineOutlineState::has_active_text_editor);
+    if allow_hierarchy
+        && !inline_editor_active
+        && let Some(sel_id) = model.selected_task_id
+        && let Some(tree) = subtask_tree_ref
+        && let Some(dir) = detect_tree_key_direction(ui)
+    {
+        handle_perspective_horizontal_tree_key(
+            model,
+            &state.collapsed_groups,
+            visible_group_tasks.as_deref(),
+            tree,
+            sel_id,
+            dir,
+            enhanced_actions,
+        );
     }
 
     let (_, window_h) = ui.window_size();
@@ -2283,6 +2813,7 @@ fn render_perspective_grouped_list(
     let virtual_index = GroupedVirtualIndex::build(
         &model.groups,
         &state.collapsed_groups,
+        visible_group_tasks.as_deref(),
         model.selected_task_id,
         state.header_slot_h.max(28.0),
         state.unselected_row_h.max(36.0),
@@ -2364,14 +2895,29 @@ fn render_perspective_grouped_list(
                                             measured_header_h = Some(h);
                                         }
                                     } else {
-                                        let row_in_group = local_row - 1;
-                                        let row = &group.tasks[row_in_group];
+                                        let vis_pos = local_row - 1;
+                                        let raw_idx = visible_group_tasks
+                                            .as_ref()
+                                            .map_or(vis_pos, |lists| lists[group_index][vis_pos]);
+                                        let row = &group.tasks[raw_idx];
                                         let selected = model.selected_task_id == Some(row.task_id);
-                                        let next_row = group.tasks.get(row_in_group + 1);
+                                        let next_raw_idx = visible_group_tasks.as_ref().map_or_else(
+                                            || {
+                                                (raw_idx + 1 < group.tasks.len())
+                                                    .then_some(raw_idx + 1)
+                                            },
+                                            |lists| lists[group_index].get(vis_pos + 1).copied(),
+                                        );
+                                        let next_row = next_raw_idx.map(|i| &group.tasks[i]);
                                         let next_is_task = next_row.is_some();
                                         let next_is_selected = next_row.is_some_and(|n| {
                                             model.selected_task_id == Some(n.task_id)
                                         });
+                                        let show_hierarchy_gutter = group_has_hierarchy[group_index];
+                                        let visual_depth = group_visual_depths
+                                            .as_ref()
+                                            .and_then(|all| all[group_index].get(raw_idx).copied())
+                                            .unwrap_or(0);
                                         let appear_progress =
                                             appear.as_deref_mut().map_or(1.0, |tracker| {
                                                 tracker.progress(ui, AppearEntity::Task(row.task_id))
@@ -2382,14 +2928,14 @@ fn render_perspective_grouped_list(
                                             AppearSpec::TASK_UNSELECTED
                                         };
 
-                                        // Key combines group_id + row_in_group + task_id so a task
+                                        // Key combines group_id + raw_idx + task_id so a task
                                         // appearing in multiple tag groups gets completely distinct
                                         // CPUI & AccessKit node IDs for every control.
                                         let resp = ui.key(
                                             (
                                                 "perspective_task_row",
                                                 &group.group_id,
-                                                row_in_group,
+                                                raw_idx,
                                                 row.task_id,
                                             ),
                                             |ui| {
@@ -2407,12 +2953,16 @@ fn render_perspective_grouped_list(
                                                                     palette,
                                                                     accent,
                                                                     &group.group_id,
-                                                                    row_in_group,
+                                                                    raw_idx,
                                                                     row,
                                                                     selected,
+                                                                    visual_depth,
+                                                                    show_hierarchy_gutter,
                                                                     model.now_local,
                                                                     context_menu,
+                                                                    enhanced.as_deref_mut(),
                                                                     actions,
+                                                                    enhanced_actions,
                                                                 );
                                                                 if !selected
                                                                     && next_is_task
@@ -2446,9 +2996,9 @@ fn render_perspective_grouped_list(
                                         );
                                         let h = resp.rect().h;
                                         if h.is_finite() && h > 10.0 {
-                                            if selected && (54.0..=260.0).contains(&h) {
+                                            if selected && (54.0..=360.0).contains(&h) {
                                                 measured_selected_h = Some(h);
-                                            } else if !selected && (24.0..=140.0).contains(&h) {
+                                            } else if !selected && (24.0..=160.0).contains(&h) {
                                                 measured_unselected_h = Some(h);
                                             }
                                         }
@@ -2490,6 +3040,76 @@ fn render_perspective_grouped_list(
         && (h - state.selected_row_h).abs() > 1.0
     {
         state.selected_row_h = h;
+    }
+}
+
+fn handle_perspective_horizontal_tree_key(
+    model: &PerspectiveUiModel,
+    collapsed_groups: &HashSet<String>,
+    visible_group_tasks: Option<&[Vec<usize>]>,
+    tree: &SubtaskTreeState,
+    selected_task_id: Uuid,
+    direction: TreeKeyDirection,
+    enhanced_actions: &mut Vec<PerspectiveEnhancedAction>,
+) {
+    for (gi, group) in model.groups.iter().enumerate() {
+        if collapsed_groups.contains(&group.group_id) {
+            continue;
+        }
+        let vis_indices: Vec<usize> = match visible_group_tasks {
+            Some(lists) => lists[gi].clone(),
+            None => (0..group.tasks.len()).collect(),
+        };
+        let Some(vis_pos) = vis_indices
+            .iter()
+            .position(|&raw_i| group.tasks[raw_i].task_id == selected_task_id)
+        else {
+            continue;
+        };
+        let selected = &group.tasks[vis_indices[vis_pos]];
+        match direction {
+            TreeKeyDirection::Left => {
+                if selected.subtask_count > 0 && !tree.is_collapsed(selected_task_id) {
+                    let has_present_child = group.tasks[vis_indices[vis_pos] + 1..]
+                        .iter()
+                        .any(|r| r.parent_task_id == Some(selected_task_id));
+                    if has_present_child {
+                        enhanced_actions.push(PerspectiveEnhancedAction::ToggleSubtaskCollapse(
+                            selected_task_id,
+                        ));
+                        return;
+                    }
+                }
+                if let Some(parent_id) = selected.parent_task_id
+                    && vis_indices
+                        .iter()
+                        .any(|&raw_i| group.tasks[raw_i].task_id == parent_id)
+                {
+                    enhanced_actions
+                        .push(PerspectiveEnhancedAction::SelectTaskFromTreeKey(parent_id));
+                    return;
+                }
+            }
+            TreeKeyDirection::Right => {
+                if selected.subtask_count > 0 {
+                    if tree.is_collapsed(selected_task_id) {
+                        enhanced_actions.push(PerspectiveEnhancedAction::ToggleSubtaskCollapse(
+                            selected_task_id,
+                        ));
+                        return;
+                    }
+                    if let Some(&next_raw) = vis_indices.get(vis_pos + 1)
+                        && group.tasks[next_raw].parent_task_id == Some(selected_task_id)
+                    {
+                        enhanced_actions.push(PerspectiveEnhancedAction::SelectTaskFromTreeKey(
+                            group.tasks[next_raw].task_id,
+                        ));
+                        return;
+                    }
+                }
+            }
+        }
+        return;
     }
 }
 
@@ -2584,32 +3204,115 @@ fn render_perspective_task_row(
     row_in_group: usize,
     row: &PerspectiveTaskRow,
     selected: bool,
+    visual_depth: u32,
+    show_hierarchy_gutter: bool,
     now_local: NaiveDateTime,
     context_menu: Option<&ContextMenuState>,
+    mut enhanced: Option<&mut PerspectiveStageEnhancedCtx<'_>>,
     actions: &mut Vec<PerspectiveUiAction>,
+    enhanced_actions: &mut Vec<PerspectiveEnhancedAction>,
 ) {
     let is_closed = row.lifecycle_status.is_closed();
     let is_blocked = !is_closed && row.availability == TaskAvailability::Blocked;
     let has_note = first_note_line(row.note.as_deref()).is_some();
     let ref_year = now_local.year();
+    let indent_px = (visual_depth.min(8) as f32) * 18.0;
+
+    let is_enhanced = enhanced.is_some();
+    let selected_task_ids = enhanced.as_deref().and_then(|e| e.selected_task_ids);
+    let is_multi_selected = selected_task_ids.is_some_and(|set| {
+        (set.len() >= 2 && set.contains(&row.task_id)) || (!selected && set.contains(&row.task_id))
+    });
+    let grace_entry: Option<&GraceEntry> = enhanced
+        .as_deref()
+        .and_then(|e| e.cleanup_grace)
+        .and_then(|g| g.get(row.task_id));
+    let expanded_notes_enabled = enhanced
+        .as_deref()
+        .is_some_and(|e| e.expanded_notes.is_some());
+    let is_note_expanded = enhanced
+        .as_deref()
+        .and_then(|e| e.expanded_notes)
+        .is_some_and(|notes| notes.is_expanded(row.task_id));
+    let is_subtask_collapsed = enhanced
+        .as_deref()
+        .and_then(|e| e.subtask_tree)
+        .is_some_and(|tree| tree.is_collapsed(row.task_id));
+    let row_field_visibility = enhanced.as_deref().and_then(|e| e.row_field_visibility);
+
+    let multi_select_border =
+        palette
+            .toolbar_active_fg
+            .alpha(if palette.is_dark { 0.45 } else { 0.32 });
+
     let mut row_action: Option<PerspectiveUiAction> = None;
+    let mut interacted_control = false;
 
     if selected {
+        let resolved_item: Option<TaskItemView> = enhanced
+            .as_deref()
+            .filter(|e| e.inline_edit.is_some())
+            .map(|e| {
+                e.task_items
+                    .iter()
+                    .find(|it| it.task.id == row.task_id)
+                    .cloned()
+                    .unwrap_or_else(|| row.fallback_task_item_view(e.tags, e.due_soon_days))
+            });
+
+        // Handle `F2` in-place title editing when selected and no text editor is active (`OPT-24`).
+        if grace_entry.is_none()
+            && let Some(e) = enhanced.as_deref_mut()
+            && let Some(ie) = e.inline_edit.as_deref_mut()
+            && !ie.has_active_text_editor()
+            && is_f2_key_pressed(ui)
+        {
+            for commit in ie.handle_f2_shortcut(row.task_id, row.title.clone()) {
+                enhanced_actions.push(PerspectiveEnhancedAction::InlineCommit(commit));
+            }
+        }
+
+        let row2_pl = if show_hierarchy_gutter { 52.0 } else { 32.0 };
+        let note_extra_pl = if show_hierarchy_gutter { 20.0 } else { 0.0 };
+
         let (bubble_clicked, card_resp) = ui.key(
             ("persp_selected_card", group_id, row_in_group, row.task_id),
             |ui| {
                 ui.column()
                     .w_fill()
-                    .px(14)
+                    .pl(14.0 + indent_px)
+                    .pr(14)
                     .py(10)
                     .gap(6)
                     .bg(palette.selected_card_bg)
+                    .when(is_multi_selected, |s| s.border(1, multi_select_border))
                     .rounded(10)
                     .children_with_response(|ui| {
                         let mut bubble = false;
 
-                        // Row 1: completion circle, title, availability badge, note indicator, flag
-                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        // Row 1: optional disclosure chevron + status circle + title/inline edit +
+                        // subtask progress pill + grace/availability + inherited flag + note + flag
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if show_hierarchy_gutter {
+                                let (chev_toggled, _) =
+                                    render_subtask_disclosure_chevron_with_title(
+                                        ui,
+                                        row.task_id,
+                                        &row.title,
+                                        row.subtask_count > 0,
+                                        is_subtask_collapsed,
+                                        palette,
+                                    );
+                                if chev_toggled {
+                                    interacted_control = true;
+                                    enhanced_actions.push(
+                                        PerspectiveEnhancedAction::ToggleSubtaskCollapse(
+                                            row.task_id,
+                                        ),
+                                    );
+                                }
+                            }
+
                             if ui.key(
                                 ("persp_complete", group_id, row_in_group, row.task_id),
                                 |ui| {
@@ -2623,22 +3326,80 @@ fn render_perspective_task_row(
                                     .0
                                 },
                             ) {
+                                interacted_control = true;
                                 row_action =
                                     Some(PerspectiveUiAction::ToggleTaskComplete(row.task_id));
                             }
 
-                            ui.text(&row.title)
-                                .text_size(14)
-                                .font_medium()
-                                .text_color(if is_closed {
-                                    palette.selected_meta_fg
-                                } else {
-                                    palette.selected_card_fg
-                                })
-                                .w_fill()
-                                .truncate();
+                            if let Some(entry) = grace_entry {
+                                let title_resp = render_grace_title_with_palette(
+                                    ui,
+                                    palette,
+                                    &row.title,
+                                    entry.closed_status,
+                                    true,
+                                    true,
+                                );
+                                if title_resp.clicked() {
+                                    bubble = true;
+                                }
+                            } else if let (Some(e), Some(item_view)) =
+                                (enhanced.as_deref_mut(), resolved_item.as_ref())
+                                && let Some(ie) = e.inline_edit.as_deref_mut()
+                            {
+                                let title_res = render_inline_title_slot(
+                                    ui, palette, ie, item_view, is_closed, is_blocked,
+                                );
+                                for commit in title_res.commits {
+                                    enhanced_actions
+                                        .push(PerspectiveEnhancedAction::InlineCommit(commit));
+                                }
+                                if title_res.editing || title_res.double_clicked {
+                                    interacted_control = true;
+                                } else if title_res.clicked {
+                                    bubble = true;
+                                }
+                            } else {
+                                ui.text(&row.title)
+                                    .text_size(14)
+                                    .font_medium()
+                                    .text_color(if is_closed {
+                                        palette.selected_meta_fg
+                                    } else {
+                                        palette.selected_card_fg
+                                    })
+                                    .w_fill()
+                                    .truncate();
+                            }
 
-                            render_availability_badge(ui, palette, accent, row);
+                            if row.subtask_count > 0
+                                && render_subtask_progress_pill(
+                                    ui,
+                                    row.completed_subtask_count,
+                                    row.subtask_count,
+                                    is_subtask_collapsed,
+                                    palette,
+                                )
+                            {
+                                interacted_control = true;
+                                enhanced_actions.push(
+                                    PerspectiveEnhancedAction::ToggleSubtaskCollapse(row.task_id),
+                                );
+                            }
+
+                            if let Some(entry) = grace_entry {
+                                let (grace_act, _) = render_grace_row_controls_with_palette(
+                                    ui, palette, entry, &row.title, true,
+                                );
+                                if matches!(grace_act, Some(CleanUpUiAction::RevertTask(_))) {
+                                    interacted_control = true;
+                                    enhanced_actions.push(
+                                        PerspectiveEnhancedAction::RevertGraceTask(row.task_id),
+                                    );
+                                }
+                            } else {
+                                render_availability_badge(ui, palette, accent, row);
+                            }
 
                             if !row.flagged && row.inherited_flagged {
                                 bubble |= inherited_flag_chip(
@@ -2649,7 +3410,23 @@ fn render_perspective_task_row(
                                 );
                             }
 
-                            if has_note
+                            if expanded_notes_enabled {
+                                let (note_toggled, _) = note_expand_toggle_button(
+                                    ui,
+                                    palette,
+                                    row.task_id,
+                                    has_note,
+                                    is_note_expanded,
+                                    true,
+                                    false,
+                                );
+                                if note_toggled {
+                                    interacted_control = true;
+                                    enhanced_actions.push(
+                                        PerspectiveEnhancedAction::ToggleExpandedNote(row.task_id),
+                                    );
+                                }
+                            } else if has_note
                                 && ui.key(
                                     ("persp_note_icon", group_id, row_in_group, row.task_id),
                                     |ui| note_indicator_icon(ui, palette, true, true),
@@ -2661,97 +3438,136 @@ fn render_perspective_task_row(
                             if ui.key(("persp_flag", group_id, row_in_group, row.task_id), |ui| {
                                 perspective_flag_button(ui, palette, row)
                             }) {
+                                interacted_control = true;
                                 row_action = Some(PerspectiveUiAction::ToggleTaskFlag(row.task_id));
                             }
                         });
 
-                        // Row 2: inline project path, tag capsules, defer/due, estimate, repeat
+                        // Row 2: Fluid Outline interactive metadata chips (when inline_edit is wired)
+                        // or legacy static metadata chips.
                         ui.flow()
                             .w_fill()
-                            .pl(32)
+                            .pl(row2_pl)
                             .gap_x(8)
                             .gap_y(4)
                             .items_center()
                             .children(|ui| {
-                                let proj_label = row.project_path.as_deref().unwrap_or("收件箱");
-                                let proj_color = if row.project_path.is_some() {
-                                    palette.selected_meta_fg
-                                } else {
-                                    palette.selected_placeholder_fg
-                                };
-                                bubble |= meta_inline_item(
-                                    ui,
-                                    IconName::Folders,
-                                    proj_label,
-                                    proj_color,
-                                    false,
-                                );
-
-                                for tag in row.tag_titles.iter().take(4) {
-                                    render_tag_capsule(ui, palette, tag, true);
-                                }
-                                if row.tag_titles.len() > 4 {
-                                    render_tag_capsule(
+                                if let (Some(e), Some(item_view)) =
+                                    (enhanced.as_deref_mut(), resolved_item.as_ref())
+                                    && let Some(ie) = e.inline_edit.as_deref_mut()
+                                {
+                                    let inline_ctx = InlineEditContext::new(
+                                        e.projects,
+                                        e.tags,
+                                        now_local,
+                                        e.due_soon_days,
+                                    )
+                                    .with_schedule_parser(&parse_schedule_input_at);
+                                    let chips_res = render_inline_meta_chips(
                                         ui,
                                         palette,
-                                        &format!("+{}", row.tag_titles.len() - 4),
-                                        true,
+                                        ie,
+                                        item_view,
+                                        &inline_ctx,
+                                        row.urgency,
                                     );
-                                }
-
-                                if let Some(defer) = &row.effective_defer_at {
-                                    let label = format!(
-                                        "推迟 {}",
-                                        format_compact_schedule(defer, "00:00", ref_year)
-                                    );
-                                    bubble |= meta_inline_item(
-                                        ui,
-                                        IconName::Clock,
-                                        &label,
-                                        palette.selected_meta_fg,
-                                        false,
-                                    );
-                                }
-
-                                if let Some(planned) = &row.effective_planned_at {
-                                    let label = format!(
-                                        "计划 {}",
-                                        format_compact_schedule(planned, "00:00", ref_year)
-                                    );
-                                    let planned_color = if palette.is_dark {
-                                        Color::hex(0x38BDF8)
+                                    if chips_res.any_clicked {
+                                        interacted_control = true;
+                                    }
+                                    for commit in chips_res.commits {
+                                        enhanced_actions
+                                            .push(PerspectiveEnhancedAction::InlineCommit(commit));
+                                    }
+                                    for planned_commit in ie.take_planned_commits() {
+                                        enhanced_actions.push(
+                                            PerspectiveEnhancedAction::InlinePlannedCommit(
+                                                planned_commit,
+                                            ),
+                                        );
+                                    }
+                                } else {
+                                    let proj_label =
+                                        row.project_path.as_deref().unwrap_or("收件箱");
+                                    let proj_color = if row.project_path.is_some() {
+                                        palette.selected_meta_fg
                                     } else {
-                                        Color::hex(0x0284C7)
+                                        palette.selected_placeholder_fg
                                     };
                                     bubble |= meta_inline_item(
                                         ui,
-                                        IconName::Calendar,
-                                        &label,
-                                        planned_color,
+                                        IconName::Folders,
+                                        proj_label,
+                                        proj_color,
                                         false,
                                     );
-                                }
 
-                                if let Some(due) = &row.effective_due_at {
-                                    let compact = format_compact_schedule(due, "23:59", ref_year);
-                                    if !is_closed && row.urgency == TaskUrgency::DueSoon {
-                                        bubble |= due_soon_schedule_chip(
-                                            ui, palette, &compact, true, true,
+                                    for tag in row.tag_titles.iter().take(4) {
+                                        render_tag_capsule(ui, palette, tag, true);
+                                    }
+                                    if row.tag_titles.len() > 4 {
+                                        render_tag_capsule(
+                                            ui,
+                                            palette,
+                                            &format!("+{}", row.tag_titles.len() - 4),
+                                            true,
                                         );
-                                    } else {
-                                        let label = format!("截止 {compact}");
-                                        let color = match row.urgency {
-                                            TaskUrgency::Overdue => palette.overdue,
-                                            TaskUrgency::DueSoon => palette.due_soon,
-                                            TaskUrgency::None => palette.selected_meta_fg,
+                                    }
+
+                                    if let Some(defer) = &row.effective_defer_at {
+                                        let label = format!(
+                                            "推迟 {}",
+                                            format_compact_schedule(defer, "00:00", ref_year)
+                                        );
+                                        bubble |= meta_inline_item(
+                                            ui,
+                                            IconName::Clock,
+                                            &label,
+                                            palette.selected_meta_fg,
+                                            false,
+                                        );
+                                    }
+
+                                    if let Some(planned) = &row.effective_planned_at {
+                                        let label = format!(
+                                            "计划 {}",
+                                            format_compact_schedule(planned, "00:00", ref_year)
+                                        );
+                                        let planned_color = if palette.is_dark {
+                                            Color::hex(0x38BDF8)
+                                        } else {
+                                            Color::hex(0x0284C7)
                                         };
                                         bubble |= meta_inline_item(
                                             ui,
                                             IconName::Calendar,
                                             &label,
-                                            color,
-                                            row.urgency != TaskUrgency::None,
+                                            planned_color,
+                                            false,
                                         );
+                                    }
+
+                                    if let Some(due) = &row.effective_due_at {
+                                        let compact =
+                                            format_compact_schedule(due, "23:59", ref_year);
+                                        if !is_closed && row.urgency == TaskUrgency::DueSoon {
+                                            bubble |= due_soon_schedule_chip(
+                                                ui, palette, &compact, true, true,
+                                            );
+                                        } else {
+                                            let label = format!("截止 {compact}");
+                                            let color = match row.urgency {
+                                                TaskUrgency::Overdue => palette.overdue,
+                                                TaskUrgency::DueSoon => palette.due_soon,
+                                                TaskUrgency::None => palette.selected_meta_fg,
+                                            };
+                                            bubble |= meta_inline_item(
+                                                ui,
+                                                IconName::Calendar,
+                                                &label,
+                                                color,
+                                                row.urgency != TaskUrgency::None,
+                                            );
+                                        }
                                     }
                                 }
 
@@ -2778,14 +3594,114 @@ fn render_perspective_task_row(
                                 }
                             });
 
-                        // Row 3: note preview line
-                        if let Some(preview) = first_note_line(row.note.as_deref()) {
-                            ui.row().w_fill().pl(32).children(|ui| {
+                        // Row 3: Fluid Outline in-place multiline note editor or single-line preview
+                        let mut is_editing_note = false;
+                        if let (Some(e), Some(item_view)) =
+                            (enhanced.as_deref_mut(), resolved_item.as_ref())
+                            && let Some(ie) = e.inline_edit.as_deref_mut()
+                        {
+                            let note_res = ui.row().w_fill().pl(note_extra_pl).children(|ui| {
+                                render_inline_note_slot(ui, palette, ie, item_view, false)
+                            });
+                            for commit in note_res.commits {
+                                enhanced_actions
+                                    .push(PerspectiveEnhancedAction::InlineCommit(commit));
+                            }
+                            is_editing_note = note_res.editing;
+                            if note_res.editing || note_res.response.clicked() {
+                                interacted_control = true;
+                            }
+                        } else if let Some(preview) = first_note_line(row.note.as_deref()) {
+                            ui.row().w_fill().pl(row2_pl).children(|ui| {
                                 ui.text(preview)
                                     .text_size(12)
                                     .text_color(palette.selected_meta_fg)
                                     .truncate();
                             });
+                        }
+
+                        // Row 3B: Clickable note hyperlink capsules (`OPT-24` / `OPT-08`)
+                        if is_enhanced && !is_note_expanded {
+                            let active_note_text = enhanced
+                                .as_deref()
+                                .and_then(|e| e.inline_edit.as_deref())
+                                .and_then(|ie| ie.note_session())
+                                .filter(|s| s.task_id == row.task_id)
+                                .map(|s| s.draft.as_str())
+                                .or(row.note.as_deref());
+                            let note_urls =
+                                active_note_text.map(extract_note_urls).unwrap_or_default();
+                            if !note_urls.is_empty() {
+                                ui.row().w_fill().pl(row2_pl).children(|ui| {
+                                    let pills = render_note_link_pills_with_palette(
+                                        ui,
+                                        palette,
+                                        (
+                                            "persp_selected_note_links",
+                                            group_id,
+                                            row_in_group,
+                                            row.task_id,
+                                        ),
+                                        &note_urls,
+                                        true,
+                                        false,
+                                    );
+                                    if let Some(url) = pills.clicked_url {
+                                        interacted_control = true;
+                                        enhanced_actions
+                                            .push(PerspectiveEnhancedAction::OpenNoteUrl(url));
+                                    }
+                                });
+                            }
+                        }
+
+                        // Row 4: Inline expanded multiline note reading card when toggled via note icon
+                        if is_note_expanded
+                            && !is_editing_note
+                            && let Some(note_text) =
+                                row.note.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            let card_res = render_inline_expanded_note_card_with_palette(
+                                ui,
+                                palette,
+                                row.task_id,
+                                note_text,
+                                true,
+                                note_extra_pl + DEFAULT_EXPANDED_NOTE_INDENT,
+                                false,
+                            );
+                            if card_res.card_response.clicked() || card_res.action.is_some() {
+                                interacted_control = true;
+                            }
+                            if let Some(note_act) = card_res.action {
+                                match note_act {
+                                    ExpandedNoteCardAction::OpenUrl(url) => {
+                                        enhanced_actions
+                                            .push(PerspectiveEnhancedAction::OpenNoteUrl(url));
+                                    }
+                                    ExpandedNoteCardAction::Collapse(tid) => {
+                                        enhanced_actions.push(
+                                            PerspectiveEnhancedAction::ToggleExpandedNote(tid),
+                                        );
+                                    }
+                                    ExpandedNoteCardAction::EditNote(tid) => {
+                                        if let Some(e) = enhanced.as_deref_mut()
+                                            && let Some(ie) = e.inline_edit.as_deref_mut()
+                                        {
+                                            for commit in
+                                                ie.begin_note_edit(tid, row.note.as_deref())
+                                            {
+                                                enhanced_actions.push(
+                                                    PerspectiveEnhancedAction::InlineCommit(commit),
+                                                );
+                                            }
+                                        }
+                                        enhanced_actions.push(
+                                            PerspectiveEnhancedAction::ToggleExpandedNote(tid),
+                                        );
+                                    }
+                                }
+                            }
                         }
 
                         bubble
@@ -2794,38 +3710,94 @@ fn render_perspective_task_row(
         );
 
         if let Some(cm) = context_menu
+            && !interacted_control
             && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
         {
             row_action = Some(PerspectiveUiAction::ContextMenuTask {
                 task_id: row.task_id,
                 anchor,
             });
-        } else if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
-            row_action = Some(PerspectiveUiAction::SelectTask(row.task_id));
+        } else if row_action.is_none()
+            && !interacted_control
+            && (card_resp.clicked() || bubble_clicked)
+        {
+            if is_enhanced {
+                let modifiers = ClickModifiers {
+                    ctrl_or_cmd: ui.input().command,
+                    shift: ui.input().shift,
+                };
+                enhanced_actions.push(PerspectiveEnhancedAction::SelectTaskWithModifiers {
+                    task_id: row.task_id,
+                    modifiers,
+                });
+            } else {
+                row_action = Some(PerspectiveUiAction::SelectTask(row.task_id));
+            }
         }
     } else {
-        let has_secondary_meta = row.project_path.is_some()
-            || !row.tag_titles.is_empty()
-            || row.effective_defer_at.is_some()
-            || row.effective_due_at.is_some()
-            || row.estimated_minutes.is_some()
-            || row.repeat_rule.is_some();
+        let show_project = match row_field_visibility {
+            Some(vis) => vis.should_show_project(true),
+            None => true,
+        };
+        let show_tags = row_field_visibility.is_none_or(|vis| vis.show_tags);
+        let show_duration = row_field_visibility.is_none_or(|vis| vis.show_estimated_minutes);
+        let show_defer = row_field_visibility.is_none_or(|vis| vis.show_defer_date);
+
+        let has_secondary_meta = grace_entry.is_none()
+            && ((show_project && row.project_path.is_some())
+                || (show_tags && !row.tag_titles.is_empty())
+                || (show_defer && row.effective_defer_at.is_some())
+                || row.effective_planned_at.is_some()
+                || row.effective_due_at.is_some()
+                || (show_duration && row.estimated_minutes.is_some())
+                || row.repeat_rule.is_some());
+
+        let grace_tint = grace_entry.map(|entry| {
+            grace_row_style_with_palette(palette, entry.closed_status, false).row_tint
+        });
+        let multi_select_bg = is_multi_selected.then_some(palette.selected_card_bg);
+        let row_bg = multi_select_bg.or(grace_tint);
+        let line2_pl = if show_hierarchy_gutter { 52.0 } else { 32.0 };
 
         let (bubble_clicked, row_resp) = ui.key(
             ("persp_row_body", group_id, row_in_group, row.task_id),
             |ui| {
                 ui.column()
                     .w_fill()
-                    .px(14)
+                    .pl(14.0 + indent_px)
+                    .pr(14)
                     .py(8)
                     .gap(3)
                     .rounded(8)
-                    .hover(|s| s.bg(palette.row_hover))
+                    .when_some(row_bg, |s, bg| s.bg(bg))
+                    .when(is_multi_selected, |s| s.border(1, multi_select_border))
+                    .when(!is_multi_selected, |s| s.hover(|h| h.bg(palette.row_hover)))
                     .children_with_response(|ui| {
                         let mut bubble = false;
 
-                        // Line 1: completion circle + title + availability badge + flag button
-                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                        // Line 1: optional disclosure chevron + status circle + title/grace +
+                        // progress pill + grace controls/availability + inherited flag + note + flag
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            if show_hierarchy_gutter {
+                                let (chev_toggled, _) =
+                                    render_subtask_disclosure_chevron_with_title(
+                                        ui,
+                                        row.task_id,
+                                        &row.title,
+                                        row.subtask_count > 0,
+                                        is_subtask_collapsed,
+                                        palette,
+                                    );
+                                if chev_toggled {
+                                    interacted_control = true;
+                                    enhanced_actions.push(
+                                        PerspectiveEnhancedAction::ToggleSubtaskCollapse(
+                                            row.task_id,
+                                        ),
+                                    );
+                                }
+                            }
+
                             if ui.key(
                                 ("persp_complete", group_id, row_in_group, row.task_id),
                                 |ui| {
@@ -2839,21 +3811,63 @@ fn render_perspective_task_row(
                                     .0
                                 },
                             ) {
+                                interacted_control = true;
                                 row_action =
                                     Some(PerspectiveUiAction::ToggleTaskComplete(row.task_id));
                             }
 
-                            ui.text(&row.title)
-                                .text_size(14)
-                                .text_color(if is_closed || is_blocked {
-                                    palette.text_muted
-                                } else {
-                                    palette.text_primary
-                                })
-                                .w_fill()
-                                .truncate();
+                            if let Some(entry) = grace_entry {
+                                let title_resp = render_grace_title_with_palette(
+                                    ui,
+                                    palette,
+                                    &row.title,
+                                    entry.closed_status,
+                                    false,
+                                    false,
+                                );
+                                if title_resp.clicked() {
+                                    bubble = true;
+                                }
+                            } else {
+                                ui.text(&row.title)
+                                    .text_size(14)
+                                    .text_color(if is_closed || is_blocked {
+                                        palette.text_muted
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .w_fill()
+                                    .truncate();
+                            }
 
-                            render_availability_badge(ui, palette, accent, row);
+                            if row.subtask_count > 0
+                                && render_subtask_progress_pill(
+                                    ui,
+                                    row.completed_subtask_count,
+                                    row.subtask_count,
+                                    is_subtask_collapsed,
+                                    palette,
+                                )
+                            {
+                                interacted_control = true;
+                                enhanced_actions.push(
+                                    PerspectiveEnhancedAction::ToggleSubtaskCollapse(row.task_id),
+                                );
+                            }
+
+                            if let Some(entry) = grace_entry {
+                                let (grace_act, _) = render_grace_row_controls_with_palette(
+                                    ui, palette, entry, &row.title, false,
+                                );
+                                if matches!(grace_act, Some(CleanUpUiAction::RevertTask(_))) {
+                                    interacted_control = true;
+                                    enhanced_actions.push(
+                                        PerspectiveEnhancedAction::RevertGraceTask(row.task_id),
+                                    );
+                                }
+                            } else {
+                                render_availability_badge(ui, palette, accent, row);
+                            }
 
                             if !row.flagged && row.inherited_flagged {
                                 bubble |= inherited_flag_chip(
@@ -2864,29 +3878,49 @@ fn render_perspective_task_row(
                                 );
                             }
 
+                            if has_note && expanded_notes_enabled {
+                                let (note_toggled, _) = note_expand_toggle_button(
+                                    ui,
+                                    palette,
+                                    row.task_id,
+                                    true,
+                                    is_note_expanded,
+                                    false,
+                                    false,
+                                );
+                                if note_toggled {
+                                    interacted_control = true;
+                                    enhanced_actions.push(
+                                        PerspectiveEnhancedAction::ToggleExpandedNote(row.task_id),
+                                    );
+                                }
+                            }
+
                             if ui.key(("persp_flag", group_id, row_in_group, row.task_id), |ui| {
                                 perspective_flag_button(ui, palette, row)
                             }) {
+                                interacted_control = true;
                                 row_action = Some(PerspectiveUiAction::ToggleTaskFlag(row.task_id));
                             }
                         });
 
-                        // Line 2: compact inline metadata (kept DOM-lean for 5,000-row a11y budget)
+                        // Line 2: compact inline metadata (kept DOM-lean for 5,000-row a11y budget
+                        // while honoring `RowFieldVisibility` when provided).
                         if has_secondary_meta {
                             ui.row()
                                 .w_fill()
-                                .pl(32)
+                                .pl(line2_pl)
                                 .gap(8)
                                 .items_center()
                                 .children(|ui| {
-                                    if let Some(proj) = &row.project_path {
+                                    if show_project && let Some(proj) = &row.project_path {
                                         ui.text(proj)
                                             .text_size(11)
                                             .text_color(palette.text_muted)
                                             .truncate();
                                     }
 
-                                    if !row.tag_titles.is_empty() {
+                                    if show_tags && !row.tag_titles.is_empty() {
                                         let visible_tags = if row.tag_titles.len() <= 2 {
                                             row.tag_titles.join(" · ")
                                         } else {
@@ -2900,7 +3934,7 @@ fn render_perspective_task_row(
                                         render_tag_capsule(ui, palette, &visible_tags, false);
                                     }
 
-                                    if let Some(defer) = &row.effective_defer_at {
+                                    if show_defer && let Some(defer) = &row.effective_defer_at {
                                         ui.text(format!(
                                             "推迟 {}",
                                             format_compact_schedule(defer, "00:00", ref_year)
@@ -2946,7 +3980,7 @@ fn render_perspective_task_row(
                                         }
                                     }
 
-                                    if let Some(mins) = row.estimated_minutes {
+                                    if show_duration && let Some(mins) = row.estimated_minutes {
                                         ui.text(format_duration_short(mins))
                                             .text_size(11)
                                             .text_color(palette.text_muted);
@@ -2961,6 +3995,64 @@ fn render_perspective_task_row(
                                 });
                         }
 
+                        // Line 3: Inline expanded multiline note reading card (`OPT-24` / `OPT-08`)
+                        if is_note_expanded
+                            && let Some(note_text) =
+                                row.note.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            let card_res = render_inline_expanded_note_card_with_palette(
+                                ui,
+                                palette,
+                                row.task_id,
+                                note_text,
+                                false,
+                                if show_hierarchy_gutter {
+                                    DEFAULT_EXPANDED_NOTE_INDENT + 20.0
+                                } else {
+                                    DEFAULT_EXPANDED_NOTE_INDENT
+                                },
+                                false,
+                            );
+                            if card_res.card_response.clicked() || card_res.action.is_some() {
+                                interacted_control = true;
+                            }
+                            if let Some(note_act) = card_res.action {
+                                match note_act {
+                                    ExpandedNoteCardAction::OpenUrl(url) => {
+                                        enhanced_actions
+                                            .push(PerspectiveEnhancedAction::OpenNoteUrl(url));
+                                    }
+                                    ExpandedNoteCardAction::Collapse(tid) => {
+                                        enhanced_actions.push(
+                                            PerspectiveEnhancedAction::ToggleExpandedNote(tid),
+                                        );
+                                    }
+                                    ExpandedNoteCardAction::EditNote(tid) => {
+                                        if let Some(e) = enhanced
+                                            && let Some(ie) = e.inline_edit.as_deref_mut()
+                                        {
+                                            for commit in
+                                                ie.begin_note_edit(tid, row.note.as_deref())
+                                            {
+                                                enhanced_actions.push(
+                                                    PerspectiveEnhancedAction::InlineCommit(commit),
+                                                );
+                                            }
+                                        }
+                                        enhanced_actions.push(
+                                            PerspectiveEnhancedAction::SelectTaskWithModifiers {
+                                                task_id: tid,
+                                                modifiers: ClickModifiers::plain(),
+                                            },
+                                        );
+                                        enhanced_actions.push(
+                                            PerspectiveEnhancedAction::ToggleExpandedNote(tid),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         bubble
                     })
             },
@@ -2970,14 +4062,29 @@ fn render_perspective_task_row(
             ui.set_cursor(CursorIcon::Pointer);
         }
         if let Some(cm) = context_menu
+            && !interacted_control
             && let Some(anchor) = context_menu_trigger_point(ui, &row_resp, cm, false)
         {
             row_action = Some(PerspectiveUiAction::ContextMenuTask {
                 task_id: row.task_id,
                 anchor,
             });
-        } else if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
-            row_action = Some(PerspectiveUiAction::SelectTask(row.task_id));
+        } else if row_action.is_none()
+            && !interacted_control
+            && (row_resp.clicked() || bubble_clicked)
+        {
+            if is_enhanced {
+                let modifiers = ClickModifiers {
+                    ctrl_or_cmd: ui.input().command,
+                    shift: ui.input().shift,
+                };
+                enhanced_actions.push(PerspectiveEnhancedAction::SelectTaskWithModifiers {
+                    task_id: row.task_id,
+                    modifiers,
+                });
+            } else {
+                row_action = Some(PerspectiveUiAction::SelectTask(row.task_id));
+            }
         }
     }
 
@@ -3191,7 +4298,7 @@ mod tests {
 
     use chrono::{FixedOffset, NaiveDate};
     use cpui::accesskit::{NodeId, Rect as AccessRect, Role};
-    use cpui::{App, Context, Locale, Offscreen, Theme, Ui};
+    use cpui::{App, Context, Key, Locale, Offscreen, Theme, Ui};
     use fovea_core::{
         BlockReason, CreateProjectInput, CreateTaskInput, DOABLE_TODAY_TITLE, DateBucket,
         EstimateCondition, InheritanceSource, PerspectiveContext, PerspectiveGroupBy,
@@ -3203,12 +4310,16 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        PerspectiveGroupView, PerspectiveOutlineItem, PerspectivePresetKind, PerspectiveSelection,
-        PerspectiveTaskRow, PerspectiveUiAction, PerspectiveUiModel, PerspectiveUiState,
-        VirtualPerspectiveRow, compute_perspective_virtual_slice, flatten_perspective_rows,
-        format_rule_summary_zh, format_spec_layout_summary_zh, perspective_group_id,
-        render_perspective_outline, render_perspective_outline_with_appear_hook,
-        render_perspective_stage,
+        CleanUpGraceState, ClickModifiers, ExpandedNotesState, GraceEntry, InlineEditCommit,
+        InlineOutlineState, PerspectiveEnhancedAction, PerspectiveGroupView,
+        PerspectiveOutlineItem, PerspectivePresetKind, PerspectiveSelection,
+        PerspectiveStageEnhancedCtx, PerspectiveTaskRow, PerspectiveUiAction, PerspectiveUiModel,
+        PerspectiveUiState, RowFieldVisibility, SubtaskTreeState, VirtualPerspectiveRow,
+        compute_perspective_virtual_slice, filter_visible_perspective_group_indices,
+        flatten_perspective_rows, format_rule_summary_zh, format_spec_layout_summary_zh,
+        perspective_allows_hierarchy, perspective_group_id, render_perspective_outline,
+        render_perspective_outline_with_appear_hook, render_perspective_stage,
+        render_perspective_stage_enhanced,
     };
 
     struct PerspectiveHarness {
@@ -3354,6 +4465,10 @@ mod tests {
             flag_inheritance_source: None,
             urgency: TaskUrgency::DueSoon,
             is_action_group: false,
+            parent_task_id: None,
+            depth: 0,
+            subtask_count: 0,
+            completed_subtask_count: 0,
         }
     }
 
@@ -4153,6 +5268,10 @@ mod tests {
                     flag_inheritance_source: None,
                     urgency: TaskUrgency::None,
                     is_action_group: false,
+                    parent_task_id: None,
+                    depth: 0,
+                    subtask_count: 0,
+                    completed_subtask_count: 0,
                 });
             }
             groups.push(PerspectiveGroupView {
@@ -4324,5 +5443,746 @@ mod tests {
         );
         assert_eq!(model.active_title, DOABLE_TODAY_TITLE);
         assert_eq!(model.total_matched_tasks, 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-23 / OPT-24 / OPT-25 Cross-View Consistency Tests
+    // -----------------------------------------------------------------------
+
+    struct EnhancedPerspectiveHarness {
+        model: PerspectiveUiModel,
+        state: PerspectiveUiState,
+        selected_task_ids: HashSet<Uuid>,
+        cleanup_grace: CleanUpGraceState,
+        inline_edit: InlineOutlineState,
+        projects: Vec<fovea_core::ProjectSummary>,
+        tags: Vec<fovea_core::TagSummary>,
+        task_items: Vec<fovea_core::TaskItemView>,
+        expanded_notes: ExpandedNotesState,
+        row_field_visibility: Option<RowFieldVisibility>,
+        subtask_tree: SubtaskTreeState,
+        actions: Vec<PerspectiveUiAction>,
+        enhanced_actions: Vec<PerspectiveEnhancedAction>,
+    }
+
+    impl EnhancedPerspectiveHarness {
+        fn new(model: PerspectiveUiModel) -> Self {
+            Self {
+                model,
+                state: PerspectiveUiState::default(),
+                selected_task_ids: HashSet::new(),
+                cleanup_grace: CleanUpGraceState::default(),
+                inline_edit: InlineOutlineState::new(),
+                projects: Vec::new(),
+                tags: Vec::new(),
+                task_items: Vec::new(),
+                expanded_notes: ExpandedNotesState::new(),
+                row_field_visibility: None,
+                subtask_tree: SubtaskTreeState::new(),
+                actions: Vec::new(),
+                enhanced_actions: Vec::new(),
+            }
+        }
+    }
+
+    impl App for EnhancedPerspectiveHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let mut ctx = PerspectiveStageEnhancedCtx::new()
+                .with_selected_task_ids(&self.selected_task_ids)
+                .with_cleanup_grace(&self.cleanup_grace)
+                .with_inline_edit(
+                    &mut self.inline_edit,
+                    &self.projects,
+                    &self.tags,
+                    &self.task_items,
+                    2,
+                )
+                .with_expanded_notes(&self.expanded_notes)
+                .with_subtask_tree(&self.subtask_tree);
+            if let Some(vis) = self.row_field_visibility {
+                ctx = ctx.with_row_field_visibility(vis);
+            }
+            let out = render_perspective_stage_enhanced(ui, &self.model, &mut self.state, &mut ctx);
+            self.actions.extend(out.actions);
+            self.enhanced_actions.extend(out.enhanced_actions);
+        }
+    }
+
+    fn click_enhanced_with_mods(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        harness: &mut EnhancedPerspectiveHarness,
+        bounds: AccessRect,
+        command: bool,
+        shift: bool,
+    ) {
+        let center = (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.command = command;
+        ctx.input.shift = shift;
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(target, harness).drawn);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(target, harness).drawn);
+        ctx.input.released = false;
+        ctx.input.command = false;
+        ctx.input.shift = false;
+    }
+
+    fn double_click_enhanced(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        harness: &mut EnhancedPerspectiveHarness,
+        bounds: AccessRect,
+    ) {
+        let center = (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        for _ in 0..2 {
+            ctx.input.pointer = Some(center);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            assert!(ctx.frame(target, harness).drawn);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(target, harness).drawn);
+            ctx.input.released = false;
+        }
+    }
+
+    #[test]
+    fn perspective_hierarchy_rules_and_group_pruning_unit_checks() {
+        let manual_project = PerspectiveSpec {
+            rule: PerspectiveRule::Status(StatusCondition::Remaining),
+            group_by: PerspectiveGroupBy::Project,
+            sort_by: PerspectiveSortBy::Manual,
+            sort_order: SortOrder::Asc,
+        };
+        assert!(perspective_allows_hierarchy(&manual_project));
+
+        let manual_flat = PerspectiveSpec {
+            rule: PerspectiveRule::Status(StatusCondition::Remaining),
+            group_by: PerspectiveGroupBy::None,
+            sort_by: PerspectiveSortBy::Manual,
+            sort_order: SortOrder::Asc,
+        };
+        assert!(perspective_allows_hierarchy(&manual_flat));
+
+        let sorted_by_due = PerspectiveSpec {
+            rule: PerspectiveRule::Status(StatusCondition::Remaining),
+            group_by: PerspectiveGroupBy::Project,
+            sort_by: PerspectiveSortBy::Due,
+            sort_order: SortOrder::Asc,
+        };
+        assert!(!perspective_allows_hierarchy(&sorted_by_due));
+
+        let grouped_by_tag = PerspectiveSpec {
+            rule: PerspectiveRule::Status(StatusCondition::Remaining),
+            group_by: PerspectiveGroupBy::Tag,
+            sort_by: PerspectiveSortBy::Manual,
+            sort_order: SortOrder::Asc,
+        };
+        assert!(!perspective_allows_hierarchy(&grouped_by_tag));
+
+        // Pre-order pruning hides nested descendants of present collapsed parent, while orphan
+        // subtasks whose collapsed parent is absent stay safely visible.
+        let p_id = Uuid::new_v4();
+        let c1_id = Uuid::new_v4();
+        let gc_id = Uuid::new_v4();
+        let missing_parent_id = Uuid::new_v4();
+        let orphan_id = Uuid::new_v4();
+
+        let rows = vec![
+            sample_task_row(p_id, "父行动组").with_subtask_hierarchy(None, 0, 2, 1),
+            sample_task_row(c1_id, "子任务 A").with_subtask_hierarchy(Some(p_id), 1, 1, 0),
+            sample_task_row(gc_id, "孙任务 A1").with_subtask_hierarchy(Some(c1_id), 2, 0, 0),
+            sample_task_row(orphan_id, "孤儿子任务").with_subtask_hierarchy(
+                Some(missing_parent_id),
+                1,
+                0,
+                0,
+            ),
+        ];
+
+        let mut tree = SubtaskTreeState::new();
+        tree.collapse(p_id);
+        tree.collapse(missing_parent_id);
+
+        let visible = filter_visible_perspective_group_indices(&rows, &tree);
+        assert_eq!(visible, vec![0, 3]);
+
+        // Hydrated TaskItemView preserves hierarchy fields on PerspectiveTaskRow::from_task_item.
+        let mut storage = Storage::open_in_memory().unwrap();
+        let parent = storage
+            .create_task(CreateTaskInput {
+                title: "父级动作组".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let child = storage
+            .create_task(CreateTaskInput {
+                title: "子动作 1".to_string(),
+                parent_task_id: Some(parent.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        storage
+            .set_task_status(child.id, TaskLifecycleStatus::Completed)
+            .unwrap();
+        let _child2 = storage
+            .create_task(CreateTaskInput {
+                title: "子动作 2".to_string(),
+                parent_task_id: Some(parent.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let all = storage.list_workspace_tasks_at(sample_now()).unwrap();
+        let parent_view = all.iter().find(|it| it.task.id == parent.id).unwrap();
+        let row = PerspectiveTaskRow::from_task_item(parent_view, None, sample_now(), 2);
+        assert_eq!(row.subtask_count, 2);
+        assert_eq!(row.completed_subtask_count, 1);
+        assert!(row.is_action_group);
+    }
+
+    #[test]
+    fn headless_perspective_multi_select_modifiers_and_highlight() {
+        let t1 = Uuid::new_v4();
+        let t2 = Uuid::new_v4();
+        let t3 = Uuid::new_v4();
+        let model = PerspectiveUiModel {
+            now_local: sample_now(),
+            active_selection: PerspectiveSelection::BuiltInTodayDoable,
+            active_title: DOABLE_TODAY_TITLE.to_string(),
+            active_icon: None,
+            active_spec: PerspectiveSpec::doable_today(),
+            rule_summary: "状态：可执行".to_string(),
+            layout_summary: "按截止日期 · 按截止日期升序".to_string(),
+            built_in_today_count: 3,
+            custom_perspectives: Vec::new(),
+            total_matched_tasks: 3,
+            groups: vec![PerspectiveGroupView {
+                group_id: "due:today".to_string(),
+                key: PerspectiveGroupKey::Due(DateBucket::Today),
+                title: "今天".to_string(),
+                tasks: vec![
+                    sample_task_row(t1, "透视多选任务 A"),
+                    sample_task_row(t2, "透视多选任务 B"),
+                    sample_task_row(t3, "透视多选任务 C"),
+                ],
+            }],
+            selected_task_id: Some(t1),
+        };
+
+        let mut harness = EnhancedPerspectiveHarness::new(model);
+        harness.selected_task_ids.insert(t1);
+        harness.selected_task_ids.insert(t2);
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Ctrl+Click on row B emits SelectTaskWithModifiers with ctrl_or_cmd = true
+        let b_bounds = find_text_bounds(&ctx, "透视多选任务 B").expect("task B");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(&mut ctx, &mut target, &mut harness, b_bounds, true, false);
+        assert!(
+            harness.enhanced_actions.contains(
+                &PerspectiveEnhancedAction::SelectTaskWithModifiers {
+                    task_id: t2,
+                    modifiers: ClickModifiers::ctrl(),
+                }
+            ),
+            "expected Ctrl+Click modifier action, got {:?}",
+            harness.enhanced_actions
+        );
+
+        // Shift+Click on row C emits SelectTaskWithModifiers with shift = true
+        let c_bounds = find_text_bounds(&ctx, "透视多选任务 C").expect("task C");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(&mut ctx, &mut target, &mut harness, c_bounds, false, true);
+        assert!(
+            harness.enhanced_actions.contains(
+                &PerspectiveEnhancedAction::SelectTaskWithModifiers {
+                    task_id: t3,
+                    modifiers: ClickModifiers::shift(),
+                }
+            ),
+            "expected Shift+Click modifier action, got {:?}",
+            harness.enhanced_actions
+        );
+
+        // Legacy SelectTask should not duplicate enhanced selection events
+        assert!(
+            !harness
+                .actions
+                .iter()
+                .any(|a| matches!(a, PerspectiveUiAction::SelectTask(_)))
+        );
+    }
+
+    #[test]
+    fn headless_perspective_cleanup_grace_renders_undo_and_header_pill() {
+        let t_done = Uuid::new_v4();
+        let t_active = Uuid::new_v4();
+        let mut done_row = sample_task_row(t_done, "刚勾选完成的透视任务");
+        done_row.lifecycle_status = TaskLifecycleStatus::Completed;
+
+        let model = PerspectiveUiModel {
+            now_local: sample_now(),
+            active_selection: PerspectiveSelection::BuiltInTodayDoable,
+            active_title: DOABLE_TODAY_TITLE.to_string(),
+            active_icon: None,
+            active_spec: PerspectiveSpec::doable_today(),
+            rule_summary: "状态：可执行".to_string(),
+            layout_summary: "按截止日期 · 按截止日期升序".to_string(),
+            built_in_today_count: 2,
+            custom_perspectives: Vec::new(),
+            total_matched_tasks: 2,
+            groups: vec![PerspectiveGroupView {
+                group_id: "due:today".to_string(),
+                key: PerspectiveGroupKey::Due(DateBucket::Today),
+                title: "今天".to_string(),
+                tasks: vec![done_row, sample_task_row(t_active, "仍在进行的透视任务")],
+            }],
+            selected_task_id: None,
+        };
+
+        let mut harness = EnhancedPerspectiveHarness::new(model);
+        let now_inst = std::time::Instant::now();
+        harness.cleanup_grace.record_closed(
+            GraceEntry::new(t_done, TaskLifecycleStatus::Completed, now_inst),
+            fovea_core::TaskViewFilter::Remaining,
+        );
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Grace row displays "已完成" badge and clickable `[撤回]` button.
+        assert!(has_text(&ctx, "已完成"));
+        let undo_bounds = find_node_bounds(&ctx, Role::Button, "撤回：刚勾选完成的透视任务")
+            .expect("row undo micro-capsule");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            undo_bounds,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::RevertGraceTask(t_done))
+        );
+
+        // Header Clean Up capsule emits CleanUpGraceNow.
+        let cleanup_bounds =
+            find_node_bounds(&ctx, Role::Button, "清理已完成项 (1)").expect("header cleanup pill");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            cleanup_bounds,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::CleanUpGraceNow)
+        );
+    }
+
+    #[test]
+    fn headless_perspective_inline_edit_title_note_and_chips() {
+        let t1 = Uuid::new_v4();
+        let mut storage = Storage::open_in_memory().unwrap();
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "目标迁移项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+        let created = storage
+            .create_task(CreateTaskInput {
+                title: "原地可编辑透视任务".to_string(),
+                note: Some("旧备注第一行".to_string()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let _ = t1;
+        let all_tasks = storage.list_workspace_tasks_at(sample_now()).unwrap();
+        let all_projects = storage.list_projects(false).unwrap();
+        let all_tags = storage.list_tags(true).unwrap();
+
+        let row = PerspectiveTaskRow::from_task_item(&all_tasks[0], None, sample_now(), 2);
+        let model = PerspectiveUiModel {
+            now_local: sample_now(),
+            active_selection: PerspectiveSelection::BuiltInTodayDoable,
+            active_title: DOABLE_TODAY_TITLE.to_string(),
+            active_icon: None,
+            active_spec: PerspectiveSpec::doable_today(),
+            rule_summary: "状态：可执行".to_string(),
+            layout_summary: "按项目 · 手动顺序".to_string(),
+            built_in_today_count: 1,
+            custom_perspectives: Vec::new(),
+            total_matched_tasks: 1,
+            groups: vec![PerspectiveGroupView {
+                group_id: "inbox".to_string(),
+                key: PerspectiveGroupKey::Inbox,
+                title: "收件箱".to_string(),
+                tasks: vec![row],
+            }],
+            selected_task_id: Some(created.id),
+        };
+
+        let mut harness = EnhancedPerspectiveHarness::new(model);
+        harness.projects = all_projects;
+        harness.tags = all_tags;
+        harness.task_items = all_tasks;
+
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(1020.0, 720.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // 1. Double-clicking the selected title activates inline TextInput editing.
+        let title_bounds =
+            find_text_bounds(&ctx, "原地可编辑透视任务").expect("selected static title");
+        double_click_enhanced(&mut ctx, &mut target, &mut harness, title_bounds);
+        assert!(
+            harness.inline_edit.is_editing_title(created.id),
+            "double-click should start inline title session"
+        );
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.state.has_focused_input);
+
+        // Modify draft and press Enter to commit Title.
+        harness.inline_edit.title_session_mut().unwrap().draft = "原地已改名透视任务".to_string();
+        harness.enhanced_actions.clear();
+        ctx.input.keys.push(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        ctx.input.keys.clear();
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::InlineCommit(
+                    InlineEditCommit::Title {
+                        task_id: created.id,
+                        title: "原地已改名透视任务".to_string(),
+                    }
+                )),
+            "expected InlineCommit::Title, got {:?}",
+            harness.enhanced_actions
+        );
+
+        // 2. Clicking the note preview opens inline multiline Textarea; clicking 完成 commits Note.
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let note_bounds = find_text_bounds(&ctx, "旧备注第一行").expect("collapsed note row");
+        click_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            note_bounds,
+            false,
+            false,
+        );
+        assert!(harness.inline_edit.is_editing_note(created.id));
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        harness.inline_edit.note_session_mut().unwrap().draft =
+            "新备注第一行\n第二行详情".to_string();
+        let done_bounds = find_node_bounds(&ctx, Role::Button, "完成行内备注编辑")
+            .expect("inline note done button");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            done_bounds,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::InlineCommit(
+                    InlineEditCommit::Note {
+                        task_id: created.id,
+                        note: "新备注第一行\n第二行详情".to_string(),
+                    }
+                ))
+        );
+
+        // 3. Clicking the inline Project chip opens the anchored project picker and emits Project commit.
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let proj_chip =
+            find_node_bounds(&ctx, Role::Button, "行内编辑所属项目").expect("inline project chip");
+        click_enhanced_with_mods(&mut ctx, &mut target, &mut harness, proj_chip, false, false);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let proj_opt = find_node_bounds(&ctx, Role::Button, "选择项目：目标迁移项目")
+            .expect("project option in inline popover");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(&mut ctx, &mut target, &mut harness, proj_opt, false, false);
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::InlineCommit(
+                    InlineEditCommit::Project {
+                        task_id: created.id,
+                        project_id: Some(proj.id),
+                    }
+                ))
+        );
+    }
+
+    #[test]
+    fn headless_perspective_note_expand_url_pill_and_row_field_visibility() {
+        let t1 = Uuid::new_v4();
+        let mut row = sample_task_row(t1, "带链接备注的透视任务");
+        row.note =
+            Some("参考文档：https://www.omnigroup.com/omnifocus\n第二行补充说明".to_string());
+        row.project_path = Some("产品规划".to_string());
+        row.tag_titles = vec!["深度工作".to_string()];
+        row.estimated_minutes = Some(30);
+
+        let model = PerspectiveUiModel {
+            now_local: sample_now(),
+            active_selection: PerspectiveSelection::BuiltInTodayDoable,
+            active_title: DOABLE_TODAY_TITLE.to_string(),
+            active_icon: None,
+            active_spec: PerspectiveSpec::doable_today(),
+            rule_summary: "状态：可执行".to_string(),
+            layout_summary: "按项目 · 手动顺序".to_string(),
+            built_in_today_count: 1,
+            custom_perspectives: Vec::new(),
+            total_matched_tasks: 1,
+            groups: vec![PerspectiveGroupView {
+                group_id: "all".to_string(),
+                key: PerspectiveGroupKey::All,
+                title: "全部任务".to_string(),
+                tasks: vec![row],
+            }],
+            selected_task_id: None,
+        };
+
+        let mut harness = EnhancedPerspectiveHarness::new(model);
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Default RowFieldVisibility shows project, tags, and duration.
+        assert!(has_text(&ctx, "产品规划"));
+        assert!(has_text(&ctx, "深度工作"));
+        assert!(has_text(&ctx, "30m"));
+
+        // Click note expand icon -> emits ToggleExpandedNote(t1).
+        let note_btn =
+            find_node_bounds(&ctx, Role::Button, "展开行内备注").expect("note expand button");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(&mut ctx, &mut target, &mut harness, note_btn, false, false);
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::ToggleExpandedNote(t1))
+        );
+
+        // Expand note in state -> full multiline note & clickable URL link pill appear.
+        harness.expanded_notes.expand(t1);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(has_text(&ctx, "第二行补充说明"));
+        let link_bounds = find_node_bounds(&ctx, Role::Link, "打开链接：omnigroup.com/omnifocus")
+            .expect("URL capsule link");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut harness,
+            link_bounds,
+            false,
+            false,
+        );
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::OpenNoteUrl(
+                    "https://www.omnigroup.com/omnifocus".to_string()
+                ))
+        );
+
+        // Hiding project/tags/duration via RowFieldVisibility immediately updates unselected row.
+        harness.row_field_visibility = Some(RowFieldVisibility {
+            show_project_in_cross_views: false,
+            show_project_always: false,
+            show_tags: false,
+            show_estimated_minutes: false,
+            show_defer_date: false,
+        });
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(!has_text(&ctx, "产品规划"));
+        assert!(!has_text(&ctx, "深度工作"));
+        assert!(!has_text(&ctx, "30m"));
+    }
+
+    #[test]
+    fn headless_perspective_subtask_progress_pill_and_hierarchical_folding() {
+        let p_id = Uuid::new_v4();
+        let c1_id = Uuid::new_v4();
+        let c2_id = Uuid::new_v4();
+
+        let parent = sample_task_row(p_id, "发布验收行动组").with_subtask_hierarchy(None, 0, 5, 2);
+        let child1 =
+            sample_task_row(c1_id, "验收子步骤一").with_subtask_hierarchy(Some(p_id), 1, 0, 0);
+        let child2 =
+            sample_task_row(c2_id, "验收子步骤二").with_subtask_hierarchy(Some(p_id), 1, 0, 0);
+
+        let model = PerspectiveUiModel {
+            now_local: sample_now(),
+            active_selection: PerspectiveSelection::Custom(Uuid::new_v4()),
+            active_title: "项目大纲透视".to_string(),
+            active_icon: None,
+            active_spec: PerspectiveSpec {
+                rule: PerspectiveRule::Status(StatusCondition::Remaining),
+                group_by: PerspectiveGroupBy::Project,
+                sort_by: PerspectiveSortBy::Manual,
+                sort_order: SortOrder::Asc,
+            },
+            rule_summary: "状态：剩余".to_string(),
+            layout_summary: "按项目 · 手动顺序".to_string(),
+            built_in_today_count: 3,
+            custom_perspectives: Vec::new(),
+            total_matched_tasks: 3,
+            groups: vec![PerspectiveGroupView {
+                group_id: "project:demo".to_string(),
+                key: PerspectiveGroupKey::Project(Uuid::new_v4()),
+                title: "核心版本".to_string(),
+                tasks: vec![parent, child1, child2],
+            }],
+            selected_task_id: Some(p_id),
+        };
+
+        let mut harness = EnhancedPerspectiveHarness::new(model);
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Progress pill `2/5` and both children are visible.
+        assert!(has_text(&ctx, "2/5"));
+        assert!(has_text(&ctx, "验收子步骤一"));
+        assert!(has_text(&ctx, "验收子步骤二"));
+
+        // Clicking the disclosure chevron emits ToggleSubtaskCollapse(p_id).
+        let chev = find_node_bounds(&ctx, Role::Button, "折叠子任务：发布验收行动组")
+            .expect("perspective action group chevron");
+        harness.enhanced_actions.clear();
+        click_enhanced_with_mods(&mut ctx, &mut target, &mut harness, chev, false, false);
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::ToggleSubtaskCollapse(p_id))
+        );
+
+        // Collapsing in SubtaskTreeState hides both descendants while keeping `2/5` pill visible.
+        harness.subtask_tree.collapse(p_id);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(has_text(&ctx, "2/5"));
+        assert!(!has_text(&ctx, "验收子步骤一"));
+        assert!(!has_text(&ctx, "验收子步骤二"));
+
+        // Pressing Right arrow on collapsed parent emits ToggleSubtaskCollapse(p_id) to expand.
+        harness.enhanced_actions.clear();
+        ctx.input.keys.push(Key::Right);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        ctx.input.keys.clear();
+        assert!(
+            harness
+                .enhanced_actions
+                .contains(&PerspectiveEnhancedAction::ToggleSubtaskCollapse(p_id))
+        );
+    }
+
+    #[test]
+    fn headless_perspective_enhanced_150dpi_light_dark_and_30_frame_zero_repaint() {
+        let p_id = Uuid::new_v4();
+        let c_id = Uuid::new_v4();
+        let g_id = Uuid::new_v4();
+
+        let mut parent =
+            sample_task_row(p_id, "稳态压测父行动组").with_subtask_hierarchy(None, 0, 4, 2);
+        parent.note = Some("详情请见 https://example.com/spec\n多行备注测试".to_string());
+        let child =
+            sample_task_row(c_id, "稳态压测子任务").with_subtask_hierarchy(Some(p_id), 1, 0, 0);
+        let mut grace_row = sample_task_row(g_id, "缓冲完成任务");
+        grace_row.lifecycle_status = TaskLifecycleStatus::Completed;
+
+        for theme in [Theme::light(), Theme::dark()] {
+            let model = PerspectiveUiModel {
+                now_local: sample_now(),
+                active_selection: PerspectiveSelection::Custom(Uuid::new_v4()),
+                active_title: "150% DPI 稳态验证".to_string(),
+                active_icon: None,
+                active_spec: PerspectiveSpec {
+                    rule: PerspectiveRule::Status(StatusCondition::Remaining),
+                    group_by: PerspectiveGroupBy::Project,
+                    sort_by: PerspectiveSortBy::Manual,
+                    sort_order: SortOrder::Asc,
+                },
+                rule_summary: "状态：剩余".to_string(),
+                layout_summary: "按项目 · 手动顺序".to_string(),
+                built_in_today_count: 3,
+                custom_perspectives: Vec::new(),
+                total_matched_tasks: 3,
+                groups: vec![PerspectiveGroupView {
+                    group_id: "project:steady".to_string(),
+                    key: PerspectiveGroupKey::Project(Uuid::new_v4()),
+                    title: "稳态项目".to_string(),
+                    tasks: vec![parent.clone(), child.clone(), grace_row.clone()],
+                }],
+                selected_task_id: Some(p_id),
+            };
+
+            let mut harness = EnhancedPerspectiveHarness::new(model);
+            harness.selected_task_ids.insert(p_id);
+            harness.selected_task_ids.insert(c_id);
+            harness.expanded_notes.expand(p_id);
+            harness.cleanup_grace.record_closed(
+                GraceEntry::new(
+                    g_id,
+                    TaskLifecycleStatus::Completed,
+                    std::time::Instant::now(),
+                ),
+                fovea_core::TaskViewFilter::Remaining,
+            );
+
+            let mut ctx = headless_context(theme);
+            let mut target = Offscreen::new(1020.0, 720.0, 1.5).unwrap();
+            // Warm up layout & measured heights over 4 frames.
+            for _ in 0..4 {
+                assert!(ctx.frame(&mut target, &mut harness).drawn);
+            }
+            ctx.input.pointer = None;
+            // Verify 30 consecutive idle frames have zero spurious repaints.
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut harness);
+                assert!(
+                    !out.repaint,
+                    "expected repaint == false on steady-state frame {frame_idx}"
+                );
+            }
+        }
     }
 }
