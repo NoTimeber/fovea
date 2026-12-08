@@ -25,12 +25,13 @@ use cpui::{
 };
 use fovea_core::{
     BlockReason, CoreResult, CreatePerspectiveInput, DOABLE_TODAY_TITLE, DateBucket, DateCondition,
-    EffectiveTaskAttributes, EstimateCondition, FloatingLocalDateTime, InheritanceSource,
-    InsertPosition, OrderMode, Perspective, PerspectiveContext, PerspectiveGroup,
-    PerspectiveGroupBy, PerspectiveGroupKey, PerspectiveResult, PerspectiveRule, PerspectiveSortBy,
-    PerspectiveSpec, ProjectCondition, ProjectSummary, RepeatRule, SortOrder, StatusCondition, Tag,
-    TagCondition, TagStatus, TagSummary, Task, TaskAvailability, TaskDateField, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, UtcTimestamp, evaluate_perspective,
+    DefaultTimes, EffectiveTaskAttributes, EstimateCondition, FloatingLocalDateTime,
+    InheritanceSource, InsertPosition, OrderMode, Perspective, PerspectiveContext,
+    PerspectiveGroup, PerspectiveGroupBy, PerspectiveGroupKey, PerspectiveResult, PerspectiveRule,
+    PerspectiveSortBy, PerspectiveSpec, ProjectCondition, ProjectSummary, RepeatRule, ScheduleKind,
+    SortOrder, StatusCondition, Tag, TagCondition, TagStatus, TagSummary, Task, TaskAvailability,
+    TaskDateField, TaskItemView, TaskLifecycleStatus, TaskUrgency, UtcTimestamp,
+    evaluate_perspective,
 };
 use uuid::Uuid;
 
@@ -61,7 +62,7 @@ use crate::subtask_tree::{
     render_subtask_progress_pill,
 };
 use crate::theme::{
-    Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
+    Palette, first_note_line, format_compact_schedule_for_kind, format_duration_short, task_urgency,
 };
 use crate::widgets::{
     StatusCircleSpec, canvas_activated, chevron_toggle_button, completion_circle_button_with_spec,
@@ -820,6 +821,8 @@ pub struct PerspectiveStageEnhancedCtx<'a> {
     pub row_field_visibility: Option<RowFieldVisibility>,
     /// Shared action-group collapse/expand tree state (`OPT-25`).
     pub subtask_tree: Option<&'a SubtaskTreeState>,
+    /// User-configured default wall-clock times folded in compact schedule chips.
+    pub default_times: DefaultTimes,
 }
 
 impl Default for PerspectiveStageEnhancedCtx<'_> {
@@ -835,6 +838,7 @@ impl Default for PerspectiveStageEnhancedCtx<'_> {
             expanded_notes: None,
             row_field_visibility: None,
             subtask_tree: None,
+            default_times: DefaultTimes::FACTORY,
         }
     }
 }
@@ -889,6 +893,12 @@ impl<'a> PerspectiveStageEnhancedCtx<'a> {
     /// Attaches the shared action-group collapse/expand tree state (`OPT-25`).
     pub fn with_subtask_tree(mut self, subtask_tree: &'a SubtaskTreeState) -> Self {
         self.subtask_tree = Some(subtask_tree);
+        self
+    }
+
+    /// Sets the active user [`DefaultTimes`] folded in compact schedule chips.
+    pub const fn with_default_times(mut self, default_times: DefaultTimes) -> Self {
+        self.default_times = default_times;
         self
     }
 }
@@ -3308,6 +3318,9 @@ fn render_perspective_task_row(
         .and_then(|e| e.subtask_tree)
         .is_some_and(|tree| tree.is_collapsed(row.task_id));
     let row_field_visibility = enhanced.as_deref().and_then(|e| e.row_field_visibility);
+    let default_times = enhanced
+        .as_deref()
+        .map_or(DefaultTimes::FACTORY, |e| e.default_times);
 
     let multi_select_border =
         palette
@@ -3584,7 +3597,12 @@ fn render_perspective_task_row(
                                     if let Some(defer) = &row.effective_defer_at {
                                         let label = format!(
                                             "推迟 {}",
-                                            format_compact_schedule(defer, "00:00", ref_year)
+                                            format_compact_schedule_for_kind(
+                                                defer,
+                                                ScheduleKind::Defer,
+                                                default_times,
+                                                ref_year
+                                            )
                                         );
                                         bubble |= meta_inline_item(
                                             ui,
@@ -3598,7 +3616,12 @@ fn render_perspective_task_row(
                                     if let Some(planned) = &row.effective_planned_at {
                                         let label = format!(
                                             "计划 {}",
-                                            format_compact_schedule(planned, "00:00", ref_year)
+                                            format_compact_schedule_for_kind(
+                                                planned,
+                                                ScheduleKind::Planned,
+                                                default_times,
+                                                ref_year
+                                            )
                                         );
                                         let planned_color = if palette.is_dark {
                                             Color::hex(0x38BDF8)
@@ -3615,8 +3638,12 @@ fn render_perspective_task_row(
                                     }
 
                                     if let Some(due) = &row.effective_due_at {
-                                        let compact =
-                                            format_compact_schedule(due, "23:59", ref_year);
+                                        let compact = format_compact_schedule_for_kind(
+                                            due,
+                                            ScheduleKind::Due,
+                                            default_times,
+                                            ref_year,
+                                        );
                                         if !is_closed && row.urgency == TaskUrgency::DueSoon {
                                             bubble |= due_soon_schedule_chip(
                                                 ui, palette, &compact, true, true,
@@ -4005,7 +4032,12 @@ fn render_perspective_task_row(
                                     if show_defer && let Some(defer) = &row.effective_defer_at {
                                         ui.text(format!(
                                             "推迟 {}",
-                                            format_compact_schedule(defer, "00:00", ref_year)
+                                            format_compact_schedule_for_kind(
+                                                defer,
+                                                ScheduleKind::Defer,
+                                                default_times,
+                                                ref_year
+                                            )
                                         ))
                                         .text_size(11)
                                         .text_color(palette.text_muted);
@@ -4019,15 +4051,24 @@ fn render_perspective_task_row(
                                         };
                                         ui.text(format!(
                                             "计划 {}",
-                                            format_compact_schedule(planned, "00:00", ref_year)
+                                            format_compact_schedule_for_kind(
+                                                planned,
+                                                ScheduleKind::Planned,
+                                                default_times,
+                                                ref_year
+                                            )
                                         ))
                                         .text_size(11)
                                         .text_color(planned_color);
                                     }
 
                                     if let Some(due) = &row.effective_due_at {
-                                        let compact =
-                                            format_compact_schedule(due, "23:59", ref_year);
+                                        let compact = format_compact_schedule_for_kind(
+                                            due,
+                                            ScheduleKind::Due,
+                                            default_times,
+                                            ref_year,
+                                        );
                                         if !is_closed && row.urgency == TaskUrgency::DueSoon {
                                             ui.text(format!("即将到期 {compact}"))
                                                 .text_size(11)

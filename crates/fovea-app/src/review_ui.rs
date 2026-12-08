@@ -16,10 +16,11 @@ use cpui::{
     Ui,
 };
 use fovea_core::{
-    DefaultClockPolicy, EffectiveTaskAttributes, FloatingLocalDateTime, InheritanceSource,
-    OrderMode, ProjectStatus, ProjectSummary, ProjectType, ScheduleKind, ScheduleQuickOffset, Tag,
-    TagStatus, TagSummary, Task, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
-    UtcTimestamp, apply_quick_offset, format_smart_datetime_preview, parse_smart_datetime,
+    DefaultClockPolicy, DefaultTimes, EffectiveTaskAttributes, FloatingLocalDateTime,
+    InheritanceSource, OrderMode, ProjectStatus, ProjectSummary, ProjectType, ScheduleKind,
+    ScheduleQuickOffset, Tag, TagStatus, TagSummary, Task, TaskAvailability, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency, UtcTimestamp, apply_quick_offset,
+    format_smart_datetime_preview, parse_smart_datetime,
 };
 use uuid::Uuid;
 
@@ -46,8 +47,8 @@ use crate::subtask_tree::{
     render_subtask_progress_pill,
 };
 use crate::theme::{
-    Palette, first_note_line, format_compact_schedule, format_duration_short, project_status_icon,
-    project_type_short_label, task_urgency,
+    Palette, first_note_line, format_compact_schedule_for_kind, format_duration_short,
+    project_status_icon, project_type_short_label, task_urgency,
 };
 use crate::widgets::{
     StatusCircleSpec, canvas_activated, completion_circle_button_with_spec,
@@ -791,6 +792,8 @@ pub struct ReviewStageEnhancedCtx<'a> {
     pub row_field_visibility: Option<RowFieldVisibility>,
     /// Shared action-group collapse/expand tree state (`OPT-25`).
     pub subtask_tree: Option<&'a SubtaskTreeState>,
+    /// User-configured default wall-clock times folded in compact schedule chips.
+    pub default_times: DefaultTimes,
 }
 
 impl Default for ReviewStageEnhancedCtx<'_> {
@@ -806,6 +809,7 @@ impl Default for ReviewStageEnhancedCtx<'_> {
             expanded_notes: None,
             row_field_visibility: None,
             subtask_tree: None,
+            default_times: DefaultTimes::FACTORY,
         }
     }
 }
@@ -860,6 +864,12 @@ impl<'a> ReviewStageEnhancedCtx<'a> {
     /// Attaches the shared action-group collapse/expand tree state (`OPT-25`).
     pub fn with_subtask_tree(mut self, subtask_tree: &'a SubtaskTreeState) -> Self {
         self.subtask_tree = Some(subtask_tree);
+        self
+    }
+
+    /// Sets the active user [`DefaultTimes`] folded in compact schedule chips.
+    pub const fn with_default_times(mut self, default_times: DefaultTimes) -> Self {
+        self.default_times = default_times;
         self
     }
 }
@@ -3028,6 +3038,9 @@ fn render_review_task_row(
         .and_then(|e| e.expanded_notes)
         .is_some_and(|notes| notes.is_expanded(row.task_id));
     let row_field_visibility = enhanced.as_deref().and_then(|e| e.row_field_visibility);
+    let default_times = enhanced
+        .as_deref()
+        .map_or(DefaultTimes::FACTORY, |e| e.default_times);
 
     let multi_select_border =
         palette
@@ -3259,7 +3272,12 @@ fn render_review_task_row(
                             if let Some(due) = &row.effective_due_at {
                                 let label = format!(
                                     "截止 {}",
-                                    format_compact_schedule(due, "23:59", ref_year)
+                                    format_compact_schedule_for_kind(
+                                        due,
+                                        ScheduleKind::Due,
+                                        default_times,
+                                        ref_year
+                                    )
                                 );
                                 let color = match row.urgency {
                                     TaskUrgency::Overdue => palette.overdue,
@@ -3277,7 +3295,12 @@ fn render_review_task_row(
                             if let Some(planned) = &row.effective_planned_at {
                                 let label = format!(
                                     "计划 {}",
-                                    format_compact_schedule(planned, "00:00", ref_year)
+                                    format_compact_schedule_for_kind(
+                                        planned,
+                                        ScheduleKind::Planned,
+                                        default_times,
+                                        ref_year
+                                    )
                                 );
                                 bubble |= meta_inline_item(
                                     ui,
@@ -3290,7 +3313,12 @@ fn render_review_task_row(
                             if let Some(defer) = &row.effective_defer_at {
                                 let label = format!(
                                     "推迟 {}",
-                                    format_compact_schedule(defer, "00:00", ref_year)
+                                    format_compact_schedule_for_kind(
+                                        defer,
+                                        ScheduleKind::Defer,
+                                        default_times,
+                                        ref_year
+                                    )
                                 );
                                 bubble |= meta_inline_item(
                                     ui,
@@ -3573,7 +3601,12 @@ fn render_review_task_row(
                             {
                                 ui.text(format!(
                                     "推迟 {}",
-                                    format_compact_schedule(defer, "00:00", now_local.year())
+                                    format_compact_schedule_for_kind(
+                                        defer,
+                                        ScheduleKind::Defer,
+                                        default_times,
+                                        now_local.year()
+                                    )
                                 ))
                                 .text_size(11)
                                 .text_color(palette.text_muted);
@@ -3581,7 +3614,12 @@ fn render_review_task_row(
                         }
 
                         if !is_closed && let Some(due) = &row.effective_due_at {
-                            let formatted = format_compact_schedule(due, "23:59", now_local.year());
+                            let formatted = format_compact_schedule_for_kind(
+                                due,
+                                ScheduleKind::Due,
+                                default_times,
+                                now_local.year(),
+                            );
                             let color = match row.urgency {
                                 TaskUrgency::Overdue => palette.overdue,
                                 TaskUrgency::DueSoon => palette.due_soon,

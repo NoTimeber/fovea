@@ -1,10 +1,10 @@
 //! OmniFocus 4-inspired visual palette and compact schedule formatting helpers.
 
-use chrono::{Datelike, NaiveDateTime};
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use cpui::{BaseColor, Color, IconName, Theme};
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, ProjectType, TagStatus, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, compute_project_urgency,
+    DefaultTimes, FloatingLocalDateTime, ProjectStatus, ProjectType, ScheduleKind, TagStatus,
+    TaskItemView, TaskLifecycleStatus, TaskUrgency, TimeOfDay, compute_project_urgency,
 };
 
 /// Returns Fovea's standard CPUI light theme.
@@ -344,13 +344,18 @@ pub fn is_task_overdue(item: &TaskItemView, now_local: NaiveDateTime) -> bool {
     item.urgency(now_local) == TaskUrgency::Overdue
 }
 
-/// Formats a floating local schedule timestamp concisely for compact task metadata rows.
-///
-/// Omits the default wall-clock suffix (`00:00` for defer, `23:59` for due) while retaining
-/// explicit non-default times (`HH:MM`).
-pub fn format_compact_schedule(
+/// Returns whether `dt`'s wall-clock hour and minute match `default_time`.
+pub fn schedule_matches_default_time(dt: &FloatingLocalDateTime, default_time: TimeOfDay) -> bool {
+    let naive = dt.to_naive();
+    naive.hour() == default_time.hour() && naive.minute() == default_time.minute()
+}
+
+/// Formats a floating local schedule timestamp concisely, folding the wall-clock suffix whenever
+/// it equals `default_time` (`TimeOfDay`), and showing `HH:MM` whenever the task carries a
+/// distinct explicit time.
+pub fn format_compact_schedule_with_default(
     dt: &FloatingLocalDateTime,
-    default_time: &str,
+    default_time: TimeOfDay,
     reference_year: i32,
 ) -> String {
     let naive = dt.to_naive();
@@ -360,12 +365,22 @@ pub fn format_compact_schedule(
         let short_year = naive.year().rem_euclid(100);
         format!("{}/{}/{:02}", naive.month(), naive.day(), short_year)
     };
-    let time_part = dt.time_part();
-    if time_part == default_time {
+    if schedule_matches_default_time(dt, default_time) {
         date_label
     } else {
-        format!("{date_label} {time_part}")
+        format!("{date_label} {}", dt.time_part())
     }
+}
+
+/// Field-aware wrapper over [`format_compact_schedule_with_default`] that folds the user's active
+/// default wall-clock time for `kind` (`Defer`, `Planned`, or `Due`).
+pub fn format_compact_schedule_for_kind(
+    dt: &FloatingLocalDateTime,
+    kind: ScheduleKind,
+    default_times: DefaultTimes,
+    reference_year: i32,
+) -> String {
+    format_compact_schedule_with_default(dt, default_times.for_kind(kind), reference_year)
 }
 
 /// Returns the time urgency (`None`, `DueSoon`, `Overdue`) for a project's own due date relative
@@ -410,34 +425,113 @@ pub fn first_note_line(note: Option<&str>) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use chrono::NaiveDate;
-    use fovea_core::{normalize_defer_at, normalize_due_at};
+    use fovea_core::{
+        DefaultTimes, FloatingLocalDateTime, ScheduleKind, TimeOfDay, normalize_defer_at,
+        normalize_due_at,
+    };
 
-    use super::{first_note_line, format_compact_schedule};
+    use super::{
+        first_note_line, format_compact_schedule_for_kind, format_compact_schedule_with_default,
+        schedule_matches_default_time,
+    };
 
     #[test]
     fn formats_compact_dates_and_preserves_custom_times() {
-        let same_year_due = normalize_due_at("2026-12-05T23:59").unwrap();
+        let same_year_due = normalize_due_at("2026-12-05T17:00").unwrap();
         assert_eq!(
-            format_compact_schedule(&same_year_due, "23:59", 2026),
+            format_compact_schedule_for_kind(
+                &same_year_due,
+                ScheduleKind::Due,
+                DefaultTimes::FACTORY,
+                2026
+            ),
             "12/5"
         );
 
         let custom_time_due = normalize_due_at("2026-12-05T14:30").unwrap();
         assert_eq!(
-            format_compact_schedule(&custom_time_due, "23:59", 2026),
+            format_compact_schedule_for_kind(
+                &custom_time_due,
+                ScheduleKind::Due,
+                DefaultTimes::FACTORY,
+                2026
+            ),
             "12/5 14:30"
         );
 
-        let next_year_due = normalize_due_at("2027-01-04T23:59").unwrap();
+        let explicit_late_due = normalize_due_at("2026-12-05T23:59").unwrap();
         assert_eq!(
-            format_compact_schedule(&next_year_due, "23:59", 2026),
+            format_compact_schedule_for_kind(
+                &explicit_late_due,
+                ScheduleKind::Due,
+                DefaultTimes::FACTORY,
+                2026
+            ),
+            "12/5 23:59"
+        );
+
+        let next_year_due = normalize_due_at("2027-01-04T17:00").unwrap();
+        assert_eq!(
+            format_compact_schedule_for_kind(
+                &next_year_due,
+                ScheduleKind::Due,
+                DefaultTimes::FACTORY,
+                2026
+            ),
             "1/4/27"
         );
 
         let defer_default = normalize_defer_at("2026-12-06").unwrap();
         assert_eq!(
-            format_compact_schedule(&defer_default, "00:00", 2026),
+            format_compact_schedule_for_kind(
+                &defer_default,
+                ScheduleKind::Defer,
+                DefaultTimes::FACTORY,
+                2026
+            ),
             "12/6"
+        );
+
+        // Changing user default times dynamically shifts which wall-clock time folds.
+        let custom_defaults = DefaultTimes {
+            defer: TimeOfDay::new(8, 0).unwrap(),
+            planned: TimeOfDay::new(9, 30).unwrap(),
+            due: TimeOfDay::new(18, 0).unwrap(),
+        };
+        let due_1800 = FloatingLocalDateTime::parse_datetime("2026-12-20T18:00").unwrap();
+        let due_1700 = FloatingLocalDateTime::parse_datetime("2026-12-20T17:00").unwrap();
+        assert_eq!(
+            format_compact_schedule_for_kind(&due_1800, ScheduleKind::Due, custom_defaults, 2026),
+            "12/20"
+        );
+        assert_eq!(
+            format_compact_schedule_for_kind(&due_1700, ScheduleKind::Due, custom_defaults, 2026),
+            "12/20 17:00"
+        );
+        assert!(schedule_matches_default_time(
+            &due_1800,
+            custom_defaults.due
+        ));
+        assert!(!schedule_matches_default_time(
+            &due_1700,
+            custom_defaults.due
+        ));
+        assert_eq!(
+            format_compact_schedule_with_default(
+                &FloatingLocalDateTime::parse_datetime("2026-12-20T09:30").unwrap(),
+                custom_defaults.planned,
+                2026
+            ),
+            "12/20"
+        );
+        assert_eq!(
+            format_compact_schedule_for_kind(
+                &defer_default,
+                ScheduleKind::Defer,
+                custom_defaults,
+                2026
+            ),
+            "12/6 00:00"
         );
 
         let _ = NaiveDate::from_ymd_opt(2026, 12, 3);

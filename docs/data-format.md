@@ -79,7 +79,7 @@ PRAGMA synchronous = NORMAL;
 | 类别 | 适用字段 | 存储格式 | 语义与校验规则 |
 | --- | --- | --- | --- |
 | **UTC 审计时间戳**（`UtcTimestamp`） | `created_at`、`modified_at`、`completed_at`、`dropped_at`、`deleted_at`、`last_reviewed_at`、`next_review_at` | `YYYY-MM-DDTHH:MM:SS.sssZ`（如 `2026-12-03T06:30:00.000Z`） | ISO 8601 / RFC 3339 毫秒精度 UTC，年份范围 `0000..=9999`。固定宽度确保字典序与时间序完全一致；解析输入时接受带显式时区偏移的 RFC 3339 并标准化为 UTC，拒绝无时区的本地时间。每次写操作至少单调递增 1 ms（饱和上限 `9999-12-31T23:59:59.999Z`）。 |
-| **本地浮动排期时间**（`FloatingLocalDateTime`） | `defer_at`、`planned_at`、`due_at` | `YYYY-MM-DDTHH:MM`（如 `2026-12-03T23:59`） | 无时区偏移的本地挂钟时间（分钟精度，年份 `0000..=9999`），始终按设备当前本地时区解释。交互输入纯日期 `YYYY-MM-DD` 时，`defer_at` 默认补 `00:00`、`due_at` 默认补 `23:59`；严格拒绝 `Z` / `+HH:MM` / `-HH:MM` 时区后缀。SQLite 与 JSON 持久化值均必须包含完整 `HH:MM`。 |
+| **本地浮动排期时间**（`FloatingLocalDateTime`） | `defer_at`、`planned_at`、`due_at` | `YYYY-MM-DDTHH:MM`（如 `2026-12-03T17:00`） | 无时区偏移的本地挂钟时间（分钟精度，年份 `0000..=9999`），始终按设备当前本地时区解释。界面交互仅输入纯日期 `YYYY-MM-DD` 时，默认套用用户在偏好设置「日期与时间」中配置的三字段默认时刻（出厂默认：`defer_at` 为 `00:00`、`planned_at` 为 `00:00`、`due_at` 为 `17:00`；显式输入时刻时以用户输入为准）；严格拒绝 `Z` / `+HH:MM` / `-HH:MM` 时区后缀。SQLite 与 JSON 持久化值均必须包含完整 `HH:MM`。 |
 
 其他通用约定：
 - **主键 `id`**：标准 36 字符小写连字符 UUID v4（如 `550e8400-e29b-41d4-a716-446655440000`）。

@@ -62,7 +62,7 @@ use crate::inspector::{
     time_presets_with_default, to_cpui_date,
 };
 use crate::theme::{
-    COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule,
+    COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule_for_kind,
     format_inspector_schedule, tag_status_label, task_urgency,
 };
 use crate::undo::UndoEntry;
@@ -1664,47 +1664,50 @@ pub fn render_inline_meta_chips(
     responses.push(tags_resp);
 
     // 3. Due Date chip + anchored Due Date popover
-    let (due_label, due_fg, due_bg, due_border, due_bold, due_value) =
-        match &item.effective.effective_due_at {
-            Some(due) => {
-                let compact = format_compact_schedule(due, "23:59", ref_year);
-                let full = format_inspector_schedule(due);
-                match urgency {
-                    TaskUrgency::Overdue => (
-                        format!("截止 {compact}"),
-                        palette.overdue,
-                        Some(palette.overdue.alpha(0.12)),
-                        Some(palette.overdue.alpha(0.45)),
-                        true,
-                        full,
-                    ),
-                    TaskUrgency::DueSoon => (
-                        format!("即将到期 {compact}"),
-                        palette.due_soon,
-                        Some(palette.due_soon_selected_bg),
-                        Some(palette.due_soon_border),
-                        true,
-                        full,
-                    ),
-                    TaskUrgency::None => (
-                        format!("截止 {compact}"),
-                        palette.selected_meta_fg,
-                        None,
-                        None,
-                        false,
-                        full,
-                    ),
-                }
+    let (due_label, due_fg, due_bg, due_border, due_bold, due_value) = match &item
+        .effective
+        .effective_due_at
+    {
+        Some(due) => {
+            let compact =
+                format_compact_schedule_for_kind(due, ScheduleKind::Due, default_times, ref_year);
+            let full = format_inspector_schedule(due);
+            match urgency {
+                TaskUrgency::Overdue => (
+                    format!("截止 {compact}"),
+                    palette.overdue,
+                    Some(palette.overdue.alpha(0.12)),
+                    Some(palette.overdue.alpha(0.45)),
+                    true,
+                    full,
+                ),
+                TaskUrgency::DueSoon => (
+                    format!("即将到期 {compact}"),
+                    palette.due_soon,
+                    Some(palette.due_soon_selected_bg),
+                    Some(palette.due_soon_border),
+                    true,
+                    full,
+                ),
+                TaskUrgency::None => (
+                    format!("截止 {compact}"),
+                    palette.selected_meta_fg,
+                    None,
+                    None,
+                    false,
+                    full,
+                ),
             }
-            None => (
-                "截止".to_string(),
-                palette.selected_placeholder_fg,
-                None,
-                None,
-                false,
-                "未设置".to_string(),
-            ),
-        };
+        }
+        None => (
+            "截止".to_string(),
+            palette.selected_placeholder_fg,
+            None,
+            None,
+            false,
+            "未设置".to_string(),
+        ),
+    };
     let due_active = state.active_chip(task.id) == Some(InlineChipKind::DueDate);
     let due_resp = ui.key(("inline_chip_due", task.id), |ui| {
         inline_meta_chip_button(
@@ -1754,7 +1757,12 @@ pub fn render_inline_meta_chips(
     // 4. Defer Date chip + anchored Defer Date popover
     let (defer_label, defer_fg, defer_value) = match &item.effective.effective_defer_at {
         Some(defer) => {
-            let compact = format_compact_schedule(defer, "00:00", ref_year);
+            let compact = format_compact_schedule_for_kind(
+                defer,
+                ScheduleKind::Defer,
+                default_times,
+                ref_year,
+            );
             (
                 format!("推迟 {compact}"),
                 palette.selected_meta_fg,
@@ -1816,7 +1824,12 @@ pub fn render_inline_meta_chips(
     // 5. Planned Date chip + anchored Planned Date popover (`OPT-17`)
     let (planned_label, planned_fg, planned_value) = match &item.effective.effective_planned_at {
         Some(planned) => {
-            let compact = format_compact_schedule(planned, "00:00", ref_year);
+            let compact = format_compact_schedule_for_kind(
+                planned,
+                ScheduleKind::Planned,
+                default_times,
+                ref_year,
+            );
             (
                 format!("计划 {compact}"),
                 palette.selected_meta_fg,

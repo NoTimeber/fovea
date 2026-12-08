@@ -12,14 +12,14 @@ use chrono::Datelike;
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui};
 use fovea_core::{
-    CoreResult, DEFAULT_DUE_SOON_DAYS, FloatingLocalDateTime, OrderMode, ProjectType, Storage,
-    TaskItemView, TaskViewFilter,
+    CoreResult, DEFAULT_DUE_SOON_DAYS, DefaultTimes, FloatingLocalDateTime, OrderMode, ProjectType,
+    ScheduleKind, Storage, TaskItemView, TaskViewFilter,
 };
 use uuid::Uuid;
 
 use crate::theme::{
-    COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule,
-    format_duration_long,
+    COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line,
+    format_compact_schedule_for_kind, format_duration_long,
 };
 use crate::views::{AppCommand, BuiltInView};
 use crate::widgets::{canvas_activated, chevron_toggle_button, focusable_button_canvas};
@@ -484,12 +484,30 @@ impl UnselectedRowMetaChips {
 }
 
 /// Computes the compact unselected-row metadata chip plan for a task given the active
-/// [`RowFieldVisibility`] configuration and view context.
+/// [`RowFieldVisibility`] configuration and view context, folding [`DefaultTimes::FACTORY`].
 pub fn compute_unselected_row_meta_chips(
     item: &TaskItemView,
     visibility: RowFieldVisibility,
     is_cross_project_view: bool,
     reference_year: i32,
+) -> UnselectedRowMetaChips {
+    compute_unselected_row_meta_chips_with_defaults(
+        item,
+        visibility,
+        is_cross_project_view,
+        reference_year,
+        DefaultTimes::FACTORY,
+    )
+}
+
+/// Computes the compact unselected-row metadata chip plan for a task, folding `default_times`
+/// when formatting schedule dates.
+pub fn compute_unselected_row_meta_chips_with_defaults(
+    item: &TaskItemView,
+    visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    reference_year: i32,
+    default_times: DefaultTimes,
 ) -> UnselectedRowMetaChips {
     let project_label = if visibility.should_show_project(is_cross_project_view) {
         item.project_title
@@ -531,7 +549,12 @@ pub fn compute_unselected_row_meta_chips(
         item.effective.effective_defer_at.as_ref().map(|defer_at| {
             format!(
                 "推迟 {}",
-                format_compact_schedule(defer_at, "00:00", reference_year)
+                format_compact_schedule_for_kind(
+                    defer_at,
+                    ScheduleKind::Defer,
+                    default_times,
+                    reference_year
+                )
             )
         })
     } else {
@@ -601,8 +624,36 @@ pub fn render_unselected_row_meta_chips_with_palette(
     is_cross_project_view: bool,
     reference_year: i32,
 ) -> bool {
-    let plan =
-        compute_unselected_row_meta_chips(item, visibility, is_cross_project_view, reference_year);
+    render_unselected_row_meta_chips_with_palette_and_defaults(
+        ui,
+        palette,
+        item,
+        visibility,
+        is_cross_project_view,
+        reference_year,
+        DefaultTimes::FACTORY,
+    )
+}
+
+/// Renders compact unselected-row metadata chips reusing an already-resolved [`Palette`] and
+/// folding the user's configured [`DefaultTimes`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_unselected_row_meta_chips_with_palette_and_defaults(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    item: &TaskItemView,
+    visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    reference_year: i32,
+    default_times: DefaultTimes,
+) -> bool {
+    let plan = compute_unselected_row_meta_chips_with_defaults(
+        item,
+        visibility,
+        is_cross_project_view,
+        reference_year,
+        default_times,
+    );
     if plan.is_empty() {
         return false;
     }
@@ -2107,12 +2158,47 @@ pub fn render_fluid_two_line_secondary_row_with_palette(
     reference_year: i32,
     indent_px: f32,
 ) -> bool {
-    let plan =
-        compute_unselected_row_meta_chips(item, visibility, is_cross_project_view, reference_year);
+    render_fluid_two_line_secondary_row_with_palette_and_defaults(
+        ui,
+        palette,
+        item,
+        visibility,
+        is_cross_project_view,
+        reference_year,
+        indent_px,
+        DefaultTimes::FACTORY,
+    )
+}
+
+/// Renders the indented secondary metadata line for [`RowDensity::FluidTwoLine`] unselected rows,
+/// folding the user's configured [`DefaultTimes`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_fluid_two_line_secondary_row_with_palette_and_defaults(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    item: &TaskItemView,
+    visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    reference_year: i32,
+    indent_px: f32,
+    default_times: DefaultTimes,
+) -> bool {
+    let plan = compute_unselected_row_meta_chips_with_defaults(
+        item,
+        visibility,
+        is_cross_project_view,
+        reference_year,
+        default_times,
+    );
     let planned_label = item.effective.effective_planned_at.as_ref().map(|planned| {
         format!(
             "计划 {}",
-            format_compact_schedule(planned, "09:00", reference_year)
+            format_compact_schedule_for_kind(
+                planned,
+                ScheduleKind::Planned,
+                default_times,
+                reference_year
+            )
         )
     });
     let note_hint = first_note_line(item.task.note.as_deref());
@@ -2131,13 +2217,14 @@ pub fn render_fluid_two_line_secondary_row_with_palette(
         .items_center()
         .children(|ui| {
             if !plan.is_empty() {
-                clicked |= render_unselected_row_meta_chips_with_palette(
+                clicked |= render_unselected_row_meta_chips_with_palette_and_defaults(
                     ui,
                     palette,
                     item,
                     visibility,
                     is_cross_project_view,
                     reference_year,
+                    default_times,
                 );
             }
 
@@ -2200,11 +2287,32 @@ pub fn render_unselected_fluid_two_line_row_with_palette(
     is_cross_project_view: bool,
     reference_year: i32,
 ) -> bool {
-    let due_label = item
-        .effective
-        .effective_due_at
-        .as_ref()
-        .map(|due| format_compact_schedule(due, "23:59", reference_year));
+    render_unselected_fluid_two_line_row_with_palette_and_defaults(
+        ui,
+        palette,
+        item,
+        visibility,
+        is_cross_project_view,
+        reference_year,
+        DefaultTimes::FACTORY,
+    )
+}
+
+/// Renders a complete standalone two-line Fluid Outline unselected task row body, folding the
+/// user's configured [`DefaultTimes`].
+#[allow(clippy::too_many_arguments)]
+pub fn render_unselected_fluid_two_line_row_with_palette_and_defaults(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    item: &TaskItemView,
+    visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    reference_year: i32,
+    default_times: DefaultTimes,
+) -> bool {
+    let due_label = item.effective.effective_due_at.as_ref().map(|due| {
+        format_compact_schedule_for_kind(due, ScheduleKind::Due, default_times, reference_year)
+    });
 
     let (chip_clicked, row_resp) = ui
         .column()
@@ -2235,7 +2343,7 @@ pub fn render_unselected_fluid_two_line_row_with_palette(
                 });
 
             // Line 2: metadata chips
-            render_fluid_two_line_secondary_row_with_palette(
+            render_fluid_two_line_secondary_row_with_palette_and_defaults(
                 ui,
                 palette,
                 item,
@@ -2243,6 +2351,7 @@ pub fn render_unselected_fluid_two_line_row_with_palette(
                 is_cross_project_view,
                 reference_year,
                 0.0,
+                default_times,
             )
         });
 

@@ -20,10 +20,11 @@ use fovea_core::storage::forecast::{
     mini_calendar_grid_dates,
 };
 use fovea_core::{
-    EffectiveTaskAttributes, FloatingLocalDateTime, ForecastEntryKind as CoreForecastEntryKind,
-    ForecastFocusItem, ForecastFocusReason, ForecastSnapshot, InheritanceSource, OrderMode,
-    ProjectSummary, Tag, TagStatus, TagSummary, Task, TaskAvailability, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, UtcTimestamp,
+    DefaultTimes, EffectiveTaskAttributes, FloatingLocalDateTime,
+    ForecastEntryKind as CoreForecastEntryKind, ForecastFocusItem, ForecastFocusReason,
+    ForecastSnapshot, InheritanceSource, OrderMode, ProjectSummary, ScheduleKind, Tag, TagStatus,
+    TagSummary, Task, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
+    UtcTimestamp,
 };
 use uuid::Uuid;
 
@@ -34,7 +35,9 @@ use crate::cleanup_grace::{
     render_grace_row_controls_with_palette, render_grace_title_with_palette,
 };
 use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
-use crate::display_popover::{RowFieldVisibility, render_unselected_row_meta_chips_with_palette};
+use crate::display_popover::{
+    RowFieldVisibility, render_unselected_row_meta_chips_with_palette_and_defaults,
+};
 use crate::drag_drop::{
     ContainerTargetId, DragDropState, DragPayload, DropZoneKind, ForecastDateKind,
     drop_container_highlight_colors,
@@ -50,7 +53,8 @@ use crate::note_links::{
     render_note_link_pills_with_palette,
 };
 use crate::theme::{
-    Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
+    Palette, first_note_line, format_compact_schedule_for_kind, format_duration_short,
+    schedule_matches_default_time, task_urgency,
 };
 use crate::widgets::{
     StatusCircleSpec, canvas_activated, clickable_meta_inline_item,
@@ -1510,6 +1514,8 @@ pub struct ForecastParityContext<'a> {
     pub expanded_notes: Option<&'a ExpandedNotesState>,
     /// Unselected task row metadata field visibility configuration (`OPT-24` / `OPT-11`).
     pub row_field_visibility: RowFieldVisibility,
+    /// User-configured default wall-clock times folded in compact schedule chips.
+    pub default_times: DefaultTimes,
 }
 
 impl<'a> ForecastParityContext<'a> {
@@ -1527,6 +1533,7 @@ impl<'a> ForecastParityContext<'a> {
             due_soon_days: 2,
             expanded_notes: None,
             row_field_visibility: RowFieldVisibility::default(),
+            default_times: DefaultTimes::FACTORY,
         }
     }
 
@@ -1580,6 +1587,12 @@ impl<'a> ForecastParityContext<'a> {
     /// Sets the active unselected row metadata [`RowFieldVisibility`] (`OPT-24`).
     pub const fn with_row_field_visibility(mut self, visibility: RowFieldVisibility) -> Self {
         self.row_field_visibility = visibility;
+        self
+    }
+
+    /// Sets the active user [`DefaultTimes`] folded in compact schedule chips.
+    pub const fn with_default_times(mut self, default_times: DefaultTimes) -> Self {
+        self.default_times = default_times;
         self
     }
 }
@@ -4862,6 +4875,9 @@ fn render_forecast_task_row(
         .as_deref()
         .and_then(|p| p.cleanup_grace)
         .and_then(|g| g.get(row.task_id));
+    let default_times = parity
+        .as_deref()
+        .map_or(DefaultTimes::FACTORY, |p| p.default_times);
     let effective_status = grace_entry.map_or(row.lifecycle_status, |e| e.closed_status);
     let is_closed = effective_status.is_closed();
     let has_note = first_note_line(row.note.as_deref()).is_some();
@@ -5157,6 +5173,7 @@ fn render_forecast_task_row(
                                             true,
                                             now_local,
                                             active_forecast_tag_title,
+                                            default_times,
                                         )
                                     })
                                 {
@@ -5519,6 +5536,7 @@ fn render_forecast_task_row(
                                             true,
                                             now_local,
                                             active_forecast_tag_title,
+                                            default_times,
                                         )
                                     }) {
                                         row_action = Some(ForecastUiAction::OpenInspectorField {
@@ -5676,13 +5694,14 @@ fn render_forecast_task_row(
                         // Configurable unselected row metadata chips (`OPT-11` / `OPT-24`):
                         // project, tags, estimated duration (`15m`), optional defer chip.
                         if grace_entry.is_none() {
-                            bubble |= render_unselected_row_meta_chips_with_palette(
+                            bubble |= render_unselected_row_meta_chips_with_palette_and_defaults(
                                 ui,
                                 palette,
                                 &task_view,
                                 pctx.row_field_visibility,
                                 true,
                                 now_local.year(),
+                                default_times,
                             );
                         }
 
@@ -5705,6 +5724,7 @@ fn render_forecast_task_row(
                                     false,
                                     now_local,
                                     active_forecast_tag_title,
+                                    default_times,
                                 )
                             });
                         }
@@ -5914,6 +5934,7 @@ fn render_forecast_task_row(
                                     false,
                                     now_local,
                                     active_forecast_tag_title,
+                                    default_times,
                                 )
                             });
 
@@ -5984,7 +6005,8 @@ fn render_forecast_task_row(
     }
 }
 
-/// Renders crisp capsule pills distinguishing `截止 HH:MM` / `逾期`, `推迟生效`, and Forecast Tag badges.
+/// Renders crisp capsule pills distinguishing `截止` / `逾期`, `计划`, `推迟生效`, and Forecast Tag badges.
+#[allow(clippy::too_many_arguments)]
 fn render_entry_schedule_pills(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -5993,6 +6015,7 @@ fn render_entry_schedule_pills(
     selected: bool,
     now_local: NaiveDateTime,
     active_forecast_tag_title: Option<&str>,
+    default_times: DefaultTimes,
 ) -> bool {
     let mut clicked = false;
     let ref_year = now_local.year();
@@ -6038,7 +6061,9 @@ fn render_entry_schedule_pills(
 
     if row.entry_kind.is_deferred_related() {
         let defer_text = match &row.effective_defer_at {
-            Some(dt) if dt.time_part() != "00:00" => format!("推迟生效 {}", dt.time_part()),
+            Some(dt) if !schedule_matches_default_time(dt, default_times.defer) => {
+                format!("推迟生效 {}", dt.time_part())
+            }
             _ => "推迟生效".to_string(),
         };
         let color = deferred_accent(palette.is_dark);
@@ -6062,12 +6087,22 @@ fn render_entry_schedule_pills(
     if row.entry_kind.is_planned_related() || row.has_planned {
         let planned_text = if row.entry_kind == ForecastEntryKind::PastPlanned {
             match &row.effective_planned_at {
-                Some(dt) => format!("计划 {}", format_compact_schedule(dt, "00:00", ref_year)),
+                Some(dt) => format!(
+                    "计划 {}",
+                    format_compact_schedule_for_kind(
+                        dt,
+                        ScheduleKind::Planned,
+                        default_times,
+                        ref_year
+                    )
+                ),
                 None => "过去计划".to_string(),
             }
         } else {
             match &row.effective_planned_at {
-                Some(dt) if dt.time_part() != "00:00" => format!("计划 {}", dt.time_part()),
+                Some(dt) if !schedule_matches_default_time(dt, default_times.planned) => {
+                    format!("计划 {}", dt.time_part())
+                }
                 _ => "计划".to_string(),
             }
         };
@@ -6093,7 +6128,15 @@ fn render_entry_schedule_pills(
         let (label, fg, bg, border) = match row.entry_kind {
             ForecastEntryKind::Overdue => {
                 let text = match &row.effective_due_at {
-                    Some(dt) => format!("逾期 {}", format_compact_schedule(dt, "23:59", ref_year)),
+                    Some(dt) => format!(
+                        "逾期 {}",
+                        format_compact_schedule_for_kind(
+                            dt,
+                            ScheduleKind::Due,
+                            default_times,
+                            ref_year
+                        )
+                    ),
                     None => "已逾期".to_string(),
                 };
                 (
@@ -6107,8 +6150,10 @@ fn render_entry_schedule_pills(
             }
             ForecastEntryKind::DueOnDate | ForecastEntryKind::BothDueAndDeferred => {
                 let text = match &row.effective_due_at {
-                    Some(dt) => format!("截止 {}", dt.time_part()),
-                    None => "截止 23:59".to_string(),
+                    Some(dt) if !schedule_matches_default_time(dt, default_times.due) => {
+                        format!("截止 {}", dt.time_part())
+                    }
+                    _ => "截止".to_string(),
                 };
                 match row.urgency {
                     TaskUrgency::Overdue => (

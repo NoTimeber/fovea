@@ -59,7 +59,7 @@ use crate::inspector::{
     schedule_time_presets, to_cpui_date,
 };
 use crate::theme::{
-    COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette, format_compact_schedule,
+    COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette, format_compact_schedule_for_kind,
     format_inspector_schedule, project_status_label, tag_status_label,
 };
 use crate::widgets::{
@@ -1129,19 +1129,49 @@ fn render_metadata_capsule_bar(
     let due_label = state
         .due_at
         .as_ref()
-        .map(|dt| format!("截止 {}", format_compact_schedule(dt, "23:59", ref_year)))
+        .map(|dt| {
+            format!(
+                "截止 {}",
+                format_compact_schedule_for_kind(
+                    dt,
+                    ScheduleKind::Due,
+                    ctx.default_times,
+                    ref_year
+                )
+            )
+        })
         .unwrap_or_else(|| "+ 截止".to_string());
 
     let planned_label = state
         .planned_at
         .as_ref()
-        .map(|dt| format!("计划 {}", format_compact_schedule(dt, "00:00", ref_year)))
+        .map(|dt| {
+            format!(
+                "计划 {}",
+                format_compact_schedule_for_kind(
+                    dt,
+                    ScheduleKind::Planned,
+                    ctx.default_times,
+                    ref_year
+                )
+            )
+        })
         .unwrap_or_else(|| "+ 计划".to_string());
 
     let defer_label = state
         .defer_at
         .as_ref()
-        .map(|dt| format!("推迟 {}", format_compact_schedule(dt, "00:00", ref_year)))
+        .map(|dt| {
+            format!(
+                "推迟 {}",
+                format_compact_schedule_for_kind(
+                    dt,
+                    ScheduleKind::Defer,
+                    ctx.default_times,
+                    ref_year
+                )
+            )
+        })
         .unwrap_or_else(|| "+ 推迟".to_string());
 
     let note_has_content = !state.note.trim().is_empty();

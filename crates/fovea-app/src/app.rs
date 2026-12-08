@@ -61,8 +61,8 @@ use crate::display_popover::{
     SETTING_BUILTIN_SORT_MODE, SETTING_ROW_FIELD_VISIBILITY, ViewAvailabilityFilter,
     ViewDisplayConfig, group_tasks_by_project, is_cross_project_builtin_view,
     render_availability_badge_with_palette, render_display_options_panel_per_view_with_palette,
-    render_fluid_two_line_secondary_row_with_palette, render_project_group_header,
-    render_unselected_row_meta_chips_with_palette, sort_builtin_task_items,
+    render_fluid_two_line_secondary_row_with_palette_and_defaults, render_project_group_header,
+    render_unselected_row_meta_chips_with_palette_and_defaults, sort_builtin_task_items,
 };
 use crate::drag_drop::{
     ContainerTargetId, DragDropState, DragPayload, DropCommand, DropReleaseOutcome, DropZoneKind,
@@ -116,8 +116,8 @@ use crate::note_links::{
 };
 use crate::notifier::{
     ActiveDueToast, DueAlertKind, DueNotificationScheduler, DuePollOutcome, NotificationUiAction,
-    SafeDesktopNotifier, active_toast_from_reminder, dispatch_reminder_notifications,
-    render_due_notification_banner,
+    SafeDesktopNotifier, active_toast_from_reminder_with_default_times,
+    dispatch_reminder_notifications_with_default_times, render_due_notification_banner,
 };
 use crate::outline::{
     ProjectOutlineRowKind, flatten_project_outline, flatten_tag_outline, folder_breadcrumb_path,
@@ -173,7 +173,7 @@ use crate::review_ui::{
 use crate::search_ui::{
     GlobalSearchViewModel, SearchProjectHit, SearchScope, SearchStageAction,
     SearchStageScrollState, SearchTagHit, SearchTaskHit,
-    render_global_search_stage_with_palette_and_options, visible_search_task_ids,
+    render_global_search_stage_with_palette_and_defaults, visible_search_task_ids,
 };
 use crate::shortcuts_ui::{SHORTCUT_DIALOG_KEY, render_shortcut_reference_dialog};
 use crate::subtask_tree::{
@@ -187,9 +187,9 @@ use crate::tag_inspector::{
 };
 use crate::text_edit::{CloseInputItem, TextEditEvent, TextEditTracker, TextFieldKey};
 use crate::theme::{
-    COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule, format_duration_short,
-    fovea_dark_theme, fovea_light_theme, project_status_icon, project_status_label,
-    project_urgency, tag_status_label, task_urgency,
+    COLOR_PROJECTS, Palette, first_note_line, format_compact_schedule_for_kind,
+    format_duration_short, fovea_dark_theme, fovea_light_theme, project_status_icon,
+    project_status_label, project_urgency, tag_status_label, task_urgency,
 };
 use crate::undo::{
     UndoEntry, UndoFocusHint, UndoOperation, UndoStack, UndoToastAction, UndoToastState,
@@ -1593,6 +1593,9 @@ impl FoveaApp {
             self.default_times = default_times;
             self.propagate_default_times();
         }
+        if let Ok(assign_kind) = Self::load_forecast_assign_date_kind(&self.storage) {
+            self.forecast_model.options.assign_date_kind = assign_kind;
+        }
         if let Ok(hotkey) = self.storage.get_global_quick_entry_hotkey()
             && hotkey != self.configured_global_hotkey
         {
@@ -1820,6 +1823,7 @@ impl FoveaApp {
                 if !self.flush_pending_edits() {
                     return false;
                 }
+                self.release_new_row();
                 self.clear_grace_buffer_quietly();
                 self.context_menu.close();
                 self.clear_search_buffers();
@@ -2065,6 +2069,18 @@ impl FoveaApp {
     /// applying the inverse database transaction, refreshing caches & grace state, and showing the
     /// bottom non-blocking undo feedback toast.
     pub fn undo(&mut self) -> bool {
+        if self.inline_edit.new_row().is_some() {
+            if !self.flush_pending_edits() {
+                return false;
+            }
+            if self.new_row_is_untouched() {
+                self.context_menu.close();
+                self.drag_drop.cancel();
+                self.discard_new_row(true);
+                return true;
+            }
+            self.release_new_row();
+        }
         if !self.undo_stack.can_undo() {
             return false;
         }
@@ -2108,6 +2124,10 @@ impl FoveaApp {
             return false;
         }
         if !self.flush_pending_edits() {
+            return false;
+        }
+        self.release_new_row();
+        if !self.undo_stack.can_redo() {
             return false;
         }
         self.context_menu.close();
@@ -5680,6 +5700,7 @@ impl FoveaApp {
     }
 
     fn apply_nav_location(&mut self, loc: NavigationLocation) {
+        self.release_new_row();
         self.completed_archive_active = loc.completed_archive;
         if !loc.completed_archive {
             self.active_view = loc.view;
@@ -5780,6 +5801,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return false;
         }
+        self.release_new_row();
         let target_selection = id.to_perspective_selection();
         if let PerspectiveSelection::Custom(pid) = target_selection
             && !self
@@ -5823,6 +5845,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return false;
         }
+        self.release_new_row();
         let was_searching = self.is_searching();
         self.clear_search_buffers();
         self.hide_quick_entry_preserving_draft();
@@ -5968,6 +5991,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return;
         }
+        self.release_new_row();
         let snapshot = self.nav_target_snapshot();
         if let Some(loc) = self.nav_history.go_back_sanitized(&snapshot) {
             self.apply_nav_location(loc);
@@ -5983,6 +6007,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return;
         }
+        self.release_new_row();
         let snapshot = self.nav_target_snapshot();
         if let Some(loc) = self.nav_history.go_forward_sanitized(&snapshot) {
             self.apply_nav_location(loc);
@@ -5995,6 +6020,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return false;
         }
+        self.release_new_row();
         let was_searching = self.is_searching();
         let was_archive = self.completed_archive_active;
         self.clear_search_buffers();
@@ -9101,6 +9127,19 @@ impl FoveaApp {
         created
     }
 
+    fn apply_forecast_assign_date(&self, input: &mut CreateTaskInput, target_date: NaiveDate) {
+        let kind = self.forecast_assign_date_kind();
+        let default_time = self.default_times.for_kind(kind.schedule_kind());
+        if let Ok(at) = FloatingLocalDateTime::from_date_and_time_of_day(target_date, default_time)
+        {
+            match kind {
+                ForecastDateKind::Due => input.due_at = Some(at),
+                ForecastDateKind::Defer => input.defer_at = Some(at),
+                ForecastDateKind::Planned => input.planned_at = Some(at),
+            }
+        }
+    }
+
     fn create_task_in_context(&mut self, title: String, name_inline: bool) -> Option<Uuid> {
         if !self.flush_pending_edits() {
             return None;
@@ -9141,12 +9180,7 @@ impl FoveaApp {
                 }
                 BuiltInView::Forecast => {
                     let target_date = self.forecast_model.quick_add_target_date();
-                    if let Ok(due) = FloatingLocalDateTime::from_date_and_time_of_day(
-                        target_date,
-                        self.default_times.due,
-                    ) {
-                        input.due_at = Some(due);
-                    }
+                    self.apply_forecast_assign_date(&mut input, target_date);
                 }
                 BuiltInView::Review => {
                     if let Some(pid) = self.selected_review_project_id {
@@ -9386,11 +9420,7 @@ impl FoveaApp {
                 BuiltInView::Flagged => input.flagged = true,
                 BuiltInView::Forecast => {
                     let target_date = self.forecast_model.quick_add_target_date();
-                    input.due_at = FloatingLocalDateTime::from_date_and_time_of_day(
-                        target_date,
-                        self.default_times.due,
-                    )
-                    .ok();
+                    self.apply_forecast_assign_date(&mut input, target_date);
                 }
                 BuiltInView::Inbox
                 | BuiltInView::Projects
@@ -10155,6 +10185,9 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return;
         }
+        if !self.inline_edit.is_new_row(task_id) {
+            self.release_new_row();
+        }
         self.clear_search_buffers();
         self.hide_quick_entry_preserving_draft();
         self.cancel_all_inline_editors();
@@ -10500,6 +10533,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return false;
         }
+        self.release_new_row();
         self.clear_grace_buffer_quietly();
         self.context_menu.close();
         self.clear_search_buffers();
@@ -10543,6 +10577,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return false;
         }
+        self.release_new_row();
         self.clear_grace_buffer_quietly();
         self.context_menu.close();
         self.clear_search_buffers();
@@ -10575,6 +10610,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return false;
         }
+        self.release_new_row();
         self.clear_grace_buffer_quietly();
         self.context_menu.close();
         self.clear_search_buffers();
@@ -10600,6 +10636,9 @@ impl FoveaApp {
     pub fn jump_to_task_context(&mut self, task_id: Uuid) -> bool {
         if !self.flush_pending_edits() {
             return false;
+        }
+        if !self.inline_edit.is_new_row(task_id) {
+            self.release_new_row();
         }
         let now_local = self.now_local();
         let Some(detail) = self
@@ -10713,6 +10752,7 @@ impl FoveaApp {
         let storage = &mut self.storage;
         let sqlite_io_count = &mut self.sqlite_io_count;
         let desktop_notifier = &self.desktop_notifier;
+        let default_times = self.default_times;
         let reference_year = now_local.year();
         let mut valid_snapshot: Option<Vec<ReminderNotification>> = None;
         let mut next_reminder_at: Option<NaiveDateTime> = None;
@@ -10736,14 +10776,23 @@ impl FoveaApp {
                     .unwrap_or_default();
                 next_reminder_at = storage.next_reminder_trigger_at(now_local).ok().flatten();
                 if !newly.is_empty() {
-                    dispatch_reminder_notifications(desktop_notifier, &newly, reference_year);
+                    dispatch_reminder_notifications_with_default_times(
+                        desktop_notifier,
+                        &newly,
+                        reference_year,
+                        default_times,
+                    );
                 }
 
                 let mut candidates: Vec<ActiveDueToast> = Vec::with_capacity(newly.len());
                 let mut newly_ids: HashSet<Uuid> = HashSet::with_capacity(newly.len());
                 for reminder in &newly {
                     if newly_ids.insert(reminder.task_id) {
-                        candidates.push(active_toast_from_reminder(reminder, reference_year));
+                        candidates.push(active_toast_from_reminder_with_default_times(
+                            reminder,
+                            reference_year,
+                            default_times,
+                        ));
                     }
                 }
 
@@ -10757,7 +10806,11 @@ impl FoveaApp {
                             continue;
                         }
                         if let Some(valid) = valid_by_id.get(&toast.task_id) {
-                            candidates.push(active_toast_from_reminder(valid, reference_year));
+                            candidates.push(active_toast_from_reminder_with_default_times(
+                                valid,
+                                reference_year,
+                                default_times,
+                            ));
                         }
                     }
                     valid_snapshot = Some(valid_all);
@@ -15821,7 +15874,7 @@ impl FoveaApp {
 
                 let selected_set = self.selected_task_id_set();
                 if is_global_search {
-                    if let Some(act) = render_global_search_stage_with_palette_and_options(
+                    if let Some(act) = render_global_search_stage_with_palette_and_defaults(
                         ui,
                         palette,
                         &self.global_search_model,
@@ -15831,6 +15884,7 @@ impl FoveaApp {
                         now_local,
                         &mut self.search_scroll_state,
                         ctx_menu_opt,
+                        self.default_times,
                     ) {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::SearchStage(act));
@@ -15865,7 +15919,8 @@ impl FoveaApp {
                         .with_projects_and_tags(&self.all_projects, &self.tags)
                         .with_due_soon_days(self.due_soon_days)
                         .with_expanded_notes(&self.expanded_notes)
-                        .with_row_field_visibility(self.row_field_visibility);
+                        .with_row_field_visibility(self.row_field_visibility)
+                        .with_default_times(self.default_times);
                     let forecast_out = render_forecast_stage_parity(
                         ui,
                         &self.forecast_model,
@@ -15901,7 +15956,8 @@ impl FoveaApp {
                         )
                         .with_expanded_notes(&self.expanded_notes)
                         .with_row_field_visibility(self.row_field_visibility)
-                        .with_subtask_tree(&self.subtask_tree);
+                        .with_subtask_tree(&self.subtask_tree)
+                        .with_default_times(self.default_times);
                     let review_out = render_review_stage_with_appear_and_enhanced(
                         ui,
                         &self.review_model,
@@ -15931,7 +15987,8 @@ impl FoveaApp {
                         )
                         .with_expanded_notes(&self.expanded_notes)
                         .with_row_field_visibility(self.row_field_visibility)
-                        .with_subtask_tree(&self.subtask_tree);
+                        .with_subtask_tree(&self.subtask_tree)
+                        .with_default_times(self.default_times);
                     let persp_out = render_perspective_stage_with_appear_and_enhanced(
                         ui,
                         &self.perspective_model,
@@ -16241,7 +16298,12 @@ impl FoveaApp {
                                 if let Some(defer) = &project.defer_at {
                                     let text = format!(
                                         "推迟 {}",
-                                        format_compact_schedule(defer, "00:00", ref_year)
+                                        format_compact_schedule_for_kind(
+                                            defer,
+                                            ScheduleKind::Defer,
+                                            self.default_times,
+                                            ref_year
+                                        )
                                     );
                                     let _ = meta_inline_item(
                                         ui,
@@ -16258,7 +16320,12 @@ impl FoveaApp {
                                         now_local,
                                         self.due_soon_days,
                                     );
-                                    let compact = format_compact_schedule(due, "23:59", ref_year);
+                                    let compact = format_compact_schedule_for_kind(
+                                        due,
+                                        ScheduleKind::Due,
+                                        self.default_times,
+                                        ref_year,
+                                    );
                                     let text = format!("截止 {compact}");
                                     match due_urgency {
                                         TaskUrgency::Overdue => {
@@ -19171,6 +19238,7 @@ fn render_task_row(
         .as_deref()
         .is_some_and(|dd| dd.is_dragging_id(task.id));
     let any_drag_active = drag_drop.as_deref().is_some_and(DragDropState::is_dragging);
+    let default_times = inline_edit.default_times();
 
     let spec = if selected {
         AppearSpec::TASK_SELECTED
@@ -19908,14 +19976,16 @@ fn render_task_row(
 
                             if grace_entry.is_none() && row_density == RowDensity::CompactSingleLine
                             {
-                                bubble |= render_unselected_row_meta_chips_with_palette(
-                                    ui,
-                                    palette,
-                                    item,
-                                    row_field_visibility,
-                                    is_cross_project_view,
-                                    now_local.year(),
-                                );
+                                bubble |=
+                                    render_unselected_row_meta_chips_with_palette_and_defaults(
+                                        ui,
+                                        palette,
+                                        item,
+                                        row_field_visibility,
+                                        is_cross_project_view,
+                                        now_local.year(),
+                                        default_times,
+                                    );
                             }
 
                             if !is_closed && let Some(spec) = &repeat_spec {
@@ -19945,8 +20015,12 @@ fn render_task_row(
                                     .text_size(11)
                                     .text_color(palette.text_muted);
                             } else if let Some(due) = &item.effective.effective_due_at {
-                                let formatted =
-                                    format_compact_schedule(due, "23:59", now_local.year());
+                                let formatted = format_compact_schedule_for_kind(
+                                    due,
+                                    ScheduleKind::Due,
+                                    default_times,
+                                    now_local.year(),
+                                );
                                 match urgency {
                                     TaskUrgency::Overdue => {
                                         ui.text(&formatted)
@@ -20009,7 +20083,7 @@ fn render_task_row(
                         });
 
                     if grace_entry.is_none() && row_density == RowDensity::FluidTwoLine {
-                        bubble |= render_fluid_two_line_secondary_row_with_palette(
+                        bubble |= render_fluid_two_line_secondary_row_with_palette_and_defaults(
                             ui,
                             palette,
                             item,
@@ -20017,6 +20091,7 @@ fn render_task_row(
                             is_cross_project_view,
                             now_local.year(),
                             38.0,
+                            default_times,
                         );
                     }
 
@@ -48293,6 +48368,340 @@ mod tests {
             &mut app,
             &mut now,
         );
+    }
+
+    #[test]
+    fn offscreen_compact_date_chips_fold_active_default_times_across_views() {
+        use fovea_core::TimeOfDay;
+
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut storage = Storage::open_in_memory().expect("open memory storage");
+        let t_default_1700 = storage
+            .create_task(CreateTaskInput {
+                title: "默认截止十七点".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-20T17:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let _t_custom_1430 = storage
+            .create_task(CreateTaskInput {
+                title: "显式截止十四点半".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-21T14:30").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let _t_custom_1800 = storage
+            .create_task(CreateTaskInput {
+                title: "显式截止十八点".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-22T18:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let _t_overdue_1700 = storage
+            .create_task(CreateTaskInput {
+                title: "昨日逾期十七点".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-07T17:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_test_clock(Some(fixed_utc));
+        app.due_scheduler.dismiss_all();
+        app.show_inspector = false;
+        // Keep Inbox items unselected so we inspect compact list rows first.
+        app.selected_task_id = None;
+
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+
+        // 1. Factory defaults (due = 17:00): 17:00 folds cleanly, 14:30 and 18:00 stay visible.
+        app.set_active_view(BuiltInView::Inbox);
+        app.selected_task_id = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_label_bounds(&ctx, "12/20").is_some(),
+            "factory default 17:00 should fold to bare date 12/20"
+        );
+        assert!(
+            find_label_bounds(&ctx, "12/20 17:00").is_none(),
+            "factory default 17:00 must not leak a trailing 17:00 suffix"
+        );
+        assert!(
+            find_label_bounds(&ctx, "12/21 14:30").is_some(),
+            "explicit non-default 14:30 must stay visible"
+        );
+        assert!(
+            find_label_bounds(&ctx, "12/22 18:00").is_some(),
+            "non-default 18:00 must stay visible under factory 17:00"
+        );
+
+        // Selected inline card also folds 17:00 in its `截止` chip (its canvas button is strictly
+        // narrower than when an explicit `HH:MM` suffix is shown).
+        app.set_single_task_selection(Some(t_default_1700.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let due_chip_folded_1700 = find_node_bounds(&ctx, Role::Button, "行内编辑截止日期")
+            .expect("selected card due chip (17:00 folded)");
+        let w_1700_folded = due_chip_folded_1700.x1 - due_chip_folded_1700.x0;
+
+        app.set_single_task_selection(Some(_t_custom_1430.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let due_chip_explicit_1430 = find_node_bounds(&ctx, Role::Button, "行内编辑截止日期")
+            .expect("selected card due chip (14:30 explicit)");
+        let w_1430_explicit = due_chip_explicit_1430.x1 - due_chip_explicit_1430.x0;
+        assert!(
+            w_1700_folded < w_1430_explicit,
+            "folded default due chip ({w_1700_folded}) should be narrower than explicit time chip ({w_1430_explicit})"
+        );
+
+        // Forecast overdue pill also folds 17:00 (`逾期 12/7` rather than `逾期 12/7 17:00`).
+        app.set_active_view(BuiltInView::Forecast);
+        app.selected_task_id = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(find_text_bounds(&ctx, "逾期 12/7").is_some());
+        assert!(find_text_bounds(&ctx, "逾期 12/7 17:00").is_none());
+
+        // Global search results also fold 17:00 (`截止 12/20`) while keeping `截止 12/21 14:30`.
+        app.set_search_query("截止");
+        app.set_search_scope(SearchScope::Everywhere);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(find_text_bounds(&ctx, "截止 12/20").is_some());
+        assert!(find_text_bounds(&ctx, "截止 12/20 17:00").is_none());
+        assert!(find_text_bounds(&ctx, "截止 12/21 14:30").is_some());
+        app.clear_search_buffers();
+        app.reload_current_view_recording_error();
+
+        // 2. Switch user default due time to 18:00: 18:00 now folds and 17:00 is exposed!
+        assert!(app.set_default_time(ScheduleKind::Due, TimeOfDay::new(18, 0).unwrap()));
+        app.set_active_view(BuiltInView::Inbox);
+        app.selected_task_id = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            find_label_bounds(&ctx, "12/22").is_some(),
+            "new default 18:00 should now fold to bare date 12/22"
+        );
+        assert!(find_label_bounds(&ctx, "12/22 18:00").is_none());
+        assert!(
+            find_label_bounds(&ctx, "12/20 17:00").is_some(),
+            "prior 17:00 task must now reveal 17:00 after default moved to 18:00"
+        );
+        assert!(find_label_bounds(&ctx, "12/21 14:30").is_some());
+
+        // And the selected inline due chip for the 17:00 task now widens to display `17:00`.
+        app.set_single_task_selection(Some(t_default_1700.id));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let due_chip_exposed_1700 = find_node_bounds(&ctx, Role::Button, "行内编辑截止日期")
+            .expect("selected card due chip (17:00 now exposed)");
+        let w_1700_exposed = due_chip_exposed_1700.x1 - due_chip_exposed_1700.x0;
+        assert!(
+            w_1700_exposed > w_1700_folded,
+            "17:00 due chip should widen once default due time shifts to 18:00 ({w_1700_folded} -> {w_1700_exposed})"
+        );
+    }
+
+    #[test]
+    fn offscreen_forecast_keyboard_create_follows_assign_date_kind_and_storage_sync() {
+        use fovea_core::{DefaultTimes, TimeOfDay};
+
+        use crate::drag_drop::ForecastDateKind;
+        use crate::forecast_ui::SETTING_FORECAST_ASSIGN_DATE_KIND;
+
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let storage = Storage::open_in_memory().expect("open memory storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_test_clock(Some(fixed_utc));
+        app.due_scheduler.dismiss_all();
+        let today = app.now_local().date();
+        let today_iso = today.format("%Y-%m-%d").to_string();
+
+        assert!(app.set_default_times(DefaultTimes {
+            defer: TimeOfDay::new(8, 15).unwrap(),
+            planned: TimeOfDay::new(10, 45).unwrap(),
+            due: TimeOfDay::new(18, 30).unwrap(),
+        }));
+        app.set_active_view(BuiltInView::Forecast);
+        app.forecast_filter = ForecastFilterSelection::Day(today);
+        app.reload_current_view_recording_error();
+
+        let mut target = Offscreen::new(1280.0, 800.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Planned mode: Ctrl+N and Enter/Shift+Enter write `planned_at` at custom planned time.
+        assert!(app.set_forecast_assign_date_kind(ForecastDateKind::Planned));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let planned_ctrl_n = app.selected_task_id().expect("Ctrl+N planned task");
+        let stored_ctrl_n = app.storage().get_task(planned_ctrl_n).unwrap().unwrap();
+        assert_eq!(
+            stored_ctrl_n
+                .planned_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some(format!("{today_iso}T10:45").as_str())
+        );
+        assert!(stored_ctrl_n.due_at.is_none());
+        assert!(stored_ctrl_n.defer_at.is_none());
+
+        // Name and commit so Enter creates a sibling below it.
+        ctx.input.text.push_str("预测计划基准");
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let planned_sibling = app.selected_task_id().expect("Enter planned sibling");
+        assert_ne!(planned_sibling, planned_ctrl_n);
+        let stored_sibling = app.storage().get_task(planned_sibling).unwrap().unwrap();
+        assert_eq!(
+            stored_sibling
+                .planned_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some(format!("{today_iso}T10:45").as_str())
+        );
+        assert!(stored_sibling.due_at.is_none());
+        assert!(stored_sibling.defer_at.is_none());
+        ctx.input.text.push_str("预测计划同级");
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 2. Defer mode: Ctrl+N and Shift+Enter write `defer_at` at custom defer time.
+        assert!(app.set_forecast_assign_date_kind(ForecastDateKind::Defer));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        ctx.input.shortcuts.push(Shortcut::command('n'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let defer_ctrl_n = app.selected_task_id().expect("Ctrl+N defer task");
+        let stored_defer = app.storage().get_task(defer_ctrl_n).unwrap().unwrap();
+        assert_eq!(
+            stored_defer
+                .defer_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some(format!("{today_iso}T08:15").as_str())
+        );
+        assert!(stored_defer.due_at.is_none());
+        assert!(stored_defer.planned_at.is_none());
+        ctx.input.text.push_str("预测推迟基准");
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        press_return(&mut ctx, true);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let defer_above = app.selected_task_id().expect("Shift+Enter defer sibling");
+        assert_ne!(defer_above, defer_ctrl_n);
+        let stored_defer_above = app.storage().get_task(defer_above).unwrap().unwrap();
+        assert_eq!(
+            stored_defer_above
+                .defer_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some(format!("{today_iso}T08:15").as_str())
+        );
+        assert!(stored_defer_above.due_at.is_none());
+        assert!(stored_defer_above.planned_at.is_none());
+
+        // 3. `sync_preferences_from_storage` refreshes `forecast_model.options.assign_date_kind`.
+        app.storage
+            .set_setting_string(SETTING_FORECAST_ASSIGN_DATE_KIND, "due")
+            .unwrap();
+        app.sync_preferences_from_storage();
+        assert_eq!(app.forecast_assign_date_kind(), ForecastDateKind::Due);
+    }
+
+    #[test]
+    fn offscreen_unnamed_new_row_undo_and_navigation_clean_settle() {
+        let (mut app, [a, _b, _c]) = keyboard_entry_fixture();
+        app.set_single_task_selection(Some(a));
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Seed a prior history entry on `undo_stack`: flag task `a`.
+        assert!(app.toggle_task_flagged(a));
+        assert!(app.storage().get_task(a).unwrap().unwrap().flagged);
+        assert_eq!(app.undo_stack().undo_len(), 1);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Press Enter -> creates an unnamed `InlineNewRow`, then simulate blur (title editor closes
+        // while the unnamed row stays lingering and selected).
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let draft_id = app.selected_task_id().expect("unnamed new row selected");
+        assert!(app.inline_edit().is_new_row(draft_id));
+        app.inline_edit.cancel_title_edit();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.inline_edit().is_new_row(draft_id) && !app.inline_edit().is_editing_title(draft_id),
+            "unnamed new row should linger in blurred state while selected"
+        );
+
+        // First Ctrl+Z: ONLY cancels & discards the unnamed new row; prior history stays intact!
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.storage().get_task(draft_id).unwrap().is_none(),
+            "first Ctrl+Z should discard the unnamed new row"
+        );
+        assert!(app.inline_edit().new_row().is_none());
+        assert_eq!(app.selected_task_id(), Some(a));
+        assert_eq!(
+            app.undo_stack().undo_len(),
+            1,
+            "first Ctrl+Z must NOT pop earlier history entry"
+        );
+        assert!(
+            app.storage().get_task(a).unwrap().unwrap().flagged,
+            "earlier flag action must remain intact after cancelling unnamed row"
+        );
+
+        // Second Ctrl+Z: NOW undoes the earlier flag action cleanly.
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.storage().get_task(a).unwrap().unwrap().flagged);
+        assert_eq!(app.undo_stack().undo_len(), 0);
+        assert_eq!(app.undo_stack().redo_len(), 1);
+
+        // Redo with a lingering unnamed new row: settles/discards the empty row and performs redo.
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let redo_draft = app.selected_task_id().expect("unnamed new row before redo");
+        app.inline_edit.cancel_title_edit();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.redo());
+        assert!(app.storage().get_task(redo_draft).unwrap().is_none());
+        assert!(app.inline_edit().new_row().is_none());
+        assert!(app.storage().get_task(a).unwrap().unwrap().flagged);
+
+        // Cross-view navigation while an unnamed new row is lingering immediately discards it.
+        app.set_single_task_selection(Some(a));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        press_return(&mut ctx, false);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let nav_draft = app
+            .selected_task_id()
+            .expect("unnamed row before view switch");
+        assert!(app.inline_edit().is_new_row(nav_draft));
+        assert!(app.navigate_to_view(BuiltInView::Projects));
+        assert!(app.inline_edit().new_row().is_none());
+        assert!(
+            app.storage().get_task(nav_draft).unwrap().is_none(),
+            "switching views must clean up the unnamed placeholder row immediately"
+        );
+        assert_eq!(app.undo_stack().undo_len(), 1);
+        assert_eq!(task_titles(&app), Vec::<String>::new());
+
+        // Switching back via history also keeps Inbox completely clean with zero residue.
+        app.go_back();
+        assert_eq!(app.active_view(), BuiltInView::Inbox);
+        assert_eq!(task_titles(&app), ["键入甲", "键入乙", "键入丙"]);
     }
 
     trait TaskTitleExt {

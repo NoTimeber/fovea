@@ -888,6 +888,8 @@ impl DragDropState {
         self.held_modifiers = self.read_held_modifiers(ui);
         if let Some(pos) = input.pointer {
             self.advance_pointer_position(pos);
+        } else {
+            self.refresh_active_target();
         }
     }
 
@@ -3528,5 +3530,48 @@ mod tests {
             let idle = ctx.frame(&mut target, &mut harness);
             assert!(!idle.repaint, "idle frame {i} must not request repaint");
         }
+    }
+
+    #[test]
+    fn begin_frame_refreshes_modifier_hint_even_without_pointer_motion() {
+        use chrono::NaiveDate;
+
+        let target_date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let task_id = Uuid::new_v4();
+        let mut harness = ForecastTileDropHarness::new(task_id, target_date, ForecastDateKind::Due);
+        let mut target = Offscreen::new(640.0, 320.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let row_center = rect_center(harness.row_rect);
+        let tile_center = rect_center(harness.tile_rect);
+
+        // Start dragging over the Forecast tile with no modifiers held.
+        ctx.input.pointer = Some(row_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        ctx.input.pointer = Some(tile_center);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(
+            harness.drag_drop.hovered_forecast_date_kind(),
+            Some(ForecastDateKind::Due)
+        );
+
+        // Toggle Shift while `pointer` is `None` (keyboard-only modifier frame with no mouse move):
+        // `begin_frame` must still refresh the active target so the hint updates immediately.
+        ctx.input.pointer = None;
+        ctx.input.down = true;
+        ctx.input.shift = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(
+            harness.drag_drop.hovered_forecast_date_kind(),
+            Some(ForecastDateKind::Planned)
+        );
+        assert_eq!(
+            harness.drag_drop.action_hint(),
+            Some("计划 → 12月7日".to_string())
+        );
     }
 }
