@@ -5,6 +5,7 @@
 //! export and import-merge, and workspace summary queries.
 
 pub mod backup;
+pub mod clone_convert;
 pub mod folders;
 pub mod forecast;
 mod helpers;
@@ -37,6 +38,10 @@ pub use backup::{
     DAILY_BACKUP_RETENTION, DailyBackupFile, DailyBackupReport, daily_backup_file_name,
     list_daily_backups, parse_daily_backup_date,
 };
+pub use clone_convert::{
+    ConvertProjectToTaskOutcome, ConvertTaskToProjectOutcome, DuplicateProjectOptions,
+    DuplicateProjectOutcome, DuplicateTaskOptions, DuplicateTaskOutcome,
+};
 pub use folders::{CreateFolderInput, UpdateFolderInput};
 pub use helpers::MAX_HIERARCHY_DEPTH;
 pub use notifications::{SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_NOTIFICATIONS};
@@ -52,8 +57,10 @@ pub use transfer::{
     PerspectiveRecord, ProjectRecord, SettingRecord, TagRecord, TaskRecord, TaskTagRecord,
 };
 pub use undo::{
-    FolderPlacement, FolderSubtreeSnapshot, PerspectivePlacement, PerspectiveUndoSnapshot,
-    ProjectPlacement, ProjectSubtreeSnapshot, SortOrderSnapshot, TagPlacement, TagSubtreeSnapshot,
+    ConvertProjectToTaskUndoSnapshot, ConvertTaskToProjectUndoSnapshot,
+    DuplicateProjectUndoSnapshot, DuplicateTaskUndoSnapshot, FolderPlacement,
+    FolderSubtreeSnapshot, PerspectivePlacement, PerspectiveUndoSnapshot, ProjectPlacement,
+    ProjectSubtreeSnapshot, SortOrderSnapshot, TagPlacement, TagSubtreeSnapshot,
     TaskCompletionUndoOutcome, TaskCompletionUndoSnapshot, TaskPlacement, TaskSubtreeSnapshot,
     TaskUndoSnapshot,
 };

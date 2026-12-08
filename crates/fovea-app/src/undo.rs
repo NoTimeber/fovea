@@ -20,9 +20,11 @@ use cpui::{
     Color, CursorIcon, Font, FontWeight, IconName, Key, KeyCode, Place, Rect, Shortcut, Ui,
 };
 use fovea_core::{
-    CoreResult, Folder, FolderSubtreeSnapshot, PerspectiveUndoSnapshot, Project,
-    ProjectSubtreeSnapshot, SortOrderSnapshot, Storage, Tag, TagSubtreeSnapshot,
-    TaskCompletionUndoSnapshot, TaskStatusChangeResult, TaskSubtreeSnapshot, TaskUndoSnapshot,
+    ConvertProjectToTaskUndoSnapshot, ConvertTaskToProjectUndoSnapshot, CoreResult,
+    DuplicateProjectUndoSnapshot, DuplicateTaskUndoSnapshot, Folder, FolderSubtreeSnapshot,
+    PerspectiveUndoSnapshot, Project, ProjectSubtreeSnapshot, SortOrderSnapshot, Storage, Tag,
+    TagSubtreeSnapshot, TaskCompletionUndoSnapshot, TaskStatusChangeResult, TaskSubtreeSnapshot,
+    TaskUndoSnapshot,
 };
 use uuid::Uuid;
 
@@ -185,6 +187,26 @@ pub enum UndoOperation {
         after: SortOrderSnapshot,
         focus: UndoFocusHint,
     },
+    /// Task or action-group subtree duplication (`OPT-18`): undo soft-deletes the duplicated
+    /// subtree (and reverts any tie-rebalanced sibling keys); redo resurrects it.
+    DuplicateTaskSubtree {
+        snapshot: Box<DuplicateTaskUndoSnapshot>,
+    },
+    /// Project (or template project) duplication (`OPT-18`): undo soft-deletes the duplicated
+    /// project and all cloned tasks; redo resurrects them.
+    DuplicateProject {
+        snapshot: Box<DuplicateProjectUndoSnapshot>,
+    },
+    /// Task / action-group promotion into a project (`OPT-19`): undo restores the original task
+    /// subtree with exact IDs/tags/`sort_key`s and soft-deletes the created project; redo reapplies.
+    ConvertTaskToProject {
+        snapshot: Box<ConvertTaskToProjectUndoSnapshot>,
+    },
+    /// Project demotion into an action-group task (`OPT-19`): undo restores the original project
+    /// and its tasks and soft-deletes the created action-group wrapper task; redo reapplies.
+    ConvertProjectToActionGroup {
+        snapshot: Box<ConvertProjectToTaskUndoSnapshot>,
+    },
     /// Compound multi-step operation (undo executes in reverse order; redo executes in order).
     Batch {
         operations: Vec<UndoOperation>,
@@ -289,6 +311,27 @@ impl UndoOperation {
             Self::SortOrderChange { before, focus, .. } => {
                 let _ = storage.restore_sort_order_snapshot(before)?;
                 Ok(focus.clone())
+            }
+            Self::DuplicateTaskSubtree { snapshot } => {
+                storage.undo_duplicate_task(snapshot)?;
+                let project_id = snapshot
+                    .duplicated_subtree
+                    .tasks
+                    .first()
+                    .and_then(|t| t.task.project_id);
+                Ok(UndoFocusHint::task(snapshot.source_task_id, project_id))
+            }
+            Self::DuplicateProject { snapshot } => {
+                storage.undo_duplicate_project(snapshot)?;
+                Ok(UndoFocusHint::project(snapshot.source_project_id))
+            }
+            Self::ConvertTaskToProject { snapshot } => {
+                let restored = storage.undo_convert_task_to_project(snapshot)?;
+                Ok(UndoFocusHint::task(restored.id, restored.project_id))
+            }
+            Self::ConvertProjectToActionGroup { snapshot } => {
+                let restored = storage.undo_convert_project_to_action_group(snapshot)?;
+                Ok(UndoFocusHint::project(restored.id))
             }
             Self::Batch { operations, focus } => {
                 let mut undone_indices: Vec<usize> = Vec::with_capacity(operations.len());
@@ -408,6 +451,22 @@ impl UndoOperation {
             Self::SortOrderChange { after, focus, .. } => {
                 let _ = storage.restore_sort_order_snapshot(after)?;
                 Ok(focus.clone())
+            }
+            Self::DuplicateTaskSubtree { snapshot } => {
+                let restored = storage.redo_duplicate_task(snapshot)?;
+                Ok(UndoFocusHint::task(restored.id, restored.project_id))
+            }
+            Self::DuplicateProject { snapshot } => {
+                let restored = storage.redo_duplicate_project(snapshot)?;
+                Ok(UndoFocusHint::project(restored.id))
+            }
+            Self::ConvertTaskToProject { snapshot } => {
+                let restored = storage.redo_convert_task_to_project(snapshot)?;
+                Ok(UndoFocusHint::project(restored.id))
+            }
+            Self::ConvertProjectToActionGroup { snapshot } => {
+                let restored = storage.redo_convert_project_to_action_group(snapshot)?;
+                Ok(UndoFocusHint::task(restored.id, restored.project_id))
             }
             Self::Batch { operations, focus } => {
                 let mut redone_count = 0usize;
@@ -859,6 +918,58 @@ pub fn record_sort_order_change(
             before,
             after,
             focus,
+        },
+    )
+}
+
+/// Builds an [`UndoEntry`] for duplicating a task or action-group subtree (`OPT-18`).
+pub fn record_task_duplicated(
+    label: impl Into<String>,
+    snapshot: DuplicateTaskUndoSnapshot,
+) -> UndoEntry {
+    UndoEntry::new(
+        label,
+        UndoOperation::DuplicateTaskSubtree {
+            snapshot: Box::new(snapshot),
+        },
+    )
+}
+
+/// Builds an [`UndoEntry`] for duplicating a project or instantiating a template project (`OPT-18`).
+pub fn record_project_duplicated(
+    label: impl Into<String>,
+    snapshot: DuplicateProjectUndoSnapshot,
+) -> UndoEntry {
+    UndoEntry::new(
+        label,
+        UndoOperation::DuplicateProject {
+            snapshot: Box::new(snapshot),
+        },
+    )
+}
+
+/// Builds an [`UndoEntry`] for converting a task / action group into a project (`OPT-19`).
+pub fn record_task_converted_to_project(
+    label: impl Into<String>,
+    snapshot: ConvertTaskToProjectUndoSnapshot,
+) -> UndoEntry {
+    UndoEntry::new(
+        label,
+        UndoOperation::ConvertTaskToProject {
+            snapshot: Box::new(snapshot),
+        },
+    )
+}
+
+/// Builds an [`UndoEntry`] for converting a project into an action-group task (`OPT-19`).
+pub fn record_project_converted_to_action_group(
+    label: impl Into<String>,
+    snapshot: ConvertProjectToTaskUndoSnapshot,
+) -> UndoEntry {
+    UndoEntry::new(
+        label,
+        UndoOperation::ConvertProjectToActionGroup {
+            snapshot: Box::new(snapshot),
         },
     )
 }
@@ -1371,8 +1482,9 @@ mod tests {
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{App, Context, Key, KeyCode, Locale, Mods, Offscreen, Shortcut, Theme, Ui};
     use fovea_core::{
-        CreateTaskInput, RepeatAnchor, RepeatRule, RepeatUnit, Storage, TaskLifecycleStatus,
-        UpdateTaskInput, normalize_due_at,
+        CreateProjectInput, CreateTagInput, CreateTaskInput, DuplicateProjectOptions,
+        ProjectStatus, ProjectType, RepeatAnchor, RepeatRule, RepeatUnit, Storage,
+        TaskLifecycleStatus, UpdateProjectInput, UpdateTaskInput, normalize_due_at,
     };
 
     use super::*;
@@ -2349,5 +2461,261 @@ mod tests {
             }
             other => panic!("expected flattened Batch, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn undo_stack_duplicate_task_subtree_undo_redo_and_focus_hint() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut stack = UndoStack::new();
+
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "清单".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let root = storage
+            .create_task(CreateTaskInput {
+                title: "出差准备".to_string(),
+                planned_at: Some(
+                    fovea_core::FloatingLocalDateTime::parse_datetime("2026-12-14T09:00").unwrap(),
+                ),
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            })
+            .unwrap();
+        let child = storage
+            .create_task(CreateTaskInput {
+                title: "订机票".to_string(),
+                parent_task_id: Some(root.id),
+                ..Default::default()
+            })
+            .unwrap();
+        let grand = storage
+            .create_task(CreateTaskInput {
+                title: "选靠窗座位".to_string(),
+                parent_task_id: Some(child.id),
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            })
+            .unwrap();
+
+        let dup = storage.duplicate_task_subtree(root.id).unwrap();
+        let dup_root_id = dup.root_task.id;
+        let dup_ids: Vec<Uuid> = dup.duplicated_tasks.iter().map(|t| t.id).collect();
+        assert_eq!(dup_ids.len(), 3);
+        assert!(
+            dup_ids
+                .iter()
+                .all(|id| *id != root.id && *id != child.id && *id != grand.id)
+        );
+
+        stack.push(record_task_duplicated(
+            format_labeled_action("复制副本", &dup.root_task.title),
+            dup.undo_snapshot,
+        ));
+
+        let undone = stack.undo(&mut storage).unwrap().unwrap();
+        assert_eq!(undone.focus.task_id, Some(root.id));
+        for id in &dup_ids {
+            assert!(storage.get_task(*id).unwrap().is_none());
+        }
+        assert!(storage.get_task(root.id).unwrap().is_some());
+
+        let redone = stack.redo(&mut storage).unwrap().unwrap();
+        assert_eq!(redone.focus.task_id, Some(dup_root_id));
+        for id in &dup_ids {
+            assert!(storage.get_task(*id).unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn undo_stack_duplicate_on_hold_template_project_undo_redo() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut stack = UndoStack::new();
+
+        let template = storage
+            .create_project(CreateProjectInput {
+                title: "上线模板".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        storage
+            .update_project(
+                template.id,
+                UpdateProjectInput {
+                    status: Some(ProjectStatus::OnHold),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let step = storage
+            .create_task(CreateTaskInput {
+                title: "灰度验收".to_string(),
+                project_id: Some(template.id),
+                ..Default::default()
+            })
+            .unwrap();
+        storage
+            .set_task_status(step.id, TaskLifecycleStatus::Completed)
+            .unwrap();
+
+        let dup = storage
+            .duplicate_project(
+                template.id,
+                DuplicateProjectOptions::from_template(Some("12月版本上线".to_string())),
+            )
+            .unwrap();
+        let new_proj_id = dup.project.id;
+        let new_step_id = dup.duplicated_tasks[0].id;
+        assert_eq!(dup.project.status, ProjectStatus::Active);
+        assert_eq!(
+            dup.duplicated_tasks[0].lifecycle_status(),
+            TaskLifecycleStatus::Active
+        );
+
+        stack.push(record_project_duplicated(
+            format_labeled_action("从模板创建项目", &dup.project.title),
+            dup.undo_snapshot,
+        ));
+
+        let undone = stack.undo(&mut storage).unwrap().unwrap();
+        assert_eq!(undone.focus.project_id, Some(template.id));
+        assert!(storage.get_project(new_proj_id).unwrap().is_none());
+        assert!(storage.get_task(new_step_id).unwrap().is_none());
+
+        let redone = stack.redo(&mut storage).unwrap().unwrap();
+        assert_eq!(redone.focus.project_id, Some(new_proj_id));
+        assert_eq!(
+            storage.get_project(new_proj_id).unwrap().unwrap().status,
+            ProjectStatus::Active
+        );
+        assert_eq!(
+            storage
+                .get_task(new_step_id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Active
+        );
+    }
+
+    #[test]
+    fn undo_stack_convert_task_to_project_undo_redo_and_focus() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut stack = UndoStack::new();
+
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "收件箱标签".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let action_group = storage
+            .create_task(CreateTaskInput {
+                title: "筹备技术分享".to_string(),
+                order_mode: fovea_core::OrderMode::Sequential,
+                tag_ids: vec![tag.id],
+                ..Default::default()
+            })
+            .unwrap();
+        let sub = storage
+            .create_task(CreateTaskInput {
+                title: "制作幻灯片".to_string(),
+                parent_task_id: Some(action_group.id),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let out = storage
+            .convert_task_to_project(action_group.id, None)
+            .unwrap();
+        let proj_id = out.project.id;
+        stack.push(record_task_converted_to_project(
+            format_labeled_action("转换为项目", &out.project.title),
+            out.undo_snapshot,
+        ));
+
+        let undone = stack.undo(&mut storage).unwrap().unwrap();
+        assert_eq!(undone.focus.task_id, Some(action_group.id));
+        assert!(storage.get_project(proj_id).unwrap().is_none());
+        assert!(storage.get_task(action_group.id).unwrap().is_some());
+        assert_eq!(
+            storage
+                .capture_task_snapshot(action_group.id)
+                .unwrap()
+                .unwrap()
+                .tag_ids,
+            vec![tag.id]
+        );
+        assert_eq!(
+            storage.get_task(sub.id).unwrap().unwrap().parent_task_id,
+            Some(action_group.id)
+        );
+
+        let redone = stack.redo(&mut storage).unwrap().unwrap();
+        assert_eq!(redone.focus.project_id, Some(proj_id));
+        assert!(storage.get_project(proj_id).unwrap().is_some());
+        assert!(storage.get_task(action_group.id).unwrap().is_none());
+        assert_eq!(
+            storage.get_task(sub.id).unwrap().unwrap().project_id,
+            Some(proj_id)
+        );
+        assert_eq!(
+            storage.get_task(sub.id).unwrap().unwrap().parent_task_id,
+            None
+        );
+    }
+
+    #[test]
+    fn undo_stack_convert_project_to_action_group_undo_redo_and_focus() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut stack = UndoStack::new();
+
+        let target = storage
+            .create_project(CreateProjectInput {
+                title: "总目标".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let src = storage
+            .create_project(CreateProjectInput {
+                title: "子阶段".to_string(),
+                project_type: ProjectType::Sequential,
+                ..Default::default()
+            })
+            .unwrap();
+        let step = storage
+            .create_task(CreateTaskInput {
+                title: "阶段任务".to_string(),
+                project_id: Some(src.id),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let out = storage
+            .convert_project_to_action_group(src.id, Some(target.id))
+            .unwrap();
+        let group_id = out.action_group_task.id;
+        stack.push(record_project_converted_to_action_group(
+            format_labeled_action("转为行动组", &out.action_group_task.title),
+            out.undo_snapshot,
+        ));
+
+        let undone = stack.undo(&mut storage).unwrap().unwrap();
+        assert_eq!(undone.focus.project_id, Some(src.id));
+        assert!(storage.get_project(src.id).unwrap().is_some());
+        assert!(storage.get_task(group_id).unwrap().is_none());
+        let step_undone = storage.get_task(step.id).unwrap().unwrap();
+        assert_eq!(step_undone.project_id, Some(src.id));
+        assert_eq!(step_undone.parent_task_id, None);
+
+        let redone = stack.redo(&mut storage).unwrap().unwrap();
+        assert_eq!(redone.focus.task_id, Some(group_id));
+        assert_eq!(redone.focus.project_id, Some(target.id));
+        assert!(storage.get_project(src.id).unwrap().is_none());
+        let step_redone = storage.get_task(step.id).unwrap().unwrap();
+        assert_eq!(step_redone.project_id, Some(target.id));
+        assert_eq!(step_redone.parent_task_id, Some(group_id));
     }
 }
