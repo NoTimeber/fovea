@@ -1,23 +1,29 @@
-//! OmniFocus 4-inspired "预测" (Forecast) stage view (`F-51`).
+//! OmniFocus 4-inspired "预测" (Forecast) stage view (`F-51`, `OPT-15`).
 //!
 //! Renders strictly from an in-memory [`ForecastUiModel`] with zero SQLite I/O and emits typed
-//! [`ForecastUiAction`] events for the enclosing application shell to execute. Supports smooth
-//! virtualized scrolling over thousands of scheduled items, date-strip filtering (`过去 / 今天 /
-//! 未来 N 天 / 未来`), deferred-availability toggle, and selected blue task cards matching Fovea's
-//! desktop visual language.
+//! [`ForecastUiAction`] / [`ForecastAdvancedAction`] events for the enclosing application shell to
+//! execute. Supports smooth virtualized scrolling over thousands of scheduled items, date-strip
+//! filtering (`过去 / 今天 / 未来 N 天 / 未来`), deferred-availability toggle, Forecast Tag &
+//! Flagged today-focus coordination popover (`OPT-15`), direct task-row-to-date-tile drag-and-drop
+//! rescheduling (`OPT-15`), and selected blue task cards matching Fovea's desktop visual language.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
 use cpui::accesskit::Role;
-use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Response, Style, Ui};
+use cpui::{Align, Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Response, Style, Ui};
 use fovea_core::{
-    FloatingLocalDateTime, InheritanceSource, TaskItemView, TaskLifecycleStatus, TaskUrgency,
+    FloatingLocalDateTime, ForecastEntryKind as CoreForecastEntryKind, ForecastFocusItem,
+    ForecastFocusReason, ForecastSnapshot, InheritanceSource, TaskItemView, TaskLifecycleStatus,
+    TaskUrgency,
 };
 use uuid::Uuid;
 
 use crate::appear::{AppearEntity, AppearSpec, AppearTracker, appear_reveal};
 use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
+use crate::drag_drop::{
+    ContainerTargetId, DragDropState, DragPayload, DropZoneKind, drop_container_highlight_colors,
+};
 use crate::theme::{
     Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
 };
@@ -39,12 +45,17 @@ pub const COLOR_FORECAST_DARK: Color = Color::hex(0xF97066);
 const COLOR_DEFERRED_LIGHT: Color = Color::hex(0x4E5BA6);
 const COLOR_DEFERRED_DARK: Color = Color::hex(0x9BA9F8);
 
+/// Distinct violet accent for Forecast Tag badges and Today focus coordination headers (`OPT-15`).
+const COLOR_FORECAST_TAG_LIGHT: Color = Color::hex(0x7F56D9);
+const COLOR_FORECAST_TAG_DARK: Color = Color::hex(0xB692F6);
+
 /// Default number of individual day tiles displayed in the Forecast date strip (today + next 8 days).
 pub const DEFAULT_DATE_STRIP_DAYS: usize = 9;
 /// Default number of future days grouped individually before folding into the `未来` section.
 pub const DEFAULT_FORECAST_HORIZON_DAYS: usize = 14;
 
 const DEFAULT_HEADER_SLOT_H: f32 = 38.0;
+const DEFAULT_FOCUS_SUBHEADER_H: f32 = 30.0;
 const DEFAULT_UNSELECTED_ROW_H: f32 = 46.0;
 const DEFAULT_SELECTED_ROW_H: f32 = 96.0;
 const VIRTUAL_OVERSCAN_ROWS: usize = 5;
@@ -69,6 +80,8 @@ pub enum ForecastEntryKind {
     DeferredOnDate,
     /// Task that both becomes available (defer) and is due on the same calendar date.
     BothDueAndDeferred,
+    /// Flexible task surfaced under Today via Forecast Tag and/or Flagged (`OPT-15`).
+    TodayFocus,
 }
 
 impl ForecastEntryKind {
@@ -83,6 +96,53 @@ impl ForecastEntryKind {
     /// Returns `true` when this entry carries a deferred-availability marker on its date.
     pub const fn is_deferred_related(self) -> bool {
         matches!(self, Self::DeferredOnDate | Self::BothDueAndDeferred)
+    }
+
+    /// Returns `true` when this entry belongs to Today's Forecast Tag / Flagged focus sub-list.
+    pub const fn is_today_focus(self) -> bool {
+        matches!(self, Self::TodayFocus)
+    }
+}
+
+/// Selectable active tag option shown inside the Forecast Options popover (`OPT-15`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForecastTagOption {
+    pub id: Uuid,
+    pub title: String,
+}
+
+/// Configuration driving the Forecast Options popover and Today focus sub-section (`OPT-15`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ForecastOptionsConfig {
+    /// Currently selected Forecast Tag UUID (`settings.forecast_tag_id`).
+    pub forecast_tag_id: Option<Uuid>,
+    /// Optional resolved display title for `forecast_tag_id`.
+    pub forecast_tag_title: Option<String>,
+    /// Whether effectively flagged tasks are surfaced under Today (`settings.forecast_show_flagged`).
+    pub show_flagged: bool,
+    /// Active non-on-hold tags available to pick as the Forecast Tag.
+    pub available_tags: Vec<ForecastTagOption>,
+}
+
+impl ForecastOptionsConfig {
+    /// Returns the display title of the active Forecast Tag, resolving from `available_tags`
+    /// if `forecast_tag_title` was not pre-populated.
+    pub fn active_tag_title(&self) -> Option<&str> {
+        if let Some(title) = self.forecast_tag_title.as_deref()
+            && !title.trim().is_empty()
+        {
+            return Some(title);
+        }
+        let target_id = self.forecast_tag_id?;
+        self.available_tags
+            .iter()
+            .find(|tag| tag.id == target_id)
+            .map(|tag| tag.title.as_str())
+    }
+
+    /// Returns `true` when either a Forecast Tag is selected or `show_flagged` is enabled.
+    pub const fn is_active(&self) -> bool {
+        self.forecast_tag_id.is_some() || self.show_flagged
     }
 }
 
@@ -121,6 +181,8 @@ pub struct ForecastDaySummary {
     pub deferred_count: usize,
     /// Number of overdue entries in this bucket.
     pub overdue_count: usize,
+    /// Number of flexible Today focus items (Forecast Tag / Flagged) surfaced in Today (`OPT-15`).
+    pub focus_count: usize,
     /// Whether any task in this bucket has `TaskUrgency::DueSoon`.
     pub has_due_soon: bool,
 }
@@ -133,6 +195,7 @@ impl ForecastDaySummary {
             due_count: 0,
             deferred_count: 0,
             overdue_count: 0,
+            focus_count: 0,
             has_due_soon: false,
         }
     }
@@ -140,9 +203,9 @@ impl ForecastDaySummary {
     /// Returns the total badge count shown on this tile given the current `show_deferred` toggle.
     pub const fn visible_count(&self, show_deferred: bool) -> usize {
         if show_deferred {
-            self.overdue_count + self.due_count + self.deferred_count
+            self.overdue_count + self.due_count + self.deferred_count + self.focus_count
         } else {
-            self.overdue_count + self.due_count
+            self.overdue_count + self.due_count + self.focus_count
         }
     }
 }
@@ -151,6 +214,8 @@ impl ForecastDaySummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForecastTaskRow {
     pub task_id: Uuid,
+    pub project_id: Option<Uuid>,
+    pub parent_task_id: Option<Uuid>,
     pub title: String,
     pub note: Option<String>,
     pub project_title: Option<String>,
@@ -168,6 +233,10 @@ pub struct ForecastTaskRow {
     pub urgency: TaskUrgency,
     pub is_repeating: bool,
     pub is_action_group: bool,
+    /// Whether this task carries the currently configured Forecast Tag (`OPT-15`).
+    pub has_forecast_tag: bool,
+    /// Classification when this row belongs to Today's Forecast Tag / Flagged focus sub-list.
+    pub focus_reason: Option<ForecastFocusReason>,
 }
 
 impl ForecastTaskRow {
@@ -179,9 +248,33 @@ impl ForecastTaskRow {
         now_local: NaiveDateTime,
         due_soon_days: u32,
     ) -> Self {
+        Self::from_task_item_with_forecast_tag(
+            item,
+            entry_kind,
+            schedule_date,
+            now_local,
+            due_soon_days,
+            None,
+        )
+    }
+
+    /// Constructs a [`ForecastTaskRow`] from a hydrated [`TaskItemView`], marking
+    /// [`Self::has_forecast_tag`] when the task carries `forecast_tag_id` (`OPT-15`).
+    pub fn from_task_item_with_forecast_tag(
+        item: &TaskItemView,
+        entry_kind: ForecastEntryKind,
+        schedule_date: NaiveDate,
+        now_local: NaiveDateTime,
+        due_soon_days: u32,
+        forecast_tag_id: Option<Uuid>,
+    ) -> Self {
         let urgency = task_urgency(item, now_local, due_soon_days);
+        let has_forecast_tag =
+            forecast_tag_id.is_some_and(|ft_id| item.tags.iter().any(|tag| tag.id == ft_id));
         Self {
             task_id: item.task.id,
+            project_id: item.task.project_id,
+            parent_task_id: item.task.parent_task_id,
             title: item.task.title.clone(),
             note: item.task.note.clone(),
             project_title: item.project_title.clone(),
@@ -198,7 +291,28 @@ impl ForecastTaskRow {
             urgency,
             is_repeating: item.task.repeat_rule.is_some(),
             is_action_group: item.subtask_count > 0,
+            has_forecast_tag,
+            focus_reason: None,
         }
+    }
+
+    /// Constructs a Today focus [`ForecastTaskRow`] from a `fovea-core` [`ForecastFocusItem`] (`OPT-15`).
+    pub fn from_focus_item(
+        focus: &ForecastFocusItem,
+        today: NaiveDate,
+        now_local: NaiveDateTime,
+        due_soon_days: u32,
+    ) -> Self {
+        let mut row = Self::from_task_item(
+            &focus.task,
+            ForecastEntryKind::TodayFocus,
+            today,
+            now_local,
+            due_soon_days,
+        );
+        row.has_forecast_tag = focus.reason.has_forecast_tag();
+        row.focus_reason = Some(focus.reason);
+        row
     }
 
     /// Returns whether this row is effectively flagged (directly or inherited).
@@ -218,7 +332,7 @@ impl ForecastTaskRow {
     }
 }
 
-/// Complete read-only view model driving [`render_forecast_stage`].
+/// Complete read-only view model driving [`render_forecast_stage`] and [`render_forecast_stage_advanced`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForecastUiModel {
     pub today: NaiveDate,
@@ -236,6 +350,10 @@ pub struct ForecastUiModel {
     pub future_summary: ForecastDaySummary,
     pub overdue_tasks: Vec<ForecastTaskRow>,
     pub scheduled_tasks: Vec<ForecastTaskRow>,
+    /// Forecast Tag & Flagged popover options (`OPT-15`).
+    pub options: ForecastOptionsConfig,
+    /// Deduplicated flexible tasks surfaced in Today's coordination sub-list (`OPT-15`).
+    pub today_focus_tasks: Vec<ForecastTaskRow>,
 }
 
 impl ForecastUiModel {
@@ -259,6 +377,151 @@ impl ForecastUiModel {
             DEFAULT_DATE_STRIP_DAYS,
             DEFAULT_FORECAST_HORIZON_DAYS,
         )
+    }
+
+    /// Builds a [`ForecastUiModel`] directly from a `fovea-core` [`ForecastSnapshot`] (`OPT-15`),
+    /// preserving Forecast Tag badges on scheduled rows and hydrating `today_focus_tasks`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_snapshot(
+        snapshot: &ForecastSnapshot,
+        available_tags: Vec<ForecastTagOption>,
+        now_local: NaiveDateTime,
+        due_soon_days: u32,
+        filter: ForecastFilterSelection,
+        show_deferred: bool,
+        selected_task_id: Option<Uuid>,
+    ) -> Self {
+        let mut rows = Vec::new();
+        for item in &snapshot.view.past_overdue {
+            rows.push(ForecastTaskRow::from_task_item_with_forecast_tag(
+                &item.task,
+                ForecastEntryKind::Overdue,
+                item.bucket_time.date(),
+                now_local,
+                due_soon_days,
+                snapshot.forecast_tag_id,
+            ));
+        }
+        for bucket in &snapshot.view.days {
+            for item in &bucket.items {
+                let kind = match item.kind {
+                    CoreForecastEntryKind::Due => ForecastEntryKind::DueOnDate,
+                    CoreForecastEntryKind::DeferredAvailable => ForecastEntryKind::DeferredOnDate,
+                    CoreForecastEntryKind::DeferredAndDue => ForecastEntryKind::BothDueAndDeferred,
+                };
+                rows.push(ForecastTaskRow::from_task_item_with_forecast_tag(
+                    &item.task,
+                    kind,
+                    bucket.date,
+                    now_local,
+                    due_soon_days,
+                    snapshot.forecast_tag_id,
+                ));
+            }
+        }
+        for item in &snapshot.view.future {
+            let kind = match item.kind {
+                CoreForecastEntryKind::Due => ForecastEntryKind::DueOnDate,
+                CoreForecastEntryKind::DeferredAvailable => ForecastEntryKind::DeferredOnDate,
+                CoreForecastEntryKind::DeferredAndDue => ForecastEntryKind::BothDueAndDeferred,
+            };
+            rows.push(ForecastTaskRow::from_task_item_with_forecast_tag(
+                &item.task,
+                kind,
+                item.bucket_time.date(),
+                now_local,
+                due_soon_days,
+                snapshot.forecast_tag_id,
+            ));
+        }
+
+        let focus_rows: Vec<ForecastTaskRow> = snapshot
+            .today_focus_items
+            .iter()
+            .map(|focus| {
+                ForecastTaskRow::from_focus_item(
+                    focus,
+                    snapshot.view.today,
+                    now_local,
+                    due_soon_days,
+                )
+            })
+            .collect();
+
+        let forecast_tag_title = snapshot.forecast_tag_id.and_then(|id| {
+            available_tags
+                .iter()
+                .find(|tag| tag.id == id)
+                .map(|tag| tag.title.clone())
+        });
+
+        let options = ForecastOptionsConfig {
+            forecast_tag_id: snapshot.forecast_tag_id,
+            forecast_tag_title,
+            show_flagged: snapshot.include_flagged,
+            available_tags,
+        };
+
+        let horizon_days = (snapshot.view.horizon_days as usize).max(DEFAULT_DATE_STRIP_DAYS);
+        Self::from_rows_with_horizon(
+            snapshot.view.today,
+            now_local,
+            rows,
+            filter,
+            show_deferred,
+            selected_task_id,
+            DEFAULT_DATE_STRIP_DAYS,
+            horizon_days,
+        )
+        .with_options_and_focus(options, focus_rows)
+    }
+
+    /// Attaches OPT-15 Forecast Options and Today focus rows to an existing [`ForecastUiModel`],
+    /// defensively deduplicating against `overdue_tasks` and Today's regular scheduled tasks and
+    /// updating Today's `focus_count`.
+    pub fn with_options_and_focus(
+        mut self,
+        options: ForecastOptionsConfig,
+        focus_tasks: Vec<ForecastTaskRow>,
+    ) -> Self {
+        let active_tag_title = options.active_tag_title().map(str::to_string);
+        if let Some(tag_title) = active_tag_title.as_deref() {
+            for row in self
+                .overdue_tasks
+                .iter_mut()
+                .chain(self.scheduled_tasks.iter_mut())
+            {
+                if row.tag_titles.iter().any(|t| t == tag_title) {
+                    row.has_forecast_tag = true;
+                }
+            }
+        }
+
+        let mut existing_today_or_overdue: HashSet<Uuid> =
+            self.overdue_tasks.iter().map(|row| row.task_id).collect();
+        for row in &self.scheduled_tasks {
+            if row.schedule_date == self.today {
+                existing_today_or_overdue.insert(row.task_id);
+            }
+        }
+
+        let mut seen_focus: HashSet<Uuid> = HashSet::new();
+        let mut deduped_focus = Vec::new();
+        for mut row in focus_tasks {
+            if existing_today_or_overdue.contains(&row.task_id) || !seen_focus.insert(row.task_id) {
+                continue;
+            }
+            row.entry_kind = ForecastEntryKind::TodayFocus;
+            row.schedule_date = self.today;
+            deduped_focus.push(row);
+        }
+
+        if let Some(today_summary) = self.day_summaries.first_mut() {
+            today_summary.focus_count = deduped_focus.len();
+        }
+        self.options = options;
+        self.today_focus_tasks = deduped_focus;
+        self
     }
 
     /// Builds a [`ForecastUiModel`] with custom date-strip and horizon lengths.
@@ -288,11 +551,16 @@ impl ForecastUiModel {
 
         let mut overdue_tasks = Vec::new();
         let mut scheduled_tasks = Vec::new();
+        let mut today_focus_tasks = Vec::new();
 
         for row in rows {
             if row.entry_kind == ForecastEntryKind::Overdue {
                 past_summary.overdue_count += 1;
                 overdue_tasks.push(row);
+                continue;
+            }
+            if row.entry_kind == ForecastEntryKind::TodayFocus {
+                today_focus_tasks.push(row);
                 continue;
             }
 
@@ -305,6 +573,10 @@ impl ForecastUiModel {
                 record_entry_into_summary(&mut future_summary, &row);
             }
             scheduled_tasks.push(row);
+        }
+
+        if let Some(today_summary) = day_summaries.first_mut() {
+            today_summary.focus_count = today_focus_tasks.len();
         }
 
         Self {
@@ -320,6 +592,8 @@ impl ForecastUiModel {
             future_summary,
             overdue_tasks,
             scheduled_tasks,
+            options: ForecastOptionsConfig::default(),
+            today_focus_tasks,
         }
     }
 
@@ -333,6 +607,11 @@ impl ForecastUiModel {
         self.day_summaries.first().map_or(0, |s| s.deferred_count)
     }
 
+    /// Returns the number of flexible Today focus items (Forecast Tag / Flagged) (`OPT-15`).
+    pub fn today_focus_count(&self) -> usize {
+        self.today_focus_tasks.len()
+    }
+
     /// Returns the target date used when clicking `+ 新建当日截止`.
     pub fn quick_add_target_date(&self) -> NaiveDate {
         match self.filter {
@@ -343,11 +622,12 @@ impl ForecastUiModel {
         }
     }
 
-    /// Returns `true` if `task_id` exists anywhere in this Forecast model (overdue or scheduled),
-    /// regardless of the active date-strip filter.
+    /// Returns `true` if `task_id` exists anywhere in this Forecast model (overdue, scheduled, or
+    /// Today focus), regardless of the active date-strip filter.
     pub fn contains_task(&self, task_id: Uuid) -> bool {
         self.overdue_tasks.iter().any(|r| r.task_id == task_id)
             || self.scheduled_tasks.iter().any(|r| r.task_id == task_id)
+            || self.today_focus_tasks.iter().any(|r| r.task_id == task_id)
     }
 
     /// Returns `true` if `task_id` is currently visible in the timeline under the active
@@ -365,6 +645,11 @@ impl ForecastUiModel {
         }
         if self.filter == ForecastFilterSelection::PastOverdue {
             return false;
+        }
+        let include_today_focus = self.filter == ForecastFilterSelection::All
+            || self.filter == ForecastFilterSelection::Day(self.today);
+        if include_today_focus && self.today_focus_tasks.iter().any(|r| r.task_id == task_id) {
+            return true;
         }
         self.scheduled_tasks.iter().any(|row| {
             if row.task_id != task_id {
@@ -387,6 +672,9 @@ impl ForecastUiModel {
     pub fn first_date_for_task(&self, task_id: Uuid) -> Option<ForecastFilterSelection> {
         if self.overdue_tasks.iter().any(|r| r.task_id == task_id) {
             return Some(ForecastFilterSelection::PastOverdue);
+        }
+        if self.today_focus_tasks.iter().any(|r| r.task_id == task_id) {
+            return Some(ForecastFilterSelection::Day(self.today));
         }
 
         let earliest_visible = self
@@ -441,8 +729,9 @@ impl ForecastUiModel {
         let overdue = self.past_summary.overdue_count;
         let today_due = self.today_due_count();
         let today_def = self.today_deferred_count();
+        let today_focus = self.today_focus_count();
 
-        let mut parts = Vec::with_capacity(3);
+        let mut parts = Vec::with_capacity(4);
         if overdue > 0 {
             parts.push(format!("{overdue} 项已逾期"));
         }
@@ -451,6 +740,9 @@ impl ForecastUiModel {
         }
         if self.show_deferred && today_def > 0 {
             parts.push(format!("{today_def} 项今日生效"));
+        }
+        if today_focus > 0 {
+            parts.push(format!("{today_focus} 项今日统筹"));
         }
         if parts.is_empty() {
             "今日暂无紧迫截止项 · 按日期从容推进计划".to_string()
@@ -473,6 +765,9 @@ fn record_entry_into_summary(summary: &mut ForecastDaySummary, row: &ForecastTas
         }
         ForecastEntryKind::DeferredOnDate => {
             summary.deferred_count += 1;
+        }
+        ForecastEntryKind::TodayFocus => {
+            summary.focus_count += 1;
         }
     }
 }
@@ -501,6 +796,33 @@ pub enum ForecastUiAction {
     ContextMenuTask { task_id: Uuid, anchor: Point },
 }
 
+/// Extended OPT-15 user actions emitted by [`render_forecast_stage_advanced`].
+///
+/// Kept as a companion enum to [`ForecastUiAction`] so existing callers matching
+/// [`ForecastUiAction`] remain source-compatible while integration shells handle Forecast Tag,
+/// Flagged inclusion, and drag-to-date-tile rescheduling cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForecastAdvancedAction {
+    /// Select or clear the persistent Forecast Tag (`settings.forecast_tag_id`).
+    SetForecastTag(Option<Uuid>),
+    /// Toggle surfacing effectively flagged tasks under Today (`settings.forecast_show_flagged`).
+    SetShowFlagged(bool),
+    /// Reschedule a task's due date after dropping it onto a Forecast date tile (`OPT-15`).
+    RescheduleTaskToDate {
+        task_id: Uuid,
+        target_date: NaiveDate,
+    },
+}
+
+/// Combined frame output emitted by [`render_forecast_stage_advanced`] (`OPT-15`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ForecastStageOutput {
+    /// Core Forecast stage interactions.
+    pub actions: Vec<ForecastUiAction>,
+    /// OPT-15 Forecast Options and drag-reschedule interactions.
+    pub advanced_actions: Vec<ForecastAdvancedAction>,
+}
+
 /// Transient UI-only virtualization state for [`render_forecast_stage`].
 #[derive(Debug, Clone)]
 pub struct ForecastUiState {
@@ -510,6 +832,7 @@ pub struct ForecastUiState {
     last_filter: Option<ForecastFilterSelection>,
     scroll_epoch: u64,
     header_slot_h: f32,
+    focus_subheader_h: f32,
     unselected_row_h: f32,
     selected_row_h: f32,
     last_rendered_items: usize,
@@ -525,6 +848,7 @@ impl Default for ForecastUiState {
             last_filter: None,
             scroll_epoch: 0,
             header_slot_h: DEFAULT_HEADER_SLOT_H,
+            focus_subheader_h: DEFAULT_FOCUS_SUBHEADER_H,
             unselected_row_h: DEFAULT_UNSELECTED_ROW_H,
             selected_row_h: DEFAULT_SELECTED_ROW_H,
             last_rendered_items: 0,
@@ -556,6 +880,7 @@ impl ForecastUiState {
 enum ForecastSectionKey {
     Overdue,
     Day(NaiveDate),
+    TodayFocus,
     Future,
 }
 
@@ -581,6 +906,11 @@ enum ForecastFlatItem<'a> {
         accent: Color,
         is_overdue: bool,
         action_date: Option<NaiveDate>,
+    },
+    FocusSubHeader {
+        title: String,
+        count: usize,
+        accent: Color,
     },
     Task {
         section: ForecastSectionKey,
@@ -610,17 +940,64 @@ pub(crate) fn render_forecast_stage_with_appear(
     appear: Option<&mut AppearTracker>,
     context_menu: Option<&ContextMenuState>,
 ) -> Vec<ForecastUiAction> {
+    render_forecast_stage_internal(ui, model, state, appear, context_menu, None, false).actions
+}
+
+/// Renders the full OPT-15 Forecast stage with:
+/// - Topbar compact "预测选项" popover for choosing a Forecast Tag and toggling Flagged inclusion
+/// - Today's deduplicated Forecast Tag / Flagged focus sub-section
+/// - Direct task-row-to-date-tile drag-and-drop rescheduling wired to `drag_drop`
+///
+/// The enclosing host shell owns `drag_drop.begin_frame(ui)` before rendering and
+/// `drag_drop.end_frame_with_forecast(ui)` + `render_drag_ghost_overlay` afterward so dragging
+/// works consistently across both Forecast date tiles and workspace sidebar targets.
+pub fn render_forecast_stage_advanced(
+    ui: &mut Ui<'_>,
+    model: &ForecastUiModel,
+    state: &mut ForecastUiState,
+    appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
+    drag_drop: Option<&mut DragDropState>,
+) -> ForecastStageOutput {
+    render_forecast_stage_internal(ui, model, state, appear, context_menu, drag_drop, true)
+}
+
+fn render_forecast_stage_internal(
+    ui: &mut Ui<'_>,
+    model: &ForecastUiModel,
+    state: &mut ForecastUiState,
+    appear: Option<&mut AppearTracker>,
+    context_menu: Option<&ContextMenuState>,
+    mut drag_drop: Option<&mut DragDropState>,
+    enable_options_popover: bool,
+) -> ForecastStageOutput {
     let theme = ui.theme();
     let palette = Palette::from_theme(&theme);
     let accent = forecast_accent(palette.is_dark);
     let mut actions = Vec::new();
+    let mut advanced_actions = Vec::new();
 
     ui.column().fill().bg(palette.stage_bg).children(|ui| {
-        // 1. Large red Forecast stage header + stats subtitle + deferred toggle & quick add
-        render_forecast_header(ui, &palette, accent, model, &mut actions);
+        // 1. Large red Forecast stage header + stats subtitle + Forecast Options + deferred toggle & quick add
+        render_forecast_header(
+            ui,
+            &palette,
+            accent,
+            model,
+            enable_options_popover,
+            &mut actions,
+            &mut advanced_actions,
+        );
 
-        // 2. Horizontal OmniFocus Forecast Date Strip
-        render_forecast_date_strip(ui, &palette, accent, model, &mut actions);
+        // 2. Horizontal OmniFocus Forecast Date Strip (concrete date tiles accept dragged tasks)
+        render_forecast_date_strip(
+            ui,
+            &palette,
+            accent,
+            model,
+            drag_drop.as_deref_mut(),
+            &mut actions,
+        );
 
         // Subtle divider between date strip and timeline list
         ui.container(Style::default().w_fill().h(1).bg(palette.row_divider));
@@ -639,11 +1016,15 @@ pub(crate) fn render_forecast_stage_with_appear(
             state,
             appear,
             context_menu,
+            drag_drop,
             &mut actions,
         );
     });
 
-    actions
+    ForecastStageOutput {
+        actions,
+        advanced_actions,
+    }
 }
 
 fn render_forecast_header(
@@ -651,7 +1032,9 @@ fn render_forecast_header(
     palette: &Palette,
     accent: Color,
     model: &ForecastUiModel,
+    enable_options_popover: bool,
     actions: &mut Vec<ForecastUiAction>,
+    advanced_actions: &mut Vec<ForecastAdvancedAction>,
 ) {
     let subtitle = model.header_subtitle();
     let quick_date = model.quick_add_target_date();
@@ -679,8 +1062,12 @@ fn render_forecast_header(
                     .truncate();
             });
 
-            // Right-aligned capsule toggle for deferred-available tasks + quick add CTA
+            // Right-aligned Forecast Options popover + deferred toggle + quick add CTA
             ui.row().gap(8).items_center().children(|ui| {
+                if enable_options_popover {
+                    render_forecast_options_control(ui, palette, &model.options, advanced_actions);
+                }
+
                 if render_deferred_toggle_pill(ui, palette, model.show_deferred) {
                     actions.push(ForecastUiAction::ToggleShowDeferred);
                 }
@@ -690,6 +1077,379 @@ fn render_forecast_header(
                 }
             });
         });
+}
+
+fn render_forecast_options_control(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    options: &ForecastOptionsConfig,
+    advanced_actions: &mut Vec<ForecastAdvancedAction>,
+) {
+    let tag_accent = forecast_tag_accent(palette.is_dark);
+    let active = options.is_active();
+    let active_tag_title = options.active_tag_title();
+    let button_text = match (active_tag_title, options.show_flagged) {
+        (Some(title), true) => format!("{} · 旗标", truncate_chars(title, 6)),
+        (Some(title), false) => truncate_chars(title, 8),
+        (None, true) => "已标注已开".to_string(),
+        (None, false) => "预测选项".to_string(),
+    };
+    let aria_value = match (active_tag_title, options.show_flagged) {
+        (Some(title), true) => format!("预测标签：{title}，已开启显示已标注"),
+        (Some(title), false) => format!("预测标签：{title}"),
+        (None, true) => "已开启显示已标注".to_string(),
+        (None, false) => "未设置预测标签".to_string(),
+    };
+    let pill_w = if active_tag_title.is_some() && options.show_flagged {
+        132.0
+    } else if active_tag_title.is_some() || options.show_flagged {
+        110.0
+    } else {
+        92.0
+    };
+
+    let trigger_resp = focusable_button_canvas(ui, pill_w, 28.0, &[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label("预测选项")
+        .aria_value(&aria_value)
+        .rounded(999)
+        .paint(|p| {
+            let (w, h) = p.size();
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            let active_tint = if active_tag_title.is_some() {
+                tag_accent
+            } else {
+                palette.flag_active
+            };
+            let bg = if active {
+                if pressed {
+                    active_tint.alpha(if palette.is_dark { 0.34 } else { 0.22 })
+                } else if hovered {
+                    active_tint.alpha(if palette.is_dark { 0.28 } else { 0.17 })
+                } else {
+                    active_tint.alpha(if palette.is_dark { 0.22 } else { 0.11 })
+                }
+            } else if pressed {
+                palette.toolbar_pressed
+            } else if hovered {
+                palette.toolbar_hover
+            } else {
+                palette.row_hover
+            };
+            let border = if active {
+                active_tint.alpha(0.48)
+            } else {
+                palette.inspector_border
+            };
+            p.rounded(Rect::new(0.0, 0.0, w, h), h * 0.5, border);
+            p.rounded(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), (h - 2.0) * 0.5, bg);
+
+            let fg = if active {
+                active_tint
+            } else {
+                palette.text_secondary
+            };
+            let font = if active {
+                Font::ui(12.0).weight(FontWeight::SEMIBOLD)
+            } else {
+                Font::ui(12.0)
+            };
+            let text_w = p.measure(font, &button_text);
+            let total_w = 12.0 + 5.0 + text_w;
+            let start_x = ((w - total_w) * 0.5).max(8.0);
+            let icon = if active_tag_title.is_some() || !options.show_flagged {
+                IconName::Tag
+            } else {
+                IconName::Flag
+            };
+            p.icon(icon, Rect::new(start_x, (h - 12.0) * 0.5, 12.0, 12.0), fg);
+            p.text(font, (start_x + 17.0, (h - 14.0) * 0.5), &button_text, fg);
+        });
+
+    if trigger_resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(
+        &trigger_resp,
+        "预测选项：配置「预测专属标签」并在今日并入已标注（旗标）任务",
+    );
+
+    ui.popover(&trigger_resp)
+        .w(284)
+        .align(Align::End)
+        .children(|ui| {
+            render_forecast_options_popover_body(ui, palette, options, advanced_actions);
+        });
+}
+
+fn render_forecast_options_popover_body(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    options: &ForecastOptionsConfig,
+    advanced_actions: &mut Vec<ForecastAdvancedAction>,
+) {
+    let tag_accent = forecast_tag_accent(palette.is_dark);
+
+    ui.column().w_fill().min_w(0).p(10).gap(10).children(|ui| {
+        // Popover title row
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .justify_between()
+            .items_center()
+            .gap(8)
+            .children(|ui| {
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.icon(IconName::Tag).size(14).text_color(tag_accent);
+                    ui.text("预测选项")
+                        .text_size(13)
+                        .font_semibold()
+                        .text_color(palette.text_primary);
+                });
+                if let Some(tag_title) = options.active_tag_title() {
+                    ui.row()
+                        .px(6)
+                        .py(1)
+                        .bg(tag_accent.alpha(if palette.is_dark { 0.24 } else { 0.12 }))
+                        .rounded(999)
+                        .children(|ui| {
+                            ui.text(truncate_chars(tag_title, 10))
+                                .text_size(11)
+                                .font_semibold()
+                                .text_color(tag_accent);
+                        });
+                }
+            });
+
+        // Section 1: Forecast Tag selector
+        ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .justify_between()
+                .items_center()
+                .gap(6)
+                .children(|ui| {
+                    ui.text("预测专属标签")
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(palette.text_primary);
+                    if options.forecast_tag_id.is_some()
+                        && ui
+                            .button("清除")
+                            .ghost()
+                            .small()
+                            .aria_label("清除预测标签")
+                            .clicked()
+                    {
+                        advanced_actions.push(ForecastAdvancedAction::SetForecastTag(None));
+                        ui.close_popover();
+                    }
+                });
+
+            ui.text("选中标签的未完成任务将自动并入「今天」统筹，无需设置假截止日期。")
+                .w_fill()
+                .text_size(11)
+                .text_color(palette.text_muted);
+
+            if options.available_tags.is_empty() {
+                ui.row()
+                    .w_fill()
+                    .px(8)
+                    .py(7)
+                    .bg(palette.inspector_pill_bg)
+                    .border(1, palette.inspector_border)
+                    .rounded(6)
+                    .children(|ui| {
+                        ui.text("暂无活跃标签，请先在标签视图创建。")
+                            .text_size(11)
+                            .text_color(palette.text_muted);
+                    });
+            } else {
+                ui.column().w_fill().gap(4).children(|ui| {
+                    for tag in &options.available_tags {
+                        let is_selected = options.forecast_tag_id == Some(tag.id);
+                        let aria_label = format!("选择预测标签：{}", tag.title);
+                        let tag_title = tag.title.clone();
+                        let row_resp = ui.key(("forecast_opt_tag", tag.id), |ui| {
+                            let resp =
+                                focusable_button_canvas(ui, 260.0, 28.0, &[Key::Space, Key::Enter])
+                                    .aria_role(Role::Button)
+                                    .aria_label(&aria_label)
+                                    .aria_value(if is_selected {
+                                        "已选中"
+                                    } else {
+                                        "未选中"
+                                    })
+                                    .rounded(6)
+                                    .paint(|p| {
+                                        let (w, h) = p.size();
+                                        let hovered = p.response().hovered();
+                                        let bg = if is_selected {
+                                            tag_accent.alpha(if palette.is_dark {
+                                                0.24
+                                            } else {
+                                                0.12
+                                            })
+                                        } else if hovered {
+                                            palette.row_hover
+                                        } else {
+                                            palette.inspector_card_bg
+                                        };
+                                        let border = if is_selected {
+                                            tag_accent.alpha(0.55)
+                                        } else {
+                                            palette.row_divider
+                                        };
+                                        p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, border);
+                                        p.rounded(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 5.0, bg);
+                                        p.icon(
+                                            IconName::Tag,
+                                            Rect::new(8.0, (h - 12.0) * 0.5, 12.0, 12.0),
+                                            if is_selected {
+                                                tag_accent
+                                            } else {
+                                                palette.text_muted
+                                            },
+                                        );
+                                        let font = if is_selected {
+                                            Font::ui(12.0).weight(FontWeight::SEMIBOLD)
+                                        } else {
+                                            Font::ui(12.0)
+                                        };
+                                        let display_name = truncate_chars(&tag_title, 18);
+                                        p.text(
+                                            font,
+                                            (26.0, (h - 14.0) * 0.5),
+                                            &display_name,
+                                            if is_selected {
+                                                tag_accent
+                                            } else {
+                                                palette.text_primary
+                                            },
+                                        );
+                                        if is_selected {
+                                            p.icon(
+                                                IconName::Check,
+                                                Rect::new(w - 22.0, (h - 13.0) * 0.5, 13.0, 13.0),
+                                                tag_accent,
+                                            );
+                                        }
+                                    });
+                            if resp.hovered() {
+                                ui.set_cursor(CursorIcon::Pointer);
+                            }
+                            resp
+                        });
+                        if canvas_activated(ui, &row_resp, false) {
+                            let next = if is_selected { None } else { Some(tag.id) };
+                            advanced_actions.push(ForecastAdvancedAction::SetForecastTag(next));
+                            ui.close_popover();
+                        }
+                    }
+                });
+            }
+        });
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // Section 2: Include flagged tasks in Today
+        ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+            let show_flagged = options.show_flagged;
+            let flag_resp = focusable_button_canvas(ui, 260.0, 32.0, &[Key::Space, Key::Enter])
+                .aria_role(Role::CheckBox)
+                .aria_label("在今日并入已标注任务")
+                .aria_value(if show_flagged {
+                    "已开启"
+                } else {
+                    "已关闭"
+                })
+                .rounded(7)
+                .paint(|p| {
+                    let (w, h) = p.size();
+                    let hovered = p.response().hovered();
+                    let bg = if show_flagged {
+                        palette
+                            .flag_active
+                            .alpha(if palette.is_dark { 0.20 } else { 0.10 })
+                    } else if hovered {
+                        palette.row_hover
+                    } else {
+                        palette.inspector_card_bg
+                    };
+                    let border = if show_flagged {
+                        palette.flag_active.alpha(0.48)
+                    } else {
+                        palette.inspector_border
+                    };
+                    p.rounded(Rect::new(0.0, 0.0, w, h), 7.0, border);
+                    p.rounded(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 6.0, bg);
+
+                    p.icon(
+                        IconName::Flag,
+                        Rect::new(8.0, (h - 13.0) * 0.5, 13.0, 13.0),
+                        if show_flagged {
+                            palette.flag_active
+                        } else {
+                            palette.text_muted
+                        },
+                    );
+                    let font = if show_flagged {
+                        Font::ui(12.0).weight(FontWeight::SEMIBOLD)
+                    } else {
+                        Font::ui(12.0)
+                    };
+                    p.text(
+                        font,
+                        (26.0, (h - 14.0) * 0.5),
+                        "在今日并入已标注任务",
+                        if show_flagged {
+                            palette.flag_active
+                        } else {
+                            palette.text_primary
+                        },
+                    );
+
+                    // Compact right-hand checkbox indicator
+                    let box_x = w - 22.0;
+                    let box_y = (h - 14.0) * 0.5;
+                    if show_flagged {
+                        p.rounded(
+                            Rect::new(box_x, box_y, 14.0, 14.0),
+                            4.0,
+                            palette.flag_active,
+                        );
+                        p.icon(
+                            IconName::Check,
+                            Rect::new(box_x + 1.5, box_y + 1.5, 11.0, 11.0),
+                            Color::hex(0xFFFFFF),
+                        );
+                    } else {
+                        p.rounded(
+                            Rect::new(box_x, box_y, 14.0, 14.0),
+                            4.0,
+                            palette.inspector_border,
+                        );
+                        p.rounded(
+                            Rect::new(box_x + 1.2, box_y + 1.2, 11.6, 11.6),
+                            3.0,
+                            palette.stage_bg,
+                        );
+                    }
+                });
+            if flag_resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if canvas_activated(ui, &flag_resp, false) {
+                advanced_actions.push(ForecastAdvancedAction::SetShowFlagged(!show_flagged));
+            }
+            ui.text("已按今日截止、逾期或推迟生效自动去重，绝不重复出现。")
+                .w_fill()
+                .text_size(11)
+                .text_color(palette.text_muted);
+        });
+    });
 }
 
 fn render_deferred_toggle_pill(ui: &mut Ui<'_>, palette: &Palette, active: bool) -> bool {
@@ -816,9 +1576,11 @@ fn render_forecast_date_strip(
     palette: &Palette,
     accent: Color,
     model: &ForecastUiModel,
+    mut drag_drop: Option<&mut DragDropState>,
     actions: &mut Vec<ForecastUiAction>,
 ) {
     let strip_days = model.strip_days.clamp(7, 10);
+    let drag_active = drag_drop.as_deref().is_some_and(|dd| dd.is_dragging());
 
     ui.flow()
         .w_fill()
@@ -828,8 +1590,8 @@ fn render_forecast_date_strip(
         .gap_y(6)
         .items_center()
         .children(|ui| {
-            // Tile 1: Past (Overdue)
-            if render_date_strip_tile(
+            // Tile 1: Past (Overdue) — intentionally NOT a single-day drop target
+            let (past_clicked, _past_resp) = render_date_strip_tile(
                 ui,
                 palette,
                 accent,
@@ -846,17 +1608,19 @@ fn render_forecast_date_strip(
                     is_today: false,
                     is_overdue_tile: true,
                     selected: model.filter == ForecastFilterSelection::PastOverdue,
+                    drop_hovered: false,
                     tooltip: format!(
                         "过去（已逾期）：{} 项逾期任务",
                         model.past_summary.overdue_count
                     ),
                 },
-            ) {
+            );
+            if past_clicked && !drag_active {
                 let next = toggle_filter(model.filter, ForecastFilterSelection::PastOverdue);
                 actions.push(ForecastUiAction::SetFilter(next));
             }
 
-            // Tiles 2..N: Today + upcoming consecutive days
+            // Tiles 2..N: Today + upcoming consecutive concrete dates (each is a ForecastDateTile drop zone)
             for offset in 0..strip_days {
                 let date = model.today + Duration::days(offset as i64);
                 let is_today = offset == 0;
@@ -872,6 +1636,8 @@ fn render_forecast_date_strip(
                     Some(accent)
                 } else if model.show_deferred && summary.deferred_count > 0 {
                     Some(deferred_accent(palette.is_dark))
+                } else if summary.focus_count > 0 {
+                    Some(forecast_tag_accent(palette.is_dark))
                 } else {
                     None
                 };
@@ -891,15 +1657,29 @@ fn render_forecast_date_strip(
                 } else {
                     format!("预测日期：{}", date.format("%Y-%m-%d"))
                 };
-                let tooltip = format!(
-                    "{} · {} 项截止，{} 项推迟生效",
-                    format_day_heading(date, model.today),
-                    summary.due_count,
-                    summary.deferred_count
-                );
+                let tooltip = if summary.focus_count > 0 {
+                    format!(
+                        "{} · {} 项截止，{} 项推迟生效，{} 项今日统筹（可拖入任务改期）",
+                        format_day_heading(date, model.today),
+                        summary.due_count,
+                        summary.deferred_count,
+                        summary.focus_count
+                    )
+                } else {
+                    format!(
+                        "{} · {} 项截止，{} 项推迟生效",
+                        format_day_heading(date, model.today),
+                        summary.due_count,
+                        summary.deferred_count
+                    )
+                };
+
+                let drop_hovered = drag_drop.as_deref().is_some_and(|dd| {
+                    dd.is_container_highlighted(ContainerTargetId::ForecastDateTile(date))
+                });
 
                 let bucket = ForecastFilterSelection::Day(date);
-                if render_date_strip_tile(
+                let (tile_clicked, tile_resp) = render_date_strip_tile(
                     ui,
                     palette,
                     accent,
@@ -912,15 +1692,20 @@ fn render_forecast_date_strip(
                         is_today,
                         is_overdue_tile: false,
                         selected: model.filter == bucket,
+                        drop_hovered,
                         tooltip,
                     },
-                ) {
+                );
+                if let Some(dd) = drag_drop.as_deref_mut() {
+                    dd.register_drop_zone(tile_resp.rect(), DropZoneKind::ForecastDateTile(date));
+                }
+                if tile_clicked && !drag_active {
                     let next = toggle_filter(model.filter, bucket);
                     actions.push(ForecastUiAction::SetFilter(next));
                 }
             }
 
-            // Final tile: Future beyond strip
+            // Final tile: Future beyond strip — intentionally NOT a single-day drop target
             let future_count = model.future_summary.visible_count(model.show_deferred);
             let future_dot = if model.future_summary.due_count > 0 {
                 Some(palette.text_muted)
@@ -929,7 +1714,7 @@ fn render_forecast_date_strip(
             } else {
                 None
             };
-            if render_date_strip_tile(
+            let (future_clicked, _future_resp) = render_date_strip_tile(
                 ui,
                 palette,
                 accent,
@@ -942,9 +1727,11 @@ fn render_forecast_date_strip(
                     is_today: false,
                     is_overdue_tile: false,
                     selected: model.filter == ForecastFilterSelection::Future,
+                    drop_hovered: false,
                     tooltip: format!("未来（{} 天以后）：{} 项排期", strip_days, future_count),
                 },
-            ) {
+            );
+            if future_clicked && !drag_active {
                 let next = toggle_filter(model.filter, ForecastFilterSelection::Future);
                 actions.push(ForecastUiAction::SetFilter(next));
             }
@@ -971,6 +1758,7 @@ struct DateStripTileSpec {
     is_today: bool,
     is_overdue_tile: bool,
     selected: bool,
+    drop_hovered: bool,
     tooltip: String,
 }
 
@@ -979,7 +1767,7 @@ fn render_date_strip_tile(
     palette: &Palette,
     accent: Color,
     spec: DateStripTileSpec,
-) -> bool {
+) -> (bool, Response) {
     const W: f32 = 62.0;
     const H: f32 = 62.0;
 
@@ -997,14 +1785,21 @@ fn render_date_strip_tile(
         .paint(|p| {
             let hovered = p.response().hovered();
             let pressed = p.response().pressed();
+            let drop_hl = drop_container_highlight_colors(palette.is_dark);
 
-            let tile_accent = if spec.is_overdue_tile && spec.count > 0 {
+            let tile_accent = if spec.drop_hovered {
+                drop_hl.accent
+            } else if spec.is_overdue_tile && spec.count > 0 {
                 palette.overdue
             } else {
                 accent
             };
 
-            let bg = if spec.selected {
+            let bg = if spec.drop_hovered {
+                palette
+                    .stage_bg
+                    .mix(drop_hl.accent, if palette.is_dark { 0.28 } else { 0.14 })
+            } else if spec.selected {
                 palette
                     .stage_bg
                     .mix(tile_accent, if palette.is_dark { 0.24 } else { 0.12 })
@@ -1020,7 +1815,9 @@ fn render_date_strip_tile(
                 palette.inspector_card_bg
             };
 
-            let border_color = if spec.selected {
+            let border_color = if spec.drop_hovered {
+                drop_hl.border
+            } else if spec.selected {
                 if palette.is_dark {
                     tile_accent
                 } else {
@@ -1034,17 +1831,23 @@ fn render_date_strip_tile(
                 palette.row_divider
             };
 
-            let bw = if spec.selected { 1.5 } else { 1.0 };
+            let bw = if spec.drop_hovered {
+                2.0
+            } else if spec.selected {
+                1.5
+            } else {
+                1.0
+            };
             p.rounded(Rect::new(0.0, 0.0, W, H), 9.0, border_color);
             p.rounded(Rect::new(bw, bw, W - bw * 2.0, H - bw * 2.0), 9.0 - bw, bg);
 
             // Top micro-label (weekday / 过去 / 今天 / 未来)
-            let top_font = if spec.selected || spec.is_today {
+            let top_font = if spec.drop_hovered || spec.selected || spec.is_today {
                 Font::ui(11.0).weight(FontWeight::SEMIBOLD)
             } else {
                 Font::ui(11.0)
             };
-            let top_color = if spec.selected || spec.is_today {
+            let top_color = if spec.drop_hovered || spec.selected || spec.is_today {
                 tile_accent
             } else if spec.is_overdue_tile && spec.count > 0 {
                 palette.overdue
@@ -1065,7 +1868,9 @@ fn render_date_strip_tile(
             } else {
                 Font::ui(13.0).weight(FontWeight::SEMIBOLD)
             };
-            let main_color = if spec.selected {
+            let main_color = if spec.drop_hovered {
+                drop_hl.accent
+            } else if spec.selected {
                 palette.text_primary
             } else if spec.is_overdue_tile && spec.count > 0 {
                 palette.overdue
@@ -1122,7 +1927,8 @@ fn render_date_strip_tile(
         ui.set_cursor(CursorIcon::Pointer);
     }
     ui.tooltip(&resp, &spec.tooltip);
-    canvas_activated(ui, &resp, false)
+    let activated = canvas_activated(ui, &resp, false);
+    (activated, resp)
 }
 
 fn render_active_filter_bar(
@@ -1228,6 +2034,13 @@ fn build_flat_timeline<'a>(
         }
     }
 
+    let include_today_focus = !model.today_focus_tasks.is_empty()
+        && (model.filter == ForecastFilterSelection::All
+            || model.filter == ForecastFilterSelection::Day(model.today));
+    if include_today_focus {
+        by_day.entry(model.today).or_default();
+    }
+
     for (date, group) in by_day {
         let heading = format_day_heading(date, model.today);
         let section_accent = if date == model.today {
@@ -1235,16 +2048,48 @@ fn build_flat_timeline<'a>(
         } else {
             palette.text_primary
         };
-        push_section_refs(
-            &mut items,
-            ForecastSectionKey::Day(date),
-            heading,
-            section_accent,
-            false,
-            Some(date),
-            &group,
-            model.selected_task_id,
-        );
+        let is_today_with_focus = date == model.today && include_today_focus;
+        let total_count = if is_today_with_focus {
+            group.len() + model.today_focus_tasks.len()
+        } else {
+            group.len()
+        };
+        items.push(ForecastFlatItem::SectionHeader {
+            key: ForecastSectionKey::Day(date),
+            title: heading,
+            count: total_count,
+            accent: section_accent,
+            is_overdue: false,
+            action_date: Some(date),
+        });
+        for (idx, row) in group.iter().enumerate() {
+            let next = group.get(idx + 1).copied();
+            items.push(ForecastFlatItem::Task {
+                section: ForecastSectionKey::Day(date),
+                row_index: idx,
+                row,
+                next_is_task: next.is_some(),
+                next_is_selected: next.is_some_and(|n| model.selected_task_id == Some(n.task_id)),
+            });
+        }
+        if is_today_with_focus {
+            items.push(ForecastFlatItem::FocusSubHeader {
+                title: format_today_focus_subheading(model),
+                count: model.today_focus_tasks.len(),
+                accent: forecast_tag_accent(palette.is_dark),
+            });
+            for (idx, row) in model.today_focus_tasks.iter().enumerate() {
+                let next = model.today_focus_tasks.get(idx + 1);
+                items.push(ForecastFlatItem::Task {
+                    section: ForecastSectionKey::TodayFocus,
+                    row_index: idx,
+                    row,
+                    next_is_task: next.is_some(),
+                    next_is_selected: next
+                        .is_some_and(|n| model.selected_task_id == Some(n.task_id)),
+                });
+            }
+        }
     }
 
     if !future_rows.is_empty() {
@@ -1318,12 +2163,14 @@ fn push_section_refs<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_virtual_slice(
     items: &[ForecastFlatItem<'_>],
     selected_task_id: Option<Uuid>,
     scroll_y: f32,
     viewport_h: f32,
     header_h: f32,
+    focus_subheader_h: f32,
     unselected_h: f32,
     selected_h: f32,
 ) -> (usize, usize, f32, f32, f32) {
@@ -1337,6 +2184,7 @@ fn compute_virtual_slice(
     for item in items {
         let h = match item {
             ForecastFlatItem::SectionHeader { .. } => header_h,
+            ForecastFlatItem::FocusSubHeader { .. } => focus_subheader_h,
             ForecastFlatItem::Task { row, .. } => {
                 if selected_task_id == Some(row.task_id) {
                     selected_h
@@ -1378,6 +2226,7 @@ fn render_forecast_timeline(
     state: &mut ForecastUiState,
     mut appear: Option<&mut AppearTracker>,
     context_menu: Option<&ContextMenuState>,
+    mut drag_drop: Option<&mut DragDropState>,
     actions: &mut Vec<ForecastUiAction>,
 ) {
     let flat_items = build_flat_timeline(model, palette, accent);
@@ -1407,9 +2256,11 @@ fn render_forecast_timeline(
     };
 
     let mut measured_header_h: Option<f32> = None;
+    let mut measured_focus_subheader_h: Option<f32> = None;
     let mut measured_unselected_h: Option<f32> = None;
     let mut measured_selected_h: Option<f32> = None;
     let mut rendered_count = 0usize;
+    let active_forecast_tag_title = model.options.active_tag_title();
 
     let (content_rect, viewport_resp) = ui.column().fill().children_with_response(|ui| {
         ui.key(
@@ -1443,6 +2294,7 @@ fn render_forecast_timeline(
                                 effective_scroll_y,
                                 viewport_h,
                                 state.header_slot_h.max(28.0),
+                                state.focus_subheader_h.max(22.0),
                                 state.unselected_row_h.max(28.0),
                                 state.selected_row_h.max(56.0),
                             );
@@ -1484,6 +2336,26 @@ fn render_forecast_timeline(
                                             let h = resp.rect().h;
                                             if h.is_finite() && (24.0..=80.0).contains(&h) {
                                                 measured_header_h = Some(h);
+                                            }
+                                        }
+                                        ForecastFlatItem::FocusSubHeader {
+                                            title,
+                                            count,
+                                            accent: focus_accent,
+                                        } => {
+                                            let resp =
+                                                ui.key("forecast_today_focus_subhdr", |ui| {
+                                                    render_focus_subheader(
+                                                        ui,
+                                                        palette,
+                                                        title,
+                                                        *count,
+                                                        *focus_accent,
+                                                    )
+                                                });
+                                            let h = resp.rect().h;
+                                            if h.is_finite() && (18.0..=64.0).contains(&h) {
+                                                measured_focus_subheader_h = Some(h);
                                             }
                                         }
                                         ForecastFlatItem::Task {
@@ -1532,7 +2404,9 @@ fn render_forecast_timeline(
                                                                     row,
                                                                     selected,
                                                                     model.now_local,
+                                                                    active_forecast_tag_title,
                                                                     context_menu,
+                                                                    drag_drop.as_deref_mut(),
                                                                     actions,
                                                                 );
                                                                 if !selected
@@ -1595,6 +2469,11 @@ fn render_forecast_timeline(
     {
         state.header_slot_h = h;
     }
+    if let Some(h) = measured_focus_subheader_h
+        && (h - state.focus_subheader_h).abs() > 1.0
+    {
+        state.focus_subheader_h = h;
+    }
     if let Some(h) = measured_unselected_h
         && (h - state.unselected_row_h).abs() > 1.0
     {
@@ -1605,6 +2484,69 @@ fn render_forecast_timeline(
     {
         state.selected_row_h = h;
     }
+}
+
+fn format_today_focus_subheading(model: &ForecastUiModel) -> String {
+    let has_tag_items = model.today_focus_tasks.iter().any(|r| r.has_forecast_tag);
+    let has_flagged_items = model.today_focus_tasks.iter().any(|r| {
+        r.focus_reason
+            .is_some_and(ForecastFocusReason::is_flagged_match)
+    });
+
+    let tag_part = if has_tag_items || model.options.forecast_tag_id.is_some() {
+        let title = model.options.active_tag_title().unwrap_or("今日重点");
+        Some(format!("🏷 {title}（预测标签）"))
+    } else {
+        None
+    };
+    let flag_part = if has_flagged_items || model.options.show_flagged {
+        Some("🚩 已标注".to_string())
+    } else {
+        None
+    };
+
+    match (tag_part, flag_part) {
+        (Some(tag), Some(flag)) => format!("{tag} / {flag}"),
+        (Some(tag), None) => tag,
+        (None, Some(flag)) => format!("{flag}（今日统筹）"),
+        (None, None) => "今日统筹".to_string(),
+    }
+}
+
+fn render_focus_subheader(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    title: &str,
+    count: usize,
+    accent: Color,
+) -> Response {
+    let (_, resp) = ui
+        .row()
+        .w_fill()
+        .px(14)
+        .pt(8)
+        .pb(4)
+        .gap(6)
+        .items_center()
+        .children_with_response(|ui| {
+            ui.text(title)
+                .text_size(12)
+                .font_semibold()
+                .text_color(accent);
+
+            ui.row()
+                .px(6)
+                .py(1)
+                .bg(accent.alpha(if palette.is_dark { 0.22 } else { 0.10 }))
+                .rounded(999)
+                .children(|ui| {
+                    ui.text(count)
+                        .text_size(10.5)
+                        .font_semibold()
+                        .text_color(accent);
+                });
+        });
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1682,275 +2624,345 @@ fn render_forecast_task_row(
     row: &ForecastTaskRow,
     selected: bool,
     now_local: NaiveDateTime,
+    active_forecast_tag_title: Option<&str>,
     context_menu: Option<&ContextMenuState>,
+    drag_drop: Option<&mut DragDropState>,
     actions: &mut Vec<ForecastUiAction>,
 ) {
     let is_closed = row.lifecycle_status.is_closed();
     let has_note = first_note_line(row.note.as_deref()).is_some();
     let mut row_action: Option<ForecastUiAction> = None;
+    let is_being_dragged = drag_drop
+        .as_deref()
+        .is_some_and(|dd| dd.is_dragging_id(row.task_id));
+    let drag_active = drag_drop.as_deref().is_some_and(|dd| dd.is_dragging());
 
     if selected {
-        let (bubble_clicked, card_resp) = ui.key(("forecast_selected_card", row_key), |ui| {
-            ui.column()
-                .w_fill()
-                .px(14)
-                .py(10)
-                .gap(6)
-                .bg(palette.selected_card_bg)
-                .rounded(10)
-                .children_with_response(|ui| {
-                    let mut bubble = false;
+        let ((bubble_clicked, complete_resp, flag_resp, note_resp), card_resp) =
+            ui.key(("forecast_selected_card", row_key), |ui| {
+                ui.column()
+                    .w_fill()
+                    .px(14)
+                    .py(10)
+                    .gap(6)
+                    .bg(palette.selected_card_bg)
+                    .rounded(10)
+                    .when(is_being_dragged, |c| c.opacity(0.48))
+                    .children_with_response(|ui| {
+                        let mut bubble = false;
+                        let mut complete_r = None;
+                        let mut flag_r = None;
 
-                    // Row 1: completion circle, bold title, note indicator, flag
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        if ui.key(("forecast_complete", row_key), |ui| {
-                            completion_circle_button_with_spec(
-                                ui,
-                                row_key,
-                                &row.title,
-                                row.status_circle_spec(),
-                                palette,
-                            )
-                            .0
-                        }) {
-                            row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
-                        }
+                        // Row 1: completion circle, bold title, note indicator, flag
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            let (c_clicked, c_resp) =
+                                ui.key(("forecast_complete", row_key), |ui| {
+                                    completion_circle_button_with_spec(
+                                        ui,
+                                        row_key,
+                                        &row.title,
+                                        row.status_circle_spec(),
+                                        palette,
+                                    )
+                                });
+                            if c_clicked {
+                                row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
+                            }
+                            complete_r = Some(c_resp);
 
-                        ui.text(&row.title)
-                            .text_size(14)
-                            .font_medium()
-                            .text_color(if is_closed {
-                                palette.selected_meta_fg
-                            } else {
-                                palette.selected_card_fg
-                            })
+                            ui.text(&row.title)
+                                .text_size(14)
+                                .font_medium()
+                                .text_color(if is_closed {
+                                    palette.selected_meta_fg
+                                } else {
+                                    palette.selected_card_fg
+                                })
+                                .w_fill()
+                                .truncate();
+
+                            if ui.key(("forecast_note_icon", row_key), |ui| {
+                                note_indicator_icon(ui, palette, has_note, true)
+                            }) {
+                                row_action = Some(ForecastUiAction::OpenInspectorField {
+                                    task_id: row.task_id,
+                                    field: ForecastInspectorField::Note,
+                                });
+                            }
+
+                            let (f_clicked, f_resp) = ui.key(("forecast_flag", row_key), |ui| {
+                                forecast_flag_button(ui, palette, row)
+                            });
+                            if f_clicked {
+                                row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
+                            }
+                            flag_r = Some(f_resp);
+                        });
+
+                        // Row 2: project, tags, duration, and explicit Due vs. Deferred / Focus capsules
+                        ui.flow()
                             .w_fill()
-                            .truncate();
+                            .pl(32)
+                            .gap_x(10)
+                            .gap_y(4)
+                            .items_center()
+                            .children(|ui| {
+                                let proj_label = row.project_title.as_deref().unwrap_or("收件箱");
+                                let proj_color = if row.project_title.is_some() {
+                                    palette.selected_meta_fg
+                                } else {
+                                    palette.selected_placeholder_fg
+                                };
+                                if clickable_meta_inline_item(
+                                    ui,
+                                    palette,
+                                    IconName::Folders,
+                                    proj_label,
+                                    proj_color,
+                                    false,
+                                    "在右侧检查器修改所属项目",
+                                ) {
+                                    row_action = Some(ForecastUiAction::OpenInspectorField {
+                                        task_id: row.task_id,
+                                        field: ForecastInspectorField::Project,
+                                    });
+                                }
 
-                        if ui.key(("forecast_note_icon", row_key), |ui| {
-                            note_indicator_icon(ui, palette, has_note, true)
-                        }) {
+                                let tags_label = if row.tag_titles.is_empty() {
+                                    "标签".to_string()
+                                } else {
+                                    row.tag_titles.join(" · ")
+                                };
+                                let tags_color = if row.tag_titles.is_empty() {
+                                    palette.selected_placeholder_fg
+                                } else {
+                                    palette.selected_meta_fg
+                                };
+                                if clickable_meta_inline_item(
+                                    ui,
+                                    palette,
+                                    IconName::Tag,
+                                    &tags_label,
+                                    tags_color,
+                                    false,
+                                    "在右侧检查器管理标签",
+                                ) {
+                                    row_action = Some(ForecastUiAction::OpenInspectorField {
+                                        task_id: row.task_id,
+                                        field: ForecastInspectorField::Tags,
+                                    });
+                                }
+
+                                if let Some(mins) = row.estimated_minutes {
+                                    let dur = format_duration_short(mins);
+                                    bubble |= meta_inline_item(
+                                        ui,
+                                        IconName::Timer,
+                                        &dur,
+                                        palette.selected_meta_fg,
+                                        false,
+                                    );
+                                }
+
+                                if ui.key(("forecast_pills", row_key), |ui| {
+                                    render_entry_schedule_pills(
+                                        ui,
+                                        palette,
+                                        accent,
+                                        row,
+                                        true,
+                                        now_local,
+                                        active_forecast_tag_title,
+                                    )
+                                }) {
+                                    row_action = Some(ForecastUiAction::OpenInspectorField {
+                                        task_id: row.task_id,
+                                        field: ForecastInspectorField::Schedule,
+                                    });
+                                }
+                            });
+
+                        // Row 3: clickable note preview or "添加备注"
+                        let (_, note_resp) = ui
+                            .row()
+                            .w_fill()
+                            .pl(32)
+                            .pr(4)
+                            .py(1)
+                            .rounded(4)
+                            .hover(|s| s.bg(palette.toolbar_active_fg.alpha(0.08)))
+                            .children_with_response(|ui| {
+                                if let Some(preview) = first_note_line(row.note.as_deref()) {
+                                    ui.text(preview)
+                                        .text_size(12)
+                                        .text_color(palette.selected_meta_fg)
+                                        .truncate();
+                                } else {
+                                    ui.text("添加备注")
+                                        .text_size(12)
+                                        .text_color(palette.selected_placeholder_fg)
+                                        .truncate();
+                                }
+                            });
+                        if note_resp.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        if note_resp.clicked() && row_action.is_none() && !drag_active {
                             row_action = Some(ForecastUiAction::OpenInspectorField {
                                 task_id: row.task_id,
                                 field: ForecastInspectorField::Note,
                             });
                         }
 
-                        if ui.key(("forecast_flag", row_key), |ui| {
-                            forecast_flag_button(ui, palette, row)
-                        }) {
-                            row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
-                        }
-                    });
+                        (
+                            bubble,
+                            complete_r.expect("complete response"),
+                            flag_r.expect("flag response"),
+                            note_resp,
+                        )
+                    })
+            });
 
-                    // Row 2: project, tags, duration, and explicit Due vs. Deferred capsules
-                    ui.flow()
-                        .w_fill()
-                        .pl(32)
-                        .gap_x(10)
-                        .gap_y(4)
-                        .items_center()
-                        .children(|ui| {
-                            let proj_label = row.project_title.as_deref().unwrap_or("收件箱");
-                            let proj_color = if row.project_title.is_some() {
-                                palette.selected_meta_fg
-                            } else {
-                                palette.selected_placeholder_fg
-                            };
-                            if clickable_meta_inline_item(
-                                ui,
-                                palette,
-                                IconName::Folders,
-                                proj_label,
-                                proj_color,
-                                false,
-                                "在右侧检查器修改所属项目",
-                            ) {
-                                row_action = Some(ForecastUiAction::OpenInspectorField {
-                                    task_id: row.task_id,
-                                    field: ForecastInspectorField::Project,
-                                });
-                            }
-
-                            let tags_label = if row.tag_titles.is_empty() {
-                                "标签".to_string()
-                            } else {
-                                row.tag_titles.join(" · ")
-                            };
-                            let tags_color = if row.tag_titles.is_empty() {
-                                palette.selected_placeholder_fg
-                            } else {
-                                palette.selected_meta_fg
-                            };
-                            if clickable_meta_inline_item(
-                                ui,
-                                palette,
-                                IconName::Tag,
-                                &tags_label,
-                                tags_color,
-                                false,
-                                "在右侧检查器管理标签",
-                            ) {
-                                row_action = Some(ForecastUiAction::OpenInspectorField {
-                                    task_id: row.task_id,
-                                    field: ForecastInspectorField::Tags,
-                                });
-                            }
-
-                            if let Some(mins) = row.estimated_minutes {
-                                let dur = format_duration_short(mins);
-                                bubble |= meta_inline_item(
-                                    ui,
-                                    IconName::Timer,
-                                    &dur,
-                                    palette.selected_meta_fg,
-                                    false,
-                                );
-                            }
-
-                            if ui.key(("forecast_pills", row_key), |ui| {
-                                render_entry_schedule_pills(
-                                    ui, palette, accent, row, true, now_local,
-                                )
-                            }) {
-                                row_action = Some(ForecastUiAction::OpenInspectorField {
-                                    task_id: row.task_id,
-                                    field: ForecastInspectorField::Schedule,
-                                });
-                            }
-                        });
-
-                    // Row 3: clickable note preview or "添加备注"
-                    let (_, note_resp) = ui
-                        .row()
-                        .w_fill()
-                        .pl(32)
-                        .pr(4)
-                        .py(1)
-                        .rounded(4)
-                        .hover(|s| s.bg(palette.toolbar_active_fg.alpha(0.08)))
-                        .children_with_response(|ui| {
-                            if let Some(preview) = first_note_line(row.note.as_deref()) {
-                                ui.text(preview)
-                                    .text_size(12)
-                                    .text_color(palette.selected_meta_fg)
-                                    .truncate();
-                            } else {
-                                ui.text("添加备注")
-                                    .text_size(12)
-                                    .text_color(palette.selected_placeholder_fg)
-                                    .truncate();
-                            }
-                        });
-                    if note_resp.hovered() {
-                        ui.set_cursor(CursorIcon::Pointer);
-                    }
-                    if note_resp.clicked() && row_action.is_none() {
-                        row_action = Some(ForecastUiAction::OpenInspectorField {
-                            task_id: row.task_id,
-                            field: ForecastInspectorField::Note,
-                        });
-                    }
-
-                    bubble
-                })
-        });
+        if let Some(dd) = drag_drop {
+            dd.track_draggable_excluding(
+                ui,
+                &card_resp,
+                &[&complete_resp, &flag_resp, &note_resp],
+                || DragPayload::Task {
+                    id: row.task_id,
+                    title: row.title.clone(),
+                    current_project_id: row.project_id,
+                    parent_task_id: row.parent_task_id,
+                },
+            );
+        }
 
         if let Some(cm) = context_menu
-            && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
+            && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, drag_active)
         {
             row_action = Some(ForecastUiAction::ContextMenuTask {
                 task_id: row.task_id,
                 anchor,
             });
-        } else if row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
+        } else if !drag_active && row_action.is_none() && (card_resp.clicked() || bubble_clicked) {
             row_action = Some(ForecastUiAction::SelectTask(row.task_id));
         }
     } else {
-        let (bubble_clicked, row_resp) = ui.key(("forecast_row_body", row_key), |ui| {
-            ui.column()
-                .w_fill()
-                .px(14)
-                .py(9)
-                .rounded(8)
-                .hover(|s| s.bg(palette.row_hover))
-                .children_with_response(|ui| {
-                    let mut bubble = false;
-                    ui.row().w_fill().gap(10).items_center().children(|ui| {
-                        if ui.key(("forecast_complete", row_key), |ui| {
-                            completion_circle_button_with_spec(
-                                ui,
-                                row_key,
-                                &row.title,
-                                row.status_circle_spec(),
-                                palette,
-                            )
-                            .0
-                        }) {
-                            row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
-                        }
-
-                        ui.column().w_fill().gap(1).children(|ui| {
-                            ui.text(&row.title)
-                                .text_size(14)
-                                .text_color(if is_closed {
-                                    palette.text_muted
-                                } else {
-                                    palette.text_primary
-                                })
-                                .w_fill()
-                                .truncate();
-
-                            if let Some(proj) = &row.project_title {
-                                ui.text(proj)
-                                    .text_size(11)
-                                    .text_color(palette.text_muted)
-                                    .truncate();
+        let ((bubble_clicked, complete_resp, flag_resp), row_resp) =
+            ui.key(("forecast_row_body", row_key), |ui| {
+                ui.column()
+                    .w_fill()
+                    .px(14)
+                    .py(9)
+                    .rounded(8)
+                    .hover(|s| s.bg(palette.row_hover))
+                    .when(is_being_dragged, |c| c.opacity(0.48))
+                    .children_with_response(|ui| {
+                        let mut bubble = false;
+                        let mut complete_r = None;
+                        let mut flag_r = None;
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            let (c_clicked, c_resp) =
+                                ui.key(("forecast_complete", row_key), |ui| {
+                                    completion_circle_button_with_spec(
+                                        ui,
+                                        row_key,
+                                        &row.title,
+                                        row.status_circle_spec(),
+                                        palette,
+                                    )
+                                });
+                            if c_clicked {
+                                row_action = Some(ForecastUiAction::ToggleComplete(row.task_id));
                             }
+                            complete_r = Some(c_resp);
+
+                            ui.column().w_fill().gap(1).children(|ui| {
+                                ui.text(&row.title)
+                                    .text_size(14)
+                                    .text_color(if is_closed {
+                                        palette.text_muted
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .w_fill()
+                                    .truncate();
+
+                                if let Some(proj) = &row.project_title {
+                                    ui.text(proj)
+                                        .text_size(11)
+                                        .text_color(palette.text_muted)
+                                        .truncate();
+                                }
+                            });
+
+                            bubble |= ui.key(("forecast_pills", row_key), |ui| {
+                                render_entry_schedule_pills(
+                                    ui,
+                                    palette,
+                                    accent,
+                                    row,
+                                    false,
+                                    now_local,
+                                    active_forecast_tag_title,
+                                )
+                            });
+
+                            if !row.flagged && row.inherited_flagged {
+                                bubble |= inherited_flag_chip(
+                                    ui,
+                                    palette,
+                                    false,
+                                    row.flag_inheritance_source,
+                                );
+                            }
+
+                            if has_note
+                                && ui.key(("forecast_note_icon", row_key), |ui| {
+                                    note_indicator_icon(ui, palette, true, false)
+                                })
+                            {
+                                bubble = true;
+                            }
+
+                            let (f_clicked, f_resp) = ui.key(("forecast_flag", row_key), |ui| {
+                                forecast_flag_button(ui, palette, row)
+                            });
+                            if f_clicked {
+                                row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
+                            }
+                            flag_r = Some(f_resp);
                         });
+                        (
+                            bubble,
+                            complete_r.expect("complete response"),
+                            flag_r.expect("flag response"),
+                        )
+                    })
+            });
 
-                        bubble |= ui.key(("forecast_pills", row_key), |ui| {
-                            render_entry_schedule_pills(ui, palette, accent, row, false, now_local)
-                        });
+        if let Some(dd) = drag_drop {
+            dd.track_draggable_excluding(ui, &row_resp, &[&complete_resp, &flag_resp], || {
+                DragPayload::Task {
+                    id: row.task_id,
+                    title: row.title.clone(),
+                    current_project_id: row.project_id,
+                    parent_task_id: row.parent_task_id,
+                }
+            });
+        }
 
-                        if !row.flagged && row.inherited_flagged {
-                            bubble |= inherited_flag_chip(
-                                ui,
-                                palette,
-                                false,
-                                row.flag_inheritance_source,
-                            );
-                        }
-
-                        if has_note
-                            && ui.key(("forecast_note_icon", row_key), |ui| {
-                                note_indicator_icon(ui, palette, true, false)
-                            })
-                        {
-                            bubble = true;
-                        }
-
-                        if ui.key(("forecast_flag", row_key), |ui| {
-                            forecast_flag_button(ui, palette, row)
-                        }) {
-                            row_action = Some(ForecastUiAction::ToggleFlag(row.task_id));
-                        }
-                    });
-                    bubble
-                })
-        });
-
-        if row_resp.hovered() {
+        if row_resp.hovered() && !drag_active {
             ui.set_cursor(CursorIcon::Pointer);
         }
         if let Some(cm) = context_menu
-            && let Some(anchor) = context_menu_trigger_point(ui, &row_resp, cm, false)
+            && let Some(anchor) = context_menu_trigger_point(ui, &row_resp, cm, drag_active)
         {
             row_action = Some(ForecastUiAction::ContextMenuTask {
                 task_id: row.task_id,
                 anchor,
             });
-        } else if row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
+        } else if !drag_active && row_action.is_none() && (row_resp.clicked() || bubble_clicked) {
             row_action = Some(ForecastUiAction::SelectTask(row.task_id));
         }
     }
@@ -1960,7 +2972,7 @@ fn render_forecast_task_row(
     }
 }
 
-/// Renders crisp capsule pills distinguishing `截止 HH:MM` / `逾期` from `推迟生效`.
+/// Renders crisp capsule pills distinguishing `截止 HH:MM` / `逾期`, `推迟生效`, and Forecast Tag badges.
 fn render_entry_schedule_pills(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -1968,9 +2980,49 @@ fn render_entry_schedule_pills(
     row: &ForecastTaskRow,
     selected: bool,
     now_local: NaiveDateTime,
+    active_forecast_tag_title: Option<&str>,
 ) -> bool {
     let mut clicked = false;
     let ref_year = now_local.year();
+
+    if row.has_forecast_tag {
+        let tag_color = forecast_tag_accent(palette.is_dark);
+        let tag_label = active_forecast_tag_title.unwrap_or("预测标签");
+        let bg = tag_color.alpha(if selected {
+            0.22
+        } else if palette.is_dark {
+            0.20
+        } else {
+            0.10
+        });
+        clicked |= schedule_capsule_pill(
+            ui,
+            IconName::Tag,
+            &truncate_chars(tag_label, 12),
+            tag_color,
+            bg,
+            tag_color.alpha(0.42),
+        );
+    } else if row.entry_kind == ForecastEntryKind::TodayFocus
+        && row.focus_reason == Some(ForecastFocusReason::Flagged)
+    {
+        let flag_color = palette.flag_active;
+        let bg = flag_color.alpha(if selected {
+            0.22
+        } else if palette.is_dark {
+            0.20
+        } else {
+            0.10
+        });
+        clicked |= schedule_capsule_pill(
+            ui,
+            IconName::Flag,
+            "已标注",
+            flag_color,
+            bg,
+            flag_color.alpha(0.40),
+        );
+    }
 
     if row.entry_kind.is_deferred_related() {
         let defer_text = match &row.effective_defer_at {
@@ -2041,7 +3093,7 @@ fn render_entry_schedule_pills(
                     ),
                 }
             }
-            ForecastEntryKind::DeferredOnDate => unreachable!(),
+            ForecastEntryKind::DeferredOnDate | ForecastEntryKind::TodayFocus => unreachable!(),
         };
 
         clicked |= schedule_capsule_pill(ui, IconName::Calendar, &label, fg, bg, border);
@@ -2080,7 +3132,11 @@ fn schedule_capsule_pill(
     icon_clicked || resp.clicked()
 }
 
-fn forecast_flag_button(ui: &mut Ui<'_>, palette: &Palette, row: &ForecastTaskRow) -> bool {
+fn forecast_flag_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    row: &ForecastTaskRow,
+) -> (bool, Response) {
     const SIZE: f32 = 24.0;
     let value_label = if row.flagged {
         "自身旗标"
@@ -2140,7 +3196,8 @@ fn forecast_flag_button(ui: &mut Ui<'_>, palette: &Palette, row: &ForecastTaskRo
     if resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    canvas_activated(ui, &resp, false)
+    let activated = canvas_activated(ui, &resp, false);
+    (activated, resp)
 }
 
 fn render_forecast_empty_state(
@@ -2206,6 +3263,24 @@ const fn deferred_accent(dark: bool) -> Color {
         COLOR_DEFERRED_DARK
     } else {
         COLOR_DEFERRED_LIGHT
+    }
+}
+
+const fn forecast_tag_accent(dark: bool) -> Color {
+    if dark {
+        COLOR_FORECAST_TAG_DARK
+    } else {
+        COLOR_FORECAST_TAG_LIGHT
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
     }
 }
 
@@ -2329,6 +3404,8 @@ mod tests {
     ) -> ForecastTaskRow {
         ForecastTaskRow {
             task_id: Uuid::new_v4(),
+            project_id: None,
+            parent_task_id: None,
             title: title.to_string(),
             note: Some("核对实验数据与提交清单".to_string()),
             project_title: Some("Q4 冲刺".to_string()),
@@ -2345,6 +3422,8 @@ mod tests {
             urgency,
             is_repeating: false,
             is_action_group: false,
+            has_forecast_tag: false,
+            focus_reason: None,
         }
     }
 
@@ -2843,6 +3922,8 @@ mod tests {
 
         let overdue_row = ForecastTaskRow {
             task_id: shared_task_id,
+            project_id: None,
+            parent_task_id: None,
             title: title.to_string(),
             note: Some("00:00 推迟生效、00:01 截止".to_string()),
             project_title: Some("日常核查".to_string()),
@@ -2859,6 +3940,8 @@ mod tests {
             urgency: TaskUrgency::Overdue,
             is_repeating: false,
             is_action_group: false,
+            has_forecast_tag: false,
+            focus_reason: None,
         };
         let deferred_row = ForecastTaskRow {
             entry_kind: ForecastEntryKind::DeferredOnDate,
@@ -3039,5 +4122,574 @@ mod tests {
         assert!(has_text(&ctx, "每周例会复盘"));
         // Expanded selected blue card renders the note preview line.
         assert!(has_text(&ctx, "下一期自动派生的重复任务备注"));
+    }
+
+    struct AdvancedForecastHarness {
+        model: ForecastUiModel,
+        state: ForecastUiState,
+        drag_drop: crate::drag_drop::DragDropState,
+        actions: Vec<ForecastUiAction>,
+        advanced_actions: Vec<super::ForecastAdvancedAction>,
+        drop_outcomes: Vec<crate::drag_drop::DropReleaseOutcome>,
+        ghost_rendered: bool,
+    }
+
+    impl AdvancedForecastHarness {
+        fn new(model: ForecastUiModel) -> Self {
+            Self {
+                model,
+                state: ForecastUiState::default(),
+                drag_drop: crate::drag_drop::DragDropState::new(),
+                actions: Vec::new(),
+                advanced_actions: Vec::new(),
+                drop_outcomes: Vec::new(),
+                ghost_rendered: false,
+            }
+        }
+    }
+
+    impl App for AdvancedForecastHarness {
+        fn ui(&mut self, ui: &mut Ui<'_>) {
+            let is_dark = ui.theme().is_dark();
+            self.drag_drop.begin_frame(ui);
+            let out = super::render_forecast_stage_advanced(
+                ui,
+                &self.model,
+                &mut self.state,
+                None,
+                None,
+                Some(&mut self.drag_drop),
+            );
+            self.actions.extend(out.actions);
+            self.advanced_actions.extend(out.advanced_actions);
+            if let Some(drop) = self.drag_drop.end_frame_with_forecast(ui) {
+                self.drop_outcomes.push(drop);
+            }
+            self.ghost_rendered =
+                crate::drag_drop::render_drag_ghost_overlay(ui, &self.drag_drop, is_dark);
+        }
+    }
+
+    fn click_bounds_advanced(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        harness: &mut AdvancedForecastHarness,
+        bounds: AccessRect,
+    ) {
+        let center = (
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(target, harness).drawn);
+        ctx.input.pressed = false;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(target, harness).drawn);
+    }
+
+    #[test]
+    fn opt15_from_snapshot_hydrates_focus_sublist_deduplicates_and_updates_today_count() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+
+        let mut storage = fovea_core::Storage::open_in_memory().unwrap();
+        let focus_tag = storage
+            .create_tag(fovea_core::CreateTagInput {
+                title: "今日重点".to_string(),
+                ..fovea_core::CreateTagInput::default()
+            })
+            .unwrap();
+        let hard_due_today = storage
+            .create_task(fovea_core::CreateTaskInput {
+                title: "今日硬截止兼重点".to_string(),
+                due_at: Some(normalize_due_at("2026-12-04T18:00").unwrap()),
+                tag_ids: vec![focus_tag.id],
+                ..fovea_core::CreateTaskInput::default()
+            })
+            .unwrap();
+        let flex_tag_task = storage
+            .create_task(fovea_core::CreateTaskInput {
+                title: "柔性预测标签任务".to_string(),
+                tag_ids: vec![focus_tag.id],
+                ..fovea_core::CreateTaskInput::default()
+            })
+            .unwrap();
+        let flex_flag_task = storage
+            .create_task(fovea_core::CreateTaskInput {
+                title: "柔性已标注任务".to_string(),
+                flagged: true,
+                ..fovea_core::CreateTaskInput::default()
+            })
+            .unwrap();
+
+        storage.set_forecast_tag_id(Some(focus_tag.id)).unwrap();
+        storage.set_forecast_show_flagged(true).unwrap();
+
+        let snap = storage
+            .get_forecast_snapshot_from_settings(
+                today,
+                14,
+                fovea_core::TaskViewFilter::Remaining,
+                now,
+            )
+            .unwrap();
+        let model = ForecastUiModel::from_snapshot(
+            &snap,
+            vec![super::ForecastTagOption {
+                id: focus_tag.id,
+                title: focus_tag.title.clone(),
+            }],
+            now,
+            2,
+            ForecastFilterSelection::All,
+            true,
+            None,
+        );
+
+        assert_eq!(model.today_due_count(), 1);
+        assert_eq!(model.today_focus_count(), 2);
+        assert_eq!(model.day_summaries[0].focus_count, 2);
+        assert_eq!(model.day_summaries[0].visible_count(false), 3);
+        assert!(model.header_subtitle().contains("2 项今日统筹"));
+
+        // Hard-due today task carries Forecast Tag badge and is NOT duplicated in today_focus_tasks
+        let hard_row = model
+            .scheduled_tasks
+            .iter()
+            .find(|r| r.task_id == hard_due_today.id)
+            .expect("hard due today row");
+        assert!(hard_row.has_forecast_tag);
+        assert!(
+            !model
+                .today_focus_tasks
+                .iter()
+                .any(|r| r.task_id == hard_due_today.id)
+        );
+        assert!(model.contains_visible_task(flex_tag_task.id));
+        assert!(model.contains_visible_task(flex_flag_task.id));
+        assert_eq!(
+            model.first_date_for_task(flex_tag_task.id),
+            Some(ForecastFilterSelection::Day(today))
+        );
+    }
+
+    #[test]
+    fn opt15_offscreen_options_popover_selects_forecast_tag_toggles_flagged_and_clears() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let tag_focus_id = Uuid::new_v4();
+        let tag_office_id = Uuid::new_v4();
+
+        let options = super::ForecastOptionsConfig {
+            forecast_tag_id: None,
+            forecast_tag_title: None,
+            show_flagged: false,
+            available_tags: vec![
+                super::ForecastTagOption {
+                    id: tag_focus_id,
+                    title: "今日重点".to_string(),
+                },
+                super::ForecastTagOption {
+                    id: tag_office_id,
+                    title: "办公室".to_string(),
+                },
+            ],
+        };
+        let model = ForecastUiModel::from_rows(
+            today,
+            now,
+            Vec::new(),
+            ForecastFilterSelection::All,
+            true,
+            None,
+        )
+        .with_options_and_focus(options, Vec::new());
+
+        let mut harness = AdvancedForecastHarness::new(model);
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // 1. Open "预测选项" popover and select "今日重点"
+        let opts_btn =
+            find_node_bounds(&ctx, Role::Button, "预测选项").expect("forecast options button");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, opts_btn);
+        assert!(has_text(&ctx, "预测专属标签"));
+
+        let tag_btn = find_node_bounds(&ctx, Role::Button, "选择预测标签：今日重点")
+            .expect("forecast tag choice");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, tag_btn);
+        assert!(
+            harness
+                .advanced_actions
+                .contains(&super::ForecastAdvancedAction::SetForecastTag(Some(
+                    tag_focus_id
+                )))
+        );
+
+        // Apply selection to model, re-open popover, and toggle "在今日并入已标注任务"
+        harness.model.options.forecast_tag_id = Some(tag_focus_id);
+        harness.model.options.forecast_tag_title = Some("今日重点".to_string());
+        harness.advanced_actions.clear();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let opts_btn2 =
+            find_node_bounds(&ctx, Role::Button, "预测选项").expect("forecast options button");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, opts_btn2);
+
+        let flag_toggle = find_node_bounds(&ctx, Role::CheckBox, "在今日并入已标注任务")
+            .expect("show flagged checkbox");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, flag_toggle);
+        assert!(
+            harness
+                .advanced_actions
+                .contains(&super::ForecastAdvancedAction::SetShowFlagged(true))
+        );
+
+        // 3. Clear Forecast Tag via "清除预测标签" button inside popover
+        harness.advanced_actions.clear();
+        let clear_btn = find_node_bounds(&ctx, Role::Button, "清除预测标签")
+            .expect("clear forecast tag button");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, clear_btn);
+        assert!(
+            harness
+                .advanced_actions
+                .contains(&super::ForecastAdvancedAction::SetForecastTag(None))
+        );
+    }
+
+    #[test]
+    fn opt15_offscreen_renders_today_focus_subsection_without_duplicating_hard_due_tasks() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let focus_tag_id = Uuid::new_v4();
+
+        let mut hard_due = sample_row(
+            "今日硬截止发版",
+            ForecastEntryKind::DueOnDate,
+            today,
+            Some("2026-12-04T18:00"),
+            None,
+            TaskUrgency::DueSoon,
+        );
+        hard_due.tag_titles = vec!["今日重点".to_string()];
+
+        // Intentionally pass a duplicate of hard_due inside focus_rows to verify defensive dedup
+        let dup_attempt = hard_due.clone();
+
+        let mut flex_tag = sample_row(
+            "打磨预测交互细节",
+            ForecastEntryKind::TodayFocus,
+            today,
+            None,
+            None,
+            TaskUrgency::None,
+        );
+        flex_tag.has_forecast_tag = true;
+        flex_tag.focus_reason = Some(fovea_core::ForecastFocusReason::ForecastTag);
+
+        let mut flex_flag = sample_row(
+            "回访重要客户反馈",
+            ForecastEntryKind::TodayFocus,
+            today,
+            None,
+            None,
+            TaskUrgency::None,
+        );
+        flex_flag.flagged = true;
+        flex_flag.focus_reason = Some(fovea_core::ForecastFocusReason::Flagged);
+
+        let options = super::ForecastOptionsConfig {
+            forecast_tag_id: Some(focus_tag_id),
+            forecast_tag_title: Some("今日重点".to_string()),
+            show_flagged: true,
+            available_tags: vec![super::ForecastTagOption {
+                id: focus_tag_id,
+                title: "今日重点".to_string(),
+            }],
+        };
+
+        let model = ForecastUiModel::from_rows(
+            today,
+            now,
+            vec![hard_due],
+            ForecastFilterSelection::All,
+            true,
+            None,
+        )
+        .with_options_and_focus(options, vec![dup_attempt, flex_tag, flex_flag]);
+
+        let mut harness = AdvancedForecastHarness::new(model);
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        // Today focus subheader and flexible items render cleanly
+        assert!(has_text(&ctx, "🏷 今日重点（预测标签） / 🚩 已标注"));
+        assert!(has_text(&ctx, "打磨预测交互细节"));
+        assert!(has_text(&ctx, "回访重要客户反馈"));
+
+        // Hard-due today task appears strictly ONCE (never duplicated!)
+        let hard_due_checkbox_count = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == Role::CheckBox && node.label() == Some("完成状态：今日硬截止发版")
+            })
+            .count();
+        assert_eq!(
+            hard_due_checkbox_count, 1,
+            "hard-due task must appear exactly once, never duplicated in Today focus"
+        );
+    }
+
+    #[test]
+    fn opt15_offscreen_drag_forecast_task_to_date_tile_highlights_and_emits_reschedule() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let tomorrow = today + Duration::days(1);
+
+        let task = sample_row(
+            "待拖拽改期的今日任务",
+            ForecastEntryKind::DueOnDate,
+            today,
+            Some("2026-12-04T18:00"),
+            None,
+            TaskUrgency::DueSoon,
+        );
+        let task_id = task.task_id;
+
+        let model = ForecastUiModel::from_rows(
+            today,
+            now,
+            vec![task],
+            ForecastFilterSelection::All,
+            true,
+            None,
+        );
+        let mut harness = AdvancedForecastHarness::new(model);
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+
+        // Frame 0: layout populates date tiles and task row
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let task_bounds = find_text_bounds(&ctx, "待拖拽改期的今日任务").expect("task bounds");
+        let tomorrow_bounds =
+            find_node_bounds(&ctx, Role::Button, "预测日期：2026-12-05").expect("tomorrow tile");
+        let past_bounds =
+            find_node_bounds(&ctx, Role::Button, "预测日期：过去").expect("past tile");
+        let future_bounds =
+            find_node_bounds(&ctx, Role::Button, "预测日期：未来").expect("future tile");
+
+        let start = (
+            ((task_bounds.x0 + task_bounds.x1) * 0.5) as f32,
+            ((task_bounds.y0 + task_bounds.y1) * 0.5) as f32,
+        );
+        let tomorrow_center = (
+            ((tomorrow_bounds.x0 + tomorrow_bounds.x1) * 0.5) as f32,
+            ((tomorrow_bounds.y0 + tomorrow_bounds.y1) * 0.5) as f32,
+        );
+        let past_center = (
+            ((past_bounds.x0 + past_bounds.x1) * 0.5) as f32,
+            ((past_bounds.y0 + past_bounds.y1) * 0.5) as f32,
+        );
+        let future_center = (
+            ((future_bounds.x0 + future_bounds.x1) * 0.5) as f32,
+            ((future_bounds.y0 + future_bounds.y1) * 0.5) as f32,
+        );
+
+        // Press task row -> Pending (not active yet)
+        ctx.input.pointer = Some(start);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.drag_drop.is_pending());
+
+        // Drag onto "过去" tile -> NOT a valid single-day reschedule target
+        ctx.input.pointer = Some(past_center);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.drag_drop.is_dragging());
+        assert_eq!(harness.drag_drop.hovered_forecast_date(), None);
+
+        // Drag onto "未来" tile -> NOT a valid single-day reschedule target
+        ctx.input.pointer = Some(future_center);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(harness.drag_drop.hovered_forecast_date(), None);
+
+        // Drag onto tomorrow tile -> highlights tile and renders ghost
+        ctx.input.pointer = Some(tomorrow_center);
+        ctx.input.down = true;
+        let drag_out = ctx.frame(&mut target, &mut harness);
+        assert!(harness.drag_drop.is_dragging());
+        assert!(harness.ghost_rendered);
+        assert_eq!(drag_out.cursor, cpui::CursorIcon::Grabbing);
+        assert!(harness.drag_drop.is_container_highlighted(
+            crate::drag_drop::ContainerTargetId::ForecastDateTile(tomorrow)
+        ));
+        assert_eq!(harness.drag_drop.hovered_forecast_date(), Some(tomorrow));
+
+        // Release over tomorrow tile -> emits RescheduleTaskToDate and does NOT trigger SetFilter
+        harness.actions.clear();
+        ctx.input.pointer = Some(tomorrow_center);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.drag_drop.is_idle());
+        assert_eq!(
+            harness.drop_outcomes,
+            vec![crate::drag_drop::DropReleaseOutcome::Forecast(
+                crate::drag_drop::ForecastDropCommand::RescheduleTaskToDate {
+                    task_id,
+                    target_date: tomorrow,
+                }
+            )]
+        );
+        assert!(
+            !harness
+                .actions
+                .iter()
+                .any(|a| matches!(a, ForecastUiAction::SetFilter(_))),
+            "dropping a task onto a date tile must not toggle date-strip filter"
+        );
+    }
+
+    #[test]
+    fn opt15_offscreen_right_click_cancels_forecast_task_drag_without_reschedule() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let target_day = today + Duration::days(2);
+
+        let task = sample_row(
+            "右键取消拖拽任务",
+            ForecastEntryKind::DueOnDate,
+            today,
+            Some("2026-12-04T15:00"),
+            None,
+            TaskUrgency::DueSoon,
+        );
+        let model = ForecastUiModel::from_rows(
+            today,
+            now,
+            vec![task],
+            ForecastFilterSelection::All,
+            true,
+            None,
+        );
+        let mut harness = AdvancedForecastHarness::new(model);
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(980.0, 680.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let task_bounds = find_text_bounds(&ctx, "右键取消拖拽任务").expect("task bounds");
+        let day2_bounds =
+            find_node_bounds(&ctx, Role::Button, "预测日期：2026-12-06").expect("day+2 tile");
+
+        let start = (
+            ((task_bounds.x0 + task_bounds.x1) * 0.5) as f32,
+            ((task_bounds.y0 + task_bounds.y1) * 0.5) as f32,
+        );
+        let day2_center = (
+            ((day2_bounds.x0 + day2_bounds.x1) * 0.5) as f32,
+            ((day2_bounds.y0 + day2_bounds.y1) * 0.5) as f32,
+        );
+
+        // Start drag and hover over day+2 tile
+        ctx.input.pointer = Some(start);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        ctx.input.pointer = Some(day2_center);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(harness.drag_drop.hovered_forecast_date(), Some(target_day));
+
+        // Right-click cancels active drag immediately
+        ctx.input.pointer = Some(day2_center);
+        ctx.input.secondary = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.drag_drop.is_idle());
+        assert!(!harness.ghost_rendered);
+
+        // Subsequent release emits nothing
+        ctx.input.pointer = Some(day2_center);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.drop_outcomes.is_empty());
+    }
+
+    #[test]
+    fn opt15_offscreen_150_dpi_and_30_frame_steady_state_no_repaint() {
+        let today = sample_today();
+        let now = today.and_hms_opt(11, 0, 0).unwrap();
+        let tag_id = Uuid::new_v4();
+
+        let due_row = sample_row(
+            "高分屏截止任务",
+            ForecastEntryKind::DueOnDate,
+            today,
+            Some("2026-12-04T19:00"),
+            None,
+            TaskUrgency::DueSoon,
+        );
+        let mut focus_row = sample_row(
+            "高分屏今日重点统筹项",
+            ForecastEntryKind::TodayFocus,
+            today,
+            None,
+            None,
+            TaskUrgency::None,
+        );
+        focus_row.has_forecast_tag = true;
+        focus_row.focus_reason = Some(fovea_core::ForecastFocusReason::ForecastTag);
+
+        let options = super::ForecastOptionsConfig {
+            forecast_tag_id: Some(tag_id),
+            forecast_tag_title: Some("今日重点".to_string()),
+            show_flagged: true,
+            available_tags: vec![super::ForecastTagOption {
+                id: tag_id,
+                title: "今日重点".to_string(),
+            }],
+        };
+
+        let model = ForecastUiModel::from_rows(
+            today,
+            now,
+            vec![due_row],
+            ForecastFilterSelection::All,
+            true,
+            None,
+        )
+        .with_options_and_focus(options, vec![focus_row]);
+
+        let mut harness = AdvancedForecastHarness::new(model);
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(980.0, 680.0, 1.5).unwrap();
+
+        // Warm-up frames settle layout & virtualized viewport measurement at 150% DPI
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(has_text(&ctx, "高分屏截止任务"));
+        assert!(has_text(&ctx, "高分屏今日重点统筹项"));
+        assert!(has_text(&ctx, "今日重点"));
+
+        // 30 consecutive steady-state frames must maintain repaint == false
+        for frame_idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut harness);
+            assert!(
+                !out.repaint,
+                "150% DPI steady-state frame #{frame_idx} must keep repaint == false"
+            );
+        }
     }
 }

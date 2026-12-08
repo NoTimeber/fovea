@@ -32,6 +32,10 @@ pub use domain::{
     tokenize_search_query,
 };
 pub use error::{CoreError, CoreResult};
+pub use storage::forecast::{
+    ForecastFocusItem, ForecastFocusReason, ForecastQueryOptions, ForecastSnapshot,
+    SETTING_FORECAST_SHOW_FLAGGED, SETTING_FORECAST_TAG_ID,
+};
 pub use storage::{
     CreateFolderInput, CreatePerspectiveInput, CreateProjectInput, CreateTagInput, CreateTaskInput,
     DAILY_BACKUP_RETENTION, DEFAULT_GLOBAL_QUICK_ENTRY_HOTKEY, DEFAULT_REVIEW_INTERVAL_DAYS,

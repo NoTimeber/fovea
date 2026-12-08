@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use cpui::{Color, CursorIcon, Font, IconName, Key, Place, Rect, Response, Style, Ui};
 use fovea_core::Folder;
 use uuid::Uuid;
@@ -237,6 +238,47 @@ impl DropCommand {
     }
 }
 
+/// Companion drag-and-drop command enum for Forecast date-tile rescheduling (`OPT-15`).
+///
+/// Kept alongside [`DropCommand`] so existing exhaustive callers of [`DropCommand`] remain
+/// source-compatible while [`DragDropState::end_frame_with_forecast`] delivers both standard and
+/// Forecast commands via [`DropReleaseOutcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForecastDropCommand {
+    /// Reschedule `task_id`'s due date to `target_date` (preserving existing `HH:MM` or
+    /// defaulting to `23:59` via [`apply_forecast_drop_date`]).
+    RescheduleTaskToDate {
+        task_id: Uuid,
+        target_date: NaiveDate,
+    },
+}
+
+/// Unified command outcome emitted on drag release by [`DragDropState::end_frame_with_forecast`]
+/// and [`DragDropState::on_pointer_up_with_forecast`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DropReleaseOutcome {
+    /// Standard workspace reorder or cross-container move command (`F-13`).
+    Standard(DropCommand),
+    /// Forecast date-tile rescheduling command (`OPT-15`).
+    Forecast(ForecastDropCommand),
+}
+
+/// Computes the rescheduled local due timestamp when a task is dropped onto a Forecast date tile
+/// (`OPT-15`).
+///
+/// - When `existing_due` is `Some(dt)`, preserves its original time-of-day (`HH:MM:SS`, e.g.
+///   `18:00`) and replaces only the calendar date with `target_date`.
+/// - When `existing_due` is `None`, defaults to `target_date` at `23:59:00`.
+pub fn apply_forecast_drop_date(
+    existing_due: Option<NaiveDateTime>,
+    target_date: NaiveDate,
+) -> NaiveDateTime {
+    let time = existing_due
+        .map(|dt| dt.time())
+        .unwrap_or_else(|| NaiveTime::from_hms_opt(23, 59, 0).expect("valid 23:59:00"));
+    target_date.and_time(time)
+}
+
 /// Stable identifier for a container drop target so UI rows can query highlight state cleanly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ContainerTargetId {
@@ -248,6 +290,8 @@ pub enum ContainerTargetId {
     Folder(Uuid),
     /// Root-level outline container promoting a dragged project or folder out of its parent folder.
     OutlineRoot,
+    /// A specific calendar date tile in the Forecast view's top horizontal date strip (`OPT-15`).
+    ForecastDateTile(NaiveDate),
 }
 
 /// Semantics of a registered drop zone rectangle.
@@ -295,6 +339,8 @@ pub enum DropZoneKind {
         title: String,
         list_index: usize,
     },
+    /// A specific calendar date tile in the Forecast date strip (`OPT-15`, accepts dragged tasks).
+    ForecastDateTile(NaiveDate),
 }
 
 /// A logical-pixel hit region registered during a frame's UI pass.
@@ -331,13 +377,39 @@ pub enum ActiveDropTarget {
         label: String,
         command: DropCommand,
     },
+    /// Highlighted Forecast date tile receiving a dragged task to reschedule its due date (`OPT-15`).
+    ForecastDateTile {
+        date: NaiveDate,
+        rect: Rect,
+        label: String,
+        command: ForecastDropCommand,
+    },
 }
 
 impl ActiveDropTarget {
-    /// Returns the [`DropCommand`] that will be emitted if the user releases here.
-    pub const fn command(&self) -> &DropCommand {
+    /// Returns the standard [`DropCommand`] if releasing here produces one.
+    pub const fn command(&self) -> Option<&DropCommand> {
         match self {
-            Self::InsertionLine { command, .. } | Self::Container { command, .. } => command,
+            Self::InsertionLine { command, .. } | Self::Container { command, .. } => Some(command),
+            Self::ForecastDateTile { .. } => None,
+        }
+    }
+
+    /// Returns the [`ForecastDropCommand`] if releasing here reschedules a task onto a Forecast date tile.
+    pub const fn forecast_command(&self) -> Option<&ForecastDropCommand> {
+        match self {
+            Self::ForecastDateTile { command, .. } => Some(command),
+            Self::InsertionLine { .. } | Self::Container { .. } => None,
+        }
+    }
+
+    /// Returns the unified [`DropReleaseOutcome`] that will be emitted if the user releases here.
+    pub fn release_outcome(&self) -> DropReleaseOutcome {
+        match self {
+            Self::InsertionLine { command, .. } | Self::Container { command, .. } => {
+                DropReleaseOutcome::Standard(command.clone())
+            }
+            Self::ForecastDateTile { command, .. } => DropReleaseOutcome::Forecast(command.clone()),
         }
     }
 
@@ -369,6 +441,7 @@ impl ActiveDropTarget {
                 } => "→ 移至顶层".to_string(),
                 _ => "↕ 调整顺序".to_string(),
             },
+            Self::ForecastDateTile { label, .. } => format!("→ 改期至 {label}"),
         }
     }
 }
@@ -484,7 +557,7 @@ impl DragDropState {
     pub fn active_insertion_line(&self) -> Option<DropInsertionLine> {
         match self.hovered_target()? {
             ActiveDropTarget::InsertionLine { line, .. } => Some(*line),
-            ActiveDropTarget::Container { .. } => None,
+            ActiveDropTarget::Container { .. } | ActiveDropTarget::ForecastDateTile { .. } => None,
         }
     }
 
@@ -492,16 +565,27 @@ impl DragDropState {
     pub fn active_task_placement(&self) -> Option<TaskDropPlacement> {
         match self.hovered_target()? {
             ActiveDropTarget::InsertionLine { task_placement, .. } => *task_placement,
-            ActiveDropTarget::Container { .. } => None,
+            ActiveDropTarget::Container { .. } | ActiveDropTarget::ForecastDateTile { .. } => None,
         }
     }
 
     /// Returns `true` when `container` is the currently highlighted drop target.
     pub fn is_container_highlighted(&self, container: ContainerTargetId) -> bool {
-        matches!(
-            self.hovered_target(),
-            Some(ActiveDropTarget::Container { container: hit, .. }) if *hit == container
-        )
+        match self.hovered_target() {
+            Some(ActiveDropTarget::Container { container: hit, .. }) => *hit == container,
+            Some(ActiveDropTarget::ForecastDateTile { date, .. }) => {
+                container == ContainerTargetId::ForecastDateTile(*date)
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns the hovered Forecast date tile's [`NaiveDate`] during an active drag (`OPT-15`).
+    pub fn hovered_forecast_date(&self) -> Option<NaiveDate> {
+        match self.hovered_target()? {
+            ActiveDropTarget::ForecastDateTile { date, .. } => Some(*date),
+            _ => None,
+        }
     }
 
     /// Returns the live Simplified Chinese action hint for the active drag ghost card.
@@ -658,8 +742,17 @@ impl DragDropState {
 
     /// Finishes a CPUI UI pass: commits newly registered drop zones, refreshes the active drop
     /// target, updates the cursor icon while actively dragging, and returns `Some(DropCommand)`
-    /// once when the primary mouse button is released over a valid drop target.
+    /// once when the primary mouse button is released over a standard drop target.
     pub fn end_frame(&mut self, ui: &mut Ui<'_>) -> Option<DropCommand> {
+        match self.end_frame_with_forecast(ui)? {
+            DropReleaseOutcome::Standard(cmd) => Some(cmd),
+            DropReleaseOutcome::Forecast(_) => None,
+        }
+    }
+
+    /// Finishes a CPUI UI pass while surfacing both standard workspace [`DropCommand`]s and
+    /// Forecast date-tile [`ForecastDropCommand`]s via [`DropReleaseOutcome`] (`OPT-15`).
+    pub fn end_frame_with_forecast(&mut self, ui: &mut Ui<'_>) -> Option<DropReleaseOutcome> {
         std::mem::swap(&mut self.last_frame_zones, &mut self.current_frame_zones);
         self.current_frame_zones.clear();
 
@@ -686,8 +779,7 @@ impl DragDropState {
         }
 
         if released {
-            let cmd = self.take_release_command();
-            return cmd;
+            return self.take_release_outcome();
         }
 
         if !down && !pressed {
@@ -721,8 +813,17 @@ impl DragDropState {
     /// Pure coordinate-driven pointer release handler (for headless callers and unit tests).
     ///
     /// Resolves the final drop target at `pos`, resets state to [`DragPhase::Idle`], and returns
-    /// `Some(DropCommand)` only when an active drag ends over a valid drop target.
+    /// `Some(DropCommand)` only when an active drag ends over a valid standard drop target.
     pub fn on_pointer_up(&mut self, pos: (f32, f32)) -> Option<DropCommand> {
+        match self.on_pointer_up_with_forecast(pos)? {
+            DropReleaseOutcome::Standard(cmd) => Some(cmd),
+            DropReleaseOutcome::Forecast(_) => None,
+        }
+    }
+
+    /// Pure coordinate-driven pointer release handler surfacing both standard [`DropCommand`]s
+    /// and [`ForecastDropCommand`]s (`OPT-15`).
+    pub fn on_pointer_up_with_forecast(&mut self, pos: (f32, f32)) -> Option<DropReleaseOutcome> {
         self.last_pointer = Some(pos);
         if self.is_idle() {
             return None;
@@ -730,7 +831,7 @@ impl DragDropState {
         if matches!(self.phase, DragPhase::Active(_)) {
             self.advance_pointer_position(pos);
         }
-        self.take_release_command()
+        self.take_release_outcome()
     }
 
     /// Pure keyboard Escape handler: cancels any pending/active drag without side effects.
@@ -786,10 +887,10 @@ impl DragDropState {
         }
     }
 
-    fn take_release_command(&mut self) -> Option<DropCommand> {
+    fn take_release_outcome(&mut self) -> Option<DropReleaseOutcome> {
         let phase = std::mem::take(&mut self.phase);
         match phase {
-            DragPhase::Active(active) => active.hovered_target.map(|t| t.command().clone()),
+            DragPhase::Active(active) => active.hovered_target.map(|t| t.release_outcome()),
             DragPhase::Idle | DragPhase::Pending(_) => None,
         }
     }
@@ -866,6 +967,17 @@ impl DragDropState {
                         command: DropCommand::MoveTaskToProject {
                             task_id: dragged_id,
                             project_id: Some(*project_id),
+                        },
+                    });
+                }
+                DropZoneKind::ForecastDateTile(target_date) => {
+                    return Some(ActiveDropTarget::ForecastDateTile {
+                        date: *target_date,
+                        rect: zone.rect,
+                        label: format!("{}月{}日", target_date.month(), target_date.day()),
+                        command: ForecastDropCommand::RescheduleTaskToDate {
+                            task_id: dragged_id,
+                            target_date: *target_date,
                         },
                     });
                 }
@@ -2697,5 +2809,261 @@ mod tests {
         ctx.input.down = false;
         let _ = ctx.frame(&mut target, &mut app);
         assert!(app.emitted.is_empty());
+    }
+
+    #[test]
+    fn opt15_apply_forecast_drop_date_preserves_existing_time_and_defaults_to_2359() {
+        use chrono::NaiveDate;
+
+        let target_date = NaiveDate::from_ymd_opt(2026, 12, 6).unwrap();
+
+        // Preserves existing 18:00 time component
+        let existing_1800 = NaiveDate::from_ymd_opt(2026, 12, 4)
+            .unwrap()
+            .and_hms_opt(18, 0, 0)
+            .unwrap();
+        assert_eq!(
+            super::apply_forecast_drop_date(Some(existing_1800), target_date),
+            target_date.and_hms_opt(18, 0, 0).unwrap()
+        );
+
+        // Preserves arbitrary HH:MM:SS component
+        let existing_0930 = NaiveDate::from_ymd_opt(2026, 12, 3)
+            .unwrap()
+            .and_hms_opt(9, 30, 15)
+            .unwrap();
+        assert_eq!(
+            super::apply_forecast_drop_date(Some(existing_0930), target_date),
+            target_date.and_hms_opt(9, 30, 15).unwrap()
+        );
+
+        // Defaults to 23:59:00 when task previously had no due date
+        assert_eq!(
+            super::apply_forecast_drop_date(None, target_date),
+            target_date.and_hms_opt(23, 59, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn opt15_drag_task_to_forecast_date_tile_highlights_and_emits_reschedule_command() {
+        use chrono::NaiveDate;
+
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let next_week = NaiveDate::from_ymd_opt(2026, 12, 11).unwrap();
+        let task_id = Uuid::new_v4();
+
+        let mut state = DragDropState::new();
+        state.register_drop_zone(
+            Rect::new(100.0, 20.0, 62.0, 62.0),
+            DropZoneKind::ForecastDateTile(tomorrow),
+        );
+        state.register_drop_zone(
+            Rect::new(170.0, 20.0, 62.0, 62.0),
+            DropZoneKind::ForecastDateTile(next_week),
+        );
+        state.commit_registered_zones();
+
+        state.begin_pending(task_payload(task_id, "改期测试任务", None), (200.0, 200.0));
+        // Small movement below 6px stays Pending
+        state.on_pointer_move((203.0, 198.0), true);
+        assert!(state.is_pending());
+        assert!(!state.is_container_highlighted(ContainerTargetId::ForecastDateTile(tomorrow)));
+
+        // Move onto tomorrow tile -> highlights & sets action hint
+        state.on_pointer_move((130.0, 50.0), true);
+        assert!(state.is_dragging());
+        assert!(state.is_container_highlighted(ContainerTargetId::ForecastDateTile(tomorrow)));
+        assert!(!state.is_container_highlighted(ContainerTargetId::ForecastDateTile(next_week)));
+        assert_eq!(state.hovered_forecast_date(), Some(tomorrow));
+        assert_eq!(state.action_hint().as_deref(), Some("→ 改期至 12月5日"));
+
+        // Release over tomorrow tile -> emits ForecastDropCommand::RescheduleTaskToDate
+        let outcome = state.on_pointer_up_with_forecast((130.0, 50.0));
+        assert_eq!(
+            outcome,
+            Some(super::DropReleaseOutcome::Forecast(
+                super::ForecastDropCommand::RescheduleTaskToDate {
+                    task_id,
+                    target_date: tomorrow,
+                }
+            ))
+        );
+        assert!(state.is_idle());
+    }
+
+    #[test]
+    fn opt15_non_task_payload_ignores_forecast_date_tile_drop_zone() {
+        use chrono::NaiveDate;
+
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let mut state = DragDropState::new();
+        state.register_drop_zone(
+            Rect::new(100.0, 20.0, 62.0, 62.0),
+            DropZoneKind::ForecastDateTile(tomorrow),
+        );
+        state.commit_registered_zones();
+
+        state.begin_pending(
+            DragPayload::Project {
+                id: Uuid::new_v4(),
+                title: "项目A".to_string(),
+                current_folder_id: None,
+            },
+            (200.0, 200.0),
+        );
+        state.on_pointer_move((130.0, 50.0), true);
+        assert!(state.is_dragging());
+        assert!(!state.is_container_highlighted(ContainerTargetId::ForecastDateTile(tomorrow)));
+        assert_eq!(state.hovered_forecast_date(), None);
+        assert_eq!(state.on_pointer_up_with_forecast((130.0, 50.0)), None);
+    }
+
+    #[test]
+    fn opt15_escape_cancels_forecast_date_tile_drag_cleanly() {
+        use chrono::NaiveDate;
+
+        let tomorrow = NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+        let mut state = DragDropState::new();
+        state.register_drop_zone(
+            Rect::new(100.0, 20.0, 62.0, 62.0),
+            DropZoneKind::ForecastDateTile(tomorrow),
+        );
+        state.commit_registered_zones();
+
+        state.begin_pending(
+            task_payload(Uuid::new_v4(), "取消改期任务", None),
+            (200.0, 200.0),
+        );
+        state.on_pointer_move((130.0, 50.0), true);
+        assert!(state.is_container_highlighted(ContainerTargetId::ForecastDateTile(tomorrow)));
+
+        assert!(state.on_escape_key());
+        assert!(state.is_idle());
+        assert!(!state.is_container_highlighted(ContainerTargetId::ForecastDateTile(tomorrow)));
+        assert_eq!(state.on_pointer_up_with_forecast((130.0, 50.0)), None);
+    }
+
+    #[test]
+    fn opt15_offscreen_end_frame_with_forecast_emits_reschedule_and_settles_30_idle_frames() {
+        use chrono::NaiveDate;
+
+        struct ForecastTileDropHarness {
+            task_id: Uuid,
+            target_date: NaiveDate,
+            drag_drop: DragDropState,
+            tile_rect: Rect,
+            row_rect: Rect,
+            outcomes: Vec<super::DropReleaseOutcome>,
+            ghost_rendered: bool,
+        }
+
+        impl App for ForecastTileDropHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let is_dark = ui.theme().is_dark();
+                self.drag_drop.begin_frame(ui);
+
+                ui.column().fill().p(16).gap(16).children(|ui| {
+                    let highlighted = self.drag_drop.is_container_highlighted(
+                        ContainerTargetId::ForecastDateTile(self.target_date),
+                    );
+                    let base = Style::default().w(80).h(62).rounded(9);
+                    let tile_style = if highlighted {
+                        drop_container_highlight_style(base, is_dark)
+                    } else {
+                        base.bg(Color::hex(0xF8FAFC))
+                    };
+                    let (_, tile_resp) = ui.container(tile_style).children_with_response(|_| {});
+                    self.tile_rect = tile_resp.rect();
+                    self.drag_drop.register_drop_zone(
+                        self.tile_rect,
+                        DropZoneKind::ForecastDateTile(self.target_date),
+                    );
+
+                    let (_, row_resp) = ui
+                        .row()
+                        .w(320)
+                        .h(42)
+                        .px(12)
+                        .items_center()
+                        .bg(Color::hex(0xFFFFFF))
+                        .rounded(8)
+                        .children_with_response(|ui| {
+                            ui.text("拖到顶部改期的预测任务");
+                        });
+                    self.row_rect = row_resp.rect();
+                    let task_id = self.task_id;
+                    self.drag_drop.track_draggable(ui, &row_resp, || {
+                        task_payload(task_id, "拖到顶部改期的预测任务", None)
+                    });
+                });
+
+                if let Some(outcome) = self.drag_drop.end_frame_with_forecast(ui) {
+                    self.outcomes.push(outcome);
+                }
+                self.ghost_rendered = render_drag_ghost_overlay(ui, &self.drag_drop, is_dark);
+            }
+        }
+
+        let target_date = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let task_id = Uuid::new_v4();
+        let mut harness = ForecastTileDropHarness {
+            task_id,
+            target_date,
+            drag_drop: DragDropState::new(),
+            tile_rect: Rect::default(),
+            row_rect: Rect::default(),
+            outcomes: Vec::new(),
+            ghost_rendered: false,
+        };
+        let mut target = Offscreen::new(640.0, 320.0, 1.0).unwrap();
+        let mut ctx = Context::new(Theme::light());
+
+        // Frame 0: initial layout
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        let row_center = rect_center(harness.row_rect);
+        let tile_center = rect_center(harness.tile_rect);
+
+        // Press task row
+        ctx.input.pointer = Some(row_center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert!(harness.drag_drop.is_pending());
+
+        // Drag onto date tile
+        ctx.input.pointer = Some(tile_center);
+        ctx.input.down = true;
+        let drag_out = ctx.frame(&mut target, &mut harness);
+        assert!(harness.drag_drop.is_dragging());
+        assert!(harness.ghost_rendered);
+        assert_eq!(drag_out.cursor, CursorIcon::Grabbing);
+        assert!(
+            harness
+                .drag_drop
+                .is_container_highlighted(ContainerTargetId::ForecastDateTile(target_date))
+        );
+
+        // Release -> emits RescheduleTaskToDate
+        ctx.input.pointer = Some(tile_center);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        let drop_out = ctx.frame(&mut target, &mut harness);
+        assert!(!drop_out.repaint);
+        assert!(harness.drag_drop.is_idle());
+        assert_eq!(
+            harness.outcomes,
+            vec![super::DropReleaseOutcome::Forecast(
+                super::ForecastDropCommand::RescheduleTaskToDate {
+                    task_id,
+                    target_date,
+                }
+            )]
+        );
+
+        // 30 idle steady-state frames: repaint == false
+        for i in 0..30 {
+            let idle = ctx.frame(&mut target, &mut harness);
+            assert!(!idle.repaint, "idle frame {i} must not request repaint");
+        }
     }
 }
