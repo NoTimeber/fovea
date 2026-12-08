@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike, Utc};
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Style, Ui};
-use fovea_core::{TaskItemView, TaskUrgency};
+use fovea_core::{ReminderNotification, ReminderTriggerKind, TaskItemView, TaskUrgency};
 use uuid::Uuid;
 
 use crate::theme::{Palette, format_compact_schedule};
@@ -960,6 +960,144 @@ impl SystemNotifier for SafeDesktopNotifier {
     }
 }
 
+/// Formats a fine-grained [`ReminderNotification`] into a rich Simplified Chinese
+/// [`DesktopNotification`] (`OPT-28`), e.g.:
+/// - `"⏰ 15 分钟后截止：提交周报"`
+/// - `"🟢 已达推迟时间，现在可做：联系客户"`
+/// - `"📅 今日计划事项：整理需求"`
+pub fn format_reminder_desktop_notification(
+    reminder: &ReminderNotification,
+    reference_year: i32,
+) -> DesktopNotification {
+    let default_time = match reminder.trigger_kind {
+        ReminderTriggerKind::DueOrOverdue | ReminderTriggerKind::BeforeDue { .. } => "23:59",
+        ReminderTriggerKind::DeferAvailable | ReminderTriggerKind::PlannedArrived => "00:00",
+    };
+    let time_label = format_compact_schedule(&reminder.trigger_time, default_time, reference_year);
+    let scope = reminder.project_title.as_deref().unwrap_or("收件箱");
+    let phase = match reminder.trigger_kind {
+        ReminderTriggerKind::DueOrOverdue | ReminderTriggerKind::BeforeDue { .. } => "截止",
+        ReminderTriggerKind::DeferAvailable => "推迟生效",
+        ReminderTriggerKind::PlannedArrived => "计划",
+    };
+    let kind = match reminder.trigger_kind {
+        ReminderTriggerKind::DueOrOverdue => DueAlertKind::Overdue,
+        ReminderTriggerKind::BeforeDue { .. }
+        | ReminderTriggerKind::DeferAvailable
+        | ReminderTriggerKind::PlannedArrived => DueAlertKind::DueSoon,
+    };
+
+    DesktopNotification {
+        task_id: Some(reminder.task_id),
+        title: reminder.trigger_kind.headline_zh(&reminder.task_title),
+        body: format!("{scope} · {phase} {time_label}"),
+        kind,
+    }
+}
+
+/// Converts a fine-grained [`ReminderNotification`] into a backwards-compatible [`ActiveDueToast`]
+/// suitable for the non-blocking top banner (`OPT-28`).
+pub fn active_toast_from_reminder(
+    reminder: &ReminderNotification,
+    reference_year: i32,
+) -> ActiveDueToast {
+    let default_time = match reminder.trigger_kind {
+        ReminderTriggerKind::DueOrOverdue | ReminderTriggerKind::BeforeDue { .. } => "23:59",
+        ReminderTriggerKind::DeferAvailable | ReminderTriggerKind::PlannedArrived => "00:00",
+    };
+    let time_label = format_compact_schedule(&reminder.trigger_time, default_time, reference_year);
+    let kind = match reminder.trigger_kind {
+        ReminderTriggerKind::DueOrOverdue => DueAlertKind::Overdue,
+        ReminderTriggerKind::BeforeDue { .. }
+        | ReminderTriggerKind::DeferAvailable
+        | ReminderTriggerKind::PlannedArrived => DueAlertKind::DueSoon,
+    };
+    let due_label = match reminder.trigger_kind {
+        ReminderTriggerKind::BeforeDue { lead_minutes } => format!(
+            "提前 {} · {time_label}",
+            fovea_core::format_reminder_lead_short(lead_minutes)
+        ),
+        ReminderTriggerKind::DueOrOverdue => time_label,
+        ReminderTriggerKind::DeferAvailable => format!("推迟到达 · {time_label}"),
+        ReminderTriggerKind::PlannedArrived => format!("今日计划 · {time_label}"),
+    };
+    ActiveDueToast {
+        task_id: reminder.task_id,
+        title: reminder.task_title.clone(),
+        project_name: reminder.project_title.clone(),
+        kind,
+        due_label,
+        due_key: reminder.fingerprint.clone(),
+    }
+}
+
+/// Dispatches fine-grained [`ReminderNotification`]s to `notifier` with anti-storm batching
+/// (up to [`MAX_INDIVIDUAL_TOASTS`] individual rich cards; larger batches collapse into a calm
+/// summary card, `OPT-28`).
+pub fn dispatch_reminder_notifications(
+    notifier: &dyn SystemNotifier,
+    reminders: &[ReminderNotification],
+    reference_year: i32,
+) {
+    if reminders.is_empty() || !notifier.is_enabled() {
+        return;
+    }
+    if reminders.len() <= MAX_INDIVIDUAL_TOASTS {
+        for reminder in reminders {
+            notifier.notify(&format_reminder_desktop_notification(
+                reminder,
+                reference_year,
+            ));
+        }
+        return;
+    }
+
+    let lead = &reminders[0];
+    let total = reminders.len();
+    let overdue_count = reminders
+        .iter()
+        .filter(|r| r.trigger_kind == ReminderTriggerKind::DueOrOverdue)
+        .count();
+    let before_due_count = reminders
+        .iter()
+        .filter(|r| matches!(r.trigger_kind, ReminderTriggerKind::BeforeDue { .. }))
+        .count();
+    let defer_count = reminders
+        .iter()
+        .filter(|r| r.trigger_kind == ReminderTriggerKind::DeferAvailable)
+        .count();
+    let planned_count = reminders
+        .iter()
+        .filter(|r| r.trigger_kind == ReminderTriggerKind::PlannedArrived)
+        .count();
+
+    let mut breakdown = Vec::new();
+    if overdue_count > 0 {
+        breakdown.push(format!("{overdue_count} 项已到期"));
+    }
+    if before_due_count > 0 {
+        breakdown.push(format!("{before_due_count} 项即将截止"));
+    }
+    if defer_count > 0 {
+        breakdown.push(format!("{defer_count} 项已达推迟时间"));
+    }
+    if planned_count > 0 {
+        breakdown.push(format!("{planned_count} 项计划到达"));
+    }
+
+    let kind = if overdue_count > 0 {
+        DueAlertKind::Overdue
+    } else {
+        DueAlertKind::DueSoon
+    };
+    notifier.notify(&DesktopNotification {
+        task_id: Some(lead.task_id),
+        title: format!("🔔 “{}”等 {} 项提醒已到达", lead.task_title, total),
+        body: breakdown.join(" · "),
+        kind,
+    });
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NotifiedRecord {
     due_key: String,
@@ -980,6 +1118,7 @@ pub struct DueNotificationScheduler {
     last_checked_date: Option<NaiveDate>,
     dirty: bool,
     midnight_rollover_pending: bool,
+    next_scheduled_reminder_at: Option<NaiveDateTime>,
     notified_records: HashMap<Uuid, NotifiedRecord>,
     snoozed_until: HashMap<Uuid, NaiveDateTime>,
     active_toasts: Vec<ActiveDueToast>,
@@ -1007,6 +1146,7 @@ impl DueNotificationScheduler {
             last_checked_date: None,
             dirty: true,
             midnight_rollover_pending: false,
+            next_scheduled_reminder_at: None,
             notified_records: HashMap::new(),
             snoozed_until: HashMap::new(),
             active_toasts: Vec::new(),
@@ -1065,6 +1205,25 @@ impl DueNotificationScheduler {
         self.snoozed_until.values().any(|&until| until <= now_local)
     }
 
+    /// Updates the earliest known future fine-grained reminder trigger timestamp (`OPT-28`,
+    /// e.g. from `Storage::next_reminder_trigger_at`) so [`Self::should_poll_at`] and
+    /// [`Self::next_wakeup_at`] wake at minute-level precision right when the reminder arrives.
+    pub fn set_next_scheduled_reminder_at(&mut self, next_at: Option<NaiveDateTime>) {
+        self.next_scheduled_reminder_at = next_at;
+    }
+
+    /// Returns the currently tracked earliest future fine-grained reminder trigger timestamp.
+    pub const fn next_scheduled_reminder_at(&self) -> Option<NaiveDateTime> {
+        self.next_scheduled_reminder_at
+    }
+
+    /// Returns `true` when the tracked next fine-grained reminder timestamp has been reached
+    /// (`next_scheduled_reminder_at <= Some(now_local)`).
+    pub fn has_due_scheduled_reminder(&self, now_local: NaiveDateTime) -> bool {
+        self.next_scheduled_reminder_at
+            .is_some_and(|next_at| next_at <= now_local)
+    }
+
     fn has_wall_interval_elapsed(&self, now_local: NaiveDateTime) -> bool {
         let Some(prev) = self.last_polled_local else {
             return false;
@@ -1093,24 +1252,34 @@ impl DueNotificationScheduler {
     ///   being within the same calendar minute);
     /// - Calendar minute `(year, month, day, hour, minute)` entered a new minute (including local
     ///   midnight rollover);
-    /// - At least one snoozed notification has expired (`earliest_snoozed_until <= Some(now_local)`).
+    /// - At least one snoozed notification has expired (`earliest_snoozed_until <= Some(now_local)`);
+    /// - A tracked fine-grained reminder trigger timestamp has arrived (`OPT-28`).
     pub fn should_poll_at(&self, now_monotonic: Instant, now_local: NaiveDateTime) -> bool {
         self.should_poll(now_monotonic)
             || self.has_wall_interval_elapsed(now_local)
             || self.has_date_changed(now_local)
             || self.has_minute_changed(now_local)
             || self.has_expired_snooze(now_local)
+            || self.has_due_scheduled_reminder(now_local)
     }
 
     /// Computes the earliest future timestamp when the host window loop should wake from idle to
-    /// re-check due notifications:
-    /// `min(next_minute_boundary + 20ms, last_polled_at + poll_interval, earliest_snoozed_until)`.
+    /// re-check due and fine-grained reminders:
+    /// `min(next_minute_boundary + 20ms, last_polled_at + poll_interval, earliest_snoozed_until, next_scheduled_reminder_at + 20ms)`.
     ///
     /// Always returns a timestamp strictly greater than `now` (lower-bounded by `now + 50ms` to
-    /// prevent zero-delay wake spin). Callers should pass `now` in the same clock epoch used for
-    /// [`Self::poll_if_due`] and [`Self::snooze`] (for example `now_local.and_utc()` or UTC
-    /// consistently).
+    /// prevent zero-delay wake spin).
     pub fn next_wakeup_at(&self, now: DateTime<Utc>) -> DateTime<Utc> {
+        self.next_wakeup_at_with_reminder(now, self.next_scheduled_reminder_at)
+    }
+
+    /// Like [`Self::next_wakeup_at`], additionally incorporating an explicit future fine-grained
+    /// reminder trigger timestamp (`OPT-28`) computed from `Storage::next_reminder_trigger_at`.
+    pub fn next_wakeup_at_with_reminder(
+        &self,
+        now: DateTime<Utc>,
+        next_reminder_local: Option<NaiveDateTime>,
+    ) -> DateTime<Utc> {
         let min_wakeup = now + TimeDelta::milliseconds(50);
         if self.dirty {
             return min_wakeup;
@@ -1141,6 +1310,11 @@ impl DueNotificationScheduler {
 
         for &snooze_until in self.snoozed_until.values() {
             earliest = earliest.min(snooze_until.and_utc());
+        }
+
+        if let Some(reminder_at) = next_reminder_local {
+            let reminder_wakeup = reminder_at.and_utc() + TimeDelta::milliseconds(20);
+            earliest = earliest.min(reminder_wakeup);
         }
 
         earliest.max(min_wakeup)
@@ -2956,5 +3130,101 @@ mod tests {
         assert!(third.polled);
         assert_eq!(third.newly_triggered, 0);
         assert_eq!(sink.count(), 2);
+    }
+
+    #[test]
+    fn opt28_format_reminder_desktop_notifications_chinese_headlines_and_anti_storm() {
+        use fovea_core::{
+            ReminderNotification, ReminderTriggerKind, normalize_defer_at, normalize_due_at,
+        };
+
+        use super::{
+            active_toast_from_reminder, dispatch_reminder_notifications,
+            format_reminder_desktop_notification,
+        };
+
+        let r_15m = ReminderNotification {
+            task_id: Uuid::new_v4(),
+            task_title: "提交发版清单".to_string(),
+            project_title: Some("Q4 冲刺".to_string()),
+            trigger_time: normalize_due_at("2026-12-08T18:00").unwrap(),
+            trigger_kind: ReminderTriggerKind::BeforeDue { lead_minutes: 15 },
+            fingerprint: "fp1".to_string(),
+        };
+        let n_15m = format_reminder_desktop_notification(&r_15m, 2026);
+        assert_eq!(n_15m.title, "⏰ 15 分钟后截止：提交发版清单");
+        assert!(n_15m.body.contains("Q4 冲刺") && n_15m.body.contains("截止"));
+        assert_eq!(n_15m.kind, DueAlertKind::DueSoon);
+
+        let r_defer = ReminderNotification {
+            task_id: Uuid::new_v4(),
+            task_title: "跟进审批邮件".to_string(),
+            project_title: None,
+            trigger_time: normalize_defer_at("2026-12-08T09:00").unwrap(),
+            trigger_kind: ReminderTriggerKind::DeferAvailable,
+            fingerprint: "fp2".to_string(),
+        };
+        let n_defer = format_reminder_desktop_notification(&r_defer, 2026);
+        assert_eq!(n_defer.title, "🟢 已达推迟时间，现在可做：跟进审批邮件");
+        assert!(n_defer.body.contains("收件箱") && n_defer.body.contains("推迟生效"));
+
+        let r_planned = ReminderNotification {
+            task_id: Uuid::new_v4(),
+            task_title: "撰写架构评审文档".to_string(),
+            project_title: Some("架构组".to_string()),
+            trigger_time: normalize_defer_at("2026-12-08T10:00").unwrap(),
+            trigger_kind: ReminderTriggerKind::PlannedArrived,
+            fingerprint: "fp3".to_string(),
+        };
+        let n_planned = format_reminder_desktop_notification(&r_planned, 2026);
+        assert_eq!(n_planned.title, "📅 今日计划事项：撰写架构评审文档");
+        assert!(n_planned.body.contains("架构组") && n_planned.body.contains("计划"));
+
+        let toast = active_toast_from_reminder(&r_planned, 2026);
+        assert_eq!(toast.due_key, "fp3");
+        assert!(toast.due_label.contains("今日计划"));
+
+        // Batch of 4 triggers collapses into 1 anti-storm summary desktop notification.
+        let r_due = ReminderNotification {
+            task_id: Uuid::new_v4(),
+            task_title: "截止任务".to_string(),
+            project_title: None,
+            trigger_time: normalize_due_at("2026-12-08T12:00").unwrap(),
+            trigger_kind: ReminderTriggerKind::DueOrOverdue,
+            fingerprint: "fp4".to_string(),
+        };
+        let sink = RecordingSystemNotifier::new(true);
+        dispatch_reminder_notifications(&sink, &[r_due, r_15m, r_defer, r_planned], 2026);
+        assert_eq!(sink.count(), 1);
+        let summary = &sink.recorded()[0];
+        assert!(summary.title.contains("4 项提醒已到达"));
+        assert_eq!(summary.kind, DueAlertKind::Overdue);
+    }
+
+    #[test]
+    fn opt28_scheduler_next_wakeup_at_precision_with_scheduled_reminders() {
+        let mut scheduler = DueNotificationScheduler::with_interval(Duration::from_secs(300));
+        let t0_mono = Instant::now();
+        let t0_utc = utc("2026-12-08T10:00:10Z");
+        let t0_local = t0_utc.naive_utc();
+        let _ = scheduler.poll_if_due(t0_mono, t0_local, None, Vec::new);
+
+        // Schedule a reminder 25 seconds later (at 10:00:35) — earlier than the next minute boundary
+        // (10:01:00) and earlier than the 300s poll interval!
+        let reminder_local = utc("2026-12-08T10:00:35Z").naive_utc();
+        scheduler.set_next_scheduled_reminder_at(Some(reminder_local));
+        assert_eq!(scheduler.next_scheduled_reminder_at(), Some(reminder_local));
+        assert!(!scheduler.has_due_scheduled_reminder(t0_local));
+
+        let wakeup = scheduler.next_wakeup_at(t0_utc);
+        assert_eq!(
+            wakeup,
+            reminder_local.and_utc() + TimeDelta::milliseconds(20),
+            "next_wakeup_at must wake right at the earliest scheduled reminder + 20ms"
+        );
+
+        // Once clock reaches 10:00:35, should_poll_at immediately returns true!
+        assert!(scheduler.has_due_scheduled_reminder(reminder_local));
+        assert!(scheduler.should_poll_at(t0_mono + Duration::from_secs(25), reminder_local));
     }
 }

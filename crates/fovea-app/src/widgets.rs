@@ -1403,6 +1403,7 @@ mod tests {
                 anchor: RepeatAnchor::FixedSchedule,
                 weekdays: Vec::new(),
                 anchor_day: None,
+                ..RepeatRule::default()
             }),
             notification_offsets_json: None,
             completed_at: None,

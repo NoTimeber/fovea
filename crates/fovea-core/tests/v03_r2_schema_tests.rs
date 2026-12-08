@@ -600,6 +600,7 @@ fn undo_snapshots_losslessly_restore_all_five_v3_columns() {
                 interval: 1,
                 weekdays: Vec::new(),
                 anchor_day: None,
+                ..RepeatRule::default()
             }),
             ..Default::default()
         })

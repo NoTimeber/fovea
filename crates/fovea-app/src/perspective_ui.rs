@@ -4006,6 +4006,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: None,
+            ..RepeatRule::default()
         });
         selected_row.flagged = false;
         selected_row.inherited_flagged = true;

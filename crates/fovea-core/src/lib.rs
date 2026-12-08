@@ -9,6 +9,12 @@ pub mod domain;
 pub mod error;
 pub mod storage;
 
+pub use domain::models::{
+    GlobalReminderPrefs, REMINDER_LEAD_1D, REMINDER_LEAD_1H, REMINDER_LEAD_15M,
+    ReminderNotification, ReminderTriggerKind, STANDARD_REMINDER_LEAD_MINUTES,
+    TaskNotificationConfig, format_reminder_lead_short, format_reminder_lead_zh,
+};
+pub use domain::repeat::RepeatEndCondition;
 pub use domain::{
     BlockReason, ComputedTaskState, ContainerEvalOutput, CoreHealth, DEFAULT_DUE_SOON_DAYS,
     DEFAULT_FORECAST_HORIZON_DAYS, DOABLE_TODAY_TITLE, DateBucket, DateCondition,
@@ -35,6 +41,9 @@ pub use error::{CoreError, CoreResult};
 pub use storage::forecast::{
     ForecastFocusItem, ForecastFocusReason, ForecastQueryOptions, ForecastSnapshot,
     SETTING_FORECAST_SHOW_FLAGGED, SETTING_FORECAST_SHOW_PLANNED, SETTING_FORECAST_TAG_ID,
+};
+pub use storage::notifications::{
+    SETTING_GLOBAL_REMINDER_PREFS, SETTING_NOTIFIED_REMINDER_FINGERPRINTS,
 };
 pub use storage::{
     ConvertProjectToTaskOutcome, ConvertProjectToTaskUndoSnapshot, ConvertTaskToProjectOutcome,

@@ -2882,6 +2882,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: None,
+            ..RepeatRule::default()
         };
 
         let task = storage
@@ -2961,6 +2962,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: None,
+            ..RepeatRule::default()
         };
         let task = storage
             .create_task(CreateTaskInput {
@@ -3531,6 +3533,7 @@ mod skip_repeat_undo_tests {
                     interval: 1,
                     weekdays: Vec::new(),
                     anchor_day: None,
+                    ..RepeatRule::default()
                 }),
                 ..Default::default()
             })

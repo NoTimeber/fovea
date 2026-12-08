@@ -115,6 +115,26 @@ impl RepeatWeekday {
     }
 }
 
+/// Optional termination condition for a repeating task series (`OPT-22`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepeatEndCondition {
+    /// Stop spawning successors once the remaining occurrence count decrements to zero
+    /// (`RemainingOccurrences(3)` allows 3 total completions: `3 -> 2 -> 1 -> stop`).
+    RemainingOccurrences(u32),
+    /// Stop spawning successors when the computed next occurrence's anchor date is strictly after
+    /// this inclusive local calendar date.
+    UntilDate(NaiveDate),
+}
+
+const fn default_catch_up_automatically() -> bool {
+    true
+}
+
+const fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// Structured recurrence rule persisted as JSON in `tasks.repeat_rule`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -130,19 +150,48 @@ pub struct RepeatRule {
     /// (such as Jan 31 -> Feb 28/29 -> Mar 31) never drift downward across short months.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor_day: Option<u8>,
+    /// Optional termination condition (`RemainingOccurrences` or `UntilDate`, `OPT-22`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_condition: Option<RepeatEndCondition>,
+    /// When `true` (default), overdue `FixedSchedule` tasks jump past elapsed periods straight to
+    /// the next future occurrence (anti-storm catch-up). When `false`, completing an overdue
+    /// fixed-schedule task advances by exactly one cycle (`+1` period) to step through missed
+    /// occurrences sequentially (`OPT-22`).
+    #[serde(
+        default = "default_catch_up_automatically",
+        skip_serializing_if = "is_true"
+    )]
+    pub catch_up_automatically: bool,
+}
+
+impl Default for RepeatRule {
+    fn default() -> Self {
+        Self {
+            anchor: RepeatAnchor::FixedSchedule,
+            unit: RepeatUnit::Days,
+            interval: 1,
+            weekdays: Vec::new(),
+            anchor_day: None,
+            end_condition: None,
+            catch_up_automatically: true,
+        }
+    }
 }
 
 /// Computed schedule dates and preserved rule for the newly spawned next occurrence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextRepeatSchedule {
     pub defer_at: Option<FloatingLocalDateTime>,
+    /// Synchronously advanced planned timestamp when the repeating task carries `planned_at` (`OPT-22`).
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
-    /// Normalized rule to persist on the next occurrence (preserving `anchor_day`).
+    /// Normalized rule to persist on the next occurrence (preserving `anchor_day`,
+    /// `catch_up_automatically`, and decremented `end_condition`).
     pub next_rule: RepeatRule,
 }
 
 impl RepeatRule {
-    /// Creates a new repeat rule without weekday constraints or explicit day anchor.
+    /// Creates a new repeat rule without weekday constraints, day anchor, or end condition.
     pub fn new(anchor: RepeatAnchor, unit: RepeatUnit, interval: u32) -> CoreResult<Self> {
         Self {
             anchor,
@@ -150,6 +199,8 @@ impl RepeatRule {
             interval,
             weekdays: Vec::new(),
             anchor_day: None,
+            end_condition: None,
+            catch_up_automatically: true,
         }
         .normalized()
     }
@@ -166,8 +217,22 @@ impl RepeatRule {
             interval,
             weekdays: weekdays.into_iter().collect(),
             anchor_day: None,
+            end_condition: None,
+            catch_up_automatically: true,
         }
         .normalized()
+    }
+
+    /// Returns a copy of this rule with `end_condition` updated.
+    pub fn with_end_condition(mut self, end_condition: Option<RepeatEndCondition>) -> Self {
+        self.end_condition = end_condition;
+        self
+    }
+
+    /// Returns a copy of this rule with `catch_up_automatically` updated.
+    pub fn with_catch_up_automatically(mut self, catch_up_automatically: bool) -> Self {
+        self.catch_up_automatically = catch_up_automatically;
+        self
     }
 
     /// Validates invariants and returns a normalized copy (sorted, deduplicated `weekdays`).
@@ -206,6 +271,8 @@ impl RepeatRule {
             interval: self.interval,
             weekdays,
             anchor_day: self.anchor_day,
+            end_condition: self.end_condition,
+            catch_up_automatically: self.catch_up_automatically,
         })
     }
 
@@ -250,6 +317,8 @@ impl RepeatRule {
         let mut weekdays: Vec<RepeatWeekday> = Vec::new();
         let mut anchor = RepeatAnchor::FixedSchedule;
         let mut anchor_day: Option<u8> = None;
+        let mut end_condition: Option<RepeatEndCondition> = None;
+        let mut catch_up_automatically = true;
 
         for part in body.split(';') {
             let segment = part.trim();
@@ -301,6 +370,21 @@ impl RepeatRule {
                     })?;
                     anchor_day = Some(day);
                 }
+                "COUNT" => {
+                    let count = val.parse::<u32>().map_err(|_| {
+                        CoreError::Validation(format!("invalid RRULE COUNT '{val}'"))
+                    })?;
+                    end_condition = Some(RepeatEndCondition::RemainingOccurrences(count));
+                }
+                "UNTIL" => {
+                    let date_part = val.split('T').next().unwrap_or(val);
+                    let parsed = NaiveDate::parse_from_str(date_part, "%Y%m%d")
+                        .or_else(|_| NaiveDate::parse_from_str(date_part, "%Y-%m-%d"))
+                        .map_err(|_| {
+                            CoreError::Validation(format!("invalid RRULE UNTIL '{val}'"))
+                        })?;
+                    end_condition = Some(RepeatEndCondition::UntilDate(parsed));
+                }
                 "FOVEA_MODE" => {
                     anchor = match val.to_ascii_uppercase().as_str() {
                         "AFTER_COMPLETION" => RepeatAnchor::AfterCompletion,
@@ -308,6 +392,17 @@ impl RepeatRule {
                         other => {
                             return Err(CoreError::Validation(format!(
                                 "invalid RRULE FOVEA_MODE '{other}'"
+                            )));
+                        }
+                    };
+                }
+                "FOVEA_CATCH_UP" => {
+                    catch_up_automatically = match val.to_ascii_uppercase().as_str() {
+                        "1" | "TRUE" | "YES" => true,
+                        "0" | "FALSE" | "NO" => false,
+                        other => {
+                            return Err(CoreError::Validation(format!(
+                                "invalid RRULE FOVEA_CATCH_UP '{other}'"
                             )));
                         }
                     };
@@ -330,6 +425,8 @@ impl RepeatRule {
             interval,
             weekdays,
             anchor_day,
+            end_condition,
+            catch_up_automatically,
         }
         .normalized()
     }
@@ -388,7 +485,7 @@ impl RepeatRule {
             String::new()
         };
 
-        match self.anchor {
+        let mut summary = match self.anchor {
             RepeatAnchor::FixedSchedule => {
                 if weekday_suffix.is_empty() {
                     format!("每 {} {} · 固定周期", self.interval, unit_zh)
@@ -402,21 +499,29 @@ impl RepeatRule {
             RepeatAnchor::AfterCompletion => {
                 format!("完成后每 {} {}{}", self.interval, unit_zh, weekday_suffix)
             }
+        };
+
+        if self.anchor == RepeatAnchor::FixedSchedule && !self.catch_up_automatically {
+            summary.push_str(" · 逐期补完");
         }
+        if let Some(cond) = self.end_condition {
+            match cond {
+                RepeatEndCondition::RemainingOccurrences(n) => {
+                    summary.push_str(&format!(" · 剩余 {n} 次"));
+                }
+                RepeatEndCondition::UntilDate(date) => {
+                    summary.push_str(&format!(" · 截至 {}", date.format("%Y-%m-%d")));
+                }
+            }
+        }
+        summary
     }
 
     /// Computes the next occurrence's `(defer_at, due_at)` and preserved `RepeatRule`.
     ///
-    /// - **`FixedSchedule` (`F-42`)**:
-    ///   - Anchors on `due_at` if present (preserving the exact `defer_at - due_at` offset when
-    ///     both are set), else on `defer_at`, else on `now_local.date()` (emitted as `defer_at` at `00:00`).
-    ///   - Steps forward by at least one cycle and skips past any already-elapsed overdue periods
-    ///     until the anchor timestamp is strictly greater than `now_local`, preventing overdue storms.
-    /// - **`AfterCompletion` (`F-43`)**:
-    ///   - Steps forward once from `now_local.date()` preserving the original wall-clock `HH:MM`.
-    ///   - When both `defer_at` and `due_at` are set, advances `defer_at` from `now_local.date()`
-    ///     and preserves the lead-time span `due_at - defer_at` (when `due_at >= defer_at`), or
-    ///     advances `due_at` independently if `due_at < defer_at`.
+    /// Preserves existing non-optional behavior when no termination condition stops the series;
+    /// for full `OPT-22` support (including `planned_at` advancement and `end_condition` stop
+    /// detection), prefer [`Self::compute_next_schedule_with_planned`].
     pub fn compute_next_schedule(
         &self,
         current_defer_at: Option<&FloatingLocalDateTime>,
@@ -427,25 +532,122 @@ impl RepeatRule {
 
         match rule.anchor {
             RepeatAnchor::FixedSchedule => {
-                compute_fixed_schedule(&mut rule, current_defer_at, current_due_at, now_local)
+                compute_fixed_schedule(&mut rule, current_defer_at, None, current_due_at, now_local)
             }
-            RepeatAnchor::AfterCompletion => {
-                compute_after_completion(&mut rule, current_defer_at, current_due_at, now_local)
+            RepeatAnchor::AfterCompletion => compute_after_completion(
+                &mut rule,
+                current_defer_at,
+                None,
+                current_due_at,
+                now_local,
+            ),
+        }
+    }
+
+    /// Computes the next occurrence's `(defer_at, planned_at, due_at)` and updated `RepeatRule`,
+    /// returning `Ok(None)` when `end_condition` terminates the repeat series (`OPT-22`):
+    ///
+    /// - `RemainingOccurrences(n)`: decrements `n` by 1 and stops (`Ok(None)`) when it reaches `0`.
+    /// - `UntilDate(until)`: stops (`Ok(None)`) when the computed next occurrence's anchor date is
+    ///   strictly after `until`.
+    /// - `catch_up_automatically`: when `true` (default), overdue `FixedSchedule` tasks skip
+    ///   elapsed cycles; when `false`, advances strictly by `+1` cycle.
+    /// - `planned_at`: synchronously shifted by the same relative offset or repeat step as
+    ///   `defer_at` / `due_at`.
+    pub fn compute_next_schedule_with_planned(
+        &self,
+        current_defer_at: Option<&FloatingLocalDateTime>,
+        current_planned_at: Option<&FloatingLocalDateTime>,
+        current_due_at: Option<&FloatingLocalDateTime>,
+        now_local: NaiveDateTime,
+    ) -> CoreResult<Option<NextRepeatSchedule>> {
+        let mut rule = self.normalized()?;
+
+        if let Some(RepeatEndCondition::RemainingOccurrences(remaining)) = rule.end_condition {
+            let next_remaining = remaining.saturating_sub(1);
+            if next_remaining == 0 {
+                return Ok(None);
+            }
+            rule.end_condition = Some(RepeatEndCondition::RemainingOccurrences(next_remaining));
+        }
+
+        let next = match rule.anchor {
+            RepeatAnchor::FixedSchedule => compute_fixed_schedule(
+                &mut rule,
+                current_defer_at,
+                current_planned_at,
+                current_due_at,
+                now_local,
+            )?,
+            RepeatAnchor::AfterCompletion => compute_after_completion(
+                &mut rule,
+                current_defer_at,
+                current_planned_at,
+                current_due_at,
+                now_local,
+            )?,
+        };
+
+        if let Some(RepeatEndCondition::UntilDate(until_date)) = rule.end_condition {
+            let anchor_date = next
+                .due_at
+                .as_ref()
+                .or(next.defer_at.as_ref())
+                .or(next.planned_at.as_ref())
+                .map(FloatingLocalDateTime::date);
+            if anchor_date.is_some_and(|d| d > until_date) {
+                return Ok(None);
             }
         }
+
+        Ok(Some(next))
+    }
+}
+
+fn shift_by_offset(
+    anchor_next: &FloatingLocalDateTime,
+    anchor_prev: &FloatingLocalDateTime,
+    target_prev: &FloatingLocalDateTime,
+    context: &str,
+) -> CoreResult<FloatingLocalDateTime> {
+    let offset = target_prev.to_naive() - anchor_prev.to_naive();
+    let shifted_naive = anchor_next
+        .to_naive()
+        .checked_add_signed(offset)
+        .ok_or_else(|| CoreError::Validation(format!("overflow applying {context} offset")))?;
+    FloatingLocalDateTime::from_date_and_time(
+        shifted_naive.date(),
+        shifted_naive.time().hour(),
+        shifted_naive.time().minute(),
+    )
+}
+
+fn advance_fixed_schedule_date(
+    base_date: NaiveDate,
+    hour: u32,
+    minute: u32,
+    rule: &RepeatRule,
+    anchor_day: u8,
+    now_local: NaiveDateTime,
+) -> CoreResult<NaiveDate> {
+    if rule.catch_up_automatically {
+        advance_fixed_until_after(base_date, hour, minute, rule, anchor_day, now_local)
+    } else {
+        advance_once(base_date, rule, anchor_day)
     }
 }
 
 fn compute_fixed_schedule(
     rule: &mut RepeatRule,
     current_defer_at: Option<&FloatingLocalDateTime>,
+    current_planned_at: Option<&FloatingLocalDateTime>,
     current_due_at: Option<&FloatingLocalDateTime>,
     now_local: NaiveDateTime,
 ) -> CoreResult<NextRepeatSchedule> {
     match (current_defer_at, current_due_at) {
         (Some(defer), Some(due)) => {
             let effective_anchor_day = resolve_anchor_day(rule, due.date());
-            let next_due_date = advance_fixed_until_after(
+            let next_due_date = advance_fixed_schedule_date(
                 due.date(),
                 due.time().hour(),
                 due.time().minute(),
@@ -458,30 +660,20 @@ fn compute_fixed_schedule(
                 due.time().hour(),
                 due.time().minute(),
             )?;
-            let offset = defer.to_naive() - due.to_naive();
-            let next_defer_naive =
-                next_due
-                    .to_naive()
-                    .checked_add_signed(offset)
-                    .ok_or_else(|| {
-                        CoreError::Validation(
-                            "overflow applying defer/due offset for next repeat".into(),
-                        )
-                    })?;
-            let next_defer = FloatingLocalDateTime::from_date_and_time(
-                next_defer_naive.date(),
-                next_defer_naive.time().hour(),
-                next_defer_naive.time().minute(),
-            )?;
+            let next_defer = shift_by_offset(&next_due, due, defer, "defer/due")?;
+            let next_planned = current_planned_at
+                .map(|planned| shift_by_offset(&next_due, due, planned, "planned/due"))
+                .transpose()?;
             Ok(NextRepeatSchedule {
                 defer_at: Some(next_defer),
+                planned_at: next_planned,
                 due_at: Some(next_due),
                 next_rule: rule.clone(),
             })
         }
         (None, Some(due)) => {
             let effective_anchor_day = resolve_anchor_day(rule, due.date());
-            let next_due_date = advance_fixed_until_after(
+            let next_due_date = advance_fixed_schedule_date(
                 due.date(),
                 due.time().hour(),
                 due.time().minute(),
@@ -494,15 +686,19 @@ fn compute_fixed_schedule(
                 due.time().hour(),
                 due.time().minute(),
             )?;
+            let next_planned = current_planned_at
+                .map(|planned| shift_by_offset(&next_due, due, planned, "planned/due"))
+                .transpose()?;
             Ok(NextRepeatSchedule {
                 defer_at: None,
+                planned_at: next_planned,
                 due_at: Some(next_due),
                 next_rule: rule.clone(),
             })
         }
         (Some(defer), None) => {
             let effective_anchor_day = resolve_anchor_day(rule, defer.date());
-            let next_defer_date = advance_fixed_until_after(
+            let next_defer_date = advance_fixed_schedule_date(
                 defer.date(),
                 defer.time().hour(),
                 defer.time().minute(),
@@ -515,23 +711,52 @@ fn compute_fixed_schedule(
                 defer.time().hour(),
                 defer.time().minute(),
             )?;
+            let next_planned = current_planned_at
+                .map(|planned| shift_by_offset(&next_defer, defer, planned, "planned/defer"))
+                .transpose()?;
             Ok(NextRepeatSchedule {
                 defer_at: Some(next_defer),
+                planned_at: next_planned,
                 due_at: None,
                 next_rule: rule.clone(),
             })
         }
         (None, None) => {
-            let base_date = now_local.date();
-            let effective_anchor_day = resolve_anchor_day(rule, base_date);
-            let (hour, minute) = ScheduleKind::Defer.default_time();
-            let next_date = advance_once(base_date, rule, effective_anchor_day)?;
-            let next_defer = FloatingLocalDateTime::from_date_and_time(next_date, hour, minute)?;
-            Ok(NextRepeatSchedule {
-                defer_at: Some(next_defer),
-                due_at: None,
-                next_rule: rule.clone(),
-            })
+            if let Some(planned) = current_planned_at {
+                let effective_anchor_day = resolve_anchor_day(rule, planned.date());
+                let next_planned_date = advance_fixed_schedule_date(
+                    planned.date(),
+                    planned.time().hour(),
+                    planned.time().minute(),
+                    rule,
+                    effective_anchor_day,
+                    now_local,
+                )?;
+                let next_planned = FloatingLocalDateTime::from_date_and_time(
+                    next_planned_date,
+                    planned.time().hour(),
+                    planned.time().minute(),
+                )?;
+                Ok(NextRepeatSchedule {
+                    defer_at: None,
+                    planned_at: Some(next_planned),
+                    due_at: None,
+                    next_rule: rule.clone(),
+                })
+            } else {
+                let base_date = now_local.date();
+                let effective_anchor_day = resolve_anchor_day(rule, base_date);
+                let (hour, minute) = ScheduleKind::Defer.default_time();
+                let next_date = advance_once(base_date, rule, effective_anchor_day)?;
+                let next_defer =
+                    FloatingLocalDateTime::from_date_and_time(next_date, hour, minute)?;
+                Ok(NextRepeatSchedule {
+                    defer_at: Some(next_defer),
+                    planned_at: None,
+                    due_at: None,
+                    next_rule: rule.clone(),
+                })
+            }
         }
     }
 }
@@ -539,6 +764,7 @@ fn compute_fixed_schedule(
 fn compute_after_completion(
     rule: &mut RepeatRule,
     current_defer_at: Option<&FloatingLocalDateTime>,
+    current_planned_at: Option<&FloatingLocalDateTime>,
     current_due_at: Option<&FloatingLocalDateTime>,
     now_local: NaiveDateTime,
 ) -> CoreResult<NextRepeatSchedule> {
@@ -555,21 +781,7 @@ fn compute_after_completion(
             )?;
             let span = due.to_naive() - defer.to_naive();
             let next_due = if span >= TimeDelta::zero() {
-                let next_due_naive =
-                    next_defer
-                        .to_naive()
-                        .checked_add_signed(span)
-                        .ok_or_else(|| {
-                            CoreError::Validation(
-                                "overflow applying defer-to-due span for after-completion repeat"
-                                    .into(),
-                            )
-                        })?;
-                FloatingLocalDateTime::from_date_and_time(
-                    next_due_naive.date(),
-                    next_due_naive.time().hour(),
-                    next_due_naive.time().minute(),
-                )?
+                shift_by_offset(&next_defer, defer, due, "defer-to-due")?
             } else {
                 let next_due_date = advance_once(base_date, rule, effective_anchor_day)?;
                 FloatingLocalDateTime::from_date_and_time(
@@ -578,8 +790,24 @@ fn compute_after_completion(
                     due.time().minute(),
                 )?
             };
+            let next_planned = current_planned_at
+                .map(|planned| {
+                    let p_span = planned.to_naive() - defer.to_naive();
+                    if p_span >= TimeDelta::zero() {
+                        shift_by_offset(&next_defer, defer, planned, "defer-to-planned")
+                    } else {
+                        let next_p_date = advance_once(base_date, rule, effective_anchor_day)?;
+                        FloatingLocalDateTime::from_date_and_time(
+                            next_p_date,
+                            planned.time().hour(),
+                            planned.time().minute(),
+                        )
+                    }
+                })
+                .transpose()?;
             Ok(NextRepeatSchedule {
                 defer_at: Some(next_defer),
+                planned_at: next_planned,
                 due_at: Some(next_due),
                 next_rule: rule.clone(),
             })
@@ -591,8 +819,12 @@ fn compute_after_completion(
                 due.time().hour(),
                 due.time().minute(),
             )?;
+            let next_planned = current_planned_at
+                .map(|planned| shift_by_offset(&next_due, due, planned, "planned/due"))
+                .transpose()?;
             Ok(NextRepeatSchedule {
                 defer_at: None,
+                planned_at: next_planned,
                 due_at: Some(next_due),
                 next_rule: rule.clone(),
             })
@@ -604,21 +836,42 @@ fn compute_after_completion(
                 defer.time().hour(),
                 defer.time().minute(),
             )?;
+            let next_planned = current_planned_at
+                .map(|planned| shift_by_offset(&next_defer, defer, planned, "planned/defer"))
+                .transpose()?;
             Ok(NextRepeatSchedule {
                 defer_at: Some(next_defer),
+                planned_at: next_planned,
                 due_at: None,
                 next_rule: rule.clone(),
             })
         }
         (None, None) => {
-            let next_date = advance_once(base_date, rule, effective_anchor_day)?;
-            let (hour, minute) = ScheduleKind::Defer.default_time();
-            let next_defer = FloatingLocalDateTime::from_date_and_time(next_date, hour, minute)?;
-            Ok(NextRepeatSchedule {
-                defer_at: Some(next_defer),
-                due_at: None,
-                next_rule: rule.clone(),
-            })
+            if let Some(planned) = current_planned_at {
+                let next_planned_date = advance_once(base_date, rule, effective_anchor_day)?;
+                let next_planned = FloatingLocalDateTime::from_date_and_time(
+                    next_planned_date,
+                    planned.time().hour(),
+                    planned.time().minute(),
+                )?;
+                Ok(NextRepeatSchedule {
+                    defer_at: None,
+                    planned_at: Some(next_planned),
+                    due_at: None,
+                    next_rule: rule.clone(),
+                })
+            } else {
+                let next_date = advance_once(base_date, rule, effective_anchor_day)?;
+                let (hour, minute) = ScheduleKind::Defer.default_time();
+                let next_defer =
+                    FloatingLocalDateTime::from_date_and_time(next_date, hour, minute)?;
+                Ok(NextRepeatSchedule {
+                    defer_at: Some(next_defer),
+                    planned_at: None,
+                    due_at: None,
+                    next_rule: rule.clone(),
+                })
+            }
         }
     }
 }
@@ -850,6 +1103,7 @@ mod tests {
                 interval: 1,
                 weekdays: vec![RepeatWeekday::Mon],
                 anchor_day: None,
+                ..RepeatRule::default()
             }
             .normalized(),
             Err(CoreError::Validation(_))
@@ -861,6 +1115,7 @@ mod tests {
                 interval: 1,
                 weekdays: vec![],
                 anchor_day: Some(32),
+                ..RepeatRule::default()
             }
             .normalized(),
             Err(CoreError::Validation(_))
@@ -1010,5 +1265,207 @@ mod tests {
             "2026-12-13T00:00"
         );
         assert_eq!(no_dates.due_at, None);
+    }
+
+    #[test]
+    fn opt22_remaining_occurrences_decrements_and_stops_at_zero() {
+        let rule = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1)
+            .unwrap()
+            .with_end_condition(Some(RepeatEndCondition::RemainingOccurrences(3)));
+        let due1 = normalize_due_at("2026-12-08T18:00").unwrap();
+
+        let next1 = rule
+            .compute_next_schedule_with_planned(None, None, Some(&due1), dt(2026, 12, 8, 12, 0))
+            .unwrap()
+            .expect("3 -> 2 must spawn 2nd occurrence");
+        assert_eq!(next1.due_at.as_ref().unwrap().as_str(), "2026-12-09T18:00");
+        assert_eq!(
+            next1.next_rule.end_condition,
+            Some(RepeatEndCondition::RemainingOccurrences(2))
+        );
+
+        let next2 = next1
+            .next_rule
+            .compute_next_schedule_with_planned(
+                None,
+                None,
+                next1.due_at.as_ref(),
+                dt(2026, 12, 9, 12, 0),
+            )
+            .unwrap()
+            .expect("2 -> 1 must spawn 3rd occurrence");
+        assert_eq!(next2.due_at.as_ref().unwrap().as_str(), "2026-12-10T18:00");
+        assert_eq!(
+            next2.next_rule.end_condition,
+            Some(RepeatEndCondition::RemainingOccurrences(1))
+        );
+
+        let next3 = next2
+            .next_rule
+            .compute_next_schedule_with_planned(
+                None,
+                None,
+                next2.due_at.as_ref(),
+                dt(2026, 12, 10, 12, 0),
+            )
+            .unwrap();
+        assert!(
+            next3.is_none(),
+            "1 -> 0 must stop spawning any further successor"
+        );
+    }
+
+    #[test]
+    fn opt22_until_date_stops_when_next_anchor_exceeds_deadline() {
+        let until = NaiveDate::from_ymd_opt(2026, 12, 10).unwrap();
+        let rule = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 2)
+            .unwrap()
+            .with_end_condition(Some(RepeatEndCondition::UntilDate(until)));
+
+        let due1 = normalize_due_at("2026-12-08T18:00").unwrap();
+        let next1 = rule
+            .compute_next_schedule_with_planned(None, None, Some(&due1), dt(2026, 12, 8, 10, 0))
+            .unwrap()
+            .expect("Dec 10 <= UntilDate Dec 10 must spawn");
+        assert_eq!(next1.due_at.as_ref().unwrap().as_str(), "2026-12-10T18:00");
+        assert_eq!(
+            next1.next_rule.end_condition,
+            Some(RepeatEndCondition::UntilDate(until))
+        );
+
+        let next2 = next1
+            .next_rule
+            .compute_next_schedule_with_planned(
+                None,
+                None,
+                next1.due_at.as_ref(),
+                dt(2026, 12, 10, 10, 0),
+            )
+            .unwrap();
+        assert!(
+            next2.is_none(),
+            "Dec 12 > UntilDate Dec 10 must stop spawning"
+        );
+    }
+
+    #[test]
+    fn opt22_catch_up_false_steps_single_cycle_vs_true_anti_storm() {
+        let due = normalize_due_at("2026-12-01T18:00").unwrap();
+        let now_overdue = dt(2026, 12, 11, 19, 0);
+
+        let catch_up_on = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1)
+            .unwrap()
+            .with_catch_up_automatically(true);
+        let jumped = catch_up_on
+            .compute_next_schedule_with_planned(None, None, Some(&due), now_overdue)
+            .unwrap()
+            .unwrap();
+        assert_eq!(jumped.due_at.as_ref().unwrap().as_str(), "2026-12-12T18:00");
+
+        let catch_up_off = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1)
+            .unwrap()
+            .with_catch_up_automatically(false);
+        let stepped = catch_up_off
+            .compute_next_schedule_with_planned(None, None, Some(&due), now_overdue)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stepped.due_at.as_ref().unwrap().as_str(),
+            "2026-12-02T18:00",
+            "catch_up_automatically=false must advance by +1 period without skipping overdue history"
+        );
+        assert!(!stepped.next_rule.catch_up_automatically);
+    }
+
+    #[test]
+    fn opt22_planned_at_advances_synchronously_fixed_and_after_completion() {
+        let defer = normalize_defer_at("2026-12-01T09:00").unwrap();
+        let planned = normalize_defer_at("2026-12-02T10:30").unwrap();
+        let due = normalize_due_at("2026-12-03T18:00").unwrap();
+
+        let fixed = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Weeks, 1).unwrap();
+        let next_fixed = fixed
+            .compute_next_schedule_with_planned(
+                Some(&defer),
+                Some(&planned),
+                Some(&due),
+                dt(2026, 12, 3, 12, 0),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next_fixed.defer_at.as_ref().unwrap().as_str(),
+            "2026-12-08T09:00"
+        );
+        assert_eq!(
+            next_fixed.planned_at.as_ref().unwrap().as_str(),
+            "2026-12-09T10:30"
+        );
+        assert_eq!(
+            next_fixed.due_at.as_ref().unwrap().as_str(),
+            "2026-12-10T18:00"
+        );
+
+        let after = RepeatRule::new(RepeatAnchor::AfterCompletion, RepeatUnit::Days, 5).unwrap();
+        let next_after = after
+            .compute_next_schedule_with_planned(
+                Some(&defer),
+                Some(&planned),
+                Some(&due),
+                dt(2026, 12, 10, 15, 0),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            next_after.defer_at.as_ref().unwrap().as_str(),
+            "2026-12-15T09:00"
+        );
+        assert_eq!(
+            next_after.planned_at.as_ref().unwrap().as_str(),
+            "2026-12-16T10:30"
+        );
+        assert_eq!(
+            next_after.due_at.as_ref().unwrap().as_str(),
+            "2026-12-17T18:00"
+        );
+
+        // Planned-only task (no defer, no due) advances planned_at directly.
+        let planned_only = fixed
+            .compute_next_schedule_with_planned(None, Some(&planned), None, dt(2026, 12, 2, 9, 0))
+            .unwrap()
+            .unwrap();
+        assert_eq!(planned_only.defer_at, None);
+        assert_eq!(planned_only.due_at, None);
+        assert_eq!(
+            planned_only.planned_at.as_ref().unwrap().as_str(),
+            "2026-12-09T10:30"
+        );
+    }
+
+    #[test]
+    fn opt22_legacy_repeat_rule_json_and_rrule_backwards_compatible() {
+        let legacy_json =
+            r#"{"anchor":"fixed_schedule","unit":"weeks","interval":2,"weekdays":["mon","thu"]}"#;
+        let parsed = RepeatRule::from_json_str(legacy_json).expect("legacy JSON must deserialize");
+        assert_eq!(parsed.end_condition, None);
+        assert!(parsed.catch_up_automatically);
+
+        let rrule =
+            RepeatRule::from_rrule_str("RRULE:FREQ=DAILY;INTERVAL=1;COUNT=4;FOVEA_CATCH_UP=FALSE")
+                .expect("RRULE with COUNT and FOVEA_CATCH_UP must parse");
+        assert_eq!(
+            rrule.end_condition,
+            Some(RepeatEndCondition::RemainingOccurrences(4))
+        );
+        assert!(!rrule.catch_up_automatically);
+
+        let rrule_until =
+            RepeatRule::from_rrule_str("FREQ=WEEKLY;UNTIL=20261231").expect("UNTIL must parse");
+        assert_eq!(
+            rrule_until.end_condition,
+            Some(RepeatEndCondition::UntilDate(
+                NaiveDate::from_ymd_opt(2026, 12, 31).unwrap()
+            ))
+        );
     }
 }

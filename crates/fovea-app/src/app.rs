@@ -29273,6 +29273,7 @@ mod tests {
                     unit: fovea_core::RepeatUnit::Days,
                     weekdays: Vec::new(),
                     anchor_day: None,
+                    ..fovea_core::RepeatRule::default()
                 }),
                 ..CreateTaskInput::default()
             })
@@ -30202,6 +30203,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: None,
+            ..RepeatRule::default()
         };
         let t1 = storage
             .create_task(CreateTaskInput {
@@ -30596,6 +30598,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: None,
+            ..RepeatRule::default()
         };
         let t = storage
             .create_task(CreateTaskInput {
@@ -36046,6 +36049,7 @@ mod tests {
                     interval: 3,
                     weekdays: Vec::new(),
                     anchor_day: None,
+                    ..RepeatRule::default()
                 }),
                 ..CreateTaskInput::default()
             })

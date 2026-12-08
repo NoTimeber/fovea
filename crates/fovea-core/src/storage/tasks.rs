@@ -517,14 +517,23 @@ impl Storage {
             )?;
         }
 
-        // Clear stale notification fingerprints/snoozes whenever due schedule or container
-        // hierarchy changes (which can change effective_due_at for this task or its descendants).
-        if new_due_at != existing.due_at
+        // Clear stale notification fingerprints/snoozes whenever schedule timestamps,
+        // per-task reminder offsets, or container hierarchy changes (which can change
+        // effective_defer_at / effective_planned_at / effective_due_at for this task or its descendants).
+        let schedule_or_container_changed = new_due_at != existing.due_at
+            || new_defer_at != existing.defer_at
+            || new_planned_at != existing.planned_at
             || new_project_id != existing.project_id
-            || new_parent_task_id != existing.parent_task_id
+            || new_parent_task_id != existing.parent_task_id;
+        if schedule_or_container_changed
+            || new_notification_offsets_json != existing.notification_offsets_json
         {
             let mut affected_ids = vec![uuid];
-            if new_due_at != existing.due_at || new_project_id != existing.project_id {
+            if new_due_at != existing.due_at
+                || new_defer_at != existing.defer_at
+                || new_planned_at != existing.planned_at
+                || new_project_id != existing.project_id
+            {
                 if !descendants.is_empty() {
                     affected_ids.extend(descendants.iter().map(|(did, _)| *did));
                 } else {
@@ -667,12 +676,15 @@ impl Storage {
             && !has_live_successor
             && let Some(rule) = &existing.repeat_rule
         {
-            let next_task = spawn_next_repeating_task(&tx, &existing, rule, now_local)?;
-            tx.execute(
-                "UPDATE tasks SET spawned_next_task_id = ?1 WHERE id = ?2",
-                (next_task.id.to_string(), uuid.to_string()),
-            )?;
-            Some(next_task)
+            if let Some(next_task) = spawn_next_repeating_task(&tx, &existing, rule, now_local)? {
+                tx.execute(
+                    "UPDATE tasks SET spawned_next_task_id = ?1 WHERE id = ?2",
+                    (next_task.id.to_string(), uuid.to_string()),
+                )?;
+                Some(next_task)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -768,12 +780,15 @@ impl Storage {
         };
 
         let spawned_raw = if !has_live_successor {
-            let next_task = spawn_next_repeating_task(&tx, &existing, &rule, now_local)?;
-            tx.execute(
-                "UPDATE tasks SET spawned_next_task_id = ?1 WHERE id = ?2",
-                (next_task.id.to_string(), uuid.to_string()),
-            )?;
-            Some(next_task)
+            if let Some(next_task) = spawn_next_repeating_task(&tx, &existing, &rule, now_local)? {
+                tx.execute(
+                    "UPDATE tasks SET spawned_next_task_id = ?1 WHERE id = ?2",
+                    (next_task.id.to_string(), uuid.to_string()),
+                )?;
+                Some(next_task)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1624,12 +1639,16 @@ fn spawn_next_repeating_task(
     existing: &Task,
     rule: &RepeatRule,
     now_local: NaiveDateTime,
-) -> CoreResult<Task> {
-    let next_sched = rule.compute_next_schedule(
+) -> CoreResult<Option<Task>> {
+    let Some(next_sched) = rule.compute_next_schedule_with_planned(
         existing.defer_at.as_ref(),
+        existing.planned_at.as_ref(),
         existing.due_at.as_ref(),
         now_local,
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     let next_rule_json = next_sched.next_rule.to_json_string()?;
 
     // Place the new occurrence immediately after `existing` among its siblings.
@@ -1658,9 +1677,9 @@ fn spawn_next_repeating_task(
             completed_at, dropped_at, created_at, modified_at
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
-            ?6, ?7, ?8, NULL, ?9, ?10,
-            ?11, ?12, ?13,
-            NULL, NULL, ?14, ?15
+            ?6, ?7, ?8, ?9, ?10, ?11,
+            ?12, ?13, ?14,
+            NULL, NULL, ?15, ?16
          )",
         params![
             new_id.to_string(),
@@ -1672,6 +1691,10 @@ fn spawn_next_repeating_task(
             &sort_key,
             next_sched
                 .defer_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            next_sched
+                .planned_at
                 .as_ref()
                 .map(FloatingLocalDateTime::as_str),
             next_sched
@@ -1711,7 +1734,7 @@ fn spawn_next_repeating_task(
         }
     }
 
-    Ok(Task {
+    Ok(Some(Task {
         id: new_id,
         title: existing.title.clone(),
         note: existing.note.clone(),
@@ -1720,7 +1743,7 @@ fn spawn_next_repeating_task(
         order_mode: existing.order_mode,
         sort_key,
         defer_at: next_sched.defer_at,
-        planned_at: None,
+        planned_at: next_sched.planned_at,
         due_at: next_sched.due_at,
         flagged: existing.flagged,
         estimated_minutes: existing.estimated_minutes,
@@ -1731,7 +1754,7 @@ fn spawn_next_repeating_task(
         created_at: now.clone(),
         modified_at: now,
         deleted_at: None,
-    })
+    }))
 }
 
 /// Evaluates `F-24`: if the project is `Active`, has `auto_complete == true`, is NOT a
@@ -2369,4 +2392,137 @@ fn load_batch_project_inherit_info(
         }
     }
     Ok(map)
+}
+
+#[cfg(test)]
+mod opt22_repeat_storage_tests {
+    use chrono::NaiveDate;
+
+    use crate::RepeatEndCondition;
+    use crate::domain::{
+        RepeatAnchor, RepeatRule, RepeatUnit, TaskLifecycleStatus, normalize_defer_at,
+        normalize_due_at,
+    };
+    use crate::storage::{CreateTaskInput, Storage, TaskCompletionUndoSnapshot};
+
+    #[test]
+    fn opt22_complete_task_stops_at_remaining_zero_and_advances_planned_at_with_undo() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let now1 = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let rule = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1)
+            .unwrap()
+            .with_end_condition(Some(RepeatEndCondition::RemainingOccurrences(2)));
+
+        let task1 = storage
+            .create_task(CreateTaskInput {
+                title: "每日同步计划与截止".to_string(),
+                defer_at: Some(normalize_defer_at("2026-12-08T08:00").unwrap()),
+                planned_at: Some(normalize_defer_at("2026-12-08T10:00").unwrap()),
+                due_at: Some(normalize_due_at("2026-12-08T18:00").unwrap()),
+                repeat_rule: Some(rule),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let before1 = storage.capture_task_snapshot(task1.id).unwrap().unwrap();
+        let res1 = storage
+            .set_task_status_at(task1.id, TaskLifecycleStatus::Completed, now1)
+            .unwrap();
+        let spawned = res1
+            .spawned_next_task
+            .expect("RemainingOccurrences(2) must spawn 2nd occurrence");
+        assert_eq!(
+            spawned.task.planned_at.as_ref().map(|d| d.as_str()),
+            Some("2026-12-09T10:00"),
+            "planned_at must advance synchronously with due_at"
+        );
+        assert_eq!(
+            spawned.task.repeat_rule.as_ref().unwrap().end_condition,
+            Some(RepeatEndCondition::RemainingOccurrences(1))
+        );
+
+        // Verify Undo & Redo compatibility with planned_at + end_condition.
+        let after1 = storage.capture_task_snapshot(task1.id).unwrap().unwrap();
+        let spawned_snap = storage
+            .capture_task_snapshot(spawned.task.id)
+            .unwrap()
+            .unwrap();
+        let snap = TaskCompletionUndoSnapshot {
+            before_task: before1,
+            after_task: after1,
+            spawned_next_task: Some(spawned_snap),
+            auto_completed_project_before: None,
+            auto_completed_project_after: None,
+        };
+        let undo_out = storage.undo_task_completion(&snap).unwrap();
+        assert_eq!(undo_out.cleaned_spawned_task_id, Some(spawned.task.id));
+        let redo_out = storage.redo_task_completion(&snap).unwrap();
+        assert_eq!(redo_out.restored_spawned_task_id, Some(spawned.task.id));
+
+        // Completing the 2nd (last) occurrence decrements 1 -> 0 and stops spawning.
+        let now2 = NaiveDate::from_ymd_opt(2026, 12, 9)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let res2 = storage
+            .set_task_status_at(spawned.task.id, TaskLifecycleStatus::Completed, now2)
+            .unwrap();
+        assert!(
+            res2.spawned_next_task.is_none(),
+            "final occurrence must not spawn a 3rd task"
+        );
+    }
+
+    #[test]
+    fn opt22_complete_task_until_date_and_catch_up_false_end_to_end() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let until = NaiveDate::from_ymd_opt(2026, 12, 3).unwrap();
+        let rule = RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Days, 1)
+            .unwrap()
+            .with_catch_up_automatically(false)
+            .with_end_condition(Some(RepeatEndCondition::UntilDate(until)));
+
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "逐期补完到 12 月 3 日".to_string(),
+                due_at: Some(normalize_due_at("2026-12-01T18:00").unwrap()),
+                repeat_rule: Some(rule),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        // Completing on Dec 10 with catch_up_automatically=false steps Dec 1 -> Dec 2 -> Dec 3 -> stop!
+        let now_late = NaiveDate::from_ymd_opt(2026, 12, 10)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap();
+        let r1 = storage
+            .set_task_status_at(task.id, TaskLifecycleStatus::Completed, now_late)
+            .unwrap();
+        let t2 = r1.spawned_next_task.expect("Dec 2 <= Dec 3 must spawn");
+        assert_eq!(
+            t2.task.due_at.as_ref().map(|d| d.as_str()),
+            Some("2026-12-02T18:00")
+        );
+
+        let r2 = storage
+            .set_task_status_at(t2.task.id, TaskLifecycleStatus::Completed, now_late)
+            .unwrap();
+        let t3 = r2.spawned_next_task.expect("Dec 3 <= Dec 3 must spawn");
+        assert_eq!(
+            t3.task.due_at.as_ref().map(|d| d.as_str()),
+            Some("2026-12-03T18:00")
+        );
+
+        let r3 = storage
+            .set_task_status_at(t3.task.id, TaskLifecycleStatus::Completed, now_late)
+            .unwrap();
+        assert!(
+            r3.spawned_next_task.is_none(),
+            "Dec 4 > UntilDate Dec 3 must stop spawning"
+        );
+    }
 }

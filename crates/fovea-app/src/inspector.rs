@@ -5,16 +5,18 @@
 //! Every user interaction emits a typed [`InspectorAction`] executed by [`crate::FoveaApp`]
 //! right after exiting the UI layout closures.
 
-use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use chrono::{Datelike, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use cpui::accesskit::Role;
 use cpui::{
     Align, Color, CursorIcon, Date, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
 };
 use fovea_core::{
     CoreError, CoreResult, DefaultClockPolicy, FloatingLocalDateTime, Folder, InheritanceSource,
-    OrderMode, Project, ProjectStatus, ProjectSummary, ProjectType, RepeatRule, ScheduleKind,
-    ScheduleQuickOffset, TagSummary, Task, TaskItemView, TaskLifecycleStatus, TaskUrgency,
-    WorkspaceCounts, apply_quick_offset, format_smart_datetime_preview, parse_smart_datetime,
+    OrderMode, Project, ProjectStatus, ProjectSummary, ProjectType, RepeatRule,
+    STANDARD_REMINDER_LEAD_MINUTES, ScheduleKind, ScheduleQuickOffset, TagSummary, Task,
+    TaskItemView, TaskLifecycleStatus, TaskNotificationConfig, TaskUrgency, UtcTimestamp,
+    WorkspaceCounts, apply_quick_offset, format_reminder_lead_short, format_reminder_lead_zh,
+    format_smart_datetime_preview, parse_smart_datetime,
 };
 use uuid::Uuid;
 
@@ -244,6 +246,104 @@ pub enum InspectorAction {
     ReportValidationError(String),
 }
 
+/// Setting key storing persisted inspector section visibility preferences (`OPT-29`).
+#[allow(dead_code)]
+pub const SETTING_INSPECTOR_VISIBLE_SECTIONS: &str = "inspector_visible_sections";
+
+/// Configurable visibility toggles for inspector sections controlled by the bottom-right `...`
+/// customizer menu (`OPT-29`). Defaults to all sections visible so existing workflows and tests
+/// stay 100% intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InspectorVisibleSections {
+    pub schedule: bool,
+    pub repeat: bool,
+    pub estimate: bool,
+    pub reminder: bool,
+    pub note: bool,
+    pub subtasks: bool,
+    pub review: bool,
+}
+
+impl Default for InspectorVisibleSections {
+    fn default() -> Self {
+        Self {
+            schedule: true,
+            repeat: true,
+            estimate: true,
+            reminder: true,
+            note: true,
+            subtasks: true,
+            review: true,
+        }
+    }
+}
+
+impl InspectorVisibleSections {
+    /// Lossily deserializes from `settings.inspector_visible_sections` JSON, defaulting missing or
+    /// malformed keys to visible (`true`).
+    #[allow(dead_code)]
+    pub fn from_json_str(raw: &str) -> Self {
+        let mut out = Self::default();
+        let trimmed = raw.trim();
+        let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
+            return out;
+        };
+        for pair in inner.split(',') {
+            let Some((raw_k, raw_v)) = pair.split_once(':') else {
+                continue;
+            };
+            let key = raw_k.trim().trim_matches('"');
+            let val = match raw_v.trim() {
+                "true" => true,
+                "false" => false,
+                _ => continue,
+            };
+            match key {
+                "schedule" => out.schedule = val,
+                "repeat" => out.repeat = val,
+                "estimate" => out.estimate = val,
+                "reminder" => out.reminder = val,
+                "note" => out.note = val,
+                "subtasks" => out.subtasks = val,
+                "review" => out.review = val,
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Serializes to compact JSON suitable for `Storage::set_setting_string`.
+    #[allow(dead_code)]
+    pub fn to_json_string(self) -> String {
+        format!(
+            "{{\"schedule\":{},\"repeat\":{},\"estimate\":{},\"reminder\":{},\"note\":{},\"subtasks\":{},\"review\":{}}}",
+            self.schedule,
+            self.repeat,
+            self.estimate,
+            self.reminder,
+            self.note,
+            self.subtasks,
+            self.review
+        )
+    }
+
+    /// Counts how many optional inspector sections are currently hidden.
+    pub const fn hidden_count(&self) -> usize {
+        (!self.schedule as usize)
+            + (!self.repeat as usize)
+            + (!self.estimate as usize)
+            + (!self.reminder as usize)
+            + (!self.note as usize)
+            + (!self.subtasks as usize)
+            + (!self.review as usize)
+    }
+
+    /// Restores every optional section back to visible.
+    pub fn show_all(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Typed mutation for the third schedule tier (`计划` / `planned_at`, `OPT-17`).
 ///
 /// Emitted into [`InspectorState::pending_planned_actions`] and drained via
@@ -259,6 +359,28 @@ pub enum InspectorPlannedAction {
         project_id: Uuid,
         planned_at: Option<FloatingLocalDateTime>,
     },
+}
+
+/// Extended inspector mutations introduced for `OPT-28` and `OPT-29`.
+///
+/// Emitted into [`InspectorState::pending_ext_actions`] and drained via
+/// [`InspectorState::take_ext_actions`] so existing [`InspectorAction`] matches compile
+/// unchanged while Wave 4C wires persistence in `app.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::enum_variant_names)]
+pub enum InspectorExtAction {
+    /// Persist per-task reminder overrides (`None` = follow global defaults, `Some(json)` = custom/muted).
+    SetTaskNotificationOffsets {
+        task_id: Uuid,
+        notification_offsets_json: Option<String>,
+    },
+    /// Directly override (`Some(utc)`) or clear (`None`, resume cadence) a project's next review date.
+    SetProjectNextReviewAt {
+        project_id: Uuid,
+        next_review_at: Option<UtcTimestamp>,
+    },
+    /// Persist updated inspector visible-section preferences under [`SETTING_INSPECTOR_VISIBLE_SECTIONS`].
+    SetVisibleSections(InspectorVisibleSections),
 }
 
 /// In-memory editable draft buffers for the currently inspected task (zero SQLite I/O on typing).
@@ -320,7 +442,7 @@ impl TaskInspectorDrafts {
             || self.estimate_was_focused
             || self.note_was_focused
             || self.tag_input_was_focused
-            || self.repeat.interval_was_focused
+            || self.repeat.has_focused_input()
     }
 
     /// Clears all per-field focus tracking flags (e.g. when the task inspector is not rendered).
@@ -332,7 +454,7 @@ impl TaskInspectorDrafts {
         self.estimate_was_focused = false;
         self.note_was_focused = false;
         self.tag_input_was_focused = false;
-        self.repeat.interval_was_focused = false;
+        self.repeat.clear_focus_flags();
     }
 
     /// Returns whether any field (including an uncommitted `pending_tag_attach`) differs from its
@@ -895,6 +1017,11 @@ pub struct ProjectInspectorDrafts {
     pub note_was_focused: bool,
     pub note_edit_seq: u64,
 
+    /// Editable draft for explicit `project.next_review_at` date (`YYYY-MM-DD`, `OPT-29`).
+    pub next_review_text: String,
+    pub last_synced_next_review: Option<UtcTimestamp>,
+    pub next_review_was_focused: bool,
+
     /// Most recent local clock snapshot injected into [`render_inspector_panel`], used when
     /// flushing dirty natural-language date drafts outside of frame rendering.
     pub last_now_local: Option<NaiveDateTime>,
@@ -908,6 +1035,7 @@ impl ProjectInspectorDrafts {
             || self.planned_was_focused
             || self.due_was_focused
             || self.note_was_focused
+            || self.next_review_was_focused
     }
 
     /// Clears all per-field focus tracking flags (e.g. when the project inspector is not rendered).
@@ -917,6 +1045,7 @@ impl ProjectInspectorDrafts {
         self.planned_was_focused = false;
         self.due_was_focused = false;
         self.note_was_focused = false;
+        self.next_review_was_focused = false;
     }
 
     /// Clears cached project drafts when the bound project is removed or deleted.
@@ -980,6 +1109,14 @@ impl ProjectInspectorDrafts {
             self.last_synced_note = note;
             self.note_was_focused = false;
             self.note_edit_seq = 0;
+
+            let effective_next = project.next_review_at();
+            self.next_review_text = effective_next
+                .as_ref()
+                .map(format_utc_review_date_input)
+                .unwrap_or_default();
+            self.last_synced_next_review = effective_next;
+            self.next_review_was_focused = false;
             return;
         }
 
@@ -1046,6 +1183,22 @@ impl ProjectInspectorDrafts {
             self.note = persisted_note.clone();
             self.last_synced_note = persisted_note;
         }
+        let effective_next = project.next_review_at();
+        let synced_next_str = self
+            .last_synced_next_review
+            .as_ref()
+            .map(format_utc_review_date_input)
+            .unwrap_or_default();
+        if !self.next_review_was_focused
+            && self.next_review_text == synced_next_str
+            && self.last_synced_next_review != effective_next
+        {
+            self.next_review_text = effective_next
+                .as_ref()
+                .map(format_utc_review_date_input)
+                .unwrap_or_default();
+            self.last_synced_next_review = effective_next;
+        }
     }
 
     /// Returns whether the project title draft currently differs from its last saved value.
@@ -1102,6 +1255,21 @@ impl ProjectInspectorDrafts {
             };
             self.note = normalized.clone();
             self.last_synced_note = normalized;
+        }
+    }
+
+    /// Records a successfully persisted project next-review override in SQLite (`OPT-29`).
+    #[allow(dead_code)]
+    pub fn mark_next_review_saved(
+        &mut self,
+        project_id: Uuid,
+        effective_next_review: Option<&UtcTimestamp>,
+    ) {
+        if self.project_id == Some(project_id) {
+            self.next_review_text = effective_next_review
+                .map(format_utc_review_date_input)
+                .unwrap_or_default();
+            self.last_synced_next_review = effective_next_review.cloned();
         }
     }
 
@@ -1292,6 +1460,10 @@ pub struct InspectorState {
     pub project_drafts: ProjectInspectorDrafts,
     /// Pending planned-date schedule mutations (`OPT-17`) drained via [`Self::take_planned_actions`].
     pub pending_planned_actions: Vec<InspectorPlannedAction>,
+    /// Persisted visibility flags for optional inspector sections (`OPT-29`).
+    pub visible_sections: InspectorVisibleSections,
+    /// Pending `OPT-28`/`OPT-29` mutations drained via [`Self::take_ext_actions`].
+    pub pending_ext_actions: Vec<InspectorExtAction>,
 }
 
 impl InspectorState {
@@ -1299,6 +1471,19 @@ impl InspectorState {
     #[allow(dead_code)]
     pub fn take_planned_actions(&mut self) -> Vec<InspectorPlannedAction> {
         std::mem::take(&mut self.pending_planned_actions)
+    }
+
+    /// Drains all pending `OPT-28` / `OPT-29` extended inspector mutations queued during
+    /// [`render_inspector_panel`].
+    #[allow(dead_code)]
+    pub fn take_ext_actions(&mut self) -> Vec<InspectorExtAction> {
+        std::mem::take(&mut self.pending_ext_actions)
+    }
+
+    /// Synchronizes persisted inspector section visibility preferences from `settings` (`OPT-29`).
+    #[allow(dead_code)]
+    pub fn sync_visible_sections(&mut self, sections: InspectorVisibleSections) {
+        self.visible_sections = sections;
     }
 
     /// Collects all dirty pending draft commits across both task and project inspectors,
@@ -1414,6 +1599,7 @@ pub fn render_inspector_panel(
                     );
                 }
 
+                let sections = state.visible_sections;
                 match target {
                     InspectorTarget::Task(_) => {
                         state.project_drafts.clear_focus_flags();
@@ -1433,8 +1619,10 @@ pub fn render_inspector_panel(
                                     ctx.due_soon_days,
                                     ctx.can_indent_selected_task,
                                     ctx.can_outdent_selected_task,
+                                    sections,
                                     &mut actions,
                                     &mut state.pending_planned_actions,
+                                    &mut state.pending_ext_actions,
                                 );
                             });
                         }
@@ -1454,8 +1642,10 @@ pub fn render_inspector_panel(
                                     ctx.folders,
                                     ctx.now_local,
                                     ctx.due_soon_days,
+                                    sections,
                                     &mut actions,
                                     &mut state.pending_planned_actions,
+                                    &mut state.pending_ext_actions,
                                 );
                             });
                         }
@@ -1467,6 +1657,15 @@ pub fn render_inspector_panel(
                 }
             });
         });
+
+        // Bottom inspector footer bar with right-aligned `...` section customizer (`OPT-29`)
+        render_inspector_footer_bar(
+            ui,
+            palette,
+            target,
+            &mut state.visible_sections,
+            &mut state.pending_ext_actions,
+        );
     });
 
     actions
@@ -1490,8 +1689,10 @@ fn render_task_inspector(
     due_soon_days: u32,
     can_indent: bool,
     can_outdent: bool,
+    visible_sections: InspectorVisibleSections,
     actions: &mut Vec<InspectorAction>,
     planned_actions: &mut Vec<InspectorPlannedAction>,
+    ext_actions: &mut Vec<InspectorExtAction>,
 ) {
     let task = &item.task;
     let task_id = task.id;
@@ -1499,7 +1700,7 @@ fn render_task_inspector(
     let due_urgency = task_urgency(item, now_local, due_soon_days);
 
     // -----------------------------------------------------------------------
-    // 1. Top white rounded title editing card
+    // 1. Top white rounded adaptive multiline title editing card (`OPT-29`)
     // -----------------------------------------------------------------------
     ui.column()
         .w_fill()
@@ -1508,27 +1709,46 @@ fn render_task_inspector(
         .border(1, palette.inspector_border)
         .rounded(8)
         .children(|ui| {
+            let title_rows = estimate_inspector_title_rows(&drafts.title);
+            let esc_pressed = drafts.title_was_focused && ui.input().keys.contains(&Key::Escape);
             let out = text_edit.show(
                 ui,
                 TextFieldKey::InspectorTaskTitle(task_id),
                 &mut drafts.title,
                 false,
                 |ui, buf| {
-                    ui.text_input(buf)
+                    let mut el = ui
+                        .text_input(buf)
                         .placeholder("输入任务标题…")
                         .aria_label("检查器任务标题")
-                        .w_fill()
-                        .response()
+                        .w_fill();
+                    if title_rows > 1 {
+                        el = el.multiline(title_rows);
+                    }
+                    el.response()
                 },
             );
             if *focus_request == Some(InspectorFocusRequest::Title) {
                 *focus_request = None;
                 ui.focus(&out.response);
             }
-            drafts.title_was_focused = out.focused;
+            if esc_pressed {
+                drafts.reset_title(&task.title);
+                drafts.title_was_focused = false;
+            } else {
+                let newline_submitted = if title_rows > 1
+                    && (drafts.title.contains('\n') || drafts.title.contains('\r'))
+                {
+                    drafts.title = drafts.title.replace(['\r', '\n'], "");
+                    true
+                } else {
+                    false
+                };
+                drafts.title_was_focused = out.focused && !newline_submitted;
 
-            if out.submitted || out.blurred {
-                commit_task_title(task, drafts, actions);
+                if out.submitted || newline_submitted || out.blurred {
+                    commit_task_title(task, drafts, actions);
+                }
             }
         });
 
@@ -1688,344 +1908,368 @@ fn render_task_inspector(
             });
     });
 
-    inspector_divider(ui, palette);
+    // -----------------------------------------------------------------------
+    // 5..6. Schedule sections (`推迟 / 计划 / 截止`), gated by `visible_sections.schedule`
+    // -----------------------------------------------------------------------
+    if visible_sections.schedule {
+        inspector_divider(ui, palette);
 
-    // -----------------------------------------------------------------------
-    // 5. `推迟` (Defer) section: input + calendar + 5-segment quick bar
-    // -----------------------------------------------------------------------
-    let defer_inherited_hint = (item.effective.effective_defer_at != task.defer_at)
-        .then_some(item.effective.effective_defer_at.as_ref())
-        .flatten()
-        .map(|eff| {
-            let source_label = match item.effective.defer_inheritance_source {
-                Some(InheritanceSource::ParentTask) => "父任务",
-                Some(InheritanceSource::Project) | None => "所属项目",
-            };
-            if task.defer_at.is_none() {
+        // 5. `推迟` (Defer) section: input + calendar + 5-segment quick bar
+        let defer_inherited_hint = (item.effective.effective_defer_at != task.defer_at)
+            .then_some(item.effective.effective_defer_at.as_ref())
+            .flatten()
+            .map(|eff| {
+                let source_label = match item.effective.defer_inheritance_source {
+                    Some(InheritanceSource::ParentTask) => "父任务",
+                    Some(InheritanceSource::Project) | None => "所属项目",
+                };
+                if task.defer_at.is_none() {
+                    format!(
+                        "有效继承推迟：{}（来自{source_label}）",
+                        format_inspector_schedule(eff)
+                    )
+                } else {
+                    format!(
+                        "有效继承推迟：{}（{source_label}推迟更晚）",
+                        format_inspector_schedule(eff)
+                    )
+                }
+            });
+
+        let defer_labels = ScheduleSectionLabels {
+            heading: "推迟",
+            input_aria: "检查器推迟日期",
+            calendar_aria: "选择推迟日期",
+            time_preset_aria_prefix: "推迟时刻",
+            today_aria: "推迟：今天",
+            plus_day_aria: "推迟：+1 天",
+            plus_week_aria: "推迟：+1 周",
+            plus_month_aria: "推迟：+1 个月",
+            clear_aria: "清除推迟",
+        };
+
+        if let Some(next_defer) = render_schedule_section(
+            ui,
+            palette,
+            ScheduleKind::Defer,
+            &defer_labels,
+            text_edit,
+            TextFieldKey::InspectorTaskDefer(task_id),
+            &mut drafts.defer_text,
+            &mut drafts.defer_was_focused,
+            task.defer_at.as_ref(),
+            item.effective.effective_defer_at.as_ref(),
+            false,
+            defer_inherited_hint.as_deref(),
+            TaskUrgency::None,
+            now_local,
+            actions,
+        ) {
+            actions.push(InspectorAction::SetTaskDefer {
+                task_id,
+                defer_at: next_defer,
+            });
+        }
+
+        inspector_divider(ui, palette);
+
+        // 5B. `计划` (Planned) section (`OPT-17`, between 推迟 and 截止 matching ui-target.jpg)
+        let planned_inherited_hint = (item.effective.effective_planned_at != task.planned_at)
+            .then_some(item.effective.effective_planned_at.as_ref())
+            .flatten()
+            .map(|eff| {
+                let source_label = match item.effective.planned_inheritance_source {
+                    Some(InheritanceSource::ParentTask) => "父任务",
+                    Some(InheritanceSource::Project) | None => "所属项目",
+                };
                 format!(
-                    "有效继承推迟：{}（来自{source_label}）",
+                    "有效继承计划：{}（来自{source_label}）",
                     format_inspector_schedule(eff)
                 )
-            } else {
-                format!(
-                    "有效继承推迟：{}（{source_label}推迟更晚）",
-                    format_inspector_schedule(eff)
-                )
-            }
-        });
+            });
 
-    let defer_labels = ScheduleSectionLabels {
-        heading: "推迟",
-        input_aria: "检查器推迟日期",
-        calendar_aria: "选择推迟日期",
-        time_preset_aria_prefix: "推迟时刻",
-        today_aria: "推迟：今天",
-        plus_day_aria: "推迟：+1 天",
-        plus_week_aria: "推迟：+1 周",
-        plus_month_aria: "推迟：+1 个月",
-        clear_aria: "清除推迟",
-    };
+        let planned_labels = ScheduleSectionLabels {
+            heading: "计划",
+            input_aria: "检查器计划日期",
+            calendar_aria: "选择计划日期",
+            time_preset_aria_prefix: "计划时刻",
+            today_aria: "计划：今天",
+            plus_day_aria: "计划：+1 天",
+            plus_week_aria: "计划：+1 周",
+            plus_month_aria: "计划：+1 个月",
+            clear_aria: "清除计划",
+        };
 
-    if let Some(next_defer) = render_schedule_section(
-        ui,
-        palette,
-        ScheduleKind::Defer,
-        &defer_labels,
-        text_edit,
-        TextFieldKey::InspectorTaskDefer(task_id),
-        &mut drafts.defer_text,
-        &mut drafts.defer_was_focused,
-        task.defer_at.as_ref(),
-        item.effective.effective_defer_at.as_ref(),
-        false,
-        defer_inherited_hint.as_deref(),
-        TaskUrgency::None,
-        now_local,
-        actions,
-    ) {
-        actions.push(InspectorAction::SetTaskDefer {
-            task_id,
-            defer_at: next_defer,
-        });
+        if let Some(next_planned) = render_planned_schedule_section(
+            ui,
+            palette,
+            ("inspector_task_planned", task_id),
+            &planned_labels,
+            &mut drafts.planned_text,
+            &mut drafts.planned_was_focused,
+            task.planned_at.as_ref(),
+            planned_inherited_hint.as_deref(),
+            now_local,
+            actions,
+        ) {
+            planned_actions.push(InspectorPlannedAction::SetTaskPlanned {
+                task_id,
+                planned_at: next_planned,
+            });
+        }
+
+        inspector_divider(ui, palette);
+
+        // 6. `截止` (Due) section: input + calendar + overdue/due-soon highlight + quick bar
+        let due_inherited_hint = item
+            .effective
+            .due_inherited
+            .then_some(item.effective.effective_due_at.as_ref())
+            .flatten()
+            .map(|eff| {
+                let source_label = match item.effective.due_inheritance_source {
+                    Some(InheritanceSource::ParentTask) => "父任务",
+                    Some(InheritanceSource::Project) | None => "所属项目",
+                };
+                if task.due_at.is_none() {
+                    format!(
+                        "有效继承截止：{}（来自{source_label}）",
+                        format_inspector_schedule(eff)
+                    )
+                } else {
+                    format!(
+                        "有效继承截止：{}（{source_label}截止更早）",
+                        format_inspector_schedule(eff)
+                    )
+                }
+            });
+
+        let due_labels = ScheduleSectionLabels {
+            heading: "截止",
+            input_aria: "检查器截止日期",
+            calendar_aria: "选择截止日期",
+            time_preset_aria_prefix: "截止时刻",
+            today_aria: "截止：今天",
+            plus_day_aria: "截止：+1 天",
+            plus_week_aria: "截止：+1 周",
+            plus_month_aria: "截止：+1 个月",
+            clear_aria: "清除截止",
+        };
+
+        if let Some(next_due) = render_schedule_section(
+            ui,
+            palette,
+            ScheduleKind::Due,
+            &due_labels,
+            text_edit,
+            TextFieldKey::InspectorTaskDue(task_id),
+            &mut drafts.due_text,
+            &mut drafts.due_was_focused,
+            task.due_at.as_ref(),
+            item.effective.effective_due_at.as_ref(),
+            item.effective.due_inherited,
+            due_inherited_hint.as_deref(),
+            due_urgency,
+            now_local,
+            actions,
+        ) {
+            actions.push(InspectorAction::SetTaskDue {
+                task_id,
+                due_at: next_due,
+            });
+        }
+    } else {
+        drafts.defer_was_focused = false;
+        drafts.planned_was_focused = false;
+        drafts.due_was_focused = false;
     }
-
-    inspector_divider(ui, palette);
-
-    // -----------------------------------------------------------------------
-    // 5B. `计划` (Planned) section (`OPT-17`, between 推迟 and 截止 matching ui-target.jpg)
-    // -----------------------------------------------------------------------
-    let planned_inherited_hint = (item.effective.effective_planned_at != task.planned_at)
-        .then_some(item.effective.effective_planned_at.as_ref())
-        .flatten()
-        .map(|eff| {
-            let source_label = match item.effective.planned_inheritance_source {
-                Some(InheritanceSource::ParentTask) => "父任务",
-                Some(InheritanceSource::Project) | None => "所属项目",
-            };
-            format!(
-                "有效继承计划：{}（来自{source_label}）",
-                format_inspector_schedule(eff)
-            )
-        });
-
-    let planned_labels = ScheduleSectionLabels {
-        heading: "计划",
-        input_aria: "检查器计划日期",
-        calendar_aria: "选择计划日期",
-        time_preset_aria_prefix: "计划时刻",
-        today_aria: "计划：今天",
-        plus_day_aria: "计划：+1 天",
-        plus_week_aria: "计划：+1 周",
-        plus_month_aria: "计划：+1 个月",
-        clear_aria: "清除计划",
-    };
-
-    if let Some(next_planned) = render_planned_schedule_section(
-        ui,
-        palette,
-        ("inspector_task_planned", task_id),
-        &planned_labels,
-        &mut drafts.planned_text,
-        &mut drafts.planned_was_focused,
-        task.planned_at.as_ref(),
-        planned_inherited_hint.as_deref(),
-        now_local,
-        actions,
-    ) {
-        planned_actions.push(InspectorPlannedAction::SetTaskPlanned {
-            task_id,
-            planned_at: next_planned,
-        });
-    }
-
-    inspector_divider(ui, palette);
-
-    // -----------------------------------------------------------------------
-    // 6. `截止` (Due) section: input + calendar + overdue/due-soon highlight + quick bar
-    // -----------------------------------------------------------------------
-    let due_inherited_hint = item
-        .effective
-        .due_inherited
-        .then_some(item.effective.effective_due_at.as_ref())
-        .flatten()
-        .map(|eff| {
-            let source_label = match item.effective.due_inheritance_source {
-                Some(InheritanceSource::ParentTask) => "父任务",
-                Some(InheritanceSource::Project) | None => "所属项目",
-            };
-            if task.due_at.is_none() {
-                format!(
-                    "有效继承截止：{}（来自{source_label}）",
-                    format_inspector_schedule(eff)
-                )
-            } else {
-                format!(
-                    "有效继承截止：{}（{source_label}截止更早）",
-                    format_inspector_schedule(eff)
-                )
-            }
-        });
-
-    let due_labels = ScheduleSectionLabels {
-        heading: "截止",
-        input_aria: "检查器截止日期",
-        calendar_aria: "选择截止日期",
-        time_preset_aria_prefix: "截止时刻",
-        today_aria: "截止：今天",
-        plus_day_aria: "截止：+1 天",
-        plus_week_aria: "截止：+1 周",
-        plus_month_aria: "截止：+1 个月",
-        clear_aria: "清除截止",
-    };
-
-    if let Some(next_due) = render_schedule_section(
-        ui,
-        palette,
-        ScheduleKind::Due,
-        &due_labels,
-        text_edit,
-        TextFieldKey::InspectorTaskDue(task_id),
-        &mut drafts.due_text,
-        &mut drafts.due_was_focused,
-        task.due_at.as_ref(),
-        item.effective.effective_due_at.as_ref(),
-        item.effective.due_inherited,
-        due_inherited_hint.as_deref(),
-        due_urgency,
-        now_local,
-        actions,
-    ) {
-        actions.push(InspectorAction::SetTaskDue {
-            task_id,
-            due_at: next_due,
-        });
-    }
-
-    inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
     // 6B. `重复` (Repeat) section (`F-42` fixed schedule & `F-43` after completion)
     // -----------------------------------------------------------------------
-    for repeat_action in render_repeat_inspector_card_with_palette(ui, palette, &mut drafts.repeat)
-    {
-        match repeat_action {
-            RepeatUiAction::ChangeRule(spec) => match spec.to_core_rule() {
-                Ok(repeat_rule) => actions.push(InspectorAction::SetTaskRepeatRule {
+    if visible_sections.repeat {
+        inspector_divider(ui, palette);
+        for repeat_action in
+            render_repeat_inspector_card_with_palette(ui, palette, &mut drafts.repeat)
+        {
+            match repeat_action {
+                RepeatUiAction::ChangeRule(spec) => match spec.to_core_rule() {
+                    Ok(repeat_rule) => actions.push(InspectorAction::SetTaskRepeatRule {
+                        task_id,
+                        repeat_rule,
+                    }),
+                    Err(msg) => actions.push(InspectorAction::ReportValidationError(msg)),
+                },
+                RepeatUiAction::ClearRule => actions.push(InspectorAction::SetTaskRepeatRule {
                     task_id,
-                    repeat_rule,
+                    repeat_rule: None,
                 }),
-                Err(msg) => actions.push(InspectorAction::ReportValidationError(msg)),
-            },
-            RepeatUiAction::ClearRule => actions.push(InspectorAction::SetTaskRepeatRule {
-                task_id,
-                repeat_rule: None,
-            }),
-            RepeatUiAction::SkipCurrentOccurrence => {
-                actions.push(InspectorAction::SkipTaskRepeatOccurrence { task_id });
-            }
-            RepeatUiAction::ReportValidationError(msg) => {
-                actions.push(InspectorAction::ReportValidationError(msg));
+                RepeatUiAction::SkipCurrentOccurrence => {
+                    actions.push(InspectorAction::SkipTaskRepeatOccurrence { task_id });
+                }
+                RepeatUiAction::ReportValidationError(msg) => {
+                    actions.push(InspectorAction::ReportValidationError(msg));
+                }
             }
         }
+    } else {
+        drafts.repeat.clear_focus_flags();
     }
-
-    inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
     // 7A. `预计时长` section: inline label + minutes input + quick presets (5m|15m|30m|60m|✕)
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(2).children(|ui| {
-        ui.row().w_fill().gap(6).items_center().children(|ui| {
-            ui.text("预计时长")
-                .text_size(12)
-                .font_semibold()
-                .text_color(palette.text_primary);
-            let out = text_edit.show(
-                ui,
-                TextFieldKey::InspectorTaskEstimate(task_id),
-                &mut drafts.estimate_text,
-                false,
-                |ui, buf| {
-                    ui.text_input(buf)
-                        .small()
-                        .placeholder("如 30")
-                        .aria_label("检查器预计时长分钟数")
-                        .w_fill()
-                        .response()
-                },
-            );
-            drafts.estimate_was_focused = out.focused;
-
-            if out.submitted || out.blurred {
-                commit_task_estimate(task, drafts, actions);
-            }
-
-            let suffix = task
-                .estimated_minutes
-                .map(format_duration_long)
-                .unwrap_or_else(|| "分钟".to_string());
-            ui.text(&suffix)
-                .text_size(11)
-                .text_color(palette.text_muted);
-        });
-
-        if let Some(next_minutes) = quick_duration_bar(ui, palette, task.estimated_minutes) {
-            actions.push(InspectorAction::SetTaskEstimatedMinutes {
-                task_id,
-                minutes: next_minutes,
-            });
-        }
-    });
-
-    inspector_divider(ui, palette);
-
-    // -----------------------------------------------------------------------
-    // 7B. `备注` section: white rounded multiline Textarea
-    // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(3).children(|ui| {
-        section_heading(ui, palette, "备注");
-        ui.column()
-            .w_fill()
-            .p(6)
-            .bg(palette.inspector_card_bg)
-            .border(1, palette.inspector_border)
-            .rounded(8)
-            .children(|ui| {
+    if visible_sections.estimate {
+        inspector_divider(ui, palette);
+        ui.column().w_fill().gap(2).children(|ui| {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text("预计时长")
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(palette.text_primary);
                 let out = text_edit.show(
                     ui,
-                    TextFieldKey::InspectorTaskNote(task_id),
-                    &mut drafts.note,
-                    true,
+                    TextFieldKey::InspectorTaskEstimate(task_id),
+                    &mut drafts.estimate_text,
+                    false,
                     |ui, buf| {
-                        ui.textarea(buf)
-                            .multiline(3)
-                            .placeholder("添加备注…")
-                            .aria_label("检查器任务备注")
+                        ui.text_input(buf)
+                            .small()
+                            .placeholder("如 30")
+                            .aria_label("检查器预计时长分钟数")
                             .w_fill()
                             .response()
                     },
                 );
-                if *focus_request == Some(InspectorFocusRequest::Note) {
-                    *focus_request = None;
-                    ui.focus(&out.response);
-                }
-                drafts.note_was_focused = out.focused;
+                drafts.estimate_was_focused = out.focused;
 
-                if out.changed || (out.blurred && drafts.note != drafts.last_synced_note) {
-                    actions.push(InspectorAction::UpdateTaskNote {
-                        task_id,
-                        note: drafts.note.clone(),
-                    });
+                if out.submitted || out.blurred {
+                    commit_task_estimate(task, drafts, actions);
                 }
 
-                let note_urls = extract_note_urls(&drafts.note);
-                if !note_urls.is_empty() {
-                    ui.row().w_fill().pt(6).children(|ui| {
-                        let pills = render_note_link_pills_with_palette(
-                            ui,
-                            palette,
-                            ("inspector_task_note_links", task_id),
-                            &note_urls,
-                            false,
-                            false,
-                        );
-                        if let Some(url) = pills.clicked_url {
-                            actions.push(InspectorAction::OpenNoteUrl(url));
-                        }
-                    });
-                }
+                let suffix = task
+                    .estimated_minutes
+                    .map(format_duration_long)
+                    .unwrap_or_else(|| "分钟".to_string());
+                ui.text(&suffix)
+                    .text_size(11)
+                    .text_color(palette.text_muted);
             });
-    });
 
-    inspector_divider(ui, palette);
+            if let Some(next_minutes) = quick_duration_bar(ui, palette, task.estimated_minutes) {
+                actions.push(InspectorAction::SetTaskEstimatedMinutes {
+                    task_id,
+                    minutes: next_minutes,
+                });
+            }
+        });
+    } else {
+        drafts.estimate_was_focused = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // 7B. `备注` section: white rounded multiline Textarea
+    // -----------------------------------------------------------------------
+    if visible_sections.note {
+        inspector_divider(ui, palette);
+        ui.column().w_fill().gap(3).children(|ui| {
+            section_heading(ui, palette, "备注");
+            ui.column()
+                .w_fill()
+                .p(6)
+                .bg(palette.inspector_card_bg)
+                .border(1, palette.inspector_border)
+                .rounded(8)
+                .children(|ui| {
+                    let out = text_edit.show(
+                        ui,
+                        TextFieldKey::InspectorTaskNote(task_id),
+                        &mut drafts.note,
+                        true,
+                        |ui, buf| {
+                            ui.textarea(buf)
+                                .multiline(3)
+                                .placeholder("添加备注…")
+                                .aria_label("检查器任务备注")
+                                .w_fill()
+                                .response()
+                        },
+                    );
+                    if *focus_request == Some(InspectorFocusRequest::Note) {
+                        *focus_request = None;
+                        ui.focus(&out.response);
+                    }
+                    drafts.note_was_focused = out.focused;
+
+                    if out.changed || (out.blurred && drafts.note != drafts.last_synced_note) {
+                        actions.push(InspectorAction::UpdateTaskNote {
+                            task_id,
+                            note: drafts.note.clone(),
+                        });
+                    }
+
+                    let note_urls = extract_note_urls(&drafts.note);
+                    if !note_urls.is_empty() {
+                        ui.row().w_fill().pt(6).children(|ui| {
+                            let pills = render_note_link_pills_with_palette(
+                                ui,
+                                palette,
+                                ("inspector_task_note_links", task_id),
+                                &note_urls,
+                                false,
+                                false,
+                            );
+                            if let Some(url) = pills.clicked_url {
+                                actions.push(InspectorAction::OpenNoteUrl(url));
+                            }
+                        });
+                    }
+                });
+        });
+    } else {
+        drafts.note_was_focused = false;
+    }
+
+    // -----------------------------------------------------------------------
+    // 7C. `提醒` (Per-task fine-grained reminder override card, `OPT-28`)
+    // -----------------------------------------------------------------------
+    if visible_sections.reminder {
+        inspector_divider(ui, palette);
+        render_task_reminders_card(ui, palette, task, ext_actions);
+    }
 
     // -----------------------------------------------------------------------
     // 8. `行动组与子动作` section (`F-12` parallel/sequential subtasks & indent/outdent)
     // -----------------------------------------------------------------------
-    let mut subtask_state = SubtaskControlState {
-        order_mode: task.order_mode,
-        child_count: item.subtask_count as usize,
-        can_indent,
-        can_outdent,
-    };
-    for subtask_action in render_subtask_control_bar_with_palette(ui, palette, &mut subtask_state) {
-        match subtask_action {
-            SubtaskControlAction::SetOrderMode(order_mode) => {
-                actions.push(InspectorAction::SetTaskOrderMode {
-                    task_id,
-                    order_mode,
-                });
-            }
-            SubtaskControlAction::AddSubtask => {
-                actions.push(InspectorAction::AddSubtask {
-                    parent_task_id: task_id,
-                });
-            }
-            SubtaskControlAction::IndentTask => {
-                actions.push(InspectorAction::IndentTask { task_id });
-            }
-            SubtaskControlAction::OutdentTask => {
-                actions.push(InspectorAction::OutdentTask { task_id });
+    if visible_sections.subtasks {
+        inspector_divider(ui, palette);
+        let mut subtask_state = SubtaskControlState {
+            order_mode: task.order_mode,
+            child_count: item.subtask_count as usize,
+            can_indent,
+            can_outdent,
+        };
+        for subtask_action in
+            render_subtask_control_bar_with_palette(ui, palette, &mut subtask_state)
+        {
+            match subtask_action {
+                SubtaskControlAction::SetOrderMode(order_mode) => {
+                    actions.push(InspectorAction::SetTaskOrderMode {
+                        task_id,
+                        order_mode,
+                    });
+                }
+                SubtaskControlAction::AddSubtask => {
+                    actions.push(InspectorAction::AddSubtask {
+                        parent_task_id: task_id,
+                    });
+                }
+                SubtaskControlAction::IndentTask => {
+                    actions.push(InspectorAction::IndentTask { task_id });
+                }
+                SubtaskControlAction::OutdentTask => {
+                    actions.push(InspectorAction::OutdentTask { task_id });
+                }
             }
         }
     }
@@ -2046,8 +2290,10 @@ fn render_project_inspector(
     folders: &[Folder],
     now_local: NaiveDateTime,
     due_soon_days: u32,
+    visible_sections: InspectorVisibleSections,
     actions: &mut Vec<InspectorAction>,
     planned_actions: &mut Vec<InspectorPlannedAction>,
+    ext_actions: &mut Vec<InspectorExtAction>,
 ) {
     let project = &summary.project;
     let project_id = project.id;
@@ -2059,7 +2305,7 @@ fn render_project_inspector(
     );
 
     // -----------------------------------------------------------------------
-    // 1. Top white rounded project title card
+    // 1. Top white rounded adaptive multiline project title card (`OPT-29`)
     // -----------------------------------------------------------------------
     ui.column()
         .w_fill()
@@ -2088,17 +2334,23 @@ fn render_project_inspector(
                         .text_color(palette.text_muted);
                 });
 
+            let title_rows = estimate_inspector_title_rows(&drafts.title);
+            let esc_pressed = drafts.title_was_focused && ui.input().keys.contains(&Key::Escape);
             let out = text_edit.show(
                 ui,
                 TextFieldKey::InspectorProjectTitle(project_id),
                 &mut drafts.title,
                 false,
                 |ui, buf| {
-                    ui.text_input(buf)
+                    let mut el = ui
+                        .text_input(buf)
                         .placeholder("输入项目标题…")
                         .aria_label("检查器项目标题")
-                        .w_fill()
-                        .response()
+                        .w_fill();
+                    if title_rows > 1 {
+                        el = el.multiline(title_rows);
+                    }
+                    el.response()
                 },
             );
             // `F2` asks for the title of whatever the inspector shows, a project included.
@@ -2106,10 +2358,23 @@ fn render_project_inspector(
                 *focus_request = None;
                 ui.focus(&out.response);
             }
-            drafts.title_was_focused = out.focused;
+            if esc_pressed {
+                drafts.reset_title(&project.title);
+                drafts.title_was_focused = false;
+            } else {
+                let newline_submitted = if title_rows > 1
+                    && (drafts.title.contains('\n') || drafts.title.contains('\r'))
+                {
+                    drafts.title = drafts.title.replace(['\r', '\n'], "");
+                    true
+                } else {
+                    false
+                };
+                drafts.title_was_focused = out.focused && !newline_submitted;
 
-            if out.submitted || out.blurred {
-                commit_project_title(project, drafts, actions);
+                if out.submitted || newline_submitted || out.blurred {
+                    commit_project_title(project, drafts, actions);
+                }
             }
         });
 
@@ -2195,188 +2460,232 @@ fn render_project_inspector(
         }
     });
 
-    inspector_divider(ui, palette);
-
     // -----------------------------------------------------------------------
-    // 5. Project-level `推迟` (Defer) + quick offset bar
+    // 5..6. Project-level Schedule (`推迟 / 计划 / 截止`), gated by `visible_sections.schedule`
     // -----------------------------------------------------------------------
-    let defer_labels = ScheduleSectionLabels {
-        heading: "推迟",
-        input_aria: "检查器项目推迟日期",
-        calendar_aria: "选择项目推迟日期",
-        time_preset_aria_prefix: "项目推迟时刻",
-        today_aria: "项目推迟：今天",
-        plus_day_aria: "项目推迟：+1 天",
-        plus_week_aria: "项目推迟：+1 周",
-        plus_month_aria: "项目推迟：+1 个月",
-        clear_aria: "清除项目推迟",
-    };
+    if visible_sections.schedule {
+        inspector_divider(ui, palette);
 
-    if let Some(next_defer) = render_schedule_section(
-        ui,
-        palette,
-        ScheduleKind::Defer,
-        &defer_labels,
-        text_edit,
-        TextFieldKey::InspectorProjectDefer(project_id),
-        &mut drafts.defer_text,
-        &mut drafts.defer_was_focused,
-        project.defer_at.as_ref(),
-        project.defer_at.as_ref(),
-        false,
-        None,
-        TaskUrgency::None,
-        now_local,
-        actions,
-    ) {
-        actions.push(InspectorAction::SetProjectDefer {
-            project_id,
-            defer_at: next_defer,
-        });
+        let defer_labels = ScheduleSectionLabels {
+            heading: "推迟",
+            input_aria: "检查器项目推迟日期",
+            calendar_aria: "选择项目推迟日期",
+            time_preset_aria_prefix: "项目推迟时刻",
+            today_aria: "项目推迟：今天",
+            plus_day_aria: "项目推迟：+1 天",
+            plus_week_aria: "项目推迟：+1 周",
+            plus_month_aria: "项目推迟：+1 个月",
+            clear_aria: "清除项目推迟",
+        };
+
+        if let Some(next_defer) = render_schedule_section(
+            ui,
+            palette,
+            ScheduleKind::Defer,
+            &defer_labels,
+            text_edit,
+            TextFieldKey::InspectorProjectDefer(project_id),
+            &mut drafts.defer_text,
+            &mut drafts.defer_was_focused,
+            project.defer_at.as_ref(),
+            project.defer_at.as_ref(),
+            false,
+            None,
+            TaskUrgency::None,
+            now_local,
+            actions,
+        ) {
+            actions.push(InspectorAction::SetProjectDefer {
+                project_id,
+                defer_at: next_defer,
+            });
+        }
+
+        inspector_divider(ui, palette);
+
+        let planned_labels = ScheduleSectionLabels {
+            heading: "计划",
+            input_aria: "检查器项目计划日期",
+            calendar_aria: "选择项目计划日期",
+            time_preset_aria_prefix: "项目计划时刻",
+            today_aria: "项目计划：今天",
+            plus_day_aria: "项目计划：+1 天",
+            plus_week_aria: "项目计划：+1 周",
+            plus_month_aria: "项目计划：+1 个月",
+            clear_aria: "清除项目计划",
+        };
+
+        if let Some(next_planned) = render_planned_schedule_section(
+            ui,
+            palette,
+            ("inspector_project_planned", project_id),
+            &planned_labels,
+            &mut drafts.planned_text,
+            &mut drafts.planned_was_focused,
+            project.planned_at.as_ref(),
+            None,
+            now_local,
+            actions,
+        ) {
+            planned_actions.push(InspectorPlannedAction::SetProjectPlanned {
+                project_id,
+                planned_at: next_planned,
+            });
+        }
+
+        inspector_divider(ui, palette);
+
+        let due_labels = ScheduleSectionLabels {
+            heading: "截止",
+            input_aria: "检查器项目截止日期",
+            calendar_aria: "选择项目截止日期",
+            time_preset_aria_prefix: "项目截止时刻",
+            today_aria: "项目截止：今天",
+            plus_day_aria: "项目截止：+1 天",
+            plus_week_aria: "项目截止：+1 周",
+            plus_month_aria: "项目截止：+1 个月",
+            clear_aria: "清除项目截止",
+        };
+
+        if let Some(next_due) = render_schedule_section(
+            ui,
+            palette,
+            ScheduleKind::Due,
+            &due_labels,
+            text_edit,
+            TextFieldKey::InspectorProjectDue(project_id),
+            &mut drafts.due_text,
+            &mut drafts.due_was_focused,
+            project.due_at.as_ref(),
+            project.due_at.as_ref(),
+            false,
+            Some("项目排期（推迟 / 计划 / 截止）会自动向下继承至子任务"),
+            due_urgency,
+            now_local,
+            actions,
+        ) {
+            actions.push(InspectorAction::SetProjectDue {
+                project_id,
+                due_at: next_due,
+            });
+        }
+    } else {
+        drafts.defer_was_focused = false;
+        drafts.planned_was_focused = false;
+        drafts.due_was_focused = false;
     }
-
-    inspector_divider(ui, palette);
-
-    // -----------------------------------------------------------------------
-    // 5B. Project-level `计划` (Planned) + quick offset bar (`OPT-17`)
-    // -----------------------------------------------------------------------
-    let planned_labels = ScheduleSectionLabels {
-        heading: "计划",
-        input_aria: "检查器项目计划日期",
-        calendar_aria: "选择项目计划日期",
-        time_preset_aria_prefix: "项目计划时刻",
-        today_aria: "项目计划：今天",
-        plus_day_aria: "项目计划：+1 天",
-        plus_week_aria: "项目计划：+1 周",
-        plus_month_aria: "项目计划：+1 个月",
-        clear_aria: "清除项目计划",
-    };
-
-    if let Some(next_planned) = render_planned_schedule_section(
-        ui,
-        palette,
-        ("inspector_project_planned", project_id),
-        &planned_labels,
-        &mut drafts.planned_text,
-        &mut drafts.planned_was_focused,
-        project.planned_at.as_ref(),
-        None,
-        now_local,
-        actions,
-    ) {
-        planned_actions.push(InspectorPlannedAction::SetProjectPlanned {
-            project_id,
-            planned_at: next_planned,
-        });
-    }
-
-    inspector_divider(ui, palette);
-
-    // -----------------------------------------------------------------------
-    // 6. Project-level `截止` (Due) + quick offset bar
-    // -----------------------------------------------------------------------
-    let due_labels = ScheduleSectionLabels {
-        heading: "截止",
-        input_aria: "检查器项目截止日期",
-        calendar_aria: "选择项目截止日期",
-        time_preset_aria_prefix: "项目截止时刻",
-        today_aria: "项目截止：今天",
-        plus_day_aria: "项目截止：+1 天",
-        plus_week_aria: "项目截止：+1 周",
-        plus_month_aria: "项目截止：+1 个月",
-        clear_aria: "清除项目截止",
-    };
-
-    if let Some(next_due) = render_schedule_section(
-        ui,
-        palette,
-        ScheduleKind::Due,
-        &due_labels,
-        text_edit,
-        TextFieldKey::InspectorProjectDue(project_id),
-        &mut drafts.due_text,
-        &mut drafts.due_was_focused,
-        project.due_at.as_ref(),
-        project.due_at.as_ref(),
-        false,
-        Some("项目排期（推迟 / 计划 / 截止）会自动向下继承至子任务"),
-        due_urgency,
-        now_local,
-        actions,
-    ) {
-        actions.push(InspectorAction::SetProjectDue {
-            project_id,
-            due_at: next_due,
-        });
-    }
-
-    inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
     // 7. Project `备注` multiline Textarea
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(5).children(|ui| {
-        section_heading(ui, palette, "备注");
-        ui.column()
-            .w_fill()
-            .p(6)
-            .bg(palette.inspector_card_bg)
-            .border(1, palette.inspector_border)
-            .rounded(8)
-            .children(|ui| {
-                let out = text_edit.show(
-                    ui,
-                    TextFieldKey::InspectorProjectNote(project_id),
-                    &mut drafts.note,
-                    true,
-                    |ui, buf| {
-                        ui.textarea(buf)
-                            .multiline(3)
-                            .placeholder("添加项目备注…")
-                            .aria_label("检查器项目备注")
-                            .w_fill()
-                            .response()
-                    },
-                );
-                drafts.note_was_focused = out.focused;
+    if visible_sections.note {
+        inspector_divider(ui, palette);
+        ui.column().w_fill().gap(5).children(|ui| {
+            section_heading(ui, palette, "备注");
+            ui.column()
+                .w_fill()
+                .p(6)
+                .bg(palette.inspector_card_bg)
+                .border(1, palette.inspector_border)
+                .rounded(8)
+                .children(|ui| {
+                    let out = text_edit.show(
+                        ui,
+                        TextFieldKey::InspectorProjectNote(project_id),
+                        &mut drafts.note,
+                        true,
+                        |ui, buf| {
+                            ui.textarea(buf)
+                                .multiline(3)
+                                .placeholder("添加项目备注…")
+                                .aria_label("检查器项目备注")
+                                .w_fill()
+                                .response()
+                        },
+                    );
+                    drafts.note_was_focused = out.focused;
 
-                if out.changed || (out.blurred && drafts.note != drafts.last_synced_note) {
-                    actions.push(InspectorAction::UpdateProjectNote {
-                        project_id,
-                        note: drafts.note.clone(),
-                    });
-                }
+                    if out.changed || (out.blurred && drafts.note != drafts.last_synced_note) {
+                        actions.push(InspectorAction::UpdateProjectNote {
+                            project_id,
+                            note: drafts.note.clone(),
+                        });
+                    }
 
-                let note_urls = extract_note_urls(&drafts.note);
-                if !note_urls.is_empty() {
-                    ui.row().w_fill().pt(6).children(|ui| {
-                        let pills = render_note_link_pills_with_palette(
-                            ui,
-                            palette,
-                            ("inspector_project_note_links", project_id),
-                            &note_urls,
-                            false,
-                            false,
-                        );
-                        if let Some(url) = pills.clicked_url {
-                            actions.push(InspectorAction::OpenNoteUrl(url));
-                        }
-                    });
-                }
-            });
-    });
-
-    inspector_divider(ui, palette);
+                    let note_urls = extract_note_urls(&drafts.note);
+                    if !note_urls.is_empty() {
+                        ui.row().w_fill().pt(6).children(|ui| {
+                            let pills = render_note_link_pills_with_palette(
+                                ui,
+                                palette,
+                                ("inspector_project_note_links", project_id),
+                                &note_urls,
+                                false,
+                                false,
+                            );
+                            if let Some(url) = pills.clicked_url {
+                                actions.push(InspectorAction::OpenNoteUrl(url));
+                            }
+                        });
+                    }
+                });
+        });
+    } else {
+        drafts.note_was_focused = false;
+    }
 
     // -----------------------------------------------------------------------
-    // 8. Project `定期检查` (Review cadence & last reviewed date, `F-52`)
+    // 8. Project `定期检查` (Review cadence, direct next_review_at edit & Mark Reviewed)
     // -----------------------------------------------------------------------
-    render_project_review_section(ui, palette, project, actions);
+    if visible_sections.review {
+        inspector_divider(ui, palette);
+        render_project_review_section(
+            ui,
+            palette,
+            drafts,
+            project,
+            now_local,
+            actions,
+            ext_actions,
+        );
+    } else {
+        drafts.next_review_was_focused = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Project Review Cadence & Last Reviewed Section (`F-52`)
+// Project Review Cadence & Direct Next Review Date Editor (`F-52`, `OPT-29`)
 // ---------------------------------------------------------------------------
+
+pub(crate) fn format_utc_review_date_input(ts: &UtcTimestamp) -> String {
+    ts.to_datetime()
+        .with_timezone(&chrono::Local)
+        .format("%Y-%m-%d")
+        .to_string()
+}
+
+/// Parses a user-entered next review date string (`YYYY-MM-DD` or natural language such as
+/// `明天`, `+7d`, `下周一`) into `Option<UtcTimestamp>` (empty -> `None` = resume cadence).
+pub fn parse_project_next_review_input_at(
+    raw: &str,
+    now_local: NaiveDateTime,
+) -> Result<Option<UtcTimestamp>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed_local =
+        parse_smart_datetime(trimmed, now_local, DefaultClockPolicy::DeferStartOfDay).map_err(
+            |_| "无法识别下次检查日期，支持格式如 2026-12-20、明天、+7d 或 下周一。".to_string(),
+        )?;
+    let utc_dt = chrono::Local
+        .from_local_datetime(&parsed_local.to_naive())
+        .earliest()
+        .map(|dt| dt.with_timezone(&chrono::Utc))
+        .unwrap_or_else(|| parsed_local.to_naive().and_utc());
+    let ts = UtcTimestamp::from_datetime(utc_dt).map_err(|err| err.to_string())?;
+    Ok(Some(ts))
+}
 
 pub(crate) fn format_project_review_dates_in_tz<Tz: chrono::TimeZone>(
     project: &Project,
@@ -2398,11 +2707,15 @@ pub(crate) fn format_project_review_dates_in_tz<Tz: chrono::TimeZone>(
     (last_reviewed_label, next_review_hint)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_project_review_section(
     ui: &mut Ui<'_>,
     palette: &Palette,
+    drafts: &mut ProjectInspectorDrafts,
     project: &Project,
+    now_local: NaiveDateTime,
     actions: &mut Vec<InspectorAction>,
+    ext_actions: &mut Vec<InspectorExtAction>,
 ) {
     const PRESETS: [(u32, &str, &str); 4] = [
         (3, "3天", "项目检查周期：每 3 天"),
@@ -2493,6 +2806,120 @@ fn render_project_review_section(
                 }
             });
 
+        // Interactive `下次检查日期` selector + calendar picker + `[恢复按周期推算]` (`OPT-29`)
+        if !project.status.is_closed() {
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.text("下次检查")
+                    .text_size(11.5)
+                    .font_medium()
+                    .text_color(palette.text_secondary);
+
+                let resp = ui.key(("inspector_project_next_review", project_id), |ui| {
+                    ui.text_input(&mut drafts.next_review_text)
+                        .small()
+                        .w_fill()
+                        .placeholder("YYYY-MM-DD / +7d")
+                        .aria_label("检查器项目下次检查日期")
+                        .response()
+                });
+                let focused = resp.focused();
+                let blurred = drafts.next_review_was_focused && !focused;
+                drafts.next_review_was_focused = focused;
+
+                if resp.submitted() || blurred {
+                    match parse_project_next_review_input_at(&drafts.next_review_text, now_local) {
+                        Ok(parsed) => {
+                            let canonical = parsed
+                                .as_ref()
+                                .map(format_utc_review_date_input)
+                                .unwrap_or_default();
+                            drafts.next_review_text = canonical;
+                            if parsed != project.next_review_at {
+                                ext_actions.push(InspectorExtAction::SetProjectNextReviewAt {
+                                    project_id,
+                                    next_review_at: parsed,
+                                });
+                            }
+                        }
+                        Err(msg) => {
+                            drafts.next_review_text = project
+                                .next_review_at()
+                                .as_ref()
+                                .map(format_utc_review_date_input)
+                                .unwrap_or_default();
+                            actions.push(InspectorAction::ReportValidationError(msg));
+                        }
+                    }
+                }
+
+                let cal_btn = ui
+                    .button("选择下次检查日期")
+                    .icon(IconName::Calendar)
+                    .icon_only()
+                    .outline()
+                    .small()
+                    .aria_label("选择项目下次检查日期")
+                    .tooltip("打开日历直接修改下次检查日期")
+                    .response();
+
+                ui.popover(&cal_btn).align(Align::End).children(|ui| {
+                    let mut picked = project.next_review_at().and_then(|ts| {
+                        let local = ts.to_datetime().with_timezone(&chrono::Local).date_naive();
+                        Date::new(local.year(), local.month() as u8, local.day() as u8)
+                    });
+                    if ui.calendar(&mut picked).changed()
+                        && let Some(cdate) = picked
+                        && let Some(nd) = NaiveDate::from_ymd_opt(
+                            cdate.year(),
+                            u32::from(cdate.month()),
+                            u32::from(cdate.day()),
+                        )
+                    {
+                        let local_dt = nd.and_hms_opt(0, 0, 0).unwrap_or(now_local);
+                        let utc_dt = chrono::Local
+                            .from_local_datetime(&local_dt)
+                            .earliest()
+                            .map(|dt| dt.with_timezone(&chrono::Utc))
+                            .unwrap_or_else(|| local_dt.and_utc());
+                        if let Ok(ts) = UtcTimestamp::from_datetime(utc_dt) {
+                            drafts.next_review_text = format_utc_review_date_input(&ts);
+                            ext_actions.push(InspectorExtAction::SetProjectNextReviewAt {
+                                project_id,
+                                next_review_at: Some(ts),
+                            });
+                            ui.close_popover();
+                        }
+                    }
+                });
+            });
+
+            if project.next_review_at.is_some() {
+                ui.row()
+                    .w_fill()
+                    .justify_between()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.text("已手动覆盖下次检查日期")
+                            .text_size(11)
+                            .text_color(palette.toolbar_active_fg)
+                            .truncate();
+                        if ui
+                            .button("恢复按周期推算")
+                            .outline()
+                            .small()
+                            .aria_label("恢复按周期推算下次检查日期")
+                            .clicked()
+                        {
+                            ext_actions.push(InspectorExtAction::SetProjectNextReviewAt {
+                                project_id,
+                                next_review_at: None,
+                            });
+                        }
+                    });
+            }
+        }
+
         ui.row()
             .w_fill()
             .justify_between()
@@ -2523,6 +2950,515 @@ fn render_project_review_section(
                 }
             });
     });
+}
+
+// ---------------------------------------------------------------------------
+// Adaptive Multiline Title Sizing, Per-Task Reminders Card & Bottom `...` Footer (`OPT-28`, `OPT-29`)
+// ---------------------------------------------------------------------------
+
+/// Estimates how many display lines the inspector's top title box needs (`1..=4`).
+///
+/// Short titles (`<= 32` narrow display columns, roughly 16 CJK or 32 ASCII chars) stay compact on
+/// a single row (`Role::TextInput`), while longer titles automatically expand to `2..=4` wrapped
+/// lines so the full title remains visible without horizontal truncation (`OPT-29`).
+pub fn estimate_inspector_title_rows(title: &str) -> u32 {
+    let mut cols: u32 = 0;
+    for ch in title.chars() {
+        if ch == '\n' || ch == '\r' {
+            continue;
+        }
+        cols += if ch.is_ascii() { 1 } else { 2 };
+    }
+    if cols <= 32 {
+        1
+    } else {
+        cols.div_ceil(28).clamp(2, 4)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TaskReminderModeUi {
+    FollowGlobal,
+    Custom,
+    Muted,
+}
+
+impl TaskReminderModeUi {
+    const ALL: [Self; 3] = [Self::FollowGlobal, Self::Custom, Self::Muted];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::FollowGlobal => "跟随默认",
+            Self::Custom => "自定义",
+            Self::Muted => "静音",
+        }
+    }
+}
+
+fn render_task_reminders_card(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    task: &Task,
+    ext_actions: &mut Vec<InspectorExtAction>,
+) {
+    let task_id = task.id;
+    let parsed_cfg =
+        TaskNotificationConfig::from_json_opt(task.notification_offsets_json.as_deref());
+    let mode = match &parsed_cfg {
+        None => TaskReminderModeUi::FollowGlobal,
+        Some(cfg) if cfg.muted => TaskReminderModeUi::Muted,
+        Some(_) => TaskReminderModeUi::Custom,
+    };
+    let status_text = match &parsed_cfg {
+        None => "跟随全局默认".to_string(),
+        Some(cfg) => cfg.summary_zh(),
+    };
+    let accent = palette.toolbar_active_fg;
+
+    ui.column()
+        .w_fill()
+        .p(8)
+        .gap(6)
+        .bg(palette.inspector_card_bg)
+        .border(1, palette.inspector_border)
+        .rounded(8)
+        .children(|ui| {
+            ui.row()
+                .w_fill()
+                .justify_between()
+                .items_center()
+                .gap(6)
+                .children(|ui| {
+                    ui.row().gap(5).items_center().children(|ui| {
+                        ui.icon(IconName::Bell).size(13).text_color(match mode {
+                            TaskReminderModeUi::Custom => accent,
+                            TaskReminderModeUi::FollowGlobal => palette.text_secondary,
+                            TaskReminderModeUi::Muted => palette.text_muted,
+                        });
+                        ui.text("提醒")
+                            .text_size(13)
+                            .font_semibold()
+                            .text_color(palette.text_primary);
+                    });
+                    ui.text(&status_text)
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(match mode {
+                            TaskReminderModeUi::Custom => accent,
+                            TaskReminderModeUi::FollowGlobal => palette.text_muted,
+                            TaskReminderModeUi::Muted => palette.text_muted,
+                        })
+                        .truncate();
+                });
+
+            // 3-segment mode capsule: `跟随默认 | 自定义 | 静音`
+            ui.row()
+                .w_fill()
+                .h(26)
+                .p(1)
+                .bg(palette.inspector_field_bg)
+                .rounded(6)
+                .items_center()
+                .children(|ui| {
+                    for (idx, &seg) in TaskReminderModeUi::ALL.iter().enumerate() {
+                        if idx > 0 {
+                            let prev_active = TaskReminderModeUi::ALL[idx - 1] == mode;
+                            let this_active = seg == mode;
+                            let div_color = if prev_active || this_active {
+                                COLOR_TRANSPARENT
+                            } else {
+                                palette.inspector_seg_divider
+                            };
+                            ui.container(Style::default().w(1).h(12).bg(div_color));
+                        }
+                        let aria = match seg {
+                            TaskReminderModeUi::FollowGlobal => "任务提醒：跟随全局默认",
+                            TaskReminderModeUi::Custom => "任务提醒：自定义",
+                            TaskReminderModeUi::Muted => "任务提醒：静音",
+                        };
+                        let tip = match seg {
+                            TaskReminderModeUi::FollowGlobal => "跟随偏好设置中的全局默认提醒策略",
+                            TaskReminderModeUi::Custom => "为当前任务单独指定提醒偏移与时机",
+                            TaskReminderModeUi::Muted => "静音此任务的所有本地提醒",
+                        };
+                        if segment_text_button(
+                            ui,
+                            palette,
+                            seg.label(),
+                            aria,
+                            tip,
+                            seg == mode,
+                            false,
+                            68.0,
+                            24.0,
+                        ) && seg != mode
+                        {
+                            let next_json = match seg {
+                                TaskReminderModeUi::FollowGlobal => None,
+                                TaskReminderModeUi::Custom => {
+                                    TaskNotificationConfig::default().to_json_string().ok()
+                                }
+                                TaskReminderModeUi::Muted => {
+                                    TaskNotificationConfig::muted().to_json_string().ok()
+                                }
+                            };
+                            ext_actions.push(InspectorExtAction::SetTaskNotificationOffsets {
+                                task_id,
+                                notification_offsets_json: next_json,
+                            });
+                        }
+                    }
+                });
+
+            if let Some(cfg) = parsed_cfg
+                && !cfg.muted
+            {
+                ui.flow().w_fill().gap(5).children(|ui| {
+                    for &lead in &STANDARD_REMINDER_LEAD_MINUTES {
+                        let short = format_reminder_lead_short(lead);
+                        let zh = format_reminder_lead_zh(lead);
+                        let label = format!("+{short}");
+                        let aria = format!("任务提醒：提前 {zh}");
+                        let tip = format!("在截止前 {zh} 提醒此任务");
+                        let active = cfg.has_before_due_lead(lead);
+                        if reminder_toggle_pill(ui, palette, accent, &label, &aria, &tip, active) {
+                            let mut next = cfg.clone();
+                            next.toggle_before_due_lead(lead);
+                            if let Ok(json) = next.to_json_string() {
+                                ext_actions.push(InspectorExtAction::SetTaskNotificationOffsets {
+                                    task_id,
+                                    notification_offsets_json: Some(json),
+                                });
+                            }
+                        }
+                    }
+
+                    if reminder_toggle_pill(
+                        ui,
+                        palette,
+                        accent,
+                        "推迟到达",
+                        "任务提醒：推迟到达",
+                        "当此任务到达推迟时间变为可执行时触发提醒",
+                        cfg.notify_on_defer,
+                    ) {
+                        let mut next = cfg.clone();
+                        next.notify_on_defer = !next.notify_on_defer;
+                        if let Ok(json) = next.to_json_string() {
+                            ext_actions.push(InspectorExtAction::SetTaskNotificationOffsets {
+                                task_id,
+                                notification_offsets_json: Some(json),
+                            });
+                        }
+                    }
+
+                    if reminder_toggle_pill(
+                        ui,
+                        palette,
+                        accent,
+                        "计划到达",
+                        "任务提醒：计划到达",
+                        "当此任务到达计划日期时触发提醒",
+                        cfg.notify_on_planned,
+                    ) {
+                        let mut next = cfg.clone();
+                        next.notify_on_planned = !next.notify_on_planned;
+                        if let Ok(json) = next.to_json_string() {
+                            ext_actions.push(InspectorExtAction::SetTaskNotificationOffsets {
+                                task_id,
+                                notification_offsets_json: Some(json),
+                            });
+                        }
+                    }
+                });
+            }
+        });
+}
+
+fn reminder_toggle_pill(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    accent: Color,
+    label: &str,
+    aria_label: &str,
+    tooltip: &str,
+    active: bool,
+) -> bool {
+    const HEIGHT: f32 = 22.0;
+    let est_w = (label.chars().count() as f32 * 9.5 + 16.0).clamp(44.0, 120.0);
+    let resp = focusable_button_canvas(ui, est_w, HEIGHT, &[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(aria_label)
+        .aria_value(if active { "已开启" } else { "未开启" })
+        .rounded(999)
+        .paint(|p| {
+            let (raw_w, raw_h) = p.size();
+            let w = if raw_w > 1.0 { raw_w } else { est_w };
+            let h = if raw_h > 1.0 { raw_h } else { HEIGHT };
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            let (bg, border, fg) = if active {
+                let fill = if pressed {
+                    accent.mix(COLOR_BLACK, 0.14)
+                } else if hovered {
+                    accent.mix(COLOR_WHITE, 0.10)
+                } else {
+                    accent
+                };
+                (fill, accent, COLOR_WHITE)
+            } else {
+                let fill = if pressed {
+                    palette.inspector_seg_pressed_bg
+                } else if hovered {
+                    palette.inspector_seg_hover_bg
+                } else {
+                    palette.inspector_pill_bg
+                };
+                (fill, palette.inspector_border, palette.text_secondary)
+            };
+            p.rounded(Rect::new(0.0, 0.0, w, h), h / 2.0, border);
+            p.rounded(
+                Rect::new(1.0, 1.0, (w - 2.0).max(0.0), (h - 2.0).max(0.0)),
+                (h - 2.0) / 2.0,
+                bg,
+            );
+            let font = if active {
+                Font::ui(10.5).weight(FontWeight::SEMIBOLD)
+            } else {
+                Font::ui(10.5).weight(FontWeight::MEDIUM)
+            };
+            let tw = p.measure(font, label);
+            let tx = ((w - tw) / 2.0).max(4.0);
+            let ty = ((h - 12.0) / 2.0).max(2.0);
+            p.text(font, (tx, ty), label, fg);
+        });
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, tooltip);
+    canvas_activated(ui, &resp, false)
+}
+
+fn render_inspector_footer_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    target: InspectorTarget,
+    visible_sections: &mut InspectorVisibleSections,
+    ext_actions: &mut Vec<InspectorExtAction>,
+) {
+    let hidden_count = visible_sections.hidden_count();
+    let status_hint = if hidden_count > 0 {
+        format!("已隐藏 {hidden_count} 个区段")
+    } else {
+        match target {
+            InspectorTarget::Task(_) => "任务检查器".to_string(),
+            InspectorTarget::Project(_) => "项目检查器".to_string(),
+            InspectorTarget::Empty => "检查器".to_string(),
+        }
+    };
+
+    inspector_divider(ui, palette);
+
+    ui.row()
+        .w_fill()
+        .h(30)
+        .px(10)
+        .justify_between()
+        .items_center()
+        .bg(palette.inspector_bg)
+        .children(|ui| {
+            ui.text(&status_hint)
+                .text_size(11)
+                .text_color(if hidden_count > 0 {
+                    palette.toolbar_active_fg
+                } else {
+                    palette.text_muted
+                })
+                .truncate();
+
+            let more_resp = focusable_button_canvas(ui, 28, 22, &[Key::Space, Key::Enter])
+                .aria_role(Role::Button)
+                .aria_label("定制检查器显示区段")
+                .aria_value(if hidden_count > 0 {
+                    "部分区段已隐藏"
+                } else {
+                    "全部区段已显示"
+                })
+                .rounded(5)
+                .paint(|p| {
+                    let hovered = p.response().hovered();
+                    let pressed = p.response().pressed();
+                    let bg = if pressed {
+                        palette.inspector_seg_pressed_bg
+                    } else if hovered {
+                        palette.inspector_seg_hover_bg
+                    } else {
+                        COLOR_TRANSPARENT
+                    };
+                    p.rounded(Rect::new(0.0, 0.0, 28.0, 22.0), 5.0, bg);
+                    let dot_color = if hidden_count > 0 {
+                        palette.toolbar_active_fg
+                    } else if hovered {
+                        palette.text_primary
+                    } else {
+                        palette.text_secondary
+                    };
+                    for dx in [8.0_f32, 14.0, 20.0] {
+                        p.rounded(Rect::new(dx - 1.5, 9.5, 3.0, 3.0), 1.5, dot_color);
+                    }
+                });
+            if more_resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            ui.tooltip(&more_resp, "自定义显示或隐藏检查器区段");
+
+            ui.popover(&more_resp)
+                .w(212)
+                .align(Align::End)
+                .children(|ui| {
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        ui.text("自定义检查器区段")
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(palette.text_primary);
+
+                        type SectionToggleItem = (
+                            &'static str,
+                            &'static str,
+                            bool,
+                            fn(&mut InspectorVisibleSections),
+                        );
+                        let items: [SectionToggleItem; 7] = [
+                            (
+                                "排期（推迟 / 计划 / 截止）",
+                                "检查器区段：排期",
+                                visible_sections.schedule,
+                                |s| s.schedule = !s.schedule,
+                            ),
+                            (
+                                "重复",
+                                "检查器区段：重复",
+                                visible_sections.repeat,
+                                |s| s.repeat = !s.repeat,
+                            ),
+                            (
+                                "预计时长",
+                                "检查器区段：预计时长",
+                                visible_sections.estimate,
+                                |s| s.estimate = !s.estimate,
+                            ),
+                            (
+                                "提醒",
+                                "检查器区段：提醒",
+                                visible_sections.reminder,
+                                |s| s.reminder = !s.reminder,
+                            ),
+                            (
+                                "备注",
+                                "检查器区段：备注",
+                                visible_sections.note,
+                                |s| s.note = !s.note,
+                            ),
+                            (
+                                "行动组与子动作",
+                                "检查器区段：行动组",
+                                visible_sections.subtasks,
+                                |s| s.subtasks = !s.subtasks,
+                            ),
+                            (
+                                "项目定期检查",
+                                "检查器区段：定期检查",
+                                visible_sections.review,
+                                |s| s.review = !s.review,
+                            ),
+                        ];
+
+                        for (label, aria, checked, toggle_fn) in items {
+                            if inspector_section_toggle_row(ui, palette, label, aria, checked) {
+                                toggle_fn(visible_sections);
+                                ext_actions.push(InspectorExtAction::SetVisibleSections(
+                                    *visible_sections,
+                                ));
+                            }
+                        }
+
+                        if visible_sections.hidden_count() > 0 {
+                            inspector_divider(ui, palette);
+                            if ui
+                                .button("全部显示")
+                                .outline()
+                                .small()
+                                .w_fill()
+                                .aria_label("恢复显示全部检查器区段")
+                                .clicked()
+                            {
+                                visible_sections.show_all();
+                                ext_actions.push(InspectorExtAction::SetVisibleSections(
+                                    *visible_sections,
+                                ));
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+fn inspector_section_toggle_row(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    label: &str,
+    aria_label: &str,
+    checked: bool,
+) -> bool {
+    let resp = focusable_button_canvas(ui, Sizing::FILL, 24, &[Key::Space, Key::Enter])
+        .aria_role(Role::CheckBox)
+        .aria_label(aria_label)
+        .aria_value(if checked { "已显示" } else { "已隐藏" })
+        .rounded(5)
+        .paint(|p| {
+            let (raw_w, raw_h) = p.size();
+            let w = if raw_w > 1.0 { raw_w } else { 196.0 };
+            let h = if raw_h > 1.0 { raw_h } else { 24.0 };
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+            if pressed {
+                p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, palette.toolbar_pressed);
+            } else if hovered {
+                p.rounded(Rect::new(0.0, 0.0, w, h), 5.0, palette.outline_hover);
+            }
+
+            let box_rect = Rect::new(6.0, (h - 13.0) / 2.0, 13.0, 13.0);
+            if checked {
+                p.rounded(box_rect, 3.5, palette.toolbar_active_fg);
+                p.icon(
+                    IconName::Check,
+                    Rect::new(7.5, (h - 10.0) / 2.0, 10.0, 10.0),
+                    COLOR_WHITE,
+                );
+            } else {
+                p.rounded(box_rect, 3.5, palette.inspector_border);
+                p.rounded(
+                    Rect::new(7.0, (h - 11.0) / 2.0, 11.0, 11.0),
+                    2.5,
+                    palette.inspector_card_bg,
+                );
+            }
+
+            let font = Font::ui(11.5);
+            let fg = if checked {
+                palette.text_primary
+            } else {
+                palette.text_muted
+            };
+            p.text(font, (25.0, (h - 13.5) / 2.0), label, fg);
+        });
+    if resp.rect().w <= 0.0 {
+        ui.request_repaint();
+    }
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    canvas_activated(ui, &resp, false)
 }
 
 // ---------------------------------------------------------------------------
@@ -5429,6 +6365,338 @@ mod tests {
                 !out.repaint,
                 "frame #{frame_idx}: steady-state Project Inspector must not request repaint"
             );
+        }
+    }
+
+    #[test]
+    fn opt28_inspector_task_reminders_card_follow_custom_mute_offscreen() {
+        use fovea_core::{REMINDER_LEAD_1H, TaskNotificationConfig};
+
+        use super::InspectorExtAction;
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let theme = fovea_light_theme();
+        let mut ctx = new_headless_context(theme);
+        let mut target = Offscreen::new(340.0, 1400.0, 1.0).expect("offscreen");
+        let mut app = InspectorHarness::with_task(&theme, now);
+        let task_id = app.task_item.as_ref().unwrap().task.id;
+
+        settle_frames(&mut ctx, &mut target, &mut app);
+        assert!(has_label_text(&ctx, "跟随全局默认"));
+
+        // 1. Switch to `自定义` -> emits JSON config.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "任务提醒：自定义",
+        );
+        let acts = app.state.take_ext_actions();
+        let custom_json = match acts.last() {
+            Some(InspectorExtAction::SetTaskNotificationOffsets {
+                task_id: tid,
+                notification_offsets_json: Some(json),
+            }) => {
+                assert_eq!(*tid, task_id);
+                json.clone()
+            }
+            other => panic!("expected custom SetTaskNotificationOffsets, got {other:?}"),
+        };
+        app.task_item
+            .as_mut()
+            .unwrap()
+            .task
+            .notification_offsets_json = Some(custom_json);
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // 2. Toggle `+1h` & `计划到达` inside custom card.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "任务提醒：提前 1 小时",
+        );
+        let acts2 = app.state.take_ext_actions();
+        let json2 = match acts2.last() {
+            Some(InspectorExtAction::SetTaskNotificationOffsets {
+                notification_offsets_json: Some(json),
+                ..
+            }) => json.clone(),
+            other => panic!("expected updated json, got {other:?}"),
+        };
+        let cfg2 = TaskNotificationConfig::from_json_opt(Some(&json2)).unwrap();
+        assert!(cfg2.has_before_due_lead(REMINDER_LEAD_1H));
+        app.task_item
+            .as_mut()
+            .unwrap()
+            .task
+            .notification_offsets_json = Some(json2);
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // 3. Switch to `静音` -> emits muted config.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "任务提醒：静音",
+        );
+        let acts3 = app.state.take_ext_actions();
+        let json3 = match acts3.last() {
+            Some(InspectorExtAction::SetTaskNotificationOffsets {
+                notification_offsets_json: Some(json),
+                ..
+            }) => json.clone(),
+            other => panic!("expected muted json, got {other:?}"),
+        };
+        assert!(
+            TaskNotificationConfig::from_json_opt(Some(&json3))
+                .unwrap()
+                .muted
+        );
+    }
+
+    #[test]
+    fn opt29_project_inspector_direct_edit_next_review_at_and_reset_offscreen() {
+        use super::InspectorExtAction;
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let theme = fovea_light_theme();
+        let mut ctx = new_headless_context(theme);
+        let mut target = Offscreen::new(340.0, 1400.0, 1.0).expect("offscreen");
+        let mut app = InspectorHarness::with_project(&theme, now);
+        let project_id = app.project_summary.as_ref().unwrap().project.id;
+
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // 1. Type `2026-12-25` in the direct next-review date input and submit with Enter.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::TextInput,
+            "检查器项目下次检查日期",
+        );
+        ctx.input.keys.push(Key::SelectAll);
+        ctx.input.keys.push(Key::Backspace);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str("2026-12-25");
+        ctx.input.keys.push(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        let emitted = app.state.take_ext_actions();
+        let set_ts = match emitted.last() {
+            Some(InspectorExtAction::SetProjectNextReviewAt {
+                project_id: pid,
+                next_review_at: Some(ts),
+            }) => {
+                assert_eq!(*pid, project_id);
+                ts.clone()
+            }
+            other => panic!("expected SetProjectNextReviewAt(Some), got {other:?}"),
+        };
+        assert_eq!(super::format_utc_review_date_input(&set_ts), "2026-12-25");
+
+        // 2. Persist explicit override onto model -> `[恢复按周期推算]` button appears and clears it.
+        app.project_summary.as_mut().unwrap().project.next_review_at = Some(set_ts.clone());
+        app.state
+            .project_drafts
+            .mark_next_review_saved(project_id, Some(&set_ts));
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "恢复按周期推算下次检查日期",
+        );
+        let reset_acts = app.state.take_ext_actions();
+        assert_eq!(
+            reset_acts.last(),
+            Some(&InspectorExtAction::SetProjectNextReviewAt {
+                project_id,
+                next_review_at: None,
+            })
+        );
+    }
+
+    #[test]
+    fn opt29_inspector_adaptive_multiline_title_enter_commit_and_esc_revert_offscreen() {
+        use super::estimate_inspector_title_rows;
+
+        assert_eq!(estimate_inspector_title_rows("短标题"), 1);
+        let long_title =
+            "这是一个非常长的季度发布前全链路灰度验收与跨团队沟通对齐任务标题需要自动换行完整展示";
+        assert!(
+            estimate_inspector_title_rows(long_title) >= 2,
+            "long title must expand to multiple lines"
+        );
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let theme = fovea_light_theme();
+        let mut ctx = new_headless_context(theme);
+        let mut target = Offscreen::new(340.0, 960.0, 1.0).expect("offscreen");
+        let mut app = InspectorHarness::with_task(&theme, now);
+        app.task_item.as_mut().unwrap().task.title = long_title.to_string();
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // Long title renders as MultilineTextInput (wrapping cleanly without truncation).
+        let multi_bounds = find_node_bounds(&ctx, Role::MultilineTextInput, "检查器任务标题")
+            .expect("long title must render as MultilineTextInput");
+        assert!(
+            multi_bounds.height() > 42.0,
+            "multiline title box should be taller than single-line input, got {:.1}",
+            multi_bounds.height()
+        );
+
+        // 1. Focus, type suffix, press Esc -> reverts to persisted long_title with zero UpdateTaskTitle.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::MultilineTextInput,
+            "检查器任务标题",
+        );
+        ctx.input.text.push_str("（草稿）");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        app.actions.clear();
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.state.task_drafts.title, long_title);
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, InspectorAction::UpdateTaskTitle { .. })),
+            "Esc must revert without emitting UpdateTaskTitle"
+        );
+
+        // 2. Focus, select all, type updated long title, press Enter -> commits WITHOUT newline!
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::MultilineTextInput,
+            "检查器任务标题",
+        );
+        let updated_long_title = format!("{long_title}（已确认）");
+        ctx.input.push_key(Key::SelectAll);
+        ctx.input.push_key(Key::Backspace);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.text.push_str(&updated_long_title);
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            !app.state.task_drafts.title.contains('\n'),
+            "Enter must never leave a newline character in task title"
+        );
+        let committed = app.actions.iter().find_map(|a| match a {
+            InspectorAction::UpdateTaskTitle { title, .. } => Some(title.clone()),
+            _ => None,
+        });
+        assert_eq!(committed.as_deref(), Some(updated_long_title.as_str()));
+    }
+
+    #[test]
+    fn opt29_inspector_bottom_ellipsis_section_visibility_persist_150dpi_and_30_frame_steady() {
+        use super::{
+            InspectorExtAction, InspectorVisibleSections, SETTING_INSPECTOR_VISIBLE_SECTIONS,
+        };
+
+        assert_eq!(
+            SETTING_INSPECTOR_VISIBLE_SECTIONS,
+            "inspector_visible_sections"
+        );
+        let custom = InspectorVisibleSections {
+            repeat: false,
+            reminder: false,
+            ..InspectorVisibleSections::default()
+        };
+        assert_eq!(custom.hidden_count(), 2);
+        let json = custom.to_json_string();
+        assert_eq!(InspectorVisibleSections::from_json_str(&json), custom);
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        for theme in [fovea_light_theme(), fovea_dark_theme()] {
+            let mut ctx = new_headless_context(theme);
+            let mut target = Offscreen::new(340.0, 960.0, 1.5).expect("150% DPI offscreen");
+            let mut app = InspectorHarness::with_task(&theme, now);
+            settle_frames(&mut ctx, &mut target, &mut app);
+
+            // Default: all sections visible (estimate input exists).
+            assert!(
+                find_node_bounds(&ctx, Role::TextInput, "检查器预计时长分钟数").is_some(),
+                "estimate section should be visible by default"
+            );
+
+            // Click bottom-right `...` button to open section visibility customizer popover.
+            click_node(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                Role::Button,
+                "定制检查器显示区段",
+            );
+            click_node(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                Role::CheckBox,
+                "检查器区段：预计时长",
+            );
+            let acts = app.state.take_ext_actions();
+            assert!(matches!(
+                acts.last(),
+                Some(InspectorExtAction::SetVisibleSections(s)) if !s.estimate
+            ));
+            assert!(
+                find_node_bounds(&ctx, Role::TextInput, "检查器预计时长分钟数").is_none(),
+                "estimate section must hide immediately when unchecked"
+            );
+
+            // Restore all via `恢复显示全部检查器区段` and sync_visible_sections.
+            click_node(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                Role::Button,
+                "恢复显示全部检查器区段",
+            );
+            let restore_acts = app.state.take_ext_actions();
+            assert!(matches!(
+                restore_acts.last(),
+                Some(InspectorExtAction::SetVisibleSections(s)) if s.hidden_count() == 0
+            ));
+            app.state
+                .sync_visible_sections(InspectorVisibleSections::default());
+
+            // Close popover with Escape (avoiding focusing any TextInput) and verify 30 steady-state frames at 150% DPI.
+            ctx.input.push_key(Key::Escape);
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+            settle_frames(&mut ctx, &mut target, &mut app);
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(out.drawn);
+                assert!(
+                    !out.repaint,
+                    "frame #{frame_idx}: Inspector at 150% DPI must settle with repaint == false"
+                );
+            }
         }
     }
 }

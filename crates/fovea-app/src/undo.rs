@@ -1651,6 +1651,7 @@ mod tests {
                     interval: 2,
                     weekdays: Vec::new(),
                     anchor_day: None,
+                    ..RepeatRule::default()
                 }),
                 ..Default::default()
             })
@@ -2189,6 +2190,7 @@ mod tests {
                     interval: 1,
                     weekdays: Vec::new(),
                     anchor_day: None,
+                    ..RepeatRule::default()
                 }),
                 ..Default::default()
             })

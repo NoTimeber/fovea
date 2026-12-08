@@ -5,13 +5,18 @@
 //! Designed as a self-contained immediate-mode module that renders strictly from in-memory draft
 //! state with zero SQLite I/O and emits typed [`RepeatUiAction`] events for the caller to persist.
 
-use chrono::Weekday;
+use chrono::{Datelike, NaiveDate, Weekday};
 use cpui::accesskit::Role;
-use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui};
-use fovea_core::{RepeatAnchor, RepeatRule, RepeatUnit, RepeatWeekday};
+use cpui::{
+    Align, Color, CursorIcon, Date, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
+};
+use fovea_core::{
+    DefaultClockPolicy, RepeatAnchor, RepeatEndCondition, RepeatRule, RepeatUnit, RepeatWeekday,
+    parse_smart_datetime,
+};
 use uuid::Uuid;
 
-use crate::theme::{COLOR_INBOX, Palette};
+use crate::theme::{COLOR_INBOX, Palette, format_duration_long};
 use crate::widgets::{canvas_activated, focusable_button_canvas};
 
 /// Minimum allowed repeat interval (`1`).
@@ -301,6 +306,27 @@ pub fn parse_weekday_loose(raw: &str) -> Option<Weekday> {
     }
 }
 
+/// UI-level repeat termination mode (`永不 | 次数 | 截止日`, `OPT-22`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RepeatEndModeUi {
+    #[default]
+    Never,
+    AfterCount,
+    UntilDate,
+}
+
+impl RepeatEndModeUi {
+    pub const ALL: [Self; 3] = [Self::Never, Self::AfterCount, Self::UntilDate];
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Never => "永不",
+            Self::AfterCount => "次数",
+            Self::UntilDate => "截止日",
+        }
+    }
+}
+
 /// Normalized active repeat rule value emitted by [`render_repeat_inspector_card`] and formatted
 /// by [`format_repeat_summary`] / [`render_repeat_chip`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -318,6 +344,10 @@ pub struct RepeatRuleSpec {
     /// Optional day-of-month anchor (`1..=31`) preserved across `Months` / `Years` edits
     /// so short months (e.g. Jan 30 -> Feb 28) never lose their original day anchor.
     pub anchor_day: Option<u8>,
+    /// Optional termination condition (`RemainingOccurrences` / `UntilDate`, `OPT-22`).
+    pub end_condition: Option<RepeatEndCondition>,
+    /// Overdue anti-storm catch-up toggle (`true` by default; `false` steps `+1` cycle at a time).
+    pub catch_up_automatically: bool,
 }
 
 impl Default for RepeatRuleSpec {
@@ -329,6 +359,8 @@ impl Default for RepeatRuleSpec {
             weekdays: WeekdaySet::EMPTY,
             month_end: false,
             anchor_day: None,
+            end_condition: None,
+            catch_up_automatically: true,
         }
     }
 }
@@ -362,6 +394,24 @@ impl RepeatRuleSpec {
         month_end: bool,
         anchor_day: Option<u8>,
     ) -> Self {
+        Self::normalized_full(
+            mode, interval, unit, weekdays, month_end, anchor_day, None, true,
+        )
+    }
+
+    /// Constructs a normalized [`RepeatRuleSpec`] including `end_condition` and
+    /// `catch_up_automatically` (`OPT-22`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn normalized_full(
+        mode: RepeatModeUi,
+        interval: u32,
+        unit: RepeatUnitUi,
+        weekdays: WeekdaySet,
+        month_end: bool,
+        anchor_day: Option<u8>,
+        end_condition: Option<RepeatEndCondition>,
+        catch_up_automatically: bool,
+    ) -> Self {
         let valid_anchor_day = anchor_day.filter(|day| (1..=31).contains(day));
         let resolved_month_end = mode != RepeatModeUi::None
             && unit == RepeatUnitUi::Months
@@ -381,6 +431,16 @@ impl RepeatRuleSpec {
                 RepeatUnitUi::Days | RepeatUnitUi::Weeks => None,
             }
         };
+        let resolved_end = if mode == RepeatModeUi::None {
+            None
+        } else {
+            end_condition
+        };
+        let resolved_catch_up = if mode == RepeatModeUi::None {
+            true
+        } else {
+            catch_up_automatically
+        };
         Self {
             mode,
             interval: interval.clamp(REPEAT_INTERVAL_MIN, REPEAT_INTERVAL_MAX),
@@ -392,6 +452,8 @@ impl RepeatRuleSpec {
             },
             month_end: resolved_month_end,
             anchor_day: resolved_anchor_day,
+            end_condition: resolved_end,
+            catch_up_automatically: resolved_catch_up,
         }
     }
 
@@ -399,14 +461,36 @@ impl RepeatRuleSpec {
     pub fn with_anchor_day(self, anchor_day: Option<u8>) -> Self {
         let valid_anchor_day = anchor_day.filter(|day| (1..=31).contains(day));
         let month_end = self.unit == RepeatUnitUi::Months && valid_anchor_day == Some(31);
-        Self::normalized_with_anchor_day(
+        Self::normalized_full(
             self.mode,
             self.interval,
             self.unit,
             self.weekdays,
             month_end,
             valid_anchor_day,
+            self.end_condition,
+            self.catch_up_automatically,
         )
+    }
+
+    /// Returns a copy of this spec with `end_condition` updated (`OPT-22`).
+    pub fn with_end_condition(mut self, end_condition: Option<RepeatEndCondition>) -> Self {
+        self.end_condition = if self.mode == RepeatModeUi::None {
+            None
+        } else {
+            end_condition
+        };
+        self
+    }
+
+    /// Returns a copy of this spec with `catch_up_automatically` updated (`OPT-22`).
+    pub fn with_catch_up_automatically(mut self, catch_up_automatically: bool) -> Self {
+        self.catch_up_automatically = if self.mode == RepeatModeUi::None {
+            true
+        } else {
+            catch_up_automatically
+        };
+        self
     }
 
     /// Returns the preserved day-of-month anchor (`1..=31`) for `Months` / `Years` rules.
@@ -432,13 +516,15 @@ impl RepeatRuleSpec {
             WeekdaySet::EMPTY
         };
         let month_end = unit == RepeatUnitUi::Months && rule.anchor_day == Some(31);
-        Self::normalized_with_anchor_day(
+        Self::normalized_full(
             mode,
             rule.interval,
             unit,
             weekdays,
             month_end,
             rule.anchor_day,
+            rule.end_condition,
+            rule.catch_up_automatically,
         )
     }
 
@@ -481,6 +567,8 @@ impl RepeatRuleSpec {
             interval,
             weekdays,
             anchor_day,
+            end_condition: self.end_condition,
+            catch_up_automatically: self.catch_up_automatically,
         }
         .normalized()
         .map(Some)
@@ -525,6 +613,19 @@ impl RepeatRuleSpec {
             out.push_str(",\"anchor_day\":");
             out.push_str(&day.to_string());
         }
+        if !self.catch_up_automatically {
+            out.push_str(",\"catch_up_automatically\":false");
+        }
+        if let Some(cond) = self.end_condition {
+            match cond {
+                RepeatEndCondition::RemainingOccurrences(n) => {
+                    out.push_str(&format!(",\"remaining_occurrences\":{n}"));
+                }
+                RepeatEndCondition::UntilDate(date) => {
+                    out.push_str(&format!(",\"until_date\":\"{}\"", date.format("%Y-%m-%d")));
+                }
+            }
+        }
         out.push('}');
         Some(out)
     }
@@ -545,6 +646,8 @@ impl RepeatRuleSpec {
         let mut weekdays = WeekdaySet::EMPTY;
         let mut month_end = false;
         let mut anchor_day: Option<u8> = None;
+        let mut end_condition: Option<RepeatEndCondition> = None;
+        let mut catch_up_automatically = true;
 
         let inner = &trimmed[1..trimmed.len() - 1];
         for entry in split_top_level_json(inner) {
@@ -560,7 +663,7 @@ impl RepeatRuleSpec {
             let val = raw_val.trim();
 
             match key.as_str() {
-                "mode" | "repeatMode" | "repeat_mode" | "method" => {
+                "mode" | "repeatMode" | "repeat_mode" | "method" | "anchor" => {
                     let s = unquote_json_string(val)
                         .ok_or_else(|| format!("重复模式值必须是字符串：{val}"))?;
                     mode = Some(
@@ -628,6 +731,71 @@ impl RepeatRuleSpec {
                         anchor_day = Some(parsed);
                     }
                 }
+                "catch_up_automatically" | "catchUpAutomatically" => match val {
+                    "true" | "null" => catch_up_automatically = true,
+                    "false" => catch_up_automatically = false,
+                    _ => return Err(format!("catch_up_automatically 必须是布尔值：{val}")),
+                },
+                "remaining_occurrences" | "remainingOccurrences" => {
+                    if val != "null" {
+                        let parsed = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("remaining_occurrences 必须是非负整数：{val}"))?;
+                        end_condition = Some(RepeatEndCondition::RemainingOccurrences(parsed));
+                    }
+                }
+                "until_date" | "untilDate" => {
+                    if val != "null" {
+                        let s = unquote_json_string(val)
+                            .ok_or_else(|| format!("until_date 必须是日期字符串：{val}"))?;
+                        let d = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                            .map_err(|_| format!("until_date 格式无效：{s}"))?;
+                        end_condition = Some(RepeatEndCondition::UntilDate(d));
+                    }
+                }
+                "end_condition" | "endCondition" => {
+                    if val == "null" {
+                        end_condition = None;
+                    } else if let Some(obj) =
+                        val.strip_prefix('{').and_then(|s| s.strip_suffix('}'))
+                    {
+                        let mut parsed_cond = None;
+                        for sub in split_top_level_json(obj) {
+                            let Some((sk_raw, sv_raw)) = split_json_kv(sub.trim()) else {
+                                continue;
+                            };
+                            let Some(sk) = unquote_json_string(sk_raw) else {
+                                continue;
+                            };
+                            let sv = sv_raw.trim();
+                            match sk.as_str() {
+                                "remaining_occurrences" | "remainingOccurrences" => {
+                                    let n = sv.parse::<u32>().map_err(|_| {
+                                        format!("end_condition.remaining_occurrences 无效：{sv}")
+                                    })?;
+                                    parsed_cond = Some(RepeatEndCondition::RemainingOccurrences(n));
+                                }
+                                "until_date" | "untilDate" => {
+                                    let s = unquote_json_string(sv).ok_or_else(|| {
+                                        format!("end_condition.until_date 无效：{sv}")
+                                    })?;
+                                    let d = NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+                                        .map_err(|_| {
+                                            format!("end_condition.until_date 日期格式无效：{s}")
+                                        })?;
+                                    parsed_cond = Some(RepeatEndCondition::UntilDate(d));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if parsed_cond.is_none() {
+                            return Err(format!("end_condition 格式无效：{val}"));
+                        }
+                        end_condition = parsed_cond;
+                    } else {
+                        return Err(format!("end_condition 格式无效：{val}"));
+                    }
+                }
                 _ => {
                     // Forward-compatible: ignore unknown extension fields from future schema versions.
                 }
@@ -639,13 +807,15 @@ impl RepeatRuleSpec {
             return Ok(None);
         }
         let resolved_unit = unit.ok_or_else(|| "重复规则缺少 unit 字段".to_string())?;
-        Ok(Some(Self::normalized_with_anchor_day(
+        Ok(Some(Self::normalized_full(
             resolved_mode,
             interval,
             resolved_unit,
             weekdays,
             month_end,
             anchor_day,
+            end_condition,
+            catch_up_automatically,
         )))
     }
 }
@@ -685,6 +855,22 @@ pub struct RepeatDraftState {
     /// Preserved day-of-month anchor (`1..=31`) for `Months` / `Years` rules so editing
     /// interval or mode after a short month (e.g. Jan 30 -> Feb 28) never loses the anchor day.
     pub anchor_day: Option<u8>,
+    /// Whether overdue `FixedSchedule` occurrences jump automatically to the next future period (`OPT-22`).
+    pub catch_up_automatically: bool,
+    /// Selected end condition mode (`Never`, `AfterCount`, `UntilDate`, `OPT-22`).
+    pub end_mode: RepeatEndModeUi,
+    /// Remaining occurrences count when `end_mode == RepeatEndModeUi::AfterCount` (`1..=999`).
+    pub end_count: u32,
+    /// Editable text buffer for `end_count`.
+    pub end_count_text: String,
+    /// Focus tracker for `end_count_text`.
+    pub end_count_was_focused: bool,
+    /// Inclusive end date when `end_mode == RepeatEndModeUi::UntilDate`.
+    pub end_date: Option<NaiveDate>,
+    /// Editable text buffer for `end_date` (`YYYY-MM-DD` or natural language).
+    pub end_date_text: String,
+    /// Focus tracker for `end_date_text`.
+    pub end_date_was_focused: bool,
     /// Whether the inspected task already has a persisted repeat rule (enables `跳过本次` & `清除重复`).
     pub has_persisted_rule: bool,
     /// Optional fallback weekday derived from the task's current due/defer date.
@@ -703,6 +889,14 @@ impl Default for RepeatDraftState {
             weekdays: WeekdaySet::EMPTY,
             month_end: false,
             anchor_day: None,
+            catch_up_automatically: true,
+            end_mode: RepeatEndModeUi::Never,
+            end_count: 5,
+            end_count_text: "5".to_string(),
+            end_count_was_focused: false,
+            end_date: None,
+            end_date_text: String::new(),
+            end_date_was_focused: false,
             has_persisted_rule: false,
             anchor_weekday: None,
         }
@@ -710,6 +904,18 @@ impl Default for RepeatDraftState {
 }
 
 impl RepeatDraftState {
+    /// Returns `true` when any text input inside the repeat card held focus on the previous frame.
+    pub const fn has_focused_input(&self) -> bool {
+        self.interval_was_focused || self.end_count_was_focused || self.end_date_was_focused
+    }
+
+    /// Clears all text input focus flags on this repeat draft.
+    pub fn clear_focus_flags(&mut self) {
+        self.interval_was_focused = false;
+        self.end_count_was_focused = false;
+        self.end_date_was_focused = false;
+    }
+
     /// Builds a draft state initialized from an optional persisted [`RepeatRuleSpec`].
     pub fn from_rule(
         task_id: Option<Uuid>,
@@ -726,7 +932,7 @@ impl RepeatDraftState {
     }
 
     /// Builds a draft state directly from an optional domain [`fovea_core::RepeatRule`],
-    /// preserving `anchor_day` losslessly.
+    /// preserving `anchor_day`, `end_condition`, and `catch_up_automatically` losslessly.
     pub fn from_core_rule(
         task_id: Option<Uuid>,
         rule: Option<&RepeatRule>,
@@ -797,7 +1003,7 @@ impl RepeatDraftState {
     }
 
     /// Synchronizes draft state with a newly selected or updated task without clobbering an
-    /// actively focused interval input for the same task.
+    /// actively focused text input for the same task.
     pub fn sync_from_rule(
         &mut self,
         task_id: Uuid,
@@ -807,12 +1013,27 @@ impl RepeatDraftState {
         self.anchor_weekday = anchor_weekday;
         if self.task_id != Some(task_id) {
             self.task_id = Some(task_id);
-            self.interval_was_focused = false;
+            self.clear_focus_flags();
             self.apply_persisted_rule(rule);
             return;
         }
-        if !self.interval_was_focused {
+        if !self.has_focused_input() {
             self.apply_persisted_rule(rule);
+        }
+    }
+
+    /// Returns the active [`RepeatEndCondition`] derived from this draft's end-mode fields.
+    pub fn current_end_condition(&self) -> Option<RepeatEndCondition> {
+        if self.mode == RepeatModeUi::None {
+            return None;
+        }
+        match self.end_mode {
+            RepeatEndModeUi::Never => None,
+            RepeatEndModeUi::AfterCount => Some(RepeatEndCondition::RemainingOccurrences(
+                self.end_count
+                    .clamp(REPEAT_INTERVAL_MIN, REPEAT_INTERVAL_MAX),
+            )),
+            RepeatEndModeUi::UntilDate => self.end_date.map(RepeatEndCondition::UntilDate),
         }
     }
 
@@ -821,13 +1042,15 @@ impl RepeatDraftState {
         if self.mode == RepeatModeUi::None {
             return None;
         }
-        Some(RepeatRuleSpec::normalized_with_anchor_day(
+        Some(RepeatRuleSpec::normalized_full(
             self.mode,
             self.interval,
             self.unit,
             self.weekdays,
             self.month_end,
             self.anchor_day,
+            self.current_end_condition(),
+            self.catch_up_automatically,
         ))
     }
 
@@ -849,13 +1072,15 @@ impl RepeatDraftState {
     fn apply_persisted_rule(&mut self, rule: Option<RepeatRuleSpec>) {
         match rule.filter(|r| r.mode != RepeatModeUi::None) {
             Some(spec) => {
-                let normalized = RepeatRuleSpec::normalized_with_anchor_day(
+                let normalized = RepeatRuleSpec::normalized_full(
                     spec.mode,
                     spec.interval,
                     spec.unit,
                     spec.weekdays,
                     spec.month_end,
                     spec.anchor_day,
+                    spec.end_condition,
+                    spec.catch_up_automatically,
                 );
                 self.mode = normalized.mode;
                 self.interval = normalized.interval;
@@ -864,6 +1089,22 @@ impl RepeatDraftState {
                 self.weekdays = normalized.weekdays;
                 self.month_end = normalized.month_end;
                 self.anchor_day = normalized.anchor_day;
+                self.catch_up_automatically = normalized.catch_up_automatically;
+                match normalized.end_condition {
+                    None => {
+                        self.end_mode = RepeatEndModeUi::Never;
+                    }
+                    Some(RepeatEndCondition::RemainingOccurrences(n)) => {
+                        self.end_mode = RepeatEndModeUi::AfterCount;
+                        self.end_count = n.clamp(REPEAT_INTERVAL_MIN, REPEAT_INTERVAL_MAX);
+                        self.end_count_text = self.end_count.to_string();
+                    }
+                    Some(RepeatEndCondition::UntilDate(date)) => {
+                        self.end_mode = RepeatEndModeUi::UntilDate;
+                        self.end_date = Some(date);
+                        self.end_date_text = date.format("%Y-%m-%d").to_string();
+                    }
+                }
                 self.has_persisted_rule = true;
             }
             None => {
@@ -874,6 +1115,12 @@ impl RepeatDraftState {
                 self.weekdays = WeekdaySet::EMPTY;
                 self.month_end = false;
                 self.anchor_day = None;
+                self.catch_up_automatically = true;
+                self.end_mode = RepeatEndModeUi::Never;
+                self.end_count = 5;
+                self.end_count_text = "5".to_string();
+                self.end_date = None;
+                self.end_date_text.clear();
                 self.has_persisted_rule = false;
             }
         }
@@ -960,11 +1207,25 @@ pub fn format_repeat_summary(rule: Option<&RepeatRuleSpec>) -> String {
         _ => String::new(),
     };
 
-    match spec.mode {
-        RepeatModeUi::None => "不重复".to_string(),
+    let mut out = match spec.mode {
+        RepeatModeUi::None => return "不重复".to_string(),
         RepeatModeUi::FixedSchedule => format!("{base}{detail} · 按计划排期"),
         RepeatModeUi::AfterCompletion => format!("完成后{base}{detail}"),
+    };
+    if spec.mode == RepeatModeUi::FixedSchedule && !spec.catch_up_automatically {
+        out.push_str(" · 逐期补完");
     }
+    if let Some(cond) = spec.end_condition {
+        match cond {
+            RepeatEndCondition::RemainingOccurrences(n) => {
+                out.push_str(&format!(" · 剩余 {n} 次"));
+            }
+            RepeatEndCondition::UntilDate(date) => {
+                out.push_str(&format!(" · 截至 {}", date.format("%Y-%m-%d")));
+            }
+        }
+    }
+    out
 }
 
 /// Formats a compact Simplified Chinese label suitable for main-stage task row repeat chips.
@@ -1203,7 +1464,7 @@ pub(crate) fn render_repeat_inspector_card_with_palette(
             }
 
             if state.mode == RepeatModeUi::None {
-                state.interval_was_focused = false;
+                state.clear_focus_flags();
                 return;
             }
 
@@ -1359,6 +1620,23 @@ pub(crate) fn render_repeat_inspector_card_with_palette(
                         actions.push(RepeatUiAction::ChangeRule(spec));
                     }
                 }
+
+                // -----------------------------------------------------------
+                // 5B. Overdue auto-catch-up toggle (`FixedSchedule`, `OPT-22`)
+                // -----------------------------------------------------------
+                if state.mode == RepeatModeUi::FixedSchedule
+                    && catch_up_toggle_row(ui, palette, accent, state.catch_up_automatically)
+                {
+                    state.catch_up_automatically = !state.catch_up_automatically;
+                    if let Some(spec) = state.current_rule() {
+                        actions.push(RepeatUiAction::ChangeRule(spec));
+                    }
+                }
+
+                // -----------------------------------------------------------
+                // 5C. End condition (`永不 | 次数 | 截止日`, `OPT-22`)
+                // -----------------------------------------------------------
+                render_repeat_end_condition_controls(ui, palette, state, &mut actions);
             });
 
             // ---------------------------------------------------------------
@@ -1714,6 +1992,524 @@ fn month_end_toggle_row(ui: &mut Ui<'_>, palette: &Palette, accent: Color, activ
     }
     ui.tooltip(&resp, "开启后按月重复将始终落在每个月的最后一天");
     canvas_activated(ui, &resp, false)
+}
+
+fn catch_up_toggle_row(ui: &mut Ui<'_>, palette: &Palette, accent: Color, active: bool) -> bool {
+    const HEIGHT: f32 = 28.0;
+    let resp = focusable_button_canvas(ui, Sizing::FILL, HEIGHT, &[Key::Space, Key::Enter])
+        .aria_role(Role::Switch)
+        .aria_label("重复逾期自动追赶")
+        .aria_value(if active { "已开启" } else { "已关闭" })
+        .rounded(6)
+        .paint(|p| {
+            let (raw_w, raw_h) = p.size();
+            let w = if raw_w > 1.0 { raw_w } else { 240.0 };
+            let h = if raw_h > 1.0 { raw_h } else { HEIGHT };
+            let hovered = p.response().hovered();
+            let pressed = p.response().pressed();
+
+            let bg = if active {
+                if pressed {
+                    accent.alpha(0.18)
+                } else if hovered {
+                    accent.alpha(0.13)
+                } else {
+                    accent.alpha(0.08)
+                }
+            } else if pressed {
+                palette.inspector_seg_pressed_bg
+            } else if hovered {
+                palette.inspector_seg_hover_bg
+            } else {
+                palette.inspector_pill_bg
+            };
+            p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, bg);
+
+            let title_font = Font::ui(11.0).weight(FontWeight::MEDIUM);
+            let title = if active {
+                "逾期自动追赶（跳过漏期）"
+            } else {
+                "逾期逐期补完（不跳期）"
+            };
+            p.text(
+                title_font,
+                (8.0, (h - 13.0) / 2.0),
+                title,
+                palette.text_primary,
+            );
+
+            let track_w = 28.0;
+            let track_h = 15.0;
+            let track_x = (w - track_w - 8.0).max(160.0);
+            let track_y = (h - track_h) / 2.0;
+            let track_color = if active {
+                accent
+            } else {
+                palette.inspector_seg_divider
+            };
+            p.rounded(
+                Rect::new(track_x, track_y, track_w, track_h),
+                track_h / 2.0,
+                track_color,
+            );
+            let knob_size = 11.0;
+            let knob_x = if active {
+                track_x + track_w - knob_size - 2.0
+            } else {
+                track_x + 2.0
+            };
+            p.rounded(
+                Rect::new(knob_x, track_y + 2.0, knob_size, knob_size),
+                knob_size / 2.0,
+                COLOR_WHITE,
+            );
+        });
+    if resp.rect().w <= 0.0 {
+        ui.request_repaint();
+    }
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(
+        &resp,
+        "开启后逾期多期时直接跳到下一个未来周期；关闭后每次完成仅推进 1 个周期",
+    );
+    canvas_activated(ui, &resp, false)
+}
+
+fn parse_repeat_end_date_input(raw: &str) -> Result<NaiveDate, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("重复截止日期不能为空，请输入如 2026-12-31 或 +30d。".to_string());
+    }
+    if let Ok(date) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        return Ok(date);
+    }
+    let now_local = chrono::Local::now().naive_local();
+    parse_smart_datetime(trimmed, now_local, DefaultClockPolicy::DueEndOfDay)
+        .map(|dt| dt.date())
+        .map_err(|_| "无法识别重复截止日期，支持格式如 2026-12-31、+30d 或 月底。".to_string())
+}
+
+fn render_repeat_end_condition_controls(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    state: &mut RepeatDraftState,
+    actions: &mut Vec<RepeatUiAction>,
+) {
+    ui.column().w_fill().gap(4).children(|ui| {
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text("结束")
+                .text_size(11.5)
+                .font_medium()
+                .text_color(palette.text_secondary);
+
+            ui.row()
+                .w_fill()
+                .h(24)
+                .p(1)
+                .bg(palette.inspector_field_bg)
+                .rounded(6)
+                .items_center()
+                .children(|ui| {
+                    for (idx, &end_mode) in RepeatEndModeUi::ALL.iter().enumerate() {
+                        if idx > 0 {
+                            let prev_active = RepeatEndModeUi::ALL[idx - 1] == state.end_mode;
+                            let this_active = end_mode == state.end_mode;
+                            let div_color = if prev_active || this_active {
+                                COLOR_TRANSPARENT
+                            } else {
+                                palette.inspector_seg_divider
+                            };
+                            ui.container(Style::default().w(1).h(12).bg(div_color));
+                        }
+                        let aria = format!("重复结束条件：{}", end_mode.short_label());
+                        let tip = match end_mode {
+                            RepeatEndModeUi::Never => "无限重复，不设结束条件",
+                            RepeatEndModeUi::AfterCount => "按剩余次数自动停止重复",
+                            RepeatEndModeUi::UntilDate => "到达指定日期后自动停止重复",
+                        };
+                        if segment_text_button(
+                            ui,
+                            palette,
+                            end_mode.short_label(),
+                            &aria,
+                            tip,
+                            end_mode == state.end_mode,
+                            false,
+                            56.0,
+                            22.0,
+                        ) && end_mode != state.end_mode
+                        {
+                            state.end_mode = end_mode;
+                            match end_mode {
+                                RepeatEndModeUi::Never => {
+                                    state.end_count_was_focused = false;
+                                    state.end_date_was_focused = false;
+                                }
+                                RepeatEndModeUi::AfterCount => {
+                                    state.end_count = state
+                                        .end_count
+                                        .clamp(REPEAT_INTERVAL_MIN, REPEAT_INTERVAL_MAX);
+                                    state.end_count_text = state.end_count.to_string();
+                                }
+                                RepeatEndModeUi::UntilDate => {
+                                    if state.end_date.is_none() {
+                                        let default_date = chrono::Local::now().date_naive()
+                                            + chrono::TimeDelta::days(30);
+                                        state.end_date = Some(default_date);
+                                        state.end_date_text =
+                                            default_date.format("%Y-%m-%d").to_string();
+                                    }
+                                }
+                            }
+                            if let Some(spec) = state.current_rule() {
+                                actions.push(RepeatUiAction::ChangeRule(spec));
+                            }
+                        }
+                    }
+                });
+        });
+
+        match state.end_mode {
+            RepeatEndModeUi::Never => {
+                state.end_count_was_focused = false;
+                state.end_date_was_focused = false;
+            }
+            RepeatEndModeUi::AfterCount => {
+                state.end_date_was_focused = false;
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("剩余")
+                        .text_size(11.5)
+                        .text_color(palette.text_secondary);
+
+                    if stepper_mini_button(
+                        ui,
+                        palette,
+                        IconName::Minus,
+                        "减少重复剩余次数",
+                        "减少 1 次",
+                        state.end_count <= REPEAT_INTERVAL_MIN,
+                    ) {
+                        state.end_count =
+                            state.end_count.saturating_sub(1).max(REPEAT_INTERVAL_MIN);
+                        state.end_count_text = state.end_count.to_string();
+                        if let Some(spec) = state.current_rule() {
+                            actions.push(RepeatUiAction::ChangeRule(spec));
+                        }
+                    }
+
+                    let resp = ui
+                        .text_input(&mut state.end_count_text)
+                        .small()
+                        .w(52)
+                        .placeholder("5")
+                        .aria_label("重复剩余次数")
+                        .response();
+                    let blurred = state.end_count_was_focused && !resp.focused();
+                    state.end_count_was_focused = resp.focused();
+                    if resp.submitted() || blurred {
+                        match parse_repeat_interval_input(&state.end_count_text) {
+                            Ok(parsed) => {
+                                state.end_count_text = parsed.to_string();
+                                if parsed != state.end_count {
+                                    state.end_count = parsed;
+                                    if let Some(spec) = state.current_rule() {
+                                        actions.push(RepeatUiAction::ChangeRule(spec));
+                                    }
+                                }
+                            }
+                            Err(_) => {
+                                state.end_count_text = state.end_count.to_string();
+                                actions.push(RepeatUiAction::ReportValidationError(
+                                    "重复剩余次数需为 1 至 999 的正整数。".to_string(),
+                                ));
+                            }
+                        }
+                    }
+
+                    if stepper_mini_button(
+                        ui,
+                        palette,
+                        IconName::Plus,
+                        "增加重复剩余次数",
+                        "增加 1 次",
+                        state.end_count >= REPEAT_INTERVAL_MAX,
+                    ) {
+                        state.end_count =
+                            state.end_count.saturating_add(1).min(REPEAT_INTERVAL_MAX);
+                        state.end_count_text = state.end_count.to_string();
+                        if let Some(spec) = state.current_rule() {
+                            actions.push(RepeatUiAction::ChangeRule(spec));
+                        }
+                    }
+
+                    ui.text("次后结束")
+                        .text_size(11)
+                        .text_color(palette.text_muted);
+                });
+            }
+            RepeatEndModeUi::UntilDate => {
+                state.end_count_was_focused = false;
+                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                    ui.text("截至")
+                        .text_size(11.5)
+                        .text_color(palette.text_secondary);
+
+                    let resp = ui
+                        .text_input(&mut state.end_date_text)
+                        .small()
+                        .w_fill()
+                        .placeholder("YYYY-MM-DD")
+                        .aria_label("重复截止日期")
+                        .response();
+                    let blurred = state.end_date_was_focused && !resp.focused();
+                    state.end_date_was_focused = resp.focused();
+                    if resp.submitted() || blurred {
+                        match parse_repeat_end_date_input(&state.end_date_text) {
+                            Ok(parsed) => {
+                                state.end_date_text = parsed.format("%Y-%m-%d").to_string();
+                                if state.end_date != Some(parsed) {
+                                    state.end_date = Some(parsed);
+                                    if let Some(spec) = state.current_rule() {
+                                        actions.push(RepeatUiAction::ChangeRule(spec));
+                                    }
+                                }
+                            }
+                            Err(msg) => {
+                                state.end_date_text = state
+                                    .end_date
+                                    .map(|d| d.format("%Y-%m-%d").to_string())
+                                    .unwrap_or_default();
+                                actions.push(RepeatUiAction::ReportValidationError(msg));
+                            }
+                        }
+                    }
+
+                    let cal_btn = ui
+                        .button("选择重复截止日期")
+                        .icon(IconName::Calendar)
+                        .icon_only()
+                        .outline()
+                        .small()
+                        .aria_label("选择重复截止日期")
+                        .tooltip("打开日历选择重复结束日期")
+                        .response();
+
+                    ui.popover(&cal_btn).align(Align::End).children(|ui| {
+                        let mut picked = state
+                            .end_date
+                            .and_then(|d| Date::new(d.year(), d.month() as u8, d.day() as u8));
+                        if ui.calendar(&mut picked).changed()
+                            && let Some(cdate) = picked
+                            && let Some(nd) = NaiveDate::from_ymd_opt(
+                                cdate.year(),
+                                u32::from(cdate.month()),
+                                u32::from(cdate.day()),
+                            )
+                        {
+                            state.end_date = Some(nd);
+                            state.end_date_text = nd.format("%Y-%m-%d").to_string();
+                            if let Some(spec) = state.current_rule() {
+                                actions.push(RepeatUiAction::ChangeRule(spec));
+                            }
+                            ui.close_popover();
+                        }
+                    });
+                });
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Inline Selected-Row Estimate & Repeat Popovers (`OPT-29` detail #4 for Wave 4C)
+// ---------------------------------------------------------------------------
+
+/// Deferred action emitted by [`render_inline_estimate_popover`] when editing a task's estimated
+/// duration directly from a selected task card chip.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineEstimatePopoverAction {
+    /// Update (`Some(minutes)`) or clear (`None`) the task's estimated duration.
+    SetMinutes(Option<u32>),
+    /// Validation error for malformed custom duration input.
+    ReportValidationError(String),
+}
+
+/// Combined action emitted by [`render_inline_repeat_and_estimate_popover`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineRepeatOrEstimateAction {
+    Estimate(InlineEstimatePopoverAction),
+    Repeat(RepeatUiAction),
+}
+
+/// Quick duration presets (`5m / 15m / 30m / 60m`) shared by inline estimate popovers.
+pub const INLINE_DURATION_PRESETS: [u32; 4] = [5, 15, 30, 60];
+
+/// Renders a compact anchored popover for editing a task's estimated duration directly from a
+/// selected task row chip (`OPT-29`).
+pub fn render_inline_estimate_popover(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current_minutes: Option<u32>,
+    draft_text: &mut String,
+    was_focused: &mut bool,
+) -> Vec<InlineEstimatePopoverAction> {
+    let mut actions = Vec::new();
+    let accent = palette.toolbar_active_fg;
+
+    ui.column().w_fill().gap(6).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .children(|ui| {
+                ui.text("预计时长")
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(palette.text_primary);
+                let label = current_minutes
+                    .map(format_duration_long)
+                    .unwrap_or_else(|| "未设置".to_string());
+                ui.text(&label).text_size(11).font_medium().text_color(
+                    if current_minutes.is_some() {
+                        accent
+                    } else {
+                        palette.text_muted
+                    },
+                );
+            });
+
+        // Quick preset bar: 5m | 15m | 30m | 60m | 清除
+        ui.row()
+            .w_fill()
+            .h(26)
+            .p(1)
+            .bg(palette.inspector_field_bg)
+            .rounded(6)
+            .items_center()
+            .children(|ui| {
+                for (idx, &mins) in INLINE_DURATION_PRESETS.iter().enumerate() {
+                    if idx > 0 {
+                        ui.container(
+                            Style::default()
+                                .w(1)
+                                .h(12)
+                                .bg(palette.inspector_seg_divider),
+                        );
+                    }
+                    let label = format!("{mins}m");
+                    let aria = format!("行内预计时长：{mins} 分钟");
+                    let tip = format!("将预计时长设为 {mins} 分钟");
+                    let active = current_minutes == Some(mins);
+                    if segment_text_button(
+                        ui, palette, &label, &aria, &tip, active, false, 36.0, 24.0,
+                    ) {
+                        *draft_text = mins.to_string();
+                        actions.push(InlineEstimatePopoverAction::SetMinutes(Some(mins)));
+                    }
+                }
+                ui.container(
+                    Style::default()
+                        .w(1)
+                        .h(12)
+                        .bg(palette.inspector_seg_divider),
+                );
+                if segment_text_button(
+                    ui,
+                    palette,
+                    "✕",
+                    "行内清除预计时长",
+                    "清除预计时长",
+                    false,
+                    current_minutes.is_none(),
+                    28.0,
+                    24.0,
+                ) {
+                    draft_text.clear();
+                    actions.push(InlineEstimatePopoverAction::SetMinutes(None));
+                }
+            });
+
+        // Custom minutes input + apply
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            let resp = ui
+                .text_input(draft_text)
+                .small()
+                .w_fill()
+                .placeholder("自定义分钟数，如 45")
+                .aria_label("行内自定义预计时长")
+                .response();
+            let blurred = *was_focused && !resp.focused();
+            *was_focused = resp.focused();
+            if resp.submitted() || blurred {
+                let trimmed = draft_text.trim();
+                if trimmed.is_empty() {
+                    if current_minutes.is_some() {
+                        actions.push(InlineEstimatePopoverAction::SetMinutes(None));
+                    }
+                } else {
+                    match trimmed.parse::<u32>() {
+                        Ok(val) if (1..=99_999).contains(&val) => {
+                            *draft_text = val.to_string();
+                            if current_minutes != Some(val) {
+                                actions.push(InlineEstimatePopoverAction::SetMinutes(Some(val)));
+                            }
+                        }
+                        _ => {
+                            *draft_text =
+                                current_minutes.map(|m| m.to_string()).unwrap_or_default();
+                            actions.push(InlineEstimatePopoverAction::ReportValidationError(
+                                "预计时长需为 1 至 99999 的正整数分钟。".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+            ui.text("分钟").text_size(11).text_color(palette.text_muted);
+        });
+    });
+
+    actions
+}
+
+/// Renders a compact anchored popover for editing a task's repeat rule directly from a selected
+/// task row chip (`OPT-29`).
+pub fn render_inline_repeat_popover(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    state: &mut RepeatDraftState,
+) -> Vec<RepeatUiAction> {
+    render_repeat_inspector_card_with_palette(ui, palette, state)
+}
+
+/// Renders a combined lightweight anchored popover for editing both estimated duration and repeat
+/// rules in place when clicking Row 2 chips on a selected task card (`OPT-29` for Wave 4C).
+pub fn render_inline_repeat_and_estimate_popover(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current_minutes: Option<u32>,
+    estimate_draft: &mut String,
+    estimate_was_focused: &mut bool,
+    repeat_state: &mut RepeatDraftState,
+) -> Vec<InlineRepeatOrEstimateAction> {
+    let mut actions = Vec::new();
+    ui.column().w_fill().gap(8).children(|ui| {
+        for act in render_inline_estimate_popover(
+            ui,
+            palette,
+            current_minutes,
+            estimate_draft,
+            estimate_was_focused,
+        ) {
+            actions.push(InlineRepeatOrEstimateAction::Estimate(act));
+        }
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+        for act in render_inline_repeat_popover(ui, palette, repeat_state) {
+            actions.push(InlineRepeatOrEstimateAction::Repeat(act));
+        }
+    });
+    actions
 }
 
 fn card_action_button(
@@ -2514,6 +3310,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: Some(30),
+            ..fovea_core::RepeatRule::default()
         };
         let anchored_spec = RepeatRuleSpec::from_core_rule(&anchored_month);
         assert_eq!(anchored_spec.anchor_day(), Some(30));
@@ -2529,6 +3326,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: Some(29),
+            ..fovea_core::RepeatRule::default()
         };
         let year_spec = RepeatRuleSpec::from_core_rule(&anchored_year);
         assert_eq!(year_spec.anchor_day(), Some(29));
@@ -2562,6 +3360,7 @@ mod tests {
             interval: 1,
             weekdays: Vec::new(),
             anchor_day: Some(30),
+            ..RepeatRule::default()
         };
 
         let mut ctx = new_headless_context(Theme::light());
@@ -2749,5 +3548,225 @@ mod tests {
         assert_eq!(app.state.anchor_day, None);
         assert_eq!(app.state.anchor_day(), None);
         assert_eq!(draft_to_core_rule(&app.state, Some(30)).unwrap(), None);
+    }
+
+    #[test]
+    fn opt22_repeat_rule_spec_json_and_core_roundtrip_with_end_condition_and_catch_up() {
+        use chrono::NaiveDate;
+        use fovea_core::RepeatEndCondition;
+
+        let until = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let spec_count = RepeatRuleSpec::normalized(
+            RepeatModeUi::FixedSchedule,
+            2,
+            RepeatUnitUi::Weeks,
+            WeekdaySet::from_weekdays([Weekday::Mon, Weekday::Thu]),
+            false,
+        )
+        .with_catch_up_automatically(false)
+        .with_end_condition(Some(RepeatEndCondition::RemainingOccurrences(4)));
+
+        let core = spec_count.to_core_rule().unwrap().unwrap();
+        assert!(!core.catch_up_automatically);
+        assert_eq!(
+            core.end_condition,
+            Some(RepeatEndCondition::RemainingOccurrences(4))
+        );
+        assert_eq!(RepeatRuleSpec::from_core_rule(&core), spec_count);
+
+        let json = spec_count.to_json_string().unwrap();
+        assert_eq!(
+            RepeatRuleSpec::from_json_str(&json).unwrap(),
+            Some(spec_count)
+        );
+        let summary = format_repeat_summary(Some(&spec_count));
+        assert!(summary.contains("逐期补完"), "summary: {summary}");
+        assert!(summary.contains("剩余 4 次"), "summary: {summary}");
+
+        let spec_until = RepeatRuleSpec::normalized(
+            RepeatModeUi::FixedSchedule,
+            1,
+            RepeatUnitUi::Days,
+            WeekdaySet::EMPTY,
+            false,
+        )
+        .with_end_condition(Some(RepeatEndCondition::UntilDate(until)));
+        let json_until = spec_until.to_json_string().unwrap();
+        assert_eq!(
+            RepeatRuleSpec::from_json_str(&json_until).unwrap(),
+            Some(spec_until)
+        );
+        assert!(format_repeat_summary(Some(&spec_until)).contains("截至 2026-12-31"));
+    }
+
+    #[test]
+    fn opt22_repeat_ui_offscreen_catch_up_toggle_and_end_condition_controls() {
+        use fovea_core::RepeatEndCondition;
+
+        let mut ctx = new_headless_context(Theme::light());
+        let mut target = Offscreen::new(360.0, 560.0, 1.0).expect("offscreen init");
+        let existing = RepeatRuleSpec::normalized(
+            RepeatModeUi::FixedSchedule,
+            1,
+            RepeatUnitUi::Days,
+            WeekdaySet::EMPTY,
+            false,
+        );
+        let mut app = RepeatCardHarness {
+            state: RepeatDraftState::from_rule(Some(Uuid::new_v4()), Some(existing), None),
+            actions: Vec::new(),
+            chip_spec: None,
+            chip_clicked: false,
+        };
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // 1. Toggle `重复逾期自动追赶` off -> emits ChangeRule with catch_up_automatically = false.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Switch,
+            "重复逾期自动追赶",
+        );
+        assert!(!app.state.catch_up_automatically);
+        assert!(matches!(
+            app.actions.last(),
+            Some(RepeatUiAction::ChangeRule(spec)) if !spec.catch_up_automatically
+        ));
+
+        // 2. Select `次数` end condition and increment count (5 -> 6).
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "重复结束条件：次数",
+        );
+        assert_eq!(
+            app.state.current_end_condition(),
+            Some(RepeatEndCondition::RemainingOccurrences(5))
+        );
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "增加重复剩余次数",
+        );
+        assert_eq!(
+            app.state.current_end_condition(),
+            Some(RepeatEndCondition::RemainingOccurrences(6))
+        );
+
+        // 3. Switch to `截止日` end condition -> sets an UntilDate.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "重复结束条件：截止日",
+        );
+        assert!(matches!(
+            app.state.current_end_condition(),
+            Some(RepeatEndCondition::UntilDate(_))
+        ));
+
+        // 4. Switch back to `永不` -> clears end_condition.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "重复结束条件：永不",
+        );
+        assert_eq!(app.state.current_end_condition(), None);
+    }
+
+    #[test]
+    fn opt29_inline_repeat_and_estimate_popover_offscreen_interactions() {
+        use super::{
+            InlineEstimatePopoverAction, InlineRepeatOrEstimateAction,
+            render_inline_repeat_and_estimate_popover,
+        };
+        use crate::theme::Palette;
+
+        struct PopoverHarness {
+            minutes: Option<u32>,
+            estimate_draft: String,
+            estimate_focused: bool,
+            repeat: RepeatDraftState,
+            actions: Vec<InlineRepeatOrEstimateAction>,
+        }
+
+        impl App for PopoverHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let palette = Palette::from_theme(&ui.theme());
+                ui.column().w(320).p(8).children(|ui| {
+                    let acts = render_inline_repeat_and_estimate_popover(
+                        ui,
+                        &palette,
+                        self.minutes,
+                        &mut self.estimate_draft,
+                        &mut self.estimate_focused,
+                        &mut self.repeat,
+                    );
+                    for a in &acts {
+                        if let InlineRepeatOrEstimateAction::Estimate(
+                            InlineEstimatePopoverAction::SetMinutes(m),
+                        ) = a
+                        {
+                            self.minutes = *m;
+                        }
+                    }
+                    self.actions.extend(acts);
+                });
+            }
+        }
+
+        let mut ctx = new_headless_context(Theme::light());
+        let mut target = Offscreen::new(340.0, 620.0, 1.5).expect("150% DPI offscreen");
+        let mut app = PopoverHarness {
+            minutes: None,
+            estimate_draft: String::new(),
+            estimate_focused: false,
+            repeat: RepeatDraftState::default(),
+            actions: Vec::new(),
+        };
+        for _ in 0..4 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+
+        // Click `行内预计时长：30 分钟`
+        let b30 = find_node_bounds(&ctx, Role::Button, "行内预计时长：30 分钟")
+            .expect("30m preset button");
+        let center = (
+            ((b30.x0 + b30.x1) / 2.0) as f32,
+            ((b30.y0 + b30.y1) / 2.0) as f32,
+        );
+        ctx.input.pointer = Some(center);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+        ctx.input.pressed = false;
+        ctx.input.released = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.minutes, Some(30));
+
+        // 30 idle frames maintain repaint == false.
+        for _ in 0..4 {
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        for frame_idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                !out.repaint,
+                "frame #{frame_idx}: inline repeat/estimate popover must settle"
+            );
+        }
     }
 }

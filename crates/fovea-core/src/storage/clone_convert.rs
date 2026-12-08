@@ -1518,6 +1518,7 @@ mod tests {
             unit: RepeatUnit::Weeks,
             weekdays: Vec::new(),
             anchor_day: None,
+            ..RepeatRule::default()
         };
         let root = storage
             .create_task(CreateTaskInput {

@@ -854,3 +854,346 @@ pub struct DueNotification {
 /// Alias emphasizing bulk active due candidate semantics returned by
 /// [`Storage::list_active_due_candidates_at`](crate::storage::Storage::list_active_due_candidates_at).
 pub type DueNotificationCandidate = DueNotification;
+
+/// Standard before-due reminder lead times in minutes (`15m`, `1h`, `1d`) (`OPT-28`).
+pub const REMINDER_LEAD_15M: u32 = 15;
+pub const REMINDER_LEAD_1H: u32 = 60;
+pub const REMINDER_LEAD_1D: u32 = 24 * 60;
+pub const STANDARD_REMINDER_LEAD_MINUTES: [u32; 3] =
+    [REMINDER_LEAD_15M, REMINDER_LEAD_1H, REMINDER_LEAD_1D];
+
+const fn default_reminder_true() -> bool {
+    true
+}
+
+fn default_before_due_minutes() -> Vec<u32> {
+    vec![REMINDER_LEAD_15M]
+}
+
+/// Formats a reminder lead time in minutes into concise Simplified Chinese (`15 分钟` / `1 小时` / `1 天`).
+pub fn format_reminder_lead_zh(lead_minutes: u32) -> String {
+    if lead_minutes >= REMINDER_LEAD_1D && lead_minutes.is_multiple_of(REMINDER_LEAD_1D) {
+        format!("{} 天", lead_minutes / REMINDER_LEAD_1D)
+    } else if lead_minutes >= REMINDER_LEAD_1H && lead_minutes.is_multiple_of(REMINDER_LEAD_1H) {
+        format!("{} 小时", lead_minutes / REMINDER_LEAD_1H)
+    } else {
+        format!("{lead_minutes} 分钟")
+    }
+}
+
+/// Formats a reminder lead time in minutes into a compact chip label (`15m` / `1h` / `1d`).
+pub fn format_reminder_lead_short(lead_minutes: u32) -> String {
+    if lead_minutes >= REMINDER_LEAD_1D && lead_minutes.is_multiple_of(REMINDER_LEAD_1D) {
+        format!("{}d", lead_minutes / REMINDER_LEAD_1D)
+    } else if lead_minutes >= REMINDER_LEAD_1H && lead_minutes.is_multiple_of(REMINDER_LEAD_1H) {
+        format!("{}h", lead_minutes / REMINDER_LEAD_1H)
+    } else {
+        format!("{lead_minutes}m")
+    }
+}
+
+fn normalize_lead_minutes(raw: &[u32]) -> Vec<u32> {
+    let mut out: Vec<u32> = raw
+        .iter()
+        .copied()
+        .filter(|&m| m > 0 && m <= 60 * 24 * 30)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Workspace-wide default local reminder preferences persisted under `settings` (`OPT-28`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlobalReminderPrefs {
+    /// Master switch enabling or muting all local reminders by default.
+    #[serde(default = "default_reminder_true")]
+    pub enabled: bool,
+    /// Default lead offsets (in minutes before `effective_due_at`), sorted ascending.
+    #[serde(default = "default_before_due_minutes")]
+    pub before_due_minutes: Vec<u32>,
+    /// Trigger a reminder when `effective_due_at` is reached / overdue (default `true`).
+    #[serde(default = "default_reminder_true")]
+    pub notify_at_due: bool,
+    /// Trigger a reminder when `effective_defer_at` is reached (task becomes available).
+    #[serde(default)]
+    pub notify_on_defer: bool,
+    /// Trigger a reminder when `effective_planned_at` arrives.
+    #[serde(default)]
+    pub notify_on_planned: bool,
+}
+
+impl Default for GlobalReminderPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            before_due_minutes: default_before_due_minutes(),
+            notify_at_due: true,
+            notify_on_defer: false,
+            notify_on_planned: false,
+        }
+    }
+}
+
+impl GlobalReminderPrefs {
+    /// Returns a normalized copy with sorted, deduplicated positive `before_due_minutes`.
+    pub fn normalized(&self) -> Self {
+        Self {
+            enabled: self.enabled,
+            before_due_minutes: normalize_lead_minutes(&self.before_due_minutes),
+            notify_at_due: self.notify_at_due,
+            notify_on_defer: self.notify_on_defer,
+            notify_on_planned: self.notify_on_planned,
+        }
+    }
+
+    /// Returns `true` when `lead_minutes` is present in `before_due_minutes`.
+    pub fn has_before_due_lead(&self, lead_minutes: u32) -> bool {
+        self.before_due_minutes.contains(&lead_minutes)
+    }
+
+    /// Toggles `lead_minutes` in `before_due_minutes` while preserving ascending order.
+    pub fn toggle_before_due_lead(&mut self, lead_minutes: u32) {
+        if let Some(pos) = self
+            .before_due_minutes
+            .iter()
+            .position(|&m| m == lead_minutes)
+        {
+            self.before_due_minutes.remove(pos);
+        } else if lead_minutes > 0 {
+            self.before_due_minutes.push(lead_minutes);
+            self.before_due_minutes = normalize_lead_minutes(&self.before_due_minutes);
+        }
+    }
+
+    /// Formats a concise Simplified Chinese summary for preferences headers and tooltips.
+    pub fn summary_zh(&self) -> String {
+        if !self.enabled {
+            return "已静音".to_string();
+        }
+        let mut parts = Vec::new();
+        let leads = normalize_lead_minutes(&self.before_due_minutes);
+        if !leads.is_empty() {
+            let joined = leads
+                .iter()
+                .map(|&m| format_reminder_lead_short(m))
+                .collect::<Vec<_>>()
+                .join("/");
+            parts.push(format!("提前 {joined}"));
+        }
+        if self.notify_on_defer {
+            parts.push("推迟到达".to_string());
+        }
+        if self.notify_on_planned {
+            parts.push("计划到达".to_string());
+        }
+        if parts.is_empty() {
+            if self.notify_at_due {
+                "仅截止时刻".to_string()
+            } else {
+                "无提醒项".to_string()
+            }
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+/// Per-task custom reminder configuration stored in `tasks.notification_offsets_json` (`OPT-28`).
+///
+/// When `tasks.notification_offsets_json` is `None` or empty, the task follows
+/// [`GlobalReminderPrefs`]. When present, this struct defines per-task custom rules or muting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskNotificationConfig {
+    /// When `true`, all local reminders for this task are muted.
+    #[serde(default)]
+    pub muted: bool,
+    /// Custom lead times in minutes before `effective_due_at`, e.g. `[15, 60, 1440]`.
+    #[serde(default)]
+    pub before_due_minutes: Vec<u32>,
+    /// Trigger a reminder when `effective_due_at` is reached / overdue.
+    #[serde(default = "default_reminder_true")]
+    pub notify_at_due: bool,
+    /// Trigger a reminder when `effective_defer_at` arrives (task becomes available).
+    #[serde(default)]
+    pub notify_on_defer: bool,
+    /// Trigger a reminder when `effective_planned_at` arrives.
+    #[serde(default)]
+    pub notify_on_planned: bool,
+}
+
+impl Default for TaskNotificationConfig {
+    fn default() -> Self {
+        Self::from_global(&GlobalReminderPrefs::default())
+    }
+}
+
+impl TaskNotificationConfig {
+    /// Copies the active strategy from [`GlobalReminderPrefs`] as a per-task starting point.
+    pub fn from_global(prefs: &GlobalReminderPrefs) -> Self {
+        Self {
+            muted: false,
+            before_due_minutes: normalize_lead_minutes(&prefs.before_due_minutes),
+            notify_at_due: prefs.notify_at_due,
+            notify_on_defer: prefs.notify_on_defer,
+            notify_on_planned: prefs.notify_on_planned,
+        }
+    }
+
+    /// Creates a muted per-task reminder configuration.
+    pub fn muted() -> Self {
+        Self {
+            muted: true,
+            before_due_minutes: Vec::new(),
+            notify_at_due: false,
+            notify_on_defer: false,
+            notify_on_planned: false,
+        }
+    }
+
+    /// Returns a normalized copy with sorted, deduplicated positive `before_due_minutes`.
+    pub fn normalized(&self) -> Self {
+        Self {
+            muted: self.muted,
+            before_due_minutes: normalize_lead_minutes(&self.before_due_minutes),
+            notify_at_due: self.notify_at_due,
+            notify_on_defer: self.notify_on_defer,
+            notify_on_planned: self.notify_on_planned,
+        }
+    }
+
+    /// Returns `true` when `lead_minutes` is enabled for this task.
+    pub fn has_before_due_lead(&self, lead_minutes: u32) -> bool {
+        self.before_due_minutes.contains(&lead_minutes)
+    }
+
+    /// Toggles `lead_minutes` in `before_due_minutes`.
+    pub fn toggle_before_due_lead(&mut self, lead_minutes: u32) {
+        self.muted = false;
+        if let Some(pos) = self
+            .before_due_minutes
+            .iter()
+            .position(|&m| m == lead_minutes)
+        {
+            self.before_due_minutes.remove(pos);
+        } else if lead_minutes > 0 {
+            self.before_due_minutes.push(lead_minutes);
+            self.before_due_minutes = normalize_lead_minutes(&self.before_due_minutes);
+        }
+    }
+
+    /// Lossily parses `tasks.notification_offsets_json`, returning `None` when unset/empty/null
+    /// (indicating "follow global default").
+    pub fn from_json_opt(raw: Option<&str>) -> Option<Self> {
+        let trimmed = raw?.trim();
+        if trimmed.is_empty() || trimmed == "null" {
+            return None;
+        }
+        serde_json::from_str::<Self>(trimmed)
+            .ok()
+            .map(|cfg| cfg.normalized())
+    }
+
+    /// Serializes this normalized configuration to compact JSON for `tasks.notification_offsets_json`.
+    pub fn to_json_string(&self) -> Result<String, CoreError> {
+        Ok(serde_json::to_string(&self.normalized())?)
+    }
+
+    /// Formats a concise Simplified Chinese summary for inspector headers and badges.
+    pub fn summary_zh(&self) -> String {
+        if self.muted {
+            return "已静音".to_string();
+        }
+        let mut parts = Vec::new();
+        let leads = normalize_lead_minutes(&self.before_due_minutes);
+        if !leads.is_empty() {
+            let joined = leads
+                .iter()
+                .map(|&m| format_reminder_lead_short(m))
+                .collect::<Vec<_>>()
+                .join("/");
+            parts.push(format!("提前 {joined}"));
+        }
+        if self.notify_on_defer {
+            parts.push("推迟到达".to_string());
+        }
+        if self.notify_on_planned {
+            parts.push("计划到达".to_string());
+        }
+        if parts.is_empty() {
+            if self.notify_at_due {
+                "仅截止时刻".to_string()
+            } else {
+                "无提醒项".to_string()
+            }
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
+/// Fine-grained local reminder trigger classification (`OPT-28`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReminderTriggerKind {
+    /// Task's `effective_planned_at` has arrived.
+    PlannedArrived,
+    /// Task's `effective_defer_at` has arrived (task is now available).
+    DeferAvailable,
+    /// Task's `effective_due_at` is within `lead_minutes` of `now_local` (still in the future).
+    BeforeDue { lead_minutes: u32 },
+    /// Task reached or passed its `effective_due_at`.
+    DueOrOverdue,
+}
+
+impl ReminderTriggerKind {
+    /// Stable token embedded in persistent deduplication fingerprints.
+    pub fn fingerprint_tag(self) -> String {
+        match self {
+            Self::PlannedArrived => "planned_arrived".to_string(),
+            Self::DeferAvailable => "defer_available".to_string(),
+            Self::BeforeDue { lead_minutes } => format!("before_due_{lead_minutes}m"),
+            Self::DueOrOverdue => "due_or_overdue".to_string(),
+        }
+    }
+
+    /// Formats a clear Simplified Chinese desktop notification headline (`OPT-28`).
+    pub fn headline_zh(self, task_title: &str) -> String {
+        match self {
+            Self::BeforeDue { lead_minutes } => format!(
+                "⏰ {}后截止：{task_title}",
+                format_reminder_lead_zh(lead_minutes)
+            ),
+            Self::DueOrOverdue => format!("🔴 已到期：{task_title}"),
+            Self::DeferAvailable => format!("🟢 已达推迟时间，现在可做：{task_title}"),
+            Self::PlannedArrived => format!("📅 今日计划事项：{task_title}"),
+        }
+    }
+
+    /// Maps into the legacy two-tier [`DueNotificationKind`] for backwards-compatible banner UI.
+    pub const fn to_due_notification_kind(self) -> DueNotificationKind {
+        match self {
+            Self::DueOrOverdue => DueNotificationKind::DueOrOverdue,
+            Self::BeforeDue { .. } | Self::DeferAvailable | Self::PlannedArrived => {
+                DueNotificationKind::DueSoon
+            }
+        }
+    }
+}
+
+/// Deduplicated fine-grained local reminder payload (`OPT-28`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReminderNotification {
+    pub task_id: Uuid,
+    pub task_title: String,
+    pub project_title: Option<String>,
+    /// The schedule timestamp that triggered this reminder (`effective_due_at`, `effective_defer_at`,
+    /// or `effective_planned_at`).
+    pub trigger_time: FloatingLocalDateTime,
+    pub trigger_kind: ReminderTriggerKind,
+    /// Persistent deduplication fingerprint (`<task_id>|<trigger_time>|<trigger_tag>`).
+    pub fingerprint: String,
+}

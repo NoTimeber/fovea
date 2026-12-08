@@ -15,7 +15,10 @@ use cpui::accesskit::Role;
 use cpui::{
     Appearance, Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
 };
-use fovea_core::DEFAULT_REVIEW_INTERVAL_DAYS;
+use fovea_core::{
+    DEFAULT_REVIEW_INTERVAL_DAYS, GlobalReminderPrefs, STANDARD_REMINDER_LEAD_MINUTES,
+    format_reminder_lead_short, format_reminder_lead_zh,
+};
 
 use crate::cleanup_grace::CleanUpMode;
 use crate::global_hotkey::HotkeyCombo;
@@ -241,6 +244,10 @@ pub struct PreferencesPanelState {
     pub hotkey_error: Option<String>,
     /// Post-completion grace / Clean Up behavior (`OPT-02`).
     pub cleanup_mode: CleanUpMode,
+    /// Workspace-wide fine-grained reminder defaults (`OPT-28`).
+    pub reminder_prefs: GlobalReminderPrefs,
+    /// Deferred reminder preference actions drained via [`Self::take_reminder_actions`] (`OPT-28`).
+    pub pending_reminder_actions: Vec<PreferencesReminderAction>,
 }
 
 impl Default for PreferencesPanelState {
@@ -287,6 +294,8 @@ impl PreferencesPanelState {
             hotkey_was_focused: false,
             hotkey_error: None,
             cleanup_mode: CleanUpMode::default(),
+            reminder_prefs: GlobalReminderPrefs::default(),
+            pending_reminder_actions: Vec::new(),
         }
     }
 
@@ -299,6 +308,23 @@ impl PreferencesPanelState {
     /// Synchronizes [`CleanUpMode`] from host-persisted settings.
     pub fn sync_cleanup_mode(&mut self, cleanup_mode: CleanUpMode) {
         self.cleanup_mode = cleanup_mode;
+    }
+
+    /// Sets the initial [`GlobalReminderPrefs`] (`OPT-28`).
+    pub fn with_reminder_prefs(mut self, reminder_prefs: GlobalReminderPrefs) -> Self {
+        self.reminder_prefs = reminder_prefs.normalized();
+        self
+    }
+
+    /// Synchronizes [`GlobalReminderPrefs`] from host-persisted settings (`OPT-28`).
+    pub fn sync_reminder_prefs(&mut self, reminder_prefs: GlobalReminderPrefs) {
+        self.reminder_prefs = reminder_prefs.normalized();
+    }
+
+    /// Drains all pending reminder preference updates emitted during [`render_preferences_panel`]
+    /// (`OPT-28`).
+    pub fn take_reminder_actions(&mut self) -> Vec<PreferencesReminderAction> {
+        std::mem::take(&mut self.pending_reminder_actions)
     }
 
     /// Synchronizes state from host-persisted settings without clobbering any actively focused
@@ -363,6 +389,17 @@ pub enum PreferencesAction {
     ResetGlobalHotkeyDefault,
     /// User updated the post-completion grace / Clean Up behavior (`OPT-02`).
     SetCleanUpMode(CleanUpMode),
+}
+
+/// Typed deferred reminder preference action emitted by the "通知与提醒" card (`OPT-28`).
+///
+/// Queued on [`PreferencesPanelState::pending_reminder_actions`] and drained via
+/// [`PreferencesPanelState::take_reminder_actions`] so existing [`PreferencesAction`] matches
+/// stay 100% compatible while Wave 4C wires SQLite persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreferencesReminderAction {
+    /// Persist updated workspace-wide fine-grained reminder defaults.
+    SetGlobalReminderPrefs(GlobalReminderPrefs),
 }
 
 // ---------------------------------------------------------------------------
@@ -494,6 +531,13 @@ pub(crate) fn render_preferences_panel_with_palette(
         // Section 4: F-03 Global Quick-Entry Hotkey
         // -------------------------------------------------------------------
         render_global_hotkey_section(ui, palette, accent, state, &mut actions);
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // -------------------------------------------------------------------
+        // Section 5: OPT-28 Fine-Grained Local Notifications & Reminders
+        // -------------------------------------------------------------------
+        render_reminders_section(ui, palette, accent, state);
     });
 
     actions
@@ -1017,6 +1061,133 @@ fn render_global_hotkey_section(
                     }
                 });
             });
+    });
+}
+
+fn render_reminders_section(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    accent: Color,
+    state: &mut PreferencesPanelState,
+) {
+    let summary = state.reminder_prefs.summary_zh();
+    let enabled = state.reminder_prefs.enabled;
+
+    ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+        // Section header
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .justify_between()
+            .items_center()
+            .gap(8)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(5)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Bell).size(13).text_color(if enabled {
+                            accent
+                        } else {
+                            palette.text_muted
+                        });
+                        ui.text("通知与提醒")
+                            .w_fill()
+                            .text_size(12)
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .truncate();
+                    });
+                ui.row().items_center().layout_priority(1.0).children(|ui| {
+                    ui.text(&summary)
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(if enabled { accent } else { palette.text_muted });
+                });
+            });
+
+        // Master enable switch + default trigger toggles
+        ui.flow().w_fill().min_w(0).gap(5).children(|ui| {
+            let master_label = if enabled {
+                "本地提醒：已开启"
+            } else {
+                "本地提醒：已关闭"
+            };
+            if preset_pill_button(
+                ui,
+                palette,
+                master_label,
+                "全局本地提醒开关",
+                "开启或关闭全局默认本地桌面提醒（单任务仍可自定义覆写）",
+                enabled,
+                accent,
+            ) {
+                state.reminder_prefs.enabled = !state.reminder_prefs.enabled;
+                state.pending_reminder_actions.push(
+                    PreferencesReminderAction::SetGlobalReminderPrefs(
+                        state.reminder_prefs.normalized(),
+                    ),
+                );
+            }
+
+            if enabled {
+                for &lead in &STANDARD_REMINDER_LEAD_MINUTES {
+                    let short = format_reminder_lead_short(lead);
+                    let label = format!("截止前 {short}");
+                    let zh = format_reminder_lead_zh(lead);
+                    let aria = format!("默认提醒：提前 {zh}");
+                    let tip = format!("默认在任务截止前 {zh} 触发本地提醒");
+                    let selected = state.reminder_prefs.has_before_due_lead(lead);
+                    if preset_pill_button(ui, palette, &label, &aria, &tip, selected, accent) {
+                        state.reminder_prefs.toggle_before_due_lead(lead);
+                        state.pending_reminder_actions.push(
+                            PreferencesReminderAction::SetGlobalReminderPrefs(
+                                state.reminder_prefs.normalized(),
+                            ),
+                        );
+                    }
+                }
+
+                let defer_selected = state.reminder_prefs.notify_on_defer;
+                if preset_pill_button(
+                    ui,
+                    palette,
+                    "推迟到达",
+                    "默认提醒：推迟到达",
+                    "任务达到推迟时间变为可执行时触发本地提醒",
+                    defer_selected,
+                    accent,
+                ) {
+                    state.reminder_prefs.notify_on_defer = !state.reminder_prefs.notify_on_defer;
+                    state.pending_reminder_actions.push(
+                        PreferencesReminderAction::SetGlobalReminderPrefs(
+                            state.reminder_prefs.normalized(),
+                        ),
+                    );
+                }
+
+                let planned_selected = state.reminder_prefs.notify_on_planned;
+                if preset_pill_button(
+                    ui,
+                    palette,
+                    "计划到达",
+                    "默认提醒：计划到达",
+                    "任务达到计划日期时间时触发本地提醒",
+                    planned_selected,
+                    accent,
+                ) {
+                    state.reminder_prefs.notify_on_planned =
+                        !state.reminder_prefs.notify_on_planned;
+                    state.pending_reminder_actions.push(
+                        PreferencesReminderAction::SetGlobalReminderPrefs(
+                            state.reminder_prefs.normalized(),
+                        ),
+                    );
+                }
+            }
+        });
     });
 }
 
@@ -2366,5 +2537,113 @@ mod tests {
                 DEFAULT_NEW_PROJECT_REVIEW_DAYS
             )))
         );
+    }
+
+    #[test]
+    fn opt28_preferences_offscreen_reminders_card_toggles_and_actions() {
+        use fovea_core::{
+            GlobalReminderPrefs, REMINDER_LEAD_1D, REMINDER_LEAD_1H, REMINDER_LEAD_15M,
+        };
+
+        use super::PreferencesReminderAction;
+
+        let mut ctx = new_headless_context(Theme::light());
+        let mut target = Offscreen::new(400.0, 1020.0, 1.0).expect("offscreen init");
+        let state = PreferencesPanelState::default().with_reminder_prefs(GlobalReminderPrefs {
+            enabled: true,
+            before_due_minutes: vec![REMINDER_LEAD_15M],
+            notify_at_due: true,
+            notify_on_defer: false,
+            notify_on_planned: false,
+        });
+        let mut app = PreferencesHarness::new(PREFERENCES_PANEL_WIDTH, state);
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        assert!(has_label_text(&ctx, "通知与提醒"));
+
+        // Toggle +1h, +1d, defer arrival, planned arrival.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "默认提醒：提前 1 小时",
+        );
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "默认提醒：提前 1 天",
+        );
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "默认提醒：推迟到达",
+        );
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "默认提醒：计划到达",
+        );
+
+        let emitted = app.state.take_reminder_actions();
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(
+            emitted.last(),
+            Some(&PreferencesReminderAction::SetGlobalReminderPrefs(
+                GlobalReminderPrefs {
+                    enabled: true,
+                    before_due_minutes: vec![REMINDER_LEAD_15M, REMINDER_LEAD_1H, REMINDER_LEAD_1D],
+                    notify_at_due: true,
+                    notify_on_defer: true,
+                    notify_on_planned: true,
+                }
+            ))
+        );
+
+        // Toggle master switch off -> hides individual trigger pills and persists enabled=false.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "全局本地提醒开关",
+        );
+        assert!(!app.state.reminder_prefs.enabled);
+        let master_actions = app.state.take_reminder_actions();
+        assert!(matches!(
+            master_actions.last(),
+            Some(PreferencesReminderAction::SetGlobalReminderPrefs(p)) if !p.enabled
+        ));
+    }
+
+    #[test]
+    fn opt28_preferences_offscreen_150_dpi_light_dark_and_30_frame_steady_state() {
+        for theme in [Theme::light(), Theme::dark()] {
+            let mut ctx = new_headless_context(theme);
+            let mut target = Offscreen::new(400.0, 1080.0, 1.5).expect("150% DPI offscreen");
+            let mut app =
+                PreferencesHarness::new(PREFERENCES_PANEL_WIDTH, PreferencesPanelState::default());
+            for _ in 0..8 {
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(out.drawn);
+                if !out.repaint {
+                    break;
+                }
+            }
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(out.drawn);
+                assert!(
+                    !out.repaint,
+                    "frame #{frame_idx}: Preferences panel with 通知与提醒 at 150% DPI must settle"
+                );
+            }
+        }
     }
 }
