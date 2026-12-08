@@ -572,17 +572,22 @@ impl PerspectiveUiModel {
         due_soon_days: u32,
         selected_task_id: Option<Uuid>,
     ) -> Self {
+        let allow_hierarchy = perspective_allows_hierarchy(&active_spec);
         let groups = result
             .groups
             .iter()
             .map(|group| {
-                PerspectiveGroupView::from_core_group(
+                let mut view = PerspectiveGroupView::from_core_group(
                     group,
                     tasks,
                     project_paths,
                     now_local,
                     due_soon_days,
-                )
+                );
+                if allow_hierarchy {
+                    reorder_group_rows_preorder(&mut view.tasks);
+                }
+                view
             })
             .collect();
         let rule_summary = format_rule_summary_zh(&active_spec.rule, project_paths, tag_names);
@@ -939,6 +944,71 @@ pub fn filter_visible_perspective_group_indices(
     }
 
     out
+}
+
+/// Stably reorders `rows` into parent-before-child DFS pre-order while preserving the original
+/// relative order among roots and among siblings (`OPT-25`).
+///
+/// Necessary because `list_workspace_tasks_at` queries `ORDER BY sort_key, created_at, id` across
+/// sibling levels where both a parent and its first child share `sort_key = "n"`.
+pub fn reorder_group_rows_preorder(rows: &mut Vec<PerspectiveTaskRow>) {
+    if rows.len() <= 1 || !rows.iter().any(|r| r.parent_task_id.is_some()) {
+        return;
+    }
+
+    let present: HashSet<Uuid> = rows.iter().map(|r| r.task_id).collect();
+    let mut children_by_parent: HashMap<Uuid, Vec<usize>> = HashMap::new();
+    let mut roots: Vec<usize> = Vec::with_capacity(rows.len());
+
+    for (idx, row) in rows.iter().enumerate() {
+        if let Some(pid) = row.parent_task_id
+            && pid != row.task_id
+            && present.contains(&pid)
+        {
+            children_by_parent.entry(pid).or_default().push(idx);
+        } else {
+            roots.push(idx);
+        }
+    }
+
+    if children_by_parent.is_empty() {
+        return;
+    }
+
+    let mut order: Vec<usize> = Vec::with_capacity(rows.len());
+    let mut visited = vec![false; rows.len()];
+    let mut stack: Vec<usize> = Vec::with_capacity(rows.len());
+
+    for &root_idx in roots.iter().rev() {
+        stack.push(root_idx);
+    }
+    while let Some(idx) = stack.pop() {
+        if visited[idx] {
+            continue;
+        }
+        visited[idx] = true;
+        order.push(idx);
+        let tid = rows[idx].task_id;
+        if let Some(children) = children_by_parent.get(&tid) {
+            for &child_idx in children.iter().rev() {
+                if !visited[child_idx] {
+                    stack.push(child_idx);
+                }
+            }
+        }
+    }
+    for (idx, was_visited) in visited.iter().enumerate() {
+        if !was_visited {
+            order.push(idx);
+        }
+    }
+
+    let mut slots: Vec<Option<PerspectiveTaskRow>> = rows.drain(..).map(Some).collect();
+    for idx in order {
+        if let Some(row) = slots[idx].take() {
+            rows.push(row);
+        }
+    }
 }
 
 /// Computes safe per-row visual nesting depth within a perspective group so filtered-out parents
