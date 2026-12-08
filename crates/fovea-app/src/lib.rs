@@ -26,6 +26,7 @@ pub mod nav_layout;
 pub mod note_links;
 pub mod notifier;
 mod outline;
+pub mod outline_clipboard;
 pub mod paths;
 pub mod perspective_editor;
 pub mod perspective_ui;

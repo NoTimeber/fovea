@@ -5,6 +5,7 @@
 //! and orthogonal task state / attribute inheritance types.
 
 pub mod models;
+pub mod outline_text;
 pub mod perspective;
 pub mod repeat;
 pub mod sort_key;
