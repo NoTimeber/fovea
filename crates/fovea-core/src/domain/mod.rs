@@ -39,8 +39,9 @@ pub use state::{
     compute_project_urgency, compute_task_urgency, evaluate_container_tasks,
 };
 pub use time::{
-    FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind, ScheduleQuickOffset, UtcTimestamp,
-    apply_quick_offset, normalize_defer_at, normalize_due_at, normalize_schedule_time,
+    DefaultClockPolicy, FloatingLocalDateTime, LocalDateTimeSpec, ScheduleKind,
+    ScheduleQuickOffset, UtcTimestamp, apply_quick_offset, format_smart_datetime_preview,
+    normalize_defer_at, normalize_due_at, normalize_schedule_time, parse_smart_datetime,
 };
 
 /// Splits a search query into lowercased, whitespace-delimited tokens (Unicode & CJK safe).

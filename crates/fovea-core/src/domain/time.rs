@@ -14,7 +14,7 @@ use std::str::FromStr;
 
 use chrono::{
     DateTime, Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, SecondsFormat, TimeDelta,
-    Timelike, Utc,
+    Timelike, Utc, Weekday,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
@@ -404,6 +404,777 @@ pub fn normalize_schedule_time(
     kind: ScheduleKind,
 ) -> CoreResult<FloatingLocalDateTime> {
     FloatingLocalDateTime::parse(input, Some(kind))
+}
+
+/// Default wall-clock policy applied by [`parse_smart_datetime`] when an expression
+/// specifies a calendar date without an explicit time of day (and is not a relative
+/// hour offset such as `+4h` or `3小时后`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DefaultClockPolicy {
+    /// Defer date default wall-clock time (`00:00`).
+    DeferStartOfDay,
+    /// Due date default wall-clock time (`23:59`).
+    DueEndOfDay,
+    /// Preserve an existing wall-clock time (normalized to minute precision).
+    PreserveTime(NaiveTime),
+}
+
+impl DefaultClockPolicy {
+    /// Returns the default clock policy for a [`ScheduleKind`] with no existing timestamp.
+    pub const fn for_kind(kind: ScheduleKind) -> Self {
+        match kind {
+            ScheduleKind::Defer => Self::DeferStartOfDay,
+            ScheduleKind::Due => Self::DueEndOfDay,
+        }
+    }
+
+    /// Resolves the `(hour, minute)` wall-clock time implied by this policy.
+    pub fn resolve_hour_minute(self) -> (u32, u32) {
+        match self {
+            Self::DeferStartOfDay => (0, 0),
+            Self::DueEndOfDay => (23, 59),
+            Self::PreserveTime(time) => (time.hour(), time.minute()),
+        }
+    }
+}
+
+/// Parses a natural-language, shorthand, relaxed numeric, or canonical floating local
+/// date/time expression relative to `now`.
+///
+/// # Supported syntax
+/// - **Canonical & relaxed numeric dates**: `YYYY-MM-DD`, `YYYY/M/D`, `YYYY-M-D`, `YYYY.M.D`,
+///   and year-omitted `M/D` or `M-D` (resolved in `now.date().year()`).
+/// - **Time-only inputs**: `HH:MM`, `H:MM`, `9am`, `6:30pm` (applied to `now.date()`).
+/// - **Chinese natural expressions**:
+///   - Days: `今天`/`今日`, `明天`/`明日`, `后天`, `大后天`, `昨天`/`昨日`
+///   - Weekdays: `周一`..`周日` / `星期一`..`星期日`/`星期天` (strictly upcoming `1..=7` days),
+///     `本周一`..`本周日` (current ISO week), `下周一`..`下周日` (next ISO week)
+///   - Periods: `下周` (`+7d`), `下个月`/`下月` (month-end clamped), `月底`/`本月月底`,
+///     `下月底`, `年底`
+///   - Relative offsets: `+N天`/`N天后`, `+N周`/`N周后`, `+N个月`/`N月后`, `+N小时`/`N小时后`
+/// - **English & GTD shorthands (case-insensitive)**:
+///   - Days: `tod`/`today`, `tmr`/`tom`/`tomorrow`, `yd`/`yesterday`
+///   - Weekdays: `mon`..`sun` (strictly upcoming `1..=7` days; if today is already that weekday,
+///     advances by 7 days), `this <weekday>` (current ISO week), `next <weekday>` (next ISO week)
+///   - Periods: `nw`/`next week`, `nm`/`next month`, `eow` (Sunday of current ISO week),
+///     `eom` (last day of current month), `eoy` (`YYYY-12-31`)
+///   - Relative offsets: `+Nd`/`Nd`, `+Nw`/`Nw`, `+Nm`/`Nm`, `+Nh`/`Nh`
+/// - **Optional trailing wall-clock time**: any date expression may be followed by whitespace
+///   (or `T` for numeric dates) and a time token such as `18:00`, `9:30`, `9am`, or `6:30pm`.
+///   Relative hour offsets (`+4h`, `4h`, `+2小时`, `2小时后`) directly add hours to `now`
+///   and are never overridden by `clock_policy`.
+pub fn parse_smart_datetime(
+    input: &str,
+    now: NaiveDateTime,
+    clock_policy: DefaultClockPolicy,
+) -> CoreResult<FloatingLocalDateTime> {
+    let normalized = normalize_smart_input(input);
+    if normalized.is_empty() {
+        return Err(CoreError::Validation(
+            "smart date-time input must not be empty".to_string(),
+        ));
+    }
+
+    // 1. Relative hour offsets (+Nh, Nh, +N小时, N小时后) shift `now` directly.
+    if let Some(hour_result) = parse_relative_hour_offset(&normalized, now) {
+        return hour_result;
+    }
+
+    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    if tokens.is_empty() {
+        return Err(CoreError::Validation(
+            "smart date-time input must not be empty".to_string(),
+        ));
+    }
+
+    // 2. Standalone wall-clock time (`HH:MM`, `H:MM`, `9am`, `6:30pm`, `9 am`) applies to today.
+    if tokens.len() == 1
+        && let Some((hour, minute)) = parse_time_token(tokens[0])
+    {
+        return FloatingLocalDateTime::from_date_and_time(now.date(), hour, minute);
+    }
+    if tokens.len() == 2
+        && (tokens[1].eq_ignore_ascii_case("am") || tokens[1].eq_ignore_ascii_case("pm"))
+    {
+        let merged = format!("{}{}", tokens[0], tokens[1]);
+        if let Some((hour, minute)) = parse_time_token(&merged) {
+            return FloatingLocalDateTime::from_date_and_time(now.date(), hour, minute);
+        }
+    }
+
+    // 3. Single-token ISO `T`-separated numeric date-time (e.g. `2026-12-10T14:30`).
+    if tokens.len() == 1
+        && tokens[0].as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && let Some(t_idx) = tokens[0].find(['T', 't'])
+    {
+        let date_part = &tokens[0][..t_idx];
+        let time_part = &tokens[0][t_idx + 1..];
+        let date = parse_numeric_date(date_part, now.date()).ok_or_else(|| {
+            CoreError::Validation(format!("invalid date in smart input '{normalized}'"))
+        })??;
+        let (hour, minute) = parse_time_token(time_part).ok_or_else(|| {
+            CoreError::Validation(format!("invalid local time in smart input '{normalized}'"))
+        })?;
+        return FloatingLocalDateTime::from_date_and_time(date, hour, minute);
+    }
+
+    // 4. Optional trailing time suffix after a date expression.
+    let (date_tokens, explicit_time) = split_trailing_time(&tokens);
+    let date = parse_date_expression(date_tokens, now.date(), &normalized)?;
+    let (hour, minute) = explicit_time.unwrap_or_else(|| clock_policy.resolve_hour_minute());
+    FloatingLocalDateTime::from_date_and_time(date, hour, minute)
+}
+
+/// Formats a parsed local schedule timestamp into a concise Chinese live-preview label
+/// suitable for rendering beneath schedule input fields (e.g. `"→ 2026-12-11 周五 18:00"`).
+pub fn format_smart_datetime_preview(parsed: NaiveDateTime, now: NaiveDateTime) -> String {
+    let _ = now;
+    let weekday = chinese_weekday_short(parsed.weekday());
+    format!(
+        "→ {} {} {:02}:{:02}",
+        parsed.format("%Y-%m-%d"),
+        weekday,
+        parsed.hour(),
+        parsed.minute(),
+    )
+}
+
+const fn chinese_weekday_short(weekday: Weekday) -> &'static str {
+    match weekday {
+        Weekday::Mon => "周一",
+        Weekday::Tue => "周二",
+        Weekday::Wed => "周三",
+        Weekday::Thu => "周四",
+        Weekday::Fri => "周五",
+        Weekday::Sat => "周六",
+        Weekday::Sun => "周日",
+    }
+}
+
+fn normalize_smart_input(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.trim().chars() {
+        match ch {
+            '\u{3000}' => out.push(' '),
+            '：' => out.push(':'),
+            '＋' => out.push('+'),
+            '／' => out.push('/'),
+            other => out.push(other),
+        }
+    }
+    out.trim().to_string()
+}
+
+fn split_trailing_time<'a>(tokens: &'a [&'a str]) -> (&'a [&'a str], Option<(u32, u32)>) {
+    let len = tokens.len();
+    if len >= 3
+        && (tokens[len - 1].eq_ignore_ascii_case("am")
+            || tokens[len - 1].eq_ignore_ascii_case("pm"))
+    {
+        let merged = format!("{}{}", tokens[len - 2], tokens[len - 1]);
+        if let Some(hm) = parse_time_token(&merged) {
+            return (&tokens[..len - 2], Some(hm));
+        }
+    }
+    if len >= 2
+        && let Some(hm) = parse_time_token(tokens[len - 1])
+    {
+        return (&tokens[..len - 1], Some(hm));
+    }
+    (tokens, None)
+}
+
+fn parse_time_token(token: &str) -> Option<(u32, u32)> {
+    let trimmed = token.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('+')
+        || trimmed.contains('-')
+        || trimmed.contains('Z')
+        || trimmed.contains('z')
+    {
+        return None;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.ends_with("am") || lower.ends_with("pm") {
+        let is_pm = lower.ends_with("pm");
+        let core = &lower[..lower.len() - 2];
+        if core.is_empty() {
+            return None;
+        }
+        let (hour12, minute) = if let Some((h_str, m_str)) = core.split_once(':') {
+            if !(1..=2).contains(&h_str.len())
+                || m_str.len() != 2
+                || !h_str.bytes().all(|b| b.is_ascii_digit())
+                || !m_str.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            (h_str.parse::<u32>().ok()?, m_str.parse::<u32>().ok()?)
+        } else {
+            if !(1..=2).contains(&core.len()) || !core.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            (core.parse::<u32>().ok()?, 0)
+        };
+
+        if !(1..=12).contains(&hour12) || minute >= 60 {
+            return None;
+        }
+        let hour24 = match (hour12, is_pm) {
+            (12, false) => 0,
+            (12, true) => 12,
+            (h, false) => h,
+            (h, true) => h + 12,
+        };
+        return Some((hour24, minute));
+    }
+
+    let mut parts = trimmed.split(':');
+    let h_str = parts.next()?;
+    let m_str = parts.next()?;
+    let s_opt = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if !(1..=2).contains(&h_str.len())
+        || m_str.len() != 2
+        || !h_str.bytes().all(|b| b.is_ascii_digit())
+        || !m_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let hour: u32 = h_str.parse().ok()?;
+    let minute: u32 = m_str.parse().ok()?;
+    let second: u32 = if let Some(s_str) = s_opt {
+        if s_str.len() != 2 || !s_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s_str.parse().ok()?
+    } else {
+        0
+    };
+    NaiveTime::from_hms_opt(hour, minute, second)?;
+    Some((hour, minute))
+}
+
+fn parse_relative_hour_offset(
+    normalized: &str,
+    now: NaiveDateTime,
+) -> Option<CoreResult<FloatingLocalDateTime>> {
+    let compact: String = normalized
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    let digits = if let Some(rest) = compact.strip_prefix('+') {
+        rest.strip_suffix("小时后")
+            .or_else(|| rest.strip_suffix("小时"))
+            .or_else(|| rest.strip_suffix('h'))
+    } else {
+        compact
+            .strip_suffix("小时后")
+            .or_else(|| compact.strip_suffix('h'))
+    }?;
+
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let hours: i64 = match digits.parse() {
+        Ok(v) => v,
+        Err(_) => {
+            return Some(Err(CoreError::Validation(format!(
+                "relative hour offset out of range in '{normalized}'"
+            ))));
+        }
+    };
+    let delta = match TimeDelta::try_hours(hours) {
+        Some(d) => d,
+        None => {
+            return Some(Err(CoreError::Validation(format!(
+                "relative hour offset out of range in '{normalized}'"
+            ))));
+        }
+    };
+    let target = match now.checked_add_signed(delta) {
+        Some(dt) => dt,
+        None => {
+            return Some(Err(CoreError::Validation(format!(
+                "date-time overflow applying +{hours} hours to {now}"
+            ))));
+        }
+    };
+    Some(FloatingLocalDateTime::from_date_and_time(
+        target.date(),
+        target.hour(),
+        target.minute(),
+    ))
+}
+
+fn parse_date_expression(
+    tokens: &[&str],
+    today: NaiveDate,
+    full_input: &str,
+) -> CoreResult<NaiveDate> {
+    if tokens.is_empty() {
+        return Err(CoreError::Validation(format!(
+            "missing date expression in '{full_input}'"
+        )));
+    }
+
+    // Single-token numeric date (`YYYY-MM-DD`, `YYYY/M/D`, `YYYY-M-D`, `YYYY.M.D`, `M/D`, `M-D`).
+    if tokens.len() == 1
+        && let Some(numeric_result) = parse_numeric_date(tokens[0], today)
+    {
+        return numeric_result;
+    }
+
+    // Two-word English expressions (`next week`, `next month`, `next <weekday>`, `this <weekday>`).
+    if tokens.len() == 2 {
+        let first = tokens[0].to_ascii_lowercase();
+        let second = tokens[1].to_ascii_lowercase();
+        if first == "next" {
+            if second == "week" {
+                return add_days_checked(today, 7);
+            }
+            if second == "month" {
+                return add_months_checked(today, 1);
+            }
+            if let Some(wd) = parse_en_weekday(&second) {
+                return next_week_weekday(today, wd);
+            }
+        } else if first == "this"
+            && let Some(wd) = parse_en_weekday(&second)
+        {
+            return this_week_weekday(today, wd);
+        }
+    }
+
+    // Compact expression (handles Chinese terms with optional spaces, e.g. `+3 天`, `2 个月后`).
+    let compact: String = tokens
+        .iter()
+        .flat_map(|t| t.chars())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+
+    if let Some(date) = parse_chinese_date_keyword(&compact, today) {
+        return date;
+    }
+    if let Some(date) = parse_chinese_relative_date_offset(&compact, today, full_input) {
+        return date;
+    }
+
+    if tokens.len() == 1 {
+        let lower = tokens[0].to_ascii_lowercase();
+        if let Some(date) = parse_english_date_keyword(&lower, today) {
+            return date;
+        }
+        if let Some(date) = parse_english_relative_date_offset(&lower, today, full_input) {
+            return date;
+        }
+    }
+
+    Err(CoreError::Validation(format!(
+        "unrecognized date expression '{full_input}'"
+    )))
+}
+
+fn parse_numeric_date(token: &str, today: NaiveDate) -> Option<CoreResult<NaiveDate>> {
+    let sep = if token.contains('-') {
+        '-'
+    } else if token.contains('/') {
+        '/'
+    } else if token.contains('.') {
+        '.'
+    } else {
+        return None;
+    };
+
+    // Reject mixed separators (e.g. `2026-12/5`).
+    if (sep != '-' && token.contains('-'))
+        || (sep != '/' && token.contains('/'))
+        || (sep != '.' && token.contains('.'))
+    {
+        return None;
+    }
+
+    let parts: Vec<&str> = token.split(sep).collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+
+    match parts.as_slice() {
+        [y_str, m_str, d_str] => {
+            if y_str.len() != 4
+                || !(1..=2).contains(&m_str.len())
+                || !(1..=2).contains(&d_str.len())
+            {
+                return Some(Err(CoreError::Validation(format!(
+                    "invalid numeric calendar date '{token}'"
+                ))));
+            }
+            let year: i32 = match y_str.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(CoreError::Validation(format!(
+                        "invalid year in date '{token}'"
+                    ))));
+                }
+            };
+            if let Err(err) = validate_year(year) {
+                return Some(Err(err));
+            }
+            let month: u32 = match m_str.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(CoreError::Validation(format!(
+                        "invalid month in date '{token}'"
+                    ))));
+                }
+            };
+            let day: u32 = match d_str.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(CoreError::Validation(format!(
+                        "invalid day in date '{token}'"
+                    ))));
+                }
+            };
+            Some(NaiveDate::from_ymd_opt(year, month, day).ok_or_else(|| {
+                CoreError::Validation(format!("non-existent calendar date '{token}'"))
+            }))
+        }
+        [m_str, d_str] if sep == '/' || sep == '-' => {
+            if !(1..=2).contains(&m_str.len()) || !(1..=2).contains(&d_str.len()) {
+                return Some(Err(CoreError::Validation(format!(
+                    "invalid month/day date '{token}'"
+                ))));
+            }
+            let month: u32 = match m_str.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(CoreError::Validation(format!(
+                        "invalid month in date '{token}'"
+                    ))));
+                }
+            };
+            let day: u32 = match d_str.parse() {
+                Ok(v) => v,
+                Err(_) => {
+                    return Some(Err(CoreError::Validation(format!(
+                        "invalid day in date '{token}'"
+                    ))));
+                }
+            };
+            Some(
+                NaiveDate::from_ymd_opt(today.year(), month, day).ok_or_else(|| {
+                    CoreError::Validation(format!("non-existent calendar date '{token}'"))
+                }),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn parse_chinese_date_keyword(compact: &str, today: NaiveDate) -> Option<CoreResult<NaiveDate>> {
+    match compact {
+        "今天" | "今日" => return Some(Ok(today)),
+        "明天" | "明日" => return Some(add_days_checked(today, 1)),
+        "后天" => return Some(add_days_checked(today, 2)),
+        "大后天" => return Some(add_days_checked(today, 3)),
+        "昨天" | "昨日" => return Some(add_days_checked(today, -1)),
+        "下周" | "下星期" => return Some(add_days_checked(today, 7)),
+        "下个月" | "下月" => return Some(add_months_checked(today, 1)),
+        "月底" | "本月月底" | "本月底" => {
+            return Some(end_of_month(today.year(), today.month()));
+        }
+        "下月底" | "下个月底" => return Some(next_month_end(today)),
+        "年底" | "本年底" | "今年底" => {
+            return Some(
+                NaiveDate::from_ymd_opt(today.year(), 12, 31).ok_or_else(|| {
+                    CoreError::Validation(format!("invalid year end for {}", today.year()))
+                }),
+            );
+        }
+        _ => {}
+    }
+
+    if let Some(rest) = compact
+        .strip_prefix("本周")
+        .or_else(|| compact.strip_prefix("本星期"))
+        && let Some(wd) = parse_zh_weekday_char(rest)
+    {
+        return Some(this_week_weekday(today, wd));
+    }
+
+    if let Some(rest) = compact
+        .strip_prefix("下周")
+        .or_else(|| compact.strip_prefix("下星期"))
+        && let Some(wd) = parse_zh_weekday_char(rest)
+    {
+        return Some(next_week_weekday(today, wd));
+    }
+
+    if let Some(rest) = compact
+        .strip_prefix("周")
+        .or_else(|| compact.strip_prefix("星期"))
+        && let Some(wd) = parse_zh_weekday_char(rest)
+    {
+        return Some(upcoming_weekday(today, wd));
+    }
+
+    None
+}
+
+fn parse_chinese_relative_date_offset(
+    compact: &str,
+    today: NaiveDate,
+    full_input: &str,
+) -> Option<CoreResult<NaiveDate>> {
+    let (has_plus, body) = match compact.strip_prefix('+') {
+        Some(rest) => (true, rest),
+        None => (false, compact),
+    };
+
+    enum Unit {
+        Days,
+        Weeks,
+        Months,
+    }
+
+    let (digits, unit) = if let Some(d) = body.strip_suffix("天后") {
+        (d, Unit::Days)
+    } else if has_plus && let Some(d) = body.strip_suffix('天') {
+        (d, Unit::Days)
+    } else if let Some(d) = body
+        .strip_suffix("周后")
+        .or_else(|| body.strip_suffix("星期后"))
+    {
+        (d, Unit::Weeks)
+    } else if has_plus
+        && let Some(d) = body
+            .strip_suffix('周')
+            .or_else(|| body.strip_suffix("星期"))
+    {
+        (d, Unit::Weeks)
+    } else if let Some(d) = body
+        .strip_suffix("个月后")
+        .or_else(|| body.strip_suffix("月后"))
+    {
+        (d, Unit::Months)
+    } else if has_plus
+        && let Some(d) = body
+            .strip_suffix("个月")
+            .or_else(|| body.strip_suffix('月'))
+    {
+        (d, Unit::Months)
+    } else {
+        return None;
+    };
+
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    Some(match unit {
+        Unit::Days => digits
+            .parse::<i64>()
+            .map_err(|_| {
+                CoreError::Validation(format!("day offset out of range in '{full_input}'"))
+            })
+            .and_then(|n| add_days_checked(today, n)),
+        Unit::Weeks => digits
+            .parse::<i64>()
+            .map_err(|_| {
+                CoreError::Validation(format!("week offset out of range in '{full_input}'"))
+            })
+            .and_then(|n| add_weeks_checked(today, n)),
+        Unit::Months => digits
+            .parse::<u32>()
+            .map_err(|_| {
+                CoreError::Validation(format!("month offset out of range in '{full_input}'"))
+            })
+            .and_then(|n| add_months_checked(today, n)),
+    })
+}
+
+fn parse_english_date_keyword(lower: &str, today: NaiveDate) -> Option<CoreResult<NaiveDate>> {
+    match lower {
+        "tod" | "today" => return Some(Ok(today)),
+        "tmr" | "tom" | "tomorrow" => return Some(add_days_checked(today, 1)),
+        "yd" | "yest" | "yesterday" => return Some(add_days_checked(today, -1)),
+        "nw" => return Some(add_days_checked(today, 7)),
+        "nm" => return Some(add_months_checked(today, 1)),
+        "eow" => return Some(this_week_weekday(today, Weekday::Sun)),
+        "eom" => return Some(end_of_month(today.year(), today.month())),
+        "eoy" => {
+            return Some(
+                NaiveDate::from_ymd_opt(today.year(), 12, 31).ok_or_else(|| {
+                    CoreError::Validation(format!("invalid year end for {}", today.year()))
+                }),
+            );
+        }
+        _ => {}
+    }
+
+    parse_en_weekday(lower).map(|wd| upcoming_weekday(today, wd))
+}
+
+fn parse_english_relative_date_offset(
+    lower: &str,
+    today: NaiveDate,
+    full_input: &str,
+) -> Option<CoreResult<NaiveDate>> {
+    let body = lower.strip_prefix('+').unwrap_or(lower);
+    let (digits, unit) = if let Some(d) = body.strip_suffix('d') {
+        (d, 'd')
+    } else if let Some(d) = body.strip_suffix('w') {
+        (d, 'w')
+    } else {
+        (body.strip_suffix('m')?, 'm')
+    };
+
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    Some(match unit {
+        'd' => digits
+            .parse::<i64>()
+            .map_err(|_| {
+                CoreError::Validation(format!("day offset out of range in '{full_input}'"))
+            })
+            .and_then(|n| add_days_checked(today, n)),
+        'w' => digits
+            .parse::<i64>()
+            .map_err(|_| {
+                CoreError::Validation(format!("week offset out of range in '{full_input}'"))
+            })
+            .and_then(|n| add_weeks_checked(today, n)),
+        'm' => digits
+            .parse::<u32>()
+            .map_err(|_| {
+                CoreError::Validation(format!("month offset out of range in '{full_input}'"))
+            })
+            .and_then(|n| add_months_checked(today, n)),
+        _ => unreachable!(),
+    })
+}
+
+fn parse_zh_weekday_char(s: &str) -> Option<Weekday> {
+    match s {
+        "一" => Some(Weekday::Mon),
+        "二" => Some(Weekday::Tue),
+        "三" => Some(Weekday::Wed),
+        "四" => Some(Weekday::Thu),
+        "五" => Some(Weekday::Fri),
+        "六" => Some(Weekday::Sat),
+        "日" | "天" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn parse_en_weekday(s: &str) -> Option<Weekday> {
+    match s {
+        "mon" | "monday" => Some(Weekday::Mon),
+        "tue" | "tues" | "tuesday" => Some(Weekday::Tue),
+        "wed" | "wednesday" => Some(Weekday::Wed),
+        "thu" | "thur" | "thurs" | "thursday" => Some(Weekday::Thu),
+        "fri" | "friday" => Some(Weekday::Fri),
+        "sat" | "saturday" => Some(Weekday::Sat),
+        "sun" | "sunday" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn add_days_checked(base: NaiveDate, days: i64) -> CoreResult<NaiveDate> {
+    let delta = TimeDelta::try_days(days)
+        .ok_or_else(|| CoreError::Validation(format!("day offset out of range: {days}")))?;
+    let date = base.checked_add_signed(delta).ok_or_else(|| {
+        CoreError::Validation(format!("date overflow applying +{days} days to {base}"))
+    })?;
+    validate_year(date.year())?;
+    Ok(date)
+}
+
+fn add_weeks_checked(base: NaiveDate, weeks: i64) -> CoreResult<NaiveDate> {
+    let delta = TimeDelta::try_weeks(weeks)
+        .ok_or_else(|| CoreError::Validation(format!("week offset out of range: {weeks}")))?;
+    let date = base.checked_add_signed(delta).ok_or_else(|| {
+        CoreError::Validation(format!("date overflow applying +{weeks} weeks to {base}"))
+    })?;
+    validate_year(date.year())?;
+    Ok(date)
+}
+
+fn add_months_checked(base: NaiveDate, months: u32) -> CoreResult<NaiveDate> {
+    let date = base
+        .checked_add_months(Months::new(months))
+        .ok_or_else(|| {
+            CoreError::Validation(format!("date overflow applying +{months} months to {base}"))
+        })?;
+    validate_year(date.year())?;
+    Ok(date)
+}
+
+fn end_of_month(year: i32, month: u32) -> CoreResult<NaiveDate> {
+    validate_year(year)?;
+    let day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => {
+            return Err(CoreError::Validation(format!(
+                "invalid calendar month: {month}"
+            )));
+        }
+    };
+    NaiveDate::from_ymd_opt(year, month, day)
+        .ok_or_else(|| CoreError::Validation(format!("invalid month end {year:04}-{month:02}")))
+}
+
+fn next_month_end(today: NaiveDate) -> CoreResult<NaiveDate> {
+    let first_of_this_month = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
+        .ok_or_else(|| CoreError::Validation(format!("invalid month start for {today}")))?;
+    let first_of_next_month = add_months_checked(first_of_this_month, 1)?;
+    end_of_month(first_of_next_month.year(), first_of_next_month.month())
+}
+
+fn this_week_monday(today: NaiveDate) -> CoreResult<NaiveDate> {
+    let offset = i64::from(today.weekday().num_days_from_monday());
+    let delta = TimeDelta::try_days(offset)
+        .ok_or_else(|| CoreError::Validation("weekday offset overflow".to_string()))?;
+    let monday = today.checked_sub_signed(delta).ok_or_else(|| {
+        CoreError::Validation(format!("date underflow computing week of {today}"))
+    })?;
+    validate_year(monday.year())?;
+    Ok(monday)
+}
+
+fn this_week_weekday(today: NaiveDate, target: Weekday) -> CoreResult<NaiveDate> {
+    let monday = this_week_monday(today)?;
+    add_days_checked(monday, i64::from(target.num_days_from_monday()))
+}
+
+fn next_week_weekday(today: NaiveDate, target: Weekday) -> CoreResult<NaiveDate> {
+    let monday = this_week_monday(today)?;
+    add_days_checked(monday, 7 + i64::from(target.num_days_from_monday()))
+}
+
+fn upcoming_weekday(today: NaiveDate, target: Weekday) -> CoreResult<NaiveDate> {
+    let today_idx = i64::from(today.weekday().num_days_from_monday());
+    let target_idx = i64::from(target.num_days_from_monday());
+    let delta = (target_idx - today_idx).rem_euclid(7);
+    let days = if delta == 0 { 7 } else { delta };
+    add_days_checked(today, days)
 }
 
 fn parse_strict_date(s: &str) -> CoreResult<NaiveDate> {
@@ -880,5 +1651,755 @@ mod tests {
             ),
             Err(CoreError::Validation(_))
         ));
+    }
+
+    fn sample_now_tue() -> NaiveDateTime {
+        // Tuesday, 2026-12-08 10:15:30
+        NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 15, 30)
+            .unwrap()
+    }
+
+    #[test]
+    fn smart_parse_accepts_canonical_and_relaxed_numeric_dates() {
+        let now = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("2026-12-15", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-15T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("2026/12/5", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-05T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("2026-1-5", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-01-05T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("2026.5.9 8:05", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-05-09T08:05"
+        );
+        assert_eq!(
+            parse_smart_datetime("2026-12-10T14:30:45", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-10T14:30"
+        );
+    }
+
+    #[test]
+    fn smart_parse_accepts_year_omitted_month_day_and_leap_day_checks() {
+        let now_2026 = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("12/15", now_2026, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-15T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("5-20", now_2026, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-05-20T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("12/20 08:15", now_2026, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-20T08:15"
+        );
+        assert_eq!(
+            parse_smart_datetime("5-20 9am", now_2026, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-05-20T09:00"
+        );
+        assert!(parse_smart_datetime("2/29", now_2026, DefaultClockPolicy::DueEndOfDay).is_err());
+
+        let now_2028 = NaiveDate::from_ymd_opt(2028, 1, 10)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        assert_eq!(
+            parse_smart_datetime("2/29", now_2028, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2028-02-29T23:59"
+        );
+    }
+
+    #[test]
+    fn smart_parse_time_only_inputs_apply_to_today() {
+        let now = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("18:00", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T18:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("9:05", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T09:05"
+        );
+        assert_eq!(
+            parse_smart_datetime("9am", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T09:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("6:30pm", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T18:30"
+        );
+        assert_eq!(
+            parse_smart_datetime("12am", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("12pm", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T12:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("9 am", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T09:00"
+        );
+    }
+
+    #[test]
+    fn smart_parse_chinese_relative_day_keywords() {
+        let now = sample_now_tue();
+        for (expr, expected) in [
+            ("今天", "2026-12-08T23:59"),
+            ("今日", "2026-12-08T23:59"),
+            ("明天", "2026-12-09T23:59"),
+            ("明日", "2026-12-09T23:59"),
+            ("后天", "2026-12-10T23:59"),
+            ("大后天", "2026-12-11T23:59"),
+            ("昨天", "2026-12-07T23:59"),
+            ("昨日", "2026-12-07T23:59"),
+        ] {
+            assert_eq!(
+                parse_smart_datetime(expr, now, DefaultClockPolicy::DueEndOfDay)
+                    .unwrap()
+                    .as_str(),
+                expected,
+                "failed for '{expr}'"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_parse_chinese_bare_weekdays_strictly_upcoming() {
+        // Anchor: Tuesday 2026-12-08
+        let now = sample_now_tue();
+        for (expr, expected) in [
+            ("周三", "2026-12-09T00:00"),
+            ("星期三", "2026-12-09T00:00"),
+            ("周五", "2026-12-11T00:00"),
+            ("周日", "2026-12-13T00:00"),
+            ("星期日", "2026-12-13T00:00"),
+            ("星期天", "2026-12-13T00:00"),
+            ("周一", "2026-12-14T00:00"),
+            // Same weekday as today -> strictly next week (+7d)
+            ("周二", "2026-12-15T00:00"),
+            ("星期二", "2026-12-15T00:00"),
+        ] {
+            assert_eq!(
+                parse_smart_datetime(expr, now, DefaultClockPolicy::DeferStartOfDay)
+                    .unwrap()
+                    .as_str(),
+                expected,
+                "failed for '{expr}'"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_parse_chinese_this_week_and_next_week_weekdays() {
+        // Anchor: Tuesday 2026-12-08 (ISO week: Mon 2026-12-07 .. Sun 2026-12-13)
+        let now = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("本周一", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-07T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("本周二", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-08T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("本周日", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-13T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("下周一", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-14T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("下周五", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-18T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("下周日", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-20T23:59"
+        );
+
+        // Anchor: Sunday 2026-12-13 -> 下周一 is tomorrow (Mon 2026-12-14)
+        let sunday = NaiveDate::from_ymd_opt(2026, 12, 13)
+            .unwrap()
+            .and_hms_opt(12, 0, 0)
+            .unwrap();
+        assert_eq!(
+            parse_smart_datetime("下周一", sunday, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-14T00:00"
+        );
+    }
+
+    #[test]
+    fn smart_parse_chinese_period_shortcuts() {
+        let now = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("下周", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-15T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("下个月", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-08T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("下月", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-08T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("月底", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-31T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("本月月底", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-31T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("下月底", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-31T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("年底", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-31T23:59"
+        );
+    }
+
+    #[test]
+    fn smart_parse_chinese_relative_date_offsets() {
+        let now = sample_now_tue();
+        for (expr, expected) in [
+            ("+3天", "2026-12-11T00:00"),
+            ("3天后", "2026-12-11T00:00"),
+            ("+2周", "2026-12-22T00:00"),
+            ("2周后", "2026-12-22T00:00"),
+            ("+1个月", "2027-01-08T00:00"),
+            ("1月后", "2027-01-08T00:00"),
+            ("+3 天", "2026-12-11T00:00"),
+            ("2 个月后", "2027-02-08T00:00"),
+        ] {
+            assert_eq!(
+                parse_smart_datetime(expr, now, DefaultClockPolicy::DeferStartOfDay)
+                    .unwrap()
+                    .as_str(),
+                expected,
+                "failed for '{expr}'"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_parse_english_day_shorthands_case_insensitive() {
+        let now = sample_now_tue();
+        for (expr, expected) in [
+            ("tod", "2026-12-08T23:59"),
+            ("TODAY", "2026-12-08T23:59"),
+            ("tmr", "2026-12-09T23:59"),
+            ("Tom", "2026-12-09T23:59"),
+            ("tomorrow", "2026-12-09T23:59"),
+            ("yd", "2026-12-07T23:59"),
+            ("Yesterday", "2026-12-07T23:59"),
+        ] {
+            assert_eq!(
+                parse_smart_datetime(expr, now, DefaultClockPolicy::DueEndOfDay)
+                    .unwrap()
+                    .as_str(),
+                expected,
+                "failed for '{expr}'"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_parse_english_weekdays_and_next_weekday() {
+        // Anchor: Tuesday 2026-12-08
+        let now = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("wed", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("FRI", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-11T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("mon", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-14T00:00"
+        );
+        // Same weekday -> strictly upcoming (+7d)
+        assert_eq!(
+            parse_smart_datetime("tue", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-15T00:00"
+        );
+        // `next <weekday>` explicitly resolves to next ISO week
+        assert_eq!(
+            parse_smart_datetime("next mon", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-14T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("NEXT FRI", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-18T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("next sun", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-20T23:59"
+        );
+    }
+
+    #[test]
+    fn smart_parse_english_period_shortcuts() {
+        let now = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("nw", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-15T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("next week", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-15T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("nm", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-08T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("next month", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-08T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("eow", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-13T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("EOM", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-31T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("eoy", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-31T23:59"
+        );
+    }
+
+    #[test]
+    fn smart_parse_english_relative_day_week_month_offsets() {
+        let now = sample_now_tue();
+        for (expr, expected) in [
+            ("+3d", "2026-12-11T23:59"),
+            ("3d", "2026-12-11T23:59"),
+            ("+2w", "2026-12-22T23:59"),
+            ("2W", "2026-12-22T23:59"),
+            ("+1m", "2027-01-08T23:59"),
+            ("1m", "2027-01-08T23:59"),
+        ] {
+            assert_eq!(
+                parse_smart_datetime(expr, now, DefaultClockPolicy::DueEndOfDay)
+                    .unwrap()
+                    .as_str(),
+                expected,
+                "failed for '{expr}'"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_parse_relative_hour_offsets_preserve_shifted_clock_without_policy_override() {
+        let now = sample_now_tue(); // 2026-12-08 10:15:30
+        for policy in [
+            DefaultClockPolicy::DeferStartOfDay,
+            DefaultClockPolicy::DueEndOfDay,
+            DefaultClockPolicy::PreserveTime(NaiveTime::from_hms_opt(8, 0, 0).unwrap()),
+        ] {
+            assert_eq!(
+                parse_smart_datetime("+4h", now, policy).unwrap().as_str(),
+                "2026-12-08T14:15"
+            );
+            assert_eq!(
+                parse_smart_datetime("4h", now, policy).unwrap().as_str(),
+                "2026-12-08T14:15"
+            );
+            assert_eq!(
+                parse_smart_datetime("+3小时", now, policy)
+                    .unwrap()
+                    .as_str(),
+                "2026-12-08T13:15"
+            );
+            assert_eq!(
+                parse_smart_datetime("3小时后", now, policy)
+                    .unwrap()
+                    .as_str(),
+                "2026-12-08T13:15"
+            );
+        }
+
+        // Crossing midnight into next day
+        let late = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(22, 30, 0)
+            .unwrap();
+        assert_eq!(
+            parse_smart_datetime("+4h", late, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T02:30"
+        );
+    }
+
+    #[test]
+    fn smart_parse_optional_trailing_time_24h_and_am_pm_and_fullwidth_colon() {
+        let now = sample_now_tue();
+        assert_eq!(
+            parse_smart_datetime("明天 18:00", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T18:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("明天 18：00", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T18:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("下周五 9:30", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-18T09:30"
+        );
+        assert_eq!(
+            parse_smart_datetime("+3d 14:00", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-11T14:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("tmr 9am", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T09:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("fri 6:30pm", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-11T18:30"
+        );
+        assert_eq!(
+            parse_smart_datetime("next mon 8:15", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-14T08:15"
+        );
+        assert_eq!(
+            parse_smart_datetime("next week 6:30 pm", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-15T18:30"
+        );
+    }
+
+    #[test]
+    fn smart_parse_clamps_short_months_and_handles_leap_years() {
+        let jan31_2026 = NaiveDate::from_ymd_opt(2026, 1, 31)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        assert_eq!(
+            parse_smart_datetime("下个月", jan31_2026, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-02-28T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("+1m", jan31_2026, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-02-28T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("下月底", jan31_2026, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-02-28T23:59"
+        );
+
+        let jan31_2028 = NaiveDate::from_ymd_opt(2028, 1, 31)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        assert_eq!(
+            parse_smart_datetime("下个月", jan31_2028, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2028-02-29T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("下月底", jan31_2028, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2028-02-29T23:59"
+        );
+
+        let mar31_2026 = NaiveDate::from_ymd_opt(2026, 3, 31)
+            .unwrap()
+            .and_hms_opt(9, 0, 0)
+            .unwrap();
+        assert_eq!(
+            parse_smart_datetime("1m", mar31_2026, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-04-30T23:59"
+        );
+    }
+
+    #[test]
+    fn smart_parse_respects_default_clock_policy_variants() {
+        let now = sample_now_tue();
+        let preserved = NaiveTime::from_hms_opt(14, 30, 0).unwrap();
+
+        assert_eq!(
+            parse_smart_datetime("明天", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("明天", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("明天", now, DefaultClockPolicy::PreserveTime(preserved))
+                .unwrap()
+                .as_str(),
+            "2026-12-09T14:30"
+        );
+        // Explicit time overrides PreserveTime
+        assert_eq!(
+            parse_smart_datetime(
+                "明天 09:00",
+                now,
+                DefaultClockPolicy::PreserveTime(preserved)
+            )
+            .unwrap()
+            .as_str(),
+            "2026-12-09T09:00"
+        );
+    }
+
+    #[test]
+    fn smart_parse_preview_formats_chinese_weekday_and_clock() {
+        let now = sample_now_tue();
+        let fri = parse_smart_datetime("fri 18:00", now, DefaultClockPolicy::DueEndOfDay).unwrap();
+        assert_eq!(
+            format_smart_datetime_preview(fri.to_naive(), now),
+            "→ 2026-12-11 周五 18:00"
+        );
+
+        let wed = parse_smart_datetime("明天 18:00", now, DefaultClockPolicy::DueEndOfDay).unwrap();
+        assert_eq!(
+            format_smart_datetime_preview(wed.to_naive(), now),
+            "→ 2026-12-09 周三 18:00"
+        );
+    }
+
+    #[test]
+    fn smart_parse_rejects_invalid_expressions_times_and_timezones() {
+        let now = sample_now_tue();
+        for invalid in [
+            "",
+            "   ",
+            "not-a-date",
+            "明年今天",
+            "2026-02-29",
+            "2026-04-31",
+            "2026-12/5",
+            "13/1",
+            "24:00",
+            "25:00",
+            "12:60",
+            "9:5",
+            "0am",
+            "13pm",
+            "明天 25:00",
+            "2026-12-03T09:00Z",
+            "2026-12-03 09:00+08:00",
+            "2026-12-03T09:00-05:00",
+            "+d",
+            "+天",
+            "+4h 18:00",
+        ] {
+            assert!(
+                matches!(
+                    parse_smart_datetime(invalid, now, DefaultClockPolicy::DueEndOfDay),
+                    Err(CoreError::Validation(_))
+                ),
+                "expected rejection for '{invalid}'"
+            );
+        }
+    }
+
+    #[test]
+    fn smart_parse_enforces_year_bounds_and_overflow_safety() {
+        let max_now = NaiveDate::from_ymd_opt(9999, 12, 31)
+            .unwrap()
+            .and_hms_opt(22, 0, 0)
+            .unwrap();
+        for expr in ["明天", "+1d", "+1w", "+1m", "+4h", "下月底"] {
+            assert!(
+                matches!(
+                    parse_smart_datetime(expr, max_now, DefaultClockPolicy::DueEndOfDay),
+                    Err(CoreError::Validation(_))
+                ),
+                "expected overflow error for '{expr}' at year 9999"
+            );
+        }
+        let min_now = NaiveDate::from_ymd_opt(0, 1, 1)
+            .unwrap()
+            .and_hms_opt(0, 0, 0)
+            .unwrap();
+        assert!(matches!(
+            parse_smart_datetime("昨天", min_now, DefaultClockPolicy::DeferStartOfDay),
+            Err(CoreError::Validation(_))
+        ));
+
+        let now = sample_now_tue();
+        assert!(matches!(
+            parse_smart_datetime(
+                "+999999999999999999999d",
+                now,
+                DefaultClockPolicy::DueEndOfDay
+            ),
+            Err(CoreError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn smart_parse_handles_year_rollover_correctly() {
+        // Thursday, 2026-12-31
+        let nye = NaiveDate::from_ymd_opt(2026, 12, 31)
+            .unwrap()
+            .and_hms_opt(15, 0, 0)
+            .unwrap();
+        assert_eq!(
+            parse_smart_datetime("明天", nye, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-01T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("eow", nye, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-03T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("下周一", nye, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-04T00:00"
+        );
+        assert_eq!(
+            parse_smart_datetime("下月底", nye, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2027-01-31T23:59"
+        );
     }
 }
