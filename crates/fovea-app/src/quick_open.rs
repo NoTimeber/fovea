@@ -1754,11 +1754,13 @@ mod tests {
                 project_type: ProjectType::Parallel,
                 status,
                 defer_at: None,
+                planned_at: None,
                 due_at: None,
                 flagged: false,
                 auto_complete: false,
                 review_interval_days: None,
                 last_reviewed_at: None,
+                next_review_at: None,
                 completed_at: (status == ProjectStatus::Completed)
                     .then(|| ts(2026, 12, modified_day, 10)),
                 dropped_at: (status == ProjectStatus::Dropped)
@@ -1786,6 +1788,7 @@ mod tests {
                 sort_key: "a0".to_string(),
                 parent_tag_id,
                 status,
+                children_mutually_exclusive: false,
                 created_at: ts(2026, 12, 1, 9),
                 modified_at: ts(2026, 12, 2, 9),
                 deleted_at: None,

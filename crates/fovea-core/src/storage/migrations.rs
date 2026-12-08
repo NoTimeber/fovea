@@ -6,7 +6,7 @@ use crate::domain::RepeatRule;
 use crate::error::{CoreError, CoreResult};
 
 /// Current SQLite schema version supported by this build of `fovea-core`.
-pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 
 struct Migration {
     version: u32,
@@ -21,6 +21,10 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 2,
         sql: include_str!("migrations/0002_v02_schema.sql"),
+    },
+    Migration {
+        version: 3,
+        sql: include_str!("migrations/0003_v03_r2_schema.sql"),
     },
 ];
 

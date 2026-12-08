@@ -37,6 +37,9 @@ pub enum InheritanceSource {
 ///
 /// Rules (per specification):
 /// - `effective_defer_at`: latest non-empty `defer_at` along the chain.
+/// - `effective_planned_at`: nearest non-empty `planned_at` along `Task -> Ancestor Tasks -> Project`
+///   (task's own `planned_at` wins, otherwise inherited from the closest ancestor task or owning
+///   project; never triggers overdue urgency or blocks availability, `OPT-17`).
 /// - `effective_due_at`: earliest non-empty `due_at` along the chain.
 /// - `due_inherited`: `true` when `effective_due_at` is strictly determined by an ancestor task
 ///   or project rather than the task's own `due_at`.
@@ -48,11 +51,15 @@ pub enum InheritanceSource {
 #[serde(rename_all = "camelCase")]
 pub struct EffectiveTaskAttributes {
     pub effective_defer_at: Option<FloatingLocalDateTime>,
+    #[serde(default)]
+    pub effective_planned_at: Option<FloatingLocalDateTime>,
     pub effective_due_at: Option<FloatingLocalDateTime>,
     #[serde(default)]
     pub due_inherited: bool,
     #[serde(default)]
     pub defer_inheritance_source: Option<InheritanceSource>,
+    #[serde(default)]
+    pub planned_inheritance_source: Option<InheritanceSource>,
     #[serde(default)]
     pub due_inheritance_source: Option<InheritanceSource>,
     pub own_flagged: bool,
@@ -66,6 +73,7 @@ pub struct EffectiveTaskAttributes {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InheritableAttributes<'a> {
     pub defer_at: Option<&'a FloatingLocalDateTime>,
+    pub planned_at: Option<&'a FloatingLocalDateTime>,
     pub due_at: Option<&'a FloatingLocalDateTime>,
     pub flagged: bool,
 }
@@ -78,6 +86,7 @@ impl EffectiveTaskAttributes {
         ancestors: impl IntoIterator<Item = InheritableAttributes<'a>>,
     ) -> Self {
         let mut effective_defer_at = own.defer_at.cloned();
+        let mut effective_planned_at = own.planned_at.cloned();
         let mut effective_due_at = own.due_at.cloned();
         let mut due_inherited = false;
         let mut inherited_flagged = false;
@@ -88,6 +97,11 @@ impl EffectiveTaskAttributes {
                     Some(current) if current >= *defer => Some(current),
                     _ => Some(defer.clone()),
                 };
+            }
+            if effective_planned_at.is_none()
+                && let Some(planned) = ancestor.planned_at
+            {
+                effective_planned_at = Some(planned.clone());
             }
             if let Some(due) = ancestor.due_at {
                 let ancestor_is_stricter = match &effective_due_at {
@@ -106,9 +120,11 @@ impl EffectiveTaskAttributes {
 
         Self {
             effective_defer_at,
+            effective_planned_at,
             effective_due_at,
             due_inherited,
             defer_inheritance_source: None,
+            planned_inheritance_source: None,
             due_inheritance_source: None,
             own_flagged: own.flagged,
             inherited_flagged,
@@ -131,6 +147,8 @@ impl EffectiveTaskAttributes {
     ) -> Self {
         let mut effective_defer_at = own.defer_at.cloned();
         let mut defer_inheritance_source: Option<InheritanceSource> = None;
+        let mut effective_planned_at = own.planned_at.cloned();
+        let mut planned_inheritance_source: Option<InheritanceSource> = None;
         let mut effective_due_at = own.due_at.cloned();
         let mut due_inherited = false;
         let mut due_inheritance_source: Option<InheritanceSource> = None;
@@ -148,6 +166,12 @@ impl EffectiveTaskAttributes {
                     effective_defer_at = Some(defer.clone());
                     defer_inheritance_source = Some(InheritanceSource::ParentTask);
                 }
+            }
+            if effective_planned_at.is_none()
+                && let Some(planned) = anc.planned_at
+            {
+                effective_planned_at = Some(planned.clone());
+                planned_inheritance_source = Some(InheritanceSource::ParentTask);
             }
             if let Some(due) = anc.due_at {
                 let anc_is_earlier = match &effective_due_at {
@@ -176,6 +200,12 @@ impl EffectiveTaskAttributes {
                     defer_inheritance_source = Some(InheritanceSource::Project);
                 }
             }
+            if effective_planned_at.is_none()
+                && let Some(planned) = proj.planned_at
+            {
+                effective_planned_at = Some(planned.clone());
+                planned_inheritance_source = Some(InheritanceSource::Project);
+            }
             if let Some(due) = proj.due_at {
                 let proj_is_earlier = match &effective_due_at {
                     Some(current) => *due < *current,
@@ -203,9 +233,11 @@ impl EffectiveTaskAttributes {
 
         Self {
             effective_defer_at,
+            effective_planned_at,
             effective_due_at,
             due_inherited,
             defer_inheritance_source,
+            planned_inheritance_source,
             due_inheritance_source,
             own_flagged: own.flagged,
             inherited_flagged,
@@ -449,6 +481,7 @@ pub struct ProjectEvalContext {
     pub project_type: ProjectType,
     pub status: ProjectStatus,
     pub defer_at: Option<FloatingLocalDateTime>,
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
 }
@@ -462,6 +495,7 @@ pub struct TaskEvalInput {
     pub sort_key: String,
     pub created_at: UtcTimestamp,
     pub defer_at: Option<FloatingLocalDateTime>,
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     pub lifecycle_status: TaskLifecycleStatus,
@@ -544,6 +578,7 @@ pub fn evaluate_container_tasks(
     );
     let project_attrs = project.map(|p| InheritableAttributes {
         defer_at: p.defer_at.as_ref(),
+        planned_at: p.planned_at.as_ref(),
         due_at: p.due_at.as_ref(),
         flagged: p.flagged,
     });
@@ -620,6 +655,7 @@ pub fn evaluate_container_tasks(
                     let anc = task_by_id[aid];
                     InheritableAttributes {
                         defer_at: anc.defer_at.as_ref(),
+                        planned_at: anc.planned_at.as_ref(),
                         due_at: anc.due_at.as_ref(),
                         flagged: anc.flagged,
                     }
@@ -629,6 +665,7 @@ pub fn evaluate_container_tasks(
             let effective = EffectiveTaskAttributes::resolve_with_sources(
                 InheritableAttributes {
                     defer_at: node.defer_at.as_ref(),
+                    planned_at: node.planned_at.as_ref(),
                     due_at: node.due_at.as_ref(),
                     flagged: node.flagged,
                 },
@@ -785,11 +822,13 @@ mod tests {
         let effective = EffectiveTaskAttributes::resolve(
             InheritableAttributes {
                 defer_at: Some(&task_defer),
+                planned_at: None,
                 due_at: Some(&task_due),
                 flagged: false,
             },
             [InheritableAttributes {
                 defer_at: Some(&proj_defer),
+                planned_at: None,
                 due_at: Some(&proj_due),
                 flagged: true,
             }],
@@ -814,6 +853,7 @@ mod tests {
         let effective = EffectiveTaskAttributes::resolve(
             InheritableAttributes {
                 defer_at: None,
+                planned_at: None,
                 due_at: Some(&subtask_due),
                 flagged: false,
             },
@@ -821,18 +861,21 @@ mod tests {
                 // Project
                 InheritableAttributes {
                     defer_at: Some(&project_defer),
+                    planned_at: None,
                     due_at: Some(&project_due),
                     flagged: false,
                 },
                 // Grandparent Task (defer_at = None, earliest due_at, flagged = true)
                 InheritableAttributes {
                     defer_at: None,
+                    planned_at: None,
                     due_at: Some(&grandparent_due),
                     flagged: true,
                 },
                 // Parent Task (latest defer_at, due_at = None)
                 InheritableAttributes {
                     defer_at: Some(&parent_defer),
+                    planned_at: None,
                     due_at: None,
                     flagged: false,
                 },
@@ -849,6 +892,7 @@ mod tests {
         let own_only = EffectiveTaskAttributes::resolve(
             InheritableAttributes {
                 defer_at: None,
+                planned_at: None,
                 due_at: Some(&subtask_due),
                 flagged: false,
             },
@@ -885,12 +929,14 @@ mod tests {
         let none_flagged = EffectiveTaskAttributes::resolve(
             InheritableAttributes {
                 defer_at: Some(&subtask_defer),
+                planned_at: None,
                 due_at: Some(&subtask_due),
                 flagged: false,
             },
             [
                 InheritableAttributes {
                     defer_at: Some(&project_defer),
+                    planned_at: None,
                     due_at: None,
                     flagged: false,
                 },
@@ -907,6 +953,7 @@ mod tests {
         let own_only = EffectiveTaskAttributes::resolve(
             InheritableAttributes {
                 defer_at: None,
+                planned_at: None,
                 due_at: None,
                 flagged: true,
             },
@@ -923,12 +970,14 @@ mod tests {
         let inherited_only = EffectiveTaskAttributes::resolve(
             InheritableAttributes {
                 defer_at: None,
+                planned_at: None,
                 due_at: None,
                 flagged: false,
             },
             [
                 InheritableAttributes {
                     defer_at: None,
+                    planned_at: None,
                     due_at: None,
                     flagged: true,
                 },
@@ -944,6 +993,7 @@ mod tests {
         let both_flagged = EffectiveTaskAttributes::resolve(
             InheritableAttributes {
                 defer_at: Some(&subtask_defer),
+                planned_at: None,
                 due_at: Some(&subtask_due),
                 flagged: true,
             },
@@ -951,6 +1001,7 @@ mod tests {
                 InheritableAttributes::default(),
                 InheritableAttributes {
                     defer_at: None,
+                    planned_at: None,
                     due_at: None,
                     flagged: true,
                 },
@@ -973,10 +1024,12 @@ mod tests {
             order_mode: OrderMode::Sequential,
             sort_key: "a0".to_string(),
             defer_at: Some(normalize_defer_at("2026-12-03").unwrap()),
+            planned_at: None,
             due_at: Some(normalize_due_at("2026-12-05").unwrap()),
             flagged: true,
             estimated_minutes: Some(15),
             repeat_rule: None,
+            notification_offsets_json: None,
             completed_at: None,
             dropped_at: None,
             created_at: now.clone(),
@@ -1009,9 +1062,11 @@ mod tests {
             urgency: TaskUrgency::DueSoon,
             effective: EffectiveTaskAttributes {
                 effective_defer_at: task.defer_at,
+                effective_planned_at: task.planned_at,
                 effective_due_at: task.due_at,
                 due_inherited: false,
                 defer_inheritance_source: None,
+                planned_inheritance_source: None,
                 due_inheritance_source: None,
                 own_flagged: true,
                 inherited_flagged: false,
@@ -1291,6 +1346,7 @@ mod tests {
             project_type: ProjectType::Sequential,
             status: ProjectStatus::Active,
             defer_at: None,
+            planned_at: None,
             due_at: None,
             flagged: false,
         };
@@ -1302,6 +1358,7 @@ mod tests {
             sort_key: sort_key.to_string(),
             created_at: ts.clone(),
             defer_at: None,
+            planned_at: None,
             due_at: None,
             flagged: false,
             lifecycle_status: status,
@@ -1433,6 +1490,7 @@ mod tests {
                 sort_key: "a0".into(),
                 created_at: ts.clone(),
                 defer_at: Some(normalize_defer_at("2026-12-05").unwrap()),
+                planned_at: None,
                 due_at: None,
                 flagged: false,
                 lifecycle_status: TaskLifecycleStatus::Active,
@@ -1445,6 +1503,7 @@ mod tests {
                 sort_key: "a1".into(),
                 created_at: ts.clone(),
                 defer_at: None,
+                planned_at: None,
                 due_at: None,
                 flagged: false,
                 lifecycle_status: TaskLifecycleStatus::Active,
@@ -1457,6 +1516,7 @@ mod tests {
                 sort_key: "a2".into(),
                 created_at: ts,
                 defer_at: None,
+                planned_at: None,
                 due_at: None,
                 flagged: false,
                 lifecycle_status: TaskLifecycleStatus::Active,
@@ -1469,6 +1529,7 @@ mod tests {
             project_type: ProjectType::Parallel,
             status: ProjectStatus::Active,
             defer_at: None,
+            planned_at: None,
             due_at: None,
             flagged: false,
         };

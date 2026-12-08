@@ -39,6 +39,8 @@ pub struct CreateProjectInput {
     pub folder_id: Option<Uuid>,
     pub project_type: ProjectType,
     pub defer_at: Option<FloatingLocalDateTime>,
+    #[serde(default)]
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     /// When `true` and `project_type != ProjectType::SingleActions`, completing the last
@@ -47,6 +49,9 @@ pub struct CreateProjectInput {
     pub auto_complete: bool,
     /// Review interval in days; defaults to `Some(7)` via [`Default`]. Pass `None` to disable.
     pub review_interval_days: Option<u32>,
+    /// Optional explicit override for the next scheduled UTC review timestamp (`OPT-29`).
+    #[serde(default)]
+    pub next_review_at: Option<UtcTimestamp>,
     pub position: InsertPosition,
 }
 
@@ -81,10 +86,12 @@ impl Default for CreateProjectInput {
             folder_id: None,
             project_type: ProjectType::Parallel,
             defer_at: None,
+            planned_at: None,
             due_at: None,
             flagged: false,
             auto_complete: false,
             review_interval_days: Some(DEFAULT_REVIEW_INTERVAL_DAYS),
+            next_review_at: None,
             position: InsertPosition::Back,
         }
     }
@@ -103,6 +110,9 @@ pub struct UpdateProjectInput {
     pub status: Option<ProjectStatus>,
     /// `None` = unchanged, `Some(None)` = clear defer date, `Some(Some(dt))` = set defer date.
     pub defer_at: Option<Option<FloatingLocalDateTime>>,
+    /// `None` = unchanged, `Some(None)` = clear planned date, `Some(Some(dt))` = set planned date.
+    #[serde(default)]
+    pub planned_at: Option<Option<FloatingLocalDateTime>>,
     /// `None` = unchanged, `Some(None)` = clear due date, `Some(Some(dt))` = set due date.
     pub due_at: Option<Option<FloatingLocalDateTime>>,
     pub flagged: Option<bool>,
@@ -110,6 +120,9 @@ pub struct UpdateProjectInput {
     /// `None` = unchanged, `Some(None)` = disable review, `Some(Some(days))` = set positive interval.
     pub review_interval_days: Option<Option<u32>>,
     pub last_reviewed_at: Option<Option<UtcTimestamp>>,
+    /// `None` = unchanged, `Some(None)` = clear explicit override, `Some(Some(ts))` = set override.
+    #[serde(default)]
+    pub next_review_at: Option<Option<UtcTimestamp>>,
 }
 
 impl Storage {
@@ -172,14 +185,14 @@ impl Storage {
         tx.execute(
             "INSERT INTO projects (
                 id, title, note, folder_id, sort_key,
-                project_type, status, defer_at, due_at, flagged, auto_complete,
-                review_interval_days, last_reviewed_at, completed_at, dropped_at,
+                project_type, status, defer_at, planned_at, due_at, flagged, auto_complete,
+                review_interval_days, last_reviewed_at, next_review_at, completed_at, dropped_at,
                 created_at, modified_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
-                ?6, 'active', ?7, ?8, ?9, ?10,
-                ?11, ?12, NULL, NULL,
-                ?13, ?14
+                ?6, 'active', ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14, NULL, NULL,
+                ?15, ?16
              )",
             (
                 id.to_string(),
@@ -189,11 +202,13 @@ impl Storage {
                 &sort_key,
                 input.project_type.as_str(),
                 input.defer_at.as_ref().map(FloatingLocalDateTime::as_str),
+                input.planned_at.as_ref().map(FloatingLocalDateTime::as_str),
                 input.due_at.as_ref().map(FloatingLocalDateTime::as_str),
                 i64::from(input.flagged),
                 i64::from(input.auto_complete),
                 review_days_i64,
                 Some(now.as_str()),
+                input.next_review_at.as_ref().map(UtcTimestamp::as_str),
                 now.as_str(),
                 now.as_str(),
             ),
@@ -210,11 +225,13 @@ impl Storage {
             project_type: input.project_type,
             status: ProjectStatus::Active,
             defer_at: input.defer_at,
+            planned_at: input.planned_at,
             due_at: input.due_at,
             flagged: input.flagged,
             auto_complete: input.auto_complete,
             review_interval_days: input.review_interval_days,
             last_reviewed_at: Some(now.clone()),
+            next_review_at: input.next_review_at,
             completed_at: None,
             dropped_at: None,
             created_at: now.clone(),
@@ -281,12 +298,18 @@ impl Storage {
         let new_project_type = input.project_type.unwrap_or(existing.project_type);
         let new_status = input.status.unwrap_or(existing.status);
         let new_defer_at = input.defer_at.unwrap_or_else(|| existing.defer_at.clone());
+        let new_planned_at = input
+            .planned_at
+            .unwrap_or_else(|| existing.planned_at.clone());
         let new_due_at = input.due_at.unwrap_or_else(|| existing.due_at.clone());
         let new_flagged = input.flagged.unwrap_or(existing.flagged);
         let new_auto_complete = input.auto_complete.unwrap_or(existing.auto_complete);
         let new_last_reviewed_at = input
             .last_reviewed_at
             .unwrap_or_else(|| existing.last_reviewed_at.clone());
+        let new_next_review_at = input
+            .next_review_at
+            .unwrap_or_else(|| existing.next_review_at.clone());
 
         let next_modified = existing.modified_at.advance_monotonically();
 
@@ -325,16 +348,18 @@ impl Storage {
                  project_type = ?5,
                  status = ?6,
                  defer_at = ?7,
-                 due_at = ?8,
-                 flagged = ?9,
-                 auto_complete = ?10,
-                 review_interval_days = ?11,
-                 last_reviewed_at = ?12,
-                 completed_at = ?13,
-                 dropped_at = ?14,
-                 modified_at = ?15
-             WHERE id = ?16",
-            (
+                 planned_at = ?8,
+                 due_at = ?9,
+                 flagged = ?10,
+                 auto_complete = ?11,
+                 review_interval_days = ?12,
+                 last_reviewed_at = ?13,
+                 next_review_at = ?14,
+                 completed_at = ?15,
+                 dropped_at = ?16,
+                 modified_at = ?17
+             WHERE id = ?18",
+            rusqlite::params![
                 &new_title,
                 new_note.as_deref(),
                 folder_str.as_deref(),
@@ -342,16 +367,18 @@ impl Storage {
                 new_project_type.as_str(),
                 new_status.as_str(),
                 new_defer_at.as_ref().map(FloatingLocalDateTime::as_str),
+                new_planned_at.as_ref().map(FloatingLocalDateTime::as_str),
                 new_due_at.as_ref().map(FloatingLocalDateTime::as_str),
                 i64::from(new_flagged),
                 i64::from(new_auto_complete),
                 review_days_i64,
                 new_last_reviewed_at.as_ref().map(UtcTimestamp::as_str),
+                new_next_review_at.as_ref().map(UtcTimestamp::as_str),
                 new_completed_at.as_ref().map(UtcTimestamp::as_str),
                 new_dropped_at.as_ref().map(UtcTimestamp::as_str),
                 next_modified.as_str(),
                 uuid.to_string(),
-            ),
+            ],
         )?;
 
         if new_due_at != existing.due_at || new_status != existing.status {
@@ -378,11 +405,13 @@ impl Storage {
             project_type: new_project_type,
             status: new_status,
             defer_at: new_defer_at,
+            planned_at: new_planned_at,
             due_at: new_due_at,
             flagged: new_flagged,
             auto_complete: new_auto_complete,
             review_interval_days: new_review_interval_days,
             last_reviewed_at: new_last_reviewed_at,
+            next_review_at: new_next_review_at,
             completed_at: new_completed_at,
             dropped_at: new_dropped_at,
             created_at: existing.created_at,
@@ -510,8 +539,9 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT
                 p.id, p.title, p.note, p.folder_id, p.sort_key,
-                p.project_type, p.status, p.defer_at, p.due_at, p.flagged, p.auto_complete,
-                p.review_interval_days, p.last_reviewed_at, p.completed_at, p.dropped_at,
+                p.project_type, p.status, p.defer_at, p.planned_at, p.due_at,
+                p.flagged, p.auto_complete, p.review_interval_days,
+                p.last_reviewed_at, p.next_review_at, p.completed_at, p.dropped_at,
                 p.created_at, p.modified_at, p.deleted_at,
                 COUNT(t.id) AS remaining_task_count
              FROM projects p
@@ -529,7 +559,7 @@ impl Storage {
         let raw_rows = stmt
             .query_map([i64::from(include_closed)], |row| {
                 let raw_project = extract_raw_project_row(row)?;
-                let count: i64 = row.get(18)?;
+                let count: i64 = row.get(20)?;
                 Ok((raw_project, count))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -549,7 +579,8 @@ impl Storage {
     }
 
     /// Marks an active or on-hold project as reviewed at an explicit UTC timestamp,
-    /// updating `last_reviewed_at` and monotonically advancing `modified_at` (`F-52`).
+    /// updating `last_reviewed_at`, clearing any explicit `next_review_at` override so
+    /// periodic cadence resumes cleanly, and monotonically advancing `modified_at` (`F-52`, `OPT-29`).
     pub fn mark_project_reviewed_at(
         &mut self,
         project_id: impl EntityId,
@@ -569,7 +600,7 @@ impl Storage {
         let next_modified = existing.modified_at.advance_monotonically();
         tx.execute(
             "UPDATE projects
-             SET last_reviewed_at = ?1, modified_at = ?2
+             SET last_reviewed_at = ?1, next_review_at = NULL, modified_at = ?2
              WHERE id = ?3",
             (
                 reviewed_at.as_str(),
@@ -582,6 +613,7 @@ impl Storage {
 
         Ok(Project {
             last_reviewed_at: Some(reviewed_at),
+            next_review_at: None,
             modified_at: next_modified,
             ..existing
         })
@@ -696,8 +728,9 @@ pub(crate) fn load_active_project(conn: &Connection, id: Uuid) -> CoreResult<Opt
         .query_row(
             "SELECT
                 id, title, note, folder_id, sort_key,
-                project_type, status, defer_at, due_at, flagged, auto_complete,
-                review_interval_days, last_reviewed_at, completed_at, dropped_at,
+                project_type, status, defer_at, planned_at, due_at,
+                flagged, auto_complete, review_interval_days,
+                last_reviewed_at, next_review_at, completed_at, dropped_at,
                 created_at, modified_at, deleted_at
              FROM projects
              WHERE id = ?1 AND deleted_at IS NULL",
@@ -712,8 +745,9 @@ pub(crate) fn load_open_projects(conn: &Connection) -> CoreResult<Vec<Project>> 
     let mut stmt = conn.prepare(
         "SELECT
             id, title, note, folder_id, sort_key,
-            project_type, status, defer_at, due_at, flagged, auto_complete,
-            review_interval_days, last_reviewed_at, completed_at, dropped_at,
+            project_type, status, defer_at, planned_at, due_at,
+            flagged, auto_complete, review_interval_days,
+            last_reviewed_at, next_review_at, completed_at, dropped_at,
             created_at, modified_at, deleted_at
          FROM projects
          WHERE deleted_at IS NULL

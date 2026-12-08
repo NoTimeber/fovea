@@ -394,9 +394,11 @@ pub(crate) type RawProjectRow = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
     i64,
     i64,
     Option<i64>,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -425,6 +427,8 @@ pub(crate) fn extract_raw_project_row(row: &rusqlite::Row<'_>) -> rusqlite::Resu
         row.get(15)?,
         row.get(16)?,
         row.get(17)?,
+        row.get(18)?,
+        row.get(19)?,
     ))
 }
 
@@ -438,11 +442,13 @@ pub(crate) fn decode_project(raw: RawProjectRow) -> CoreResult<Project> {
         project_type,
         status,
         defer_at,
+        planned_at,
         due_at,
         flagged,
         auto_complete,
         review_interval_days,
         last_reviewed_at,
+        next_review_at,
         completed_at,
         dropped_at,
         created_at,
@@ -461,6 +467,7 @@ pub(crate) fn decode_project(raw: RawProjectRow) -> CoreResult<Project> {
         status: ProjectStatus::from_str(&status)
             .map_err(|err| CoreError::Storage(err.to_string()))?,
         defer_at: parse_opt_local_dt_col(defer_at, "projects.defer_at")?,
+        planned_at: parse_opt_local_dt_col(planned_at, "projects.planned_at")?,
         due_at: parse_opt_local_dt_col(due_at, "projects.due_at")?,
         flagged: parse_bool_col(flagged, "projects.flagged")?,
         auto_complete: parse_bool_col(auto_complete, "projects.auto_complete")?,
@@ -469,6 +476,7 @@ pub(crate) fn decode_project(raw: RawProjectRow) -> CoreResult<Project> {
             "projects.review_interval_days",
         )?,
         last_reviewed_at: parse_opt_utc_col(last_reviewed_at, "projects.last_reviewed_at")?,
+        next_review_at: parse_opt_utc_col(next_review_at, "projects.next_review_at")?,
         completed_at: parse_opt_utc_col(completed_at, "projects.completed_at")?,
         dropped_at: parse_opt_utc_col(dropped_at, "projects.dropped_at")?,
         created_at: parse_utc_col(created_at, "projects.created_at")?,
@@ -483,6 +491,7 @@ pub(crate) type RawTagRow = (
     String,
     Option<String>,
     String,
+    i64,
     String,
     String,
     Option<String>,
@@ -498,17 +507,32 @@ pub(crate) fn extract_raw_tag_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<R
         row.get(5)?,
         row.get(6)?,
         row.get(7)?,
+        row.get(8)?,
     ))
 }
 
 pub(crate) fn decode_tag(raw: RawTagRow) -> CoreResult<Tag> {
-    let (id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at) = raw;
+    let (
+        id,
+        title,
+        sort_key,
+        parent_tag_id,
+        status,
+        children_mutually_exclusive,
+        created_at,
+        modified_at,
+        deleted_at,
+    ) = raw;
     Ok(Tag {
         id: parse_uuid_col(id, "tags.id")?,
         title,
         sort_key,
         parent_tag_id: parse_opt_uuid_col(parent_tag_id, "tags.parent_tag_id")?,
         status: TagStatus::from_str(&status).map_err(|err| CoreError::Storage(err.to_string()))?,
+        children_mutually_exclusive: parse_bool_col(
+            children_mutually_exclusive,
+            "tags.children_mutually_exclusive",
+        )?,
         created_at: parse_utc_col(created_at, "tags.created_at")?,
         modified_at: parse_utc_col(modified_at, "tags.modified_at")?,
         deleted_at: parse_opt_utc_col(deleted_at, "tags.deleted_at")?,
@@ -560,8 +584,10 @@ pub(crate) type RawTaskRow = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
     i64,
     Option<i64>,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -589,6 +615,8 @@ pub(crate) fn extract_raw_task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<
         row.get(14)?,
         row.get(15)?,
         row.get(16)?,
+        row.get(17)?,
+        row.get(18)?,
     ))
 }
 
@@ -602,10 +630,12 @@ pub(crate) fn decode_task(raw: RawTaskRow) -> CoreResult<Task> {
         order_mode,
         sort_key,
         defer_at,
+        planned_at,
         due_at,
         flagged,
         estimated_minutes,
         repeat_rule,
+        notification_offsets_json,
         completed_at,
         dropped_at,
         created_at,
@@ -623,10 +653,12 @@ pub(crate) fn decode_task(raw: RawTaskRow) -> CoreResult<Task> {
             .map_err(|err| CoreError::Storage(err.to_string()))?,
         sort_key,
         defer_at: parse_opt_local_dt_col(defer_at, "tasks.defer_at")?,
+        planned_at: parse_opt_local_dt_col(planned_at, "tasks.planned_at")?,
         due_at: parse_opt_local_dt_col(due_at, "tasks.due_at")?,
         flagged: parse_bool_col(flagged, "tasks.flagged")?,
         estimated_minutes: parse_opt_u32_col(estimated_minutes, "tasks.estimated_minutes")?,
         repeat_rule: parse_opt_repeat_rule_col(repeat_rule, "tasks.repeat_rule")?,
+        notification_offsets_json,
         completed_at: parse_opt_utc_col(completed_at, "tasks.completed_at")?,
         dropped_at: parse_opt_utc_col(dropped_at, "tasks.dropped_at")?,
         created_at: parse_utc_col(created_at, "tasks.created_at")?,

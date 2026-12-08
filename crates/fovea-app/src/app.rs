@@ -6859,8 +6859,7 @@ impl FoveaApp {
             tag_id,
             UpdateTagInput {
                 title: Some(new_title),
-                parent_tag_id: None,
-                status: None,
+                ..UpdateTagInput::default()
             },
         ) {
             Ok(updated) => {
@@ -6911,9 +6910,8 @@ impl FoveaApp {
         match self.storage.update_tag(
             tag_id,
             UpdateTagInput {
-                title: None,
-                parent_tag_id: None,
                 status: Some(status),
+                ..UpdateTagInput::default()
             },
         ) {
             Ok(updated) => {

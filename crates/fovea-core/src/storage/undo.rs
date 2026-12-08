@@ -591,8 +591,9 @@ impl Storage {
             let mut stmt = self.conn.prepare(
                 "SELECT
                     id, title, note, folder_id, sort_key,
-                    project_type, status, defer_at, due_at, flagged, auto_complete,
-                    review_interval_days, last_reviewed_at, completed_at, dropped_at,
+                    project_type, status, defer_at, planned_at, due_at,
+                    flagged, auto_complete, review_interval_days,
+                    last_reviewed_at, next_review_at, completed_at, dropped_at,
                     created_at, modified_at, deleted_at
                  FROM projects
                  WHERE folder_id = ?1 AND deleted_at IS NULL
@@ -707,7 +708,8 @@ impl Storage {
 
         let child_tags = {
             let mut stmt = self.conn.prepare(
-                "SELECT id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at
+                "SELECT id, title, sort_key, parent_tag_id, status, children_mutually_exclusive,
+                        created_at, modified_at, deleted_at
                  FROM tags
                  WHERE parent_tag_id = ?1 AND deleted_at IS NULL
                  ORDER BY sort_key ASC, created_at ASC, id ASC",
@@ -1427,7 +1429,7 @@ fn load_task_undo_snapshot(conn: &Connection, id: Uuid) -> CoreResult<Option<Tas
     let raw = conn
         .query_row(&sql, [id.to_string()], |row| {
             let task_row = extract_raw_task_row(row)?;
-            let spawned: Option<String> = row.get(17)?;
+            let spawned: Option<String> = row.get(19)?;
             Ok((task_row, spawned))
         })
         .optional()?;
@@ -1466,8 +1468,9 @@ fn load_any_project(conn: &Connection, id: Uuid) -> CoreResult<Option<Project>> 
         .query_row(
             "SELECT
                 id, title, note, folder_id, sort_key,
-                project_type, status, defer_at, due_at, flagged, auto_complete,
-                review_interval_days, last_reviewed_at, completed_at, dropped_at,
+                project_type, status, defer_at, planned_at, due_at,
+                flagged, auto_complete, review_interval_days,
+                last_reviewed_at, next_review_at, completed_at, dropped_at,
                 created_at, modified_at, deleted_at
              FROM projects
              WHERE id = ?1",
@@ -1494,7 +1497,8 @@ fn load_any_folder(conn: &Connection, id: Uuid) -> CoreResult<Option<Folder>> {
 fn load_any_tag(conn: &Connection, id: Uuid) -> CoreResult<Option<Tag>> {
     let raw = conn
         .query_row(
-            "SELECT id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at
+            "SELECT id, title, sort_key, parent_tag_id, status, children_mutually_exclusive,
+                    created_at, modified_at, deleted_at
              FROM tags
              WHERE id = ?1",
             [id.to_string()],
@@ -1630,17 +1634,19 @@ fn restore_task_snapshot_in_tx(
                  order_mode = ?5,
                  sort_key = ?6,
                  defer_at = ?7,
-                 due_at = ?8,
-                 flagged = ?9,
-                 estimated_minutes = ?10,
-                 repeat_rule = ?11,
-                 spawned_next_task_id = ?12,
-                 completed_at = ?13,
-                 dropped_at = ?14,
-                 created_at = ?15,
-                 modified_at = ?16,
-                 deleted_at = ?17
-             WHERE id = ?18",
+                 planned_at = ?8,
+                 due_at = ?9,
+                 flagged = ?10,
+                 estimated_minutes = ?11,
+                 repeat_rule = ?12,
+                 notification_offsets_json = ?13,
+                 spawned_next_task_id = ?14,
+                 completed_at = ?15,
+                 dropped_at = ?16,
+                 created_at = ?17,
+                 modified_at = ?18,
+                 deleted_at = ?19
+             WHERE id = ?20",
             params![
                 &t.title,
                 t.note.as_deref(),
@@ -1649,10 +1655,12 @@ fn restore_task_snapshot_in_tx(
                 t.order_mode.as_str(),
                 &t.sort_key,
                 t.defer_at.as_ref().map(|d| d.as_str()),
+                t.planned_at.as_ref().map(|d| d.as_str()),
                 t.due_at.as_ref().map(|d| d.as_str()),
                 i64::from(t.flagged),
                 estimated_i64,
                 repeat_rule_json.as_deref(),
+                t.notification_offsets_json.as_deref(),
                 spawned_str.as_deref(),
                 t.completed_at.as_ref().map(UtcTimestamp::as_str),
                 t.dropped_at.as_ref().map(UtcTimestamp::as_str),
@@ -1666,14 +1674,16 @@ fn restore_task_snapshot_in_tx(
         tx.execute(
             "INSERT INTO tasks (
                 id, title, note, project_id, parent_task_id,
-                order_mode, sort_key, defer_at, due_at, flagged,
-                estimated_minutes, repeat_rule, spawned_next_task_id,
-                completed_at, dropped_at, created_at, modified_at, deleted_at
+                order_mode, sort_key, defer_at, planned_at, due_at, flagged,
+                estimated_minutes, repeat_rule, notification_offsets_json,
+                spawned_next_task_id, completed_at, dropped_at,
+                created_at, modified_at, deleted_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18
+                ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                ?15, ?16, ?17,
+                ?18, ?19, ?20
              )",
             params![
                 t.id.to_string(),
@@ -1684,10 +1694,12 @@ fn restore_task_snapshot_in_tx(
                 t.order_mode.as_str(),
                 &t.sort_key,
                 t.defer_at.as_ref().map(|d| d.as_str()),
+                t.planned_at.as_ref().map(|d| d.as_str()),
                 t.due_at.as_ref().map(|d| d.as_str()),
                 i64::from(t.flagged),
                 estimated_i64,
                 repeat_rule_json.as_deref(),
+                t.notification_offsets_json.as_deref(),
                 spawned_str.as_deref(),
                 t.completed_at.as_ref().map(UtcTimestamp::as_str),
                 t.dropped_at.as_ref().map(UtcTimestamp::as_str),
@@ -2008,10 +2020,12 @@ fn is_spawned_successor_unedited(
         && c.order_mode == s.order_mode
         && c.sort_key == s.sort_key
         && c.defer_at == s.defer_at
+        && c.planned_at == s.planned_at
         && c.due_at == s.due_at
         && c.flagged == s.flagged
         && c.estimated_minutes == s.estimated_minutes
         && c.repeat_rule == s.repeat_rule
+        && c.notification_offsets_json == s.notification_offsets_json
         && current.tag_ids == spawned.tag_ids;
 
     Ok(business_fields_match)
@@ -2054,17 +2068,19 @@ fn restore_project_row_in_tx(
                  project_type = ?5,
                  status = ?6,
                  defer_at = ?7,
-                 due_at = ?8,
-                 flagged = ?9,
-                 auto_complete = ?10,
-                 review_interval_days = ?11,
-                 last_reviewed_at = ?12,
-                 completed_at = ?13,
-                 dropped_at = ?14,
-                 created_at = ?15,
-                 modified_at = ?16,
-                 deleted_at = ?17
-             WHERE id = ?18",
+                 planned_at = ?8,
+                 due_at = ?9,
+                 flagged = ?10,
+                 auto_complete = ?11,
+                 review_interval_days = ?12,
+                 last_reviewed_at = ?13,
+                 next_review_at = ?14,
+                 completed_at = ?15,
+                 dropped_at = ?16,
+                 created_at = ?17,
+                 modified_at = ?18,
+                 deleted_at = ?19
+             WHERE id = ?20",
             params![
                 &p.title,
                 p.note.as_deref(),
@@ -2073,11 +2089,13 @@ fn restore_project_row_in_tx(
                 p.project_type.as_str(),
                 p.status.as_str(),
                 p.defer_at.as_ref().map(|d| d.as_str()),
+                p.planned_at.as_ref().map(|d| d.as_str()),
                 p.due_at.as_ref().map(|d| d.as_str()),
                 i64::from(p.flagged),
                 i64::from(p.auto_complete),
                 review_days_i64,
                 p.last_reviewed_at.as_ref().map(UtcTimestamp::as_str),
+                p.next_review_at.as_ref().map(UtcTimestamp::as_str),
                 p.completed_at.as_ref().map(UtcTimestamp::as_str),
                 p.dropped_at.as_ref().map(UtcTimestamp::as_str),
                 p.created_at.as_str(),
@@ -2090,14 +2108,16 @@ fn restore_project_row_in_tx(
         tx.execute(
             "INSERT INTO projects (
                 id, title, note, folder_id, sort_key,
-                project_type, status, defer_at, due_at, flagged, auto_complete,
-                review_interval_days, last_reviewed_at, completed_at, dropped_at,
+                project_type, status, defer_at, planned_at, due_at,
+                flagged, auto_complete, review_interval_days,
+                last_reviewed_at, next_review_at, completed_at, dropped_at,
                 created_at, modified_at, deleted_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10, ?11,
-                ?12, ?13, ?14, ?15,
-                ?16, ?17, ?18
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20
              )",
             params![
                 p.id.to_string(),
@@ -2108,11 +2128,13 @@ fn restore_project_row_in_tx(
                 p.project_type.as_str(),
                 p.status.as_str(),
                 p.defer_at.as_ref().map(|d| d.as_str()),
+                p.planned_at.as_ref().map(|d| d.as_str()),
                 p.due_at.as_ref().map(|d| d.as_str()),
                 i64::from(p.flagged),
                 i64::from(p.auto_complete),
                 review_days_i64,
                 p.last_reviewed_at.as_ref().map(UtcTimestamp::as_str),
+                p.next_review_at.as_ref().map(UtcTimestamp::as_str),
                 p.completed_at.as_ref().map(UtcTimestamp::as_str),
                 p.dropped_at.as_ref().map(UtcTimestamp::as_str),
                 p.created_at.as_str(),
@@ -2229,15 +2251,17 @@ fn restore_tag_row_in_tx(
                  sort_key = ?2,
                  parent_tag_id = ?3,
                  status = ?4,
-                 created_at = ?5,
-                 modified_at = ?6,
-                 deleted_at = ?7
-             WHERE id = ?8",
+                 children_mutually_exclusive = ?5,
+                 created_at = ?6,
+                 modified_at = ?7,
+                 deleted_at = ?8
+             WHERE id = ?9",
             (
                 &tg.title,
                 &tg.sort_key,
                 parent_str.as_deref(),
                 tg.status.as_str(),
+                i64::from(tg.children_mutually_exclusive),
                 tg.created_at.as_str(),
                 next_ts.as_str(),
                 tg.deleted_at.as_ref().map(UtcTimestamp::as_str),
@@ -2246,14 +2270,17 @@ fn restore_tag_row_in_tx(
         )
     } else {
         tx.execute(
-            "INSERT INTO tags (id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO tags (
+                id, title, sort_key, parent_tag_id, status,
+                children_mutually_exclusive, created_at, modified_at, deleted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             (
                 tg.id.to_string(),
                 &tg.title,
                 &tg.sort_key,
                 parent_str.as_deref(),
                 tg.status.as_str(),
+                i64::from(tg.children_mutually_exclusive),
                 tg.created_at.as_str(),
                 next_ts.as_str(),
                 tg.deleted_at.as_ref().map(UtcTimestamp::as_str),

@@ -61,6 +61,9 @@ pub struct ProjectRecord {
     pub project_type: ProjectType,
     pub status: ProjectStatus,
     pub defer_at: Option<FloatingLocalDateTime>,
+    /// Added in schema version 3; absent in older exports.
+    #[serde(default)]
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     /// Added in schema version 2; absent in older exports.
@@ -68,6 +71,9 @@ pub struct ProjectRecord {
     pub auto_complete: bool,
     pub review_interval_days: Option<u32>,
     pub last_reviewed_at: Option<UtcTimestamp>,
+    /// Explicit next review override. Added in schema version 3; absent in older exports.
+    #[serde(default)]
+    pub next_review_at: Option<UtcTimestamp>,
     pub completed_at: Option<UtcTimestamp>,
     pub dropped_at: Option<UtcTimestamp>,
     pub created_at: UtcTimestamp,
@@ -86,11 +92,17 @@ pub struct TaskRecord {
     pub order_mode: OrderMode,
     pub sort_key: String,
     pub defer_at: Option<FloatingLocalDateTime>,
+    /// Added in schema version 3; absent in older exports.
+    #[serde(default)]
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     pub estimated_minutes: Option<u32>,
     /// Persisted repeat rule text exactly as stored, so the round trip is byte-for-byte lossless.
     pub repeat_rule: Option<String>,
+    /// Per-task reminder offset configuration JSON. Added in schema version 3; absent in older exports.
+    #[serde(default)]
+    pub notification_offsets_json: Option<String>,
     /// Repeat-series lineage pointer. Added in schema version 2; absent in older exports.
     #[serde(default)]
     pub spawned_next_task_id: Option<Uuid>,
@@ -109,6 +121,9 @@ pub struct TagRecord {
     pub sort_key: String,
     pub parent_tag_id: Option<Uuid>,
     pub status: TagStatus,
+    /// Mutually exclusive child tag group toggle. Added in schema version 3; absent in older exports.
+    #[serde(default)]
+    pub children_mutually_exclusive: bool,
     pub created_at: UtcTimestamp,
     pub modified_at: UtcTimestamp,
     pub deleted_at: Option<UtcTimestamp>,
@@ -509,9 +524,9 @@ fn read_folders(conn: &Connection) -> CoreResult<Vec<FolderRecord>> {
 
 fn read_projects(conn: &Connection) -> CoreResult<Vec<ProjectRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, note, folder_id, sort_key, project_type, status, defer_at, due_at,
-                flagged, auto_complete, review_interval_days, last_reviewed_at, completed_at,
-                dropped_at, created_at, modified_at, deleted_at
+        "SELECT id, title, note, folder_id, sort_key, project_type, status, defer_at, planned_at,
+                due_at, flagged, auto_complete, review_interval_days, last_reviewed_at,
+                next_review_at, completed_at, dropped_at, created_at, modified_at, deleted_at
          FROM projects
          ORDER BY created_at ASC, id ASC",
     )?;
@@ -529,16 +544,18 @@ fn read_projects(conn: &Connection) -> CoreResult<Vec<ProjectRecord>> {
             project_type: decode_enum(&project_type)?,
             status: decode_enum(&status)?,
             defer_at: parse_opt_local_dt_col(row.get(7)?, "projects.defer_at")?,
-            due_at: parse_opt_local_dt_col(row.get(8)?, "projects.due_at")?,
-            flagged: parse_bool_col(row.get(9)?, "projects.flagged")?,
-            auto_complete: parse_bool_col(row.get(10)?, "projects.auto_complete")?,
-            review_interval_days: parse_opt_u32_col(row.get(11)?, "projects.review_interval_days")?,
-            last_reviewed_at: parse_opt_utc_col(row.get(12)?, "projects.last_reviewed_at")?,
-            completed_at: parse_opt_utc_col(row.get(13)?, "projects.completed_at")?,
-            dropped_at: parse_opt_utc_col(row.get(14)?, "projects.dropped_at")?,
-            created_at: parse_utc_col(row.get(15)?, "projects.created_at")?,
-            modified_at: parse_utc_col(row.get(16)?, "projects.modified_at")?,
-            deleted_at: parse_opt_utc_col(row.get(17)?, "projects.deleted_at")?,
+            planned_at: parse_opt_local_dt_col(row.get(8)?, "projects.planned_at")?,
+            due_at: parse_opt_local_dt_col(row.get(9)?, "projects.due_at")?,
+            flagged: parse_bool_col(row.get(10)?, "projects.flagged")?,
+            auto_complete: parse_bool_col(row.get(11)?, "projects.auto_complete")?,
+            review_interval_days: parse_opt_u32_col(row.get(12)?, "projects.review_interval_days")?,
+            last_reviewed_at: parse_opt_utc_col(row.get(13)?, "projects.last_reviewed_at")?,
+            next_review_at: parse_opt_utc_col(row.get(14)?, "projects.next_review_at")?,
+            completed_at: parse_opt_utc_col(row.get(15)?, "projects.completed_at")?,
+            dropped_at: parse_opt_utc_col(row.get(16)?, "projects.dropped_at")?,
+            created_at: parse_utc_col(row.get(17)?, "projects.created_at")?,
+            modified_at: parse_utc_col(row.get(18)?, "projects.modified_at")?,
+            deleted_at: parse_opt_utc_col(row.get(19)?, "projects.deleted_at")?,
         });
     }
     Ok(records)
@@ -547,8 +564,9 @@ fn read_projects(conn: &Connection) -> CoreResult<Vec<ProjectRecord>> {
 fn read_tasks(conn: &Connection) -> CoreResult<Vec<TaskRecord>> {
     let mut stmt = conn.prepare(
         "SELECT id, title, note, project_id, parent_task_id, order_mode, sort_key, defer_at,
-                due_at, flagged, estimated_minutes, repeat_rule, spawned_next_task_id,
-                completed_at, dropped_at, created_at, modified_at, deleted_at
+                planned_at, due_at, flagged, estimated_minutes, repeat_rule,
+                notification_offsets_json, spawned_next_task_id, completed_at, dropped_at,
+                created_at, modified_at, deleted_at
          FROM tasks
          ORDER BY created_at ASC, id ASC",
     )?;
@@ -565,16 +583,18 @@ fn read_tasks(conn: &Connection) -> CoreResult<Vec<TaskRecord>> {
             order_mode: decode_enum(&order_mode)?,
             sort_key: row.get(6)?,
             defer_at: parse_opt_local_dt_col(row.get(7)?, "tasks.defer_at")?,
-            due_at: parse_opt_local_dt_col(row.get(8)?, "tasks.due_at")?,
-            flagged: parse_bool_col(row.get(9)?, "tasks.flagged")?,
-            estimated_minutes: parse_opt_u32_col(row.get(10)?, "tasks.estimated_minutes")?,
-            repeat_rule: row.get(11)?,
-            spawned_next_task_id: parse_opt_uuid_col(row.get(12)?, "tasks.spawned_next_task_id")?,
-            completed_at: parse_opt_utc_col(row.get(13)?, "tasks.completed_at")?,
-            dropped_at: parse_opt_utc_col(row.get(14)?, "tasks.dropped_at")?,
-            created_at: parse_utc_col(row.get(15)?, "tasks.created_at")?,
-            modified_at: parse_utc_col(row.get(16)?, "tasks.modified_at")?,
-            deleted_at: parse_opt_utc_col(row.get(17)?, "tasks.deleted_at")?,
+            planned_at: parse_opt_local_dt_col(row.get(8)?, "tasks.planned_at")?,
+            due_at: parse_opt_local_dt_col(row.get(9)?, "tasks.due_at")?,
+            flagged: parse_bool_col(row.get(10)?, "tasks.flagged")?,
+            estimated_minutes: parse_opt_u32_col(row.get(11)?, "tasks.estimated_minutes")?,
+            repeat_rule: row.get(12)?,
+            notification_offsets_json: row.get(13)?,
+            spawned_next_task_id: parse_opt_uuid_col(row.get(14)?, "tasks.spawned_next_task_id")?,
+            completed_at: parse_opt_utc_col(row.get(15)?, "tasks.completed_at")?,
+            dropped_at: parse_opt_utc_col(row.get(16)?, "tasks.dropped_at")?,
+            created_at: parse_utc_col(row.get(17)?, "tasks.created_at")?,
+            modified_at: parse_utc_col(row.get(18)?, "tasks.modified_at")?,
+            deleted_at: parse_opt_utc_col(row.get(19)?, "tasks.deleted_at")?,
         });
     }
     Ok(records)
@@ -582,7 +602,8 @@ fn read_tasks(conn: &Connection) -> CoreResult<Vec<TaskRecord>> {
 
 fn read_tags(conn: &Connection) -> CoreResult<Vec<TagRecord>> {
     let mut stmt = conn.prepare(
-        "SELECT id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at
+        "SELECT id, title, sort_key, parent_tag_id, status, children_mutually_exclusive,
+                created_at, modified_at, deleted_at
          FROM tags
          ORDER BY created_at ASC, id ASC",
     )?;
@@ -596,9 +617,13 @@ fn read_tags(conn: &Connection) -> CoreResult<Vec<TagRecord>> {
             sort_key: row.get(2)?,
             parent_tag_id: parse_opt_uuid_col(row.get(3)?, "tags.parent_tag_id")?,
             status: decode_enum(&status)?,
-            created_at: parse_utc_col(row.get(5)?, "tags.created_at")?,
-            modified_at: parse_utc_col(row.get(6)?, "tags.modified_at")?,
-            deleted_at: parse_opt_utc_col(row.get(7)?, "tags.deleted_at")?,
+            children_mutually_exclusive: parse_bool_col(
+                row.get(5)?,
+                "tags.children_mutually_exclusive",
+            )?,
+            created_at: parse_utc_col(row.get(6)?, "tags.created_at")?,
+            modified_at: parse_utc_col(row.get(7)?, "tags.modified_at")?,
+            deleted_at: parse_opt_utc_col(row.get(8)?, "tags.deleted_at")?,
         });
     }
     Ok(records)
@@ -728,10 +753,10 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
 
     let mut stmt = conn.prepare(
         "INSERT INTO projects (
-            id, title, note, folder_id, sort_key, project_type, status, defer_at, due_at,
-            flagged, auto_complete, review_interval_days, last_reviewed_at, completed_at,
-            dropped_at, created_at, modified_at, deleted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            id, title, note, folder_id, sort_key, project_type, status, defer_at, planned_at,
+            due_at, flagged, auto_complete, review_interval_days, last_reviewed_at,
+            next_review_at, completed_at, dropped_at, created_at, modified_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             note = excluded.note,
@@ -740,11 +765,13 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
             project_type = excluded.project_type,
             status = excluded.status,
             defer_at = excluded.defer_at,
+            planned_at = excluded.planned_at,
             due_at = excluded.due_at,
             flagged = excluded.flagged,
             auto_complete = excluded.auto_complete,
             review_interval_days = excluded.review_interval_days,
             last_reviewed_at = excluded.last_reviewed_at,
+            next_review_at = excluded.next_review_at,
             completed_at = excluded.completed_at,
             dropped_at = excluded.dropped_at,
             created_at = excluded.created_at,
@@ -761,11 +788,13 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
             project.project_type.as_str(),
             project.status.as_str(),
             opt_local(&project.defer_at),
+            opt_local(&project.planned_at),
             opt_local(&project.due_at),
             project.flagged,
             project.auto_complete,
             project.review_interval_days,
             opt_utc(&project.last_reviewed_at),
+            opt_utc(&project.next_review_at),
             opt_utc(&project.completed_at),
             opt_utc(&project.dropped_at),
             project.created_at.as_str(),
@@ -776,10 +805,11 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
 
     let mut stmt = conn.prepare(
         "INSERT INTO tasks (
-            id, title, note, project_id, parent_task_id, order_mode, sort_key, defer_at, due_at,
-            flagged, estimated_minutes, repeat_rule, spawned_next_task_id, completed_at,
-            dropped_at, created_at, modified_at, deleted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            id, title, note, project_id, parent_task_id, order_mode, sort_key, defer_at,
+            planned_at, due_at, flagged, estimated_minutes, repeat_rule,
+            notification_offsets_json, spawned_next_task_id, completed_at, dropped_at,
+            created_at, modified_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             note = excluded.note,
@@ -788,10 +818,12 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
             order_mode = excluded.order_mode,
             sort_key = excluded.sort_key,
             defer_at = excluded.defer_at,
+            planned_at = excluded.planned_at,
             due_at = excluded.due_at,
             flagged = excluded.flagged,
             estimated_minutes = excluded.estimated_minutes,
             repeat_rule = excluded.repeat_rule,
+            notification_offsets_json = excluded.notification_offsets_json,
             spawned_next_task_id = excluded.spawned_next_task_id,
             completed_at = excluded.completed_at,
             dropped_at = excluded.dropped_at,
@@ -809,10 +841,12 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
             task.order_mode.as_str(),
             task.sort_key,
             opt_local(&task.defer_at),
+            opt_local(&task.planned_at),
             opt_local(&task.due_at),
             task.flagged,
             task.estimated_minutes,
             task.repeat_rule,
+            task.notification_offsets_json,
             opt_id(task.spawned_next_task_id),
             opt_utc(&task.completed_at),
             opt_utc(&task.dropped_at),
@@ -824,13 +858,15 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
 
     let mut stmt = conn.prepare(
         "INSERT INTO tags (
-            id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            id, title, sort_key, parent_tag_id, status, children_mutually_exclusive,
+            created_at, modified_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(id) DO UPDATE SET
             title = excluded.title,
             sort_key = excluded.sort_key,
             parent_tag_id = excluded.parent_tag_id,
             status = excluded.status,
+            children_mutually_exclusive = excluded.children_mutually_exclusive,
             created_at = excluded.created_at,
             modified_at = excluded.modified_at,
             deleted_at = excluded.deleted_at",
@@ -842,6 +878,7 @@ fn apply_plan(conn: &Connection, plan: &merge::MergePlan) -> CoreResult<()> {
             tag.sort_key,
             opt_id(tag.parent_tag_id),
             tag.status.as_str(),
+            tag.children_mutually_exclusive,
             tag.created_at.as_str(),
             tag.modified_at.as_str(),
             opt_utc(&tag.deleted_at),

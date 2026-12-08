@@ -27,6 +27,9 @@ pub struct CreateTagInput {
     pub title: String,
     pub parent_tag_id: Option<Uuid>,
     pub status: TagStatus,
+    /// When `true`, direct child tags under this tag form a mutually exclusive group (`OPT-20`).
+    #[serde(default)]
+    pub children_mutually_exclusive: bool,
     pub position: InsertPosition,
 }
 
@@ -38,6 +41,8 @@ pub struct UpdateTagInput {
     /// `None` = unchanged, `Some(None)` = promote to root, `Some(Some(id))` = nest under tag `id`.
     pub parent_tag_id: Option<Option<Uuid>>,
     pub status: Option<TagStatus>,
+    #[serde(default)]
+    pub children_mutually_exclusive: Option<bool>,
 }
 
 impl Storage {
@@ -189,18 +194,27 @@ impl Storage {
         }
 
         let new_status = input.status.unwrap_or(existing.status);
+        let new_children_mutually_exclusive = input
+            .children_mutually_exclusive
+            .unwrap_or(existing.children_mutually_exclusive);
         let next_modified = existing.modified_at.advance_monotonically();
         let parent_str = new_parent.map(|pid| pid.to_string());
 
         let update_res = tx.execute(
             "UPDATE tags
-             SET title = ?1, sort_key = ?2, parent_tag_id = ?3, status = ?4, modified_at = ?5
-             WHERE id = ?6",
+             SET title = ?1,
+                 sort_key = ?2,
+                 parent_tag_id = ?3,
+                 status = ?4,
+                 children_mutually_exclusive = ?5,
+                 modified_at = ?6
+             WHERE id = ?7",
             (
                 &new_title,
                 &new_sort_key,
                 parent_str.as_deref(),
                 new_status.as_str(),
+                i64::from(new_children_mutually_exclusive),
                 next_modified.as_str(),
                 uuid.to_string(),
             ),
@@ -223,6 +237,7 @@ impl Storage {
             sort_key: new_sort_key,
             parent_tag_id: new_parent,
             status: new_status,
+            children_mutually_exclusive: new_children_mutually_exclusive,
             created_at: existing.created_at,
             modified_at: next_modified,
             deleted_at: None,
@@ -361,6 +376,7 @@ impl Storage {
         let mut stmt = self.conn.prepare(
             "SELECT
                 tg.id, tg.title, tg.sort_key, tg.parent_tag_id, tg.status,
+                tg.children_mutually_exclusive,
                 tg.created_at, tg.modified_at, tg.deleted_at,
                 COUNT(t.id) AS active_task_count
              FROM tags tg
@@ -381,7 +397,7 @@ impl Storage {
         let raw_rows = stmt
             .query_map([i64::from(include_on_hold)], |row| {
                 let raw_tag = extract_raw_tag_row(row)?;
-                let count: i64 = row.get(8)?;
+                let count: i64 = row.get(9)?;
                 Ok((raw_tag, count))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -574,14 +590,17 @@ fn create_tag_in_tx(tx: &Transaction<'_>, input: CreateTagInput) -> CoreResult<T
     let parent_str = input.parent_tag_id.map(|pid| pid.to_string());
 
     let insert_res = tx.execute(
-        "INSERT INTO tags (id, title, sort_key, parent_tag_id, status, created_at, modified_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        "INSERT INTO tags (
+            id, title, sort_key, parent_tag_id, status,
+            children_mutually_exclusive, created_at, modified_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         (
             id.to_string(),
             &title,
             &sort_key,
             parent_str.as_deref(),
             input.status.as_str(),
+            i64::from(input.children_mutually_exclusive),
             now.as_str(),
             now.as_str(),
         ),
@@ -602,6 +621,7 @@ fn create_tag_in_tx(tx: &Transaction<'_>, input: CreateTagInput) -> CoreResult<T
         sort_key,
         parent_tag_id: input.parent_tag_id,
         status: input.status,
+        children_mutually_exclusive: input.children_mutually_exclusive,
         created_at: now.clone(),
         modified_at: now,
         deleted_at: None,
@@ -697,7 +717,8 @@ pub(crate) fn attach_or_restore_task_tag(
 fn load_active_tag(conn: &Connection, id: Uuid) -> CoreResult<Option<Tag>> {
     let raw = conn
         .query_row(
-            "SELECT id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at
+            "SELECT id, title, sort_key, parent_tag_id, status, children_mutually_exclusive,
+                    created_at, modified_at, deleted_at
              FROM tags
              WHERE id = ?1 AND deleted_at IS NULL",
             [id.to_string()],
@@ -710,7 +731,8 @@ fn load_active_tag(conn: &Connection, id: Uuid) -> CoreResult<Option<Tag>> {
 fn load_active_tag_by_title(conn: &Connection, title: &str) -> CoreResult<Option<Tag>> {
     let raw = conn
         .query_row(
-            "SELECT id, title, sort_key, parent_tag_id, status, created_at, modified_at, deleted_at
+            "SELECT id, title, sort_key, parent_tag_id, status, children_mutually_exclusive,
+                    created_at, modified_at, deleted_at
              FROM tags
              WHERE title = ?1 AND deleted_at IS NULL",
             [title],

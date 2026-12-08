@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use chrono::{Local, NaiveDateTime};
-use rusqlite::{Connection, OptionalExtension, Transaction, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -41,10 +41,16 @@ pub struct CreateTaskInput {
     pub parent_task_id: Option<Uuid>,
     pub order_mode: OrderMode,
     pub defer_at: Option<FloatingLocalDateTime>,
+    /// Optional planned schedule timestamp (`OPT-17`).
+    #[serde(default)]
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     pub estimated_minutes: Option<u32>,
     pub repeat_rule: Option<RepeatRule>,
+    /// Optional per-task custom reminder offset configuration JSON (`OPT-28`).
+    #[serde(default)]
+    pub notification_offsets_json: Option<String>,
     /// Optional initial tags attached atomically in the given order.
     pub tag_ids: Vec<Uuid>,
     /// Insert at the back (default) or front of the sibling list.
@@ -66,6 +72,9 @@ pub struct UpdateTaskInput {
     pub order_mode: Option<OrderMode>,
     /// `None` = unchanged, `Some(None)` = clear defer date, `Some(Some(dt))` = set defer date.
     pub defer_at: Option<Option<FloatingLocalDateTime>>,
+    /// `None` = unchanged, `Some(None)` = clear planned date, `Some(Some(dt))` = set planned date.
+    #[serde(default)]
+    pub planned_at: Option<Option<FloatingLocalDateTime>>,
     /// `None` = unchanged, `Some(None)` = clear due date, `Some(Some(dt))` = set due date.
     pub due_at: Option<Option<FloatingLocalDateTime>>,
     pub flagged: Option<bool>,
@@ -73,6 +82,9 @@ pub struct UpdateTaskInput {
     pub estimated_minutes: Option<Option<u32>>,
     /// `None` = unchanged, `Some(None)` = clear repeat rule, `Some(Some(rule))` = set repeat rule.
     pub repeat_rule: Option<Option<RepeatRule>>,
+    /// `None` = unchanged, `Some(None)` = clear custom reminder offsets, `Some(Some(json))` = set.
+    #[serde(default)]
+    pub notification_offsets_json: Option<Option<String>>,
 }
 
 struct ProjectInheritInfo {
@@ -80,15 +92,16 @@ struct ProjectInheritInfo {
     project_type: ProjectType,
     status: ProjectStatus,
     defer_at: Option<FloatingLocalDateTime>,
+    planned_at: Option<FloatingLocalDateTime>,
     due_at: Option<FloatingLocalDateTime>,
     flagged: bool,
 }
 
 pub(crate) const TASK_SELECT_COLUMNS: &str = "
     t.id, t.title, t.note, t.project_id, t.parent_task_id,
-    t.order_mode, t.sort_key, t.defer_at, t.due_at, t.flagged,
-    t.estimated_minutes, t.repeat_rule, t.completed_at, t.dropped_at,
-    t.created_at, t.modified_at, t.deleted_at
+    t.order_mode, t.sort_key, t.defer_at, t.planned_at, t.due_at, t.flagged,
+    t.estimated_minutes, t.repeat_rule, t.notification_offsets_json,
+    t.completed_at, t.dropped_at, t.created_at, t.modified_at, t.deleted_at
 ";
 
 impl Storage {
@@ -97,6 +110,9 @@ impl Storage {
     pub fn create_task(&mut self, input: CreateTaskInput) -> CoreResult<Task> {
         let title = normalize_title(&input.title, "task")?;
         let note = normalize_optional_note(input.note);
+        let notification_offsets_json = input
+            .notification_offsets_json
+            .filter(|s| !s.trim().is_empty());
         let repeat_rule = input.repeat_rule.map(|r| r.normalized()).transpose()?;
         let repeat_rule_json = repeat_rule
             .as_ref()
@@ -156,16 +172,16 @@ impl Storage {
         tx.execute(
             "INSERT INTO tasks (
                 id, title, note, project_id, parent_task_id,
-                order_mode, sort_key, defer_at, due_at, flagged,
-                estimated_minutes, repeat_rule, completed_at, dropped_at,
-                created_at, modified_at
+                order_mode, sort_key, defer_at, planned_at, due_at, flagged,
+                estimated_minutes, repeat_rule, notification_offsets_json,
+                completed_at, dropped_at, created_at, modified_at
              ) VALUES (
                 ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9, ?10,
-                ?11, ?12, NULL, NULL,
-                ?13, ?14
+                ?6, ?7, ?8, ?9, ?10, ?11,
+                ?12, ?13, ?14,
+                NULL, NULL, ?15, ?16
              )",
-            (
+            params![
                 id.to_string(),
                 &title,
                 note.as_deref(),
@@ -174,13 +190,15 @@ impl Storage {
                 input.order_mode.as_str(),
                 &sort_key,
                 input.defer_at.as_ref().map(FloatingLocalDateTime::as_str),
+                input.planned_at.as_ref().map(FloatingLocalDateTime::as_str),
                 input.due_at.as_ref().map(FloatingLocalDateTime::as_str),
                 i64::from(input.flagged),
                 estimated_i64,
                 repeat_rule_json.as_deref(),
+                notification_offsets_json.as_deref(),
                 now.as_str(),
                 now.as_str(),
-            ),
+            ],
         )?;
 
         if !unique_tags.is_empty() {
@@ -201,10 +219,12 @@ impl Storage {
             order_mode: input.order_mode,
             sort_key,
             defer_at: input.defer_at,
+            planned_at: input.planned_at,
             due_at: input.due_at,
             flagged: input.flagged,
             estimated_minutes: input.estimated_minutes,
             repeat_rule,
+            notification_offsets_json,
             completed_at: None,
             dropped_at: None,
             created_at: now.clone(),
@@ -288,10 +308,12 @@ impl Storage {
             order_mode: OrderMode::Parallel,
             sort_key,
             defer_at: None,
+            planned_at: None,
             due_at: None,
             flagged: false,
             estimated_minutes: None,
             repeat_rule: None,
+            notification_offsets_json: None,
             completed_at: None,
             dropped_at: None,
             created_at: now.clone(),
@@ -349,6 +371,9 @@ impl Storage {
         };
         let new_order_mode = input.order_mode.unwrap_or(existing.order_mode);
         let new_defer_at = input.defer_at.unwrap_or_else(|| existing.defer_at.clone());
+        let new_planned_at = input
+            .planned_at
+            .unwrap_or_else(|| existing.planned_at.clone());
         let new_due_at = input.due_at.unwrap_or_else(|| existing.due_at.clone());
         let new_flagged = input.flagged.unwrap_or(existing.flagged);
         let new_estimated_minutes = input
@@ -363,6 +388,10 @@ impl Storage {
             .as_ref()
             .map(RepeatRule::to_json_string)
             .transpose()?;
+        let new_notification_offsets_json = match input.notification_offsets_json {
+            Some(opt) => opt.filter(|s| !s.trim().is_empty()),
+            None => existing.notification_offsets_json.clone(),
+        };
 
         // Resolve target (project_id, parent_task_id) with cycle & cross-project checks.
         let (new_project_id, new_parent_task_id) = match input.parent_task_id {
@@ -450,13 +479,15 @@ impl Storage {
                  order_mode = ?5,
                  sort_key = ?6,
                  defer_at = ?7,
-                 due_at = ?8,
-                 flagged = ?9,
-                 estimated_minutes = ?10,
-                 repeat_rule = ?11,
-                 modified_at = ?12
-             WHERE id = ?13",
-            (
+                 planned_at = ?8,
+                 due_at = ?9,
+                 flagged = ?10,
+                 estimated_minutes = ?11,
+                 repeat_rule = ?12,
+                 notification_offsets_json = ?13,
+                 modified_at = ?14
+             WHERE id = ?15",
+            params![
                 &new_title,
                 new_note.as_deref(),
                 project_str.as_deref(),
@@ -464,13 +495,15 @@ impl Storage {
                 new_order_mode.as_str(),
                 &new_sort_key,
                 new_defer_at.as_ref().map(FloatingLocalDateTime::as_str),
+                new_planned_at.as_ref().map(FloatingLocalDateTime::as_str),
                 new_due_at.as_ref().map(FloatingLocalDateTime::as_str),
                 i64::from(new_flagged),
                 estimated_i64,
                 new_repeat_rule_json.as_deref(),
+                new_notification_offsets_json.as_deref(),
                 commit_ts.as_str(),
                 uuid.to_string(),
-            ),
+            ],
         )?;
 
         for (desc_id, _) in &descendants {
@@ -513,10 +546,12 @@ impl Storage {
             order_mode: new_order_mode,
             sort_key: new_sort_key,
             defer_at: new_defer_at,
+            planned_at: new_planned_at,
             due_at: new_due_at,
             flagged: new_flagged,
             estimated_minutes: new_estimated_minutes,
             repeat_rule: new_repeat_rule,
+            notification_offsets_json: new_notification_offsets_json,
             completed_at: existing.completed_at,
             dropped_at: existing.dropped_at,
             created_at: existing.created_at,
@@ -1618,16 +1653,16 @@ fn spawn_next_repeating_task(
     tx.execute(
         "INSERT INTO tasks (
             id, title, note, project_id, parent_task_id,
-            order_mode, sort_key, defer_at, due_at, flagged,
-            estimated_minutes, repeat_rule, completed_at, dropped_at,
-            created_at, modified_at
+            order_mode, sort_key, defer_at, planned_at, due_at, flagged,
+            estimated_minutes, repeat_rule, notification_offsets_json,
+            completed_at, dropped_at, created_at, modified_at
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
-            ?6, ?7, ?8, ?9, ?10,
-            ?11, ?12, NULL, NULL,
-            ?13, ?14
+            ?6, ?7, ?8, NULL, ?9, ?10,
+            ?11, ?12, ?13,
+            NULL, NULL, ?14, ?15
          )",
-        (
+        params![
             new_id.to_string(),
             &existing.title,
             existing.note.as_deref(),
@@ -1646,9 +1681,10 @@ fn spawn_next_repeating_task(
             i64::from(existing.flagged),
             estimated_i64,
             Some(next_rule_json.as_str()),
+            existing.notification_offsets_json.as_deref(),
             now.as_str(),
             now.as_str(),
-        ),
+        ],
     )?;
 
     // Copy all active (non-deleted) tags in exact original display order.
@@ -1684,10 +1720,12 @@ fn spawn_next_repeating_task(
         order_mode: existing.order_mode,
         sort_key,
         defer_at: next_sched.defer_at,
+        planned_at: None,
         due_at: next_sched.due_at,
         flagged: existing.flagged,
         estimated_minutes: existing.estimated_minutes,
         repeat_rule: Some(next_sched.next_rule),
+        notification_offsets_json: existing.notification_offsets_json.clone(),
         completed_at: None,
         dropped_at: None,
         created_at: now.clone(),
@@ -1939,6 +1977,7 @@ fn hydrate_single_container_in_dfs_order(
         project_type: p.project_type,
         status: p.status,
         defer_at: p.defer_at.clone(),
+        planned_at: p.planned_at.clone(),
         due_at: p.due_at.clone(),
         flagged: p.flagged,
     });
@@ -2057,6 +2096,7 @@ fn hydrate_with_preloaded_containers(
                 project_type: p.project_type,
                 status: p.status,
                 defer_at: p.defer_at.clone(),
+                planned_at: p.planned_at.clone(),
                 due_at: p.due_at.clone(),
                 flagged: p.flagged,
             });
@@ -2112,6 +2152,7 @@ fn build_eval_input(
         sort_key: task.sort_key.clone(),
         created_at: task.created_at.clone(),
         defer_at: task.defer_at.clone(),
+        planned_at: task.planned_at.clone(),
         due_at: task.due_at.clone(),
         flagged: task.flagged,
         lifecycle_status: task.lifecycle_status(),
@@ -2218,6 +2259,7 @@ fn load_batch_tags_for_tasks(
             "SELECT
                 tt.task_id,
                 tg.id, tg.title, tg.sort_key, tg.parent_tag_id, tg.status,
+                tg.children_mutually_exclusive,
                 tg.created_at, tg.modified_at, tg.deleted_at
              FROM task_tags tt
              JOIN tags tg
@@ -2238,9 +2280,10 @@ fn load_batch_tags_for_tasks(
                     row.get::<_, String>(3)?,
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(6)?,
                     row.get::<_, String>(7)?,
-                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 );
                 Ok((task_id_str, raw_tag))
             })?
@@ -2262,6 +2305,7 @@ type RawProjectInheritRow = (
     String,
     Option<String>,
     Option<String>,
+    Option<String>,
     i64,
 );
 
@@ -2273,7 +2317,7 @@ fn load_batch_project_inherit_info(
     for chunk in project_ids.chunks(SQL_IN_CHUNK_SIZE) {
         let placeholders = sql_placeholders(chunk.len(), 1);
         let sql = format!(
-            "SELECT id, title, project_type, status, defer_at, due_at, flagged
+            "SELECT id, title, project_type, status, defer_at, planned_at, due_at, flagged
              FROM projects
              WHERE deleted_at IS NULL AND id IN ({placeholders})"
         );
@@ -2289,12 +2333,21 @@ fn load_batch_project_inherit_info(
                     row.get(4)?,
                     row.get(5)?,
                     row.get(6)?,
+                    row.get(7)?,
                 ))
             })?
             .collect::<rusqlite::Result<_>>()?;
 
-        for (id_str, title, project_type_raw, status_raw, defer_raw, due_raw, flagged_i64) in
-            raw_rows
+        for (
+            id_str,
+            title,
+            project_type_raw,
+            status_raw,
+            defer_raw,
+            planned_raw,
+            due_raw,
+            flagged_i64,
+        ) in raw_rows
         {
             let pid = parse_uuid_col(id_str, "projects.id")?;
             let project_type = ProjectType::from_str(&project_type_raw)
@@ -2308,6 +2361,7 @@ fn load_batch_project_inherit_info(
                     project_type,
                     status,
                     defer_at: parse_opt_local_dt_col(defer_raw, "projects.defer_at")?,
+                    planned_at: parse_opt_local_dt_col(planned_raw, "projects.planned_at")?,
                     due_at: parse_opt_local_dt_col(due_raw, "projects.due_at")?,
                     flagged: parse_bool_col(flagged_i64, "projects.flagged")?,
                 },

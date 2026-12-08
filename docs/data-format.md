@@ -1,6 +1,6 @@
 # Fovea 本地数据格式与导入合并规范
 
-本文档定义 Fovea（Schema Version 2，对应 `v0.3`）的本地存储目录结构、SQLite 数据库 Schema、结构化 JSON 字段编码、全量 JSON 导出格式（`F-70`）以及导入合并确定性算法（`F-71`），可供用户备份恢复或第三方工具安全读取与生成兼容数据。
+本文档定义 Fovea（Schema Version 3，对应 `v0.3`）的本地存储目录结构、SQLite 数据库 Schema、结构化 JSON 字段编码、全量 JSON 导出格式（`F-70`）以及导入合并确定性算法（`F-71`），可供用户备份恢复或第三方工具安全读取与生成兼容数据。
 
 > 规范以 `crates/fovea-core` 真实实现为准，对应源码位置：
 > - SQLite 迁移与连接配置：`crates/fovea-core/src/storage/migrations/`、`crates/fovea-core/src/storage/mod.rs`
@@ -28,7 +28,7 @@ Fovea 不需要账号或云端服务，全部数据保存在本机单一数据�
 
 ```text
 <data_dir>/
-├── fovea.db                        # SQLite 主数据库（WAL 模式，PRAGMA user_version = 2）
+├── fovea.db                        # SQLite 主数据库（WAL 模式，PRAGMA user_version = 3）
 ├── fovea.db-wal                    # SQLite WAL 预写日志（运行时动态生成）
 ├── fovea.db-shm                    # SQLite WAL 共享内存索引（运行时动态生成）
 └── backups/                        # 每日自动备份目录（F-72）
@@ -68,9 +68,9 @@ PRAGMA synchronous = NORMAL;
 
 ---
 
-## 2. SQLite Schema v2 完整规范
+## 2. SQLite Schema v3 完整规范
 
-当前数据库版本由 `PRAGMA user_version` 标识，值为 **`2`**。若打开高于当前程序支持版本的数据库，启动将被安全拒绝。
+当前数据库版本由 `PRAGMA user_version` 标识，值为 **`3`**。若打开高于当前程序支持版本的数据库，启动将被安全拒绝。
 
 ### 2.1 时间与通用字段约定
 
@@ -78,8 +78,8 @@ PRAGMA synchronous = NORMAL;
 
 | 类别 | 适用字段 | 存储格式 | 语义与校验规则 |
 | --- | --- | --- | --- |
-| **UTC 审计时间戳**（`UtcTimestamp`） | `created_at`、`modified_at`、`completed_at`、`dropped_at`、`deleted_at`、`last_reviewed_at` | `YYYY-MM-DDTHH:MM:SS.sssZ`（如 `2026-12-03T06:30:00.000Z`） | ISO 8601 / RFC 3339 毫秒精度 UTC，年份范围 `0000..=9999`。固定宽度确保字典序与时间序完全一致；解析输入时接受带显式时区偏移的 RFC 3339 并标准化为 UTC，拒绝无时区的本地时间。每次写操作至少单调递增 1 ms（饱和上限 `9999-12-31T23:59:59.999Z`）。 |
-| **本地浮动排期时间**（`FloatingLocalDateTime`） | `defer_at`、`due_at` | `YYYY-MM-DDTHH:MM`（如 `2026-12-03T23:59`） | 无时区偏移的本地挂钟时间（分钟精度，年份 `0000..=9999`），始终按设备当前本地时区解释。交互输入纯日期 `YYYY-MM-DD` 时，`defer_at` 默认补 `00:00`、`due_at` 默认补 `23:59`；严格拒绝 `Z` / `+HH:MM` / `-HH:MM` 时区后缀。SQLite 与 JSON 持久化值均必须包含完整 `HH:MM`。 |
+| **UTC 审计时间戳**（`UtcTimestamp`） | `created_at`、`modified_at`、`completed_at`、`dropped_at`、`deleted_at`、`last_reviewed_at`、`next_review_at` | `YYYY-MM-DDTHH:MM:SS.sssZ`（如 `2026-12-03T06:30:00.000Z`） | ISO 8601 / RFC 3339 毫秒精度 UTC，年份范围 `0000..=9999`。固定宽度确保字典序与时间序完全一致；解析输入时接受带显式时区偏移的 RFC 3339 并标准化为 UTC，拒绝无时区的本地时间。每次写操作至少单调递增 1 ms（饱和上限 `9999-12-31T23:59:59.999Z`）。 |
+| **本地浮动排期时间**（`FloatingLocalDateTime`） | `defer_at`、`planned_at`、`due_at` | `YYYY-MM-DDTHH:MM`（如 `2026-12-03T23:59`） | 无时区偏移的本地挂钟时间（分钟精度，年份 `0000..=9999`），始终按设备当前本地时区解释。交互输入纯日期 `YYYY-MM-DD` 时，`defer_at` 默认补 `00:00`、`due_at` 默认补 `23:59`；严格拒绝 `Z` / `+HH:MM` / `-HH:MM` 时区后缀。SQLite 与 JSON 持久化值均必须包含完整 `HH:MM`。 |
 
 其他通用约定：
 - **主键 `id`**：标准 36 字符小写连字符 UUID v4（如 `550e8400-e29b-41d4-a716-446655440000`）。
@@ -115,11 +115,13 @@ PRAGMA synchronous = NORMAL;
 | `project_type` | `TEXT` | `NOT NULL DEFAULT 'parallel' CHECK (IN ('sequential','parallel','single_actions'))` | 执行类型：顺序 / 并行 / 单项行动列表 |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'active' CHECK (IN ('active','on_hold','completed','dropped'))` | 项目状态 |
 | `defer_at` | `TEXT` | `NULL` | 推迟时间（本地浮动，向下继承取较晚值） |
+| `planned_at` | `TEXT` | `NULL` | **v3 新增**：计划日期（本地浮动，向下继承至未单独设值的任务，不触发逾期或阻塞） |
 | `due_at` | `TEXT` | `NULL` | 截止时间（本地浮动，向下继承取较早值） |
 | `flagged` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (IN (0, 1))` | 项目旗标（向下继承逻辑或） |
 | `auto_complete` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (IN (0, 1))` | **v2 新增**：子任务全部完成时自动完成项目（`F-24`，单项行动列表永不触发） |
 | `review_interval_days` | `INTEGER` | `NULL CHECK (IS NULL OR > 0)` | 定期检查间隔天数（应用层新建默认 `7`） |
 | `last_reviewed_at` | `TEXT` | `NULL` | 上次检查时间（UTC；v2 迁移对历史 `NULL` 自动回填为 `created_at`） |
+| `next_review_at` | `TEXT` | `NULL` | **v3 新增**：显式下次检查时间覆盖（UTC）；非空时优先于 `last_reviewed_at + review_interval_days`，标记已检查时自动清空恢复周期推进 |
 | `completed_at` | `TEXT` | `NULL` | 完成时间（UTC） |
 | `dropped_at` | `TEXT` | `NULL` | 放弃时间（UTC）；表级约束 `CHECK (NOT (completed_at IS NOT NULL AND dropped_at IS NOT NULL))` |
 | `created_at` | `TEXT` | `NOT NULL` | 创建时间（UTC） |
@@ -140,10 +142,12 @@ PRAGMA synchronous = NORMAL;
 | `order_mode` | `TEXT` | `NOT NULL DEFAULT 'parallel' CHECK (IN ('parallel','sequential'))` | 作为行动组时的子任务执行模式 |
 | `sort_key` | `TEXT` | `NOT NULL` | 同级排序键 |
 | `defer_at` | `TEXT` | `NULL` | 推迟时间（本地浮动） |
+| `planned_at` | `TEXT` | `NULL` | **v3 新增**：计划日期（本地浮动，不触发逾期或阻塞） |
 | `due_at` | `TEXT` | `NULL` | 截止时间（本地浮动） |
 | `flagged` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (IN (0, 1))` | 自身旗标 |
 | `estimated_minutes` | `INTEGER` | `NULL CHECK (IS NULL OR >= 0)` | 预计时长（分钟，不继承） |
 | `repeat_rule` | `TEXT` | `NULL` | 重复规则（规范 JSON，详见第 3.1 节） |
+| `notification_offsets_json` | `TEXT` | `NULL` | **v3 新增**：单任务自定义提醒偏移配置 JSON（默认 `NULL` 沿用全局提醒偏好） |
 | `spawned_next_task_id` | `TEXT` | `NULL` | **v2 新增**：完成/跳过重复任务后已生成的下一期任务 UUID，防止取消完成后再次完成导致序列分叉 |
 | `completed_at` | `TEXT` | `NULL` | 完成时间（UTC） |
 | `dropped_at` | `TEXT` | `NULL` | 放弃时间（UTC）；表级约束 `CHECK (NOT (completed_at IS NOT NULL AND dropped_at IS NOT NULL))` |
@@ -151,7 +155,7 @@ PRAGMA synchronous = NORMAL;
 | `modified_at` | `TEXT` | `NOT NULL` | 最后修改时间（UTC） |
 | `deleted_at` | `TEXT` | `NULL` | 软删除时间（UTC） |
 
-索引：`idx_tasks_project_parent_active`、`idx_tasks_inbox_active`、`idx_tasks_flagged_active`、`idx_tasks_due_active`、`idx_tasks_defer_active`、`idx_tasks_modified_at`。
+索引：`idx_tasks_project_parent_active`、`idx_tasks_inbox_active`、`idx_tasks_flagged_active`、`idx_tasks_due_active`、`idx_tasks_defer_active`、`idx_tasks_planned_active`、`idx_tasks_modified_at`。
 
 #### 4. `tags`（标签）
 
@@ -162,6 +166,7 @@ PRAGMA synchronous = NORMAL;
 | `sort_key` | `TEXT` | `NOT NULL` | 同级排序键 |
 | `parent_tag_id` | `TEXT` | `NULL REFERENCES tags(id)` | 上级标签 ID，`CHECK (parent_tag_id IS NULL OR parent_tag_id <> id)` |
 | `status` | `TEXT` | `NOT NULL DEFAULT 'active' CHECK (IN ('active','on_hold'))` | 标签状态：活跃 / 搁置 |
+| `children_mutually_exclusive` | `INTEGER` | `NOT NULL DEFAULT 0 CHECK (IN (0, 1))` | **v3 新增**：父标签是否开启子标签互斥（开启后直接子标签互斥） |
 | `created_at` | `TEXT` | `NOT NULL` | 创建时间（UTC） |
 | `modified_at` | `TEXT` | `NOT NULL` | 最后修改时间（UTC） |
 | `deleted_at` | `TEXT` | `NULL` | 软删除时间（UTC） |
@@ -346,7 +351,7 @@ PRAGMA synchronous = NORMAL;
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "exported_at": "2026-12-06T00:30:00.000Z",
   "app_version": "0.3.0",
   "folders": [ ... ],
@@ -360,12 +365,12 @@ PRAGMA synchronous = NORMAL;
 ```
 
 关键规范：
-- `schema_version`（必填，`u32`）：导出时的数据库 Schema 版本号，当前为 `2`。
+- `schema_version`（必填，`u32`）：导出时的数据库 Schema 版本号，当前为 `3`。
 - `exported_at`（必填，`UtcTimestamp`）：导出时刻的规范 UTC 时间戳。
 - `app_version`（可选，`string`）：生成该文件的 `fovea-core` 版本号（仅供参考，导入时不作兼容门禁）。
 - 7 张表数组字段名与表名完全一致（`folders`、`projects`、`tasks`、`tags`、`task_tags`、`perspectives`、`settings`），缺失时按空数组 `[]` 处理；每条记录字段名与第 2.2 节 SQLite 列名 `snake_case` 逐列一致（布尔列输出 JSON `true`/`false`，可空列输出 `null`）。
 - 导出顺序确定：6 张实体表按 `created_at ASC, id ASC` 排序，`settings` 按 `key ASC` 排序。
-- 向后兼容 Schema v1 导出文件：导入时若缺失 v2 新增字段，`projects.auto_complete` 默认 `false`，`tasks.spawned_next_task_id` 默认 `null`。
+- 向后兼容 Schema v1 / v2 导出文件：导入时若缺失 v2 新增字段，`projects.auto_complete` 默认 `false`，`tasks.spawned_next_task_id` 默认 `null`；若缺失 v3 新增字段，`tasks.planned_at`、`tasks.notification_offsets_json`、`projects.planned_at`、`projects.next_review_at` 默认 `null`，`tags.children_mutually_exclusive` 默认 `false`。
 
 ### 4.2 导入合并确定性算法（`F-71`）
 
@@ -373,7 +378,7 @@ PRAGMA synchronous = NORMAL;
 
 #### 第一步：版本与结构前置校验
 
-1. 拒绝 `schema_version == 0` 或 `schema_version > 2`（由更高版本导出的文件必须先升级 Fovea）。
+1. 拒绝 `schema_version == 0` 或 `schema_version > 3`（由更高版本导出的文件必须先升级 Fovea）。
 2. 解析 JSON 并校验所有时间字符串（`UtcTimestamp` 自动标准化为 UTC 毫秒格式，`FloatingLocalDateTime` 严格校验无时区偏移且含 `HH:MM`）与枚举合法性。
 3. 校验导入文档内部一致性：
    - 7 张表各自的主键（`id` 或 `settings.key`）在导入文件内不得重复；

@@ -315,6 +315,10 @@ pub struct Project {
     pub project_type: ProjectType,
     pub status: ProjectStatus,
     pub defer_at: Option<FloatingLocalDateTime>,
+    /// Optional planned schedule timestamp (floating local time; propagates to tasks without
+    /// triggering overdue urgency or availability blocking, `OPT-17`).
+    #[serde(default)]
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     /// When `true` and `project_type != ProjectType::SingleActions`, completing the project's
@@ -323,6 +327,11 @@ pub struct Project {
     pub auto_complete: bool,
     pub review_interval_days: Option<u32>,
     pub last_reviewed_at: Option<UtcTimestamp>,
+    /// Optional explicit override for the next scheduled UTC review timestamp (`OPT-29`).
+    /// When set, takes precedence over `last_reviewed_at + review_interval_days`, and is
+    /// automatically cleared on `mark_project_reviewed` to resume periodic progression.
+    #[serde(default)]
+    pub next_review_at: Option<UtcTimestamp>,
     pub completed_at: Option<UtcTimestamp>,
     pub dropped_at: Option<UtcTimestamp>,
     pub created_at: UtcTimestamp,
@@ -331,14 +340,18 @@ pub struct Project {
 }
 
 impl Project {
-    /// Computes the next scheduled UTC review timestamp (`last_reviewed_at + review_interval_days`).
+    /// Computes the next scheduled UTC review timestamp.
     ///
-    /// Returns `None` when the project is closed (`Completed` or `Dropped`) or has periodic review
-    /// disabled (`review_interval_days == None`). If `last_reviewed_at` is `None`, anchors at
-    /// `created_at` so unreviewed projects immediately surface in the review queue.
+    /// Returns `None` when the project is closed (`Completed` or `Dropped`). Otherwise, if an
+    /// explicit `self.next_review_at` override is set, returns it directly; else falls back to
+    /// `last_reviewed_at + review_interval_days` (returning `None` when periodic review is
+    /// disabled, or anchoring at `created_at` when `last_reviewed_at` is `None`).
     pub fn next_review_at(&self) -> Option<UtcTimestamp> {
         if self.status.is_closed() {
             return None;
+        }
+        if let Some(explicit) = &self.next_review_at {
+            return Some(explicit.clone());
         }
         let interval_days = self.review_interval_days?;
         let Some(last_reviewed) = &self.last_reviewed_at else {
@@ -424,10 +437,17 @@ pub struct Task {
     pub order_mode: OrderMode,
     pub sort_key: String,
     pub defer_at: Option<FloatingLocalDateTime>,
+    /// Optional planned schedule timestamp (floating local time; never triggers overdue urgency
+    /// or blocks availability, `OPT-17`).
+    #[serde(default)]
+    pub planned_at: Option<FloatingLocalDateTime>,
     pub due_at: Option<FloatingLocalDateTime>,
     pub flagged: bool,
     pub estimated_minutes: Option<u32>,
     pub repeat_rule: Option<RepeatRule>,
+    /// Optional per-task custom reminder offset configuration serialized as JSON (`OPT-28`).
+    #[serde(default)]
+    pub notification_offsets_json: Option<String>,
     pub completed_at: Option<UtcTimestamp>,
     pub dropped_at: Option<UtcTimestamp>,
     pub created_at: UtcTimestamp,
@@ -457,6 +477,9 @@ pub struct Tag {
     pub sort_key: String,
     pub parent_tag_id: Option<Uuid>,
     pub status: TagStatus,
+    /// When `true`, direct child tags under this tag form a mutually exclusive group (`OPT-20`).
+    #[serde(default)]
+    pub children_mutually_exclusive: bool,
     pub created_at: UtcTimestamp,
     pub modified_at: UtcTimestamp,
     pub deleted_at: Option<UtcTimestamp>,

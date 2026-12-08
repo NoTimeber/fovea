@@ -1394,6 +1394,7 @@ mod tests {
             sort_key: "a0".to_string(),
             flagged: false,
             defer_at: None,
+            planned_at: None,
             due_at: None,
             estimated_minutes: None,
             repeat_rule: repeating.then(|| RepeatRule {
@@ -1403,6 +1404,7 @@ mod tests {
                 weekdays: Vec::new(),
                 anchor_day: None,
             }),
+            notification_offsets_json: None,
             completed_at: None,
             dropped_at: None,
             created_at: now.clone(),
