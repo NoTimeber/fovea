@@ -110,6 +110,15 @@ impl UndoFocusHint {
             perspective_id: Some(perspective_id),
         }
     }
+
+    /// Returns `true` when no focus target field is populated.
+    pub const fn is_empty(&self) -> bool {
+        self.task_id.is_none()
+            && self.project_id.is_none()
+            && self.folder_id.is_none()
+            && self.tag_id.is_none()
+            && self.perspective_id.is_none()
+    }
 }
 
 /// Forward / inverse database mutation payload backed by `fovea-core`'s lossless transactional
@@ -184,6 +193,15 @@ pub enum UndoOperation {
 }
 
 impl UndoOperation {
+    /// Returns the total number of atomic leaf operations contained in this operation
+    /// (`1` for single operations; recursive leaf sum for [`Self::Batch`]).
+    pub fn operation_count(&self) -> usize {
+        match self {
+            Self::Batch { operations, .. } => operations.iter().map(Self::operation_count).sum(),
+            _ => 1,
+        }
+    }
+
     /// Applies the inverse (Undo) transformation to `storage` and returns a suggested focus hint.
     pub fn apply_undo(&self, storage: &mut Storage) -> CoreResult<UndoFocusHint> {
         match self {
@@ -273,10 +291,31 @@ impl UndoOperation {
                 Ok(focus.clone())
             }
             Self::Batch { operations, focus } => {
-                for op in operations.iter().rev() {
-                    let _ = op.apply_undo(storage)?;
+                let mut undone_indices: Vec<usize> = Vec::with_capacity(operations.len());
+                let mut fallback_focus = UndoFocusHint::default();
+                for (idx, op) in operations.iter().enumerate().rev() {
+                    match op.apply_undo(storage) {
+                        Ok(sub_focus) => {
+                            undone_indices.push(idx);
+                            if !sub_focus.is_empty() {
+                                fallback_focus = sub_focus;
+                            }
+                        }
+                        Err(err) => {
+                            // Best-effort rollback of already-undone sub-operations in forward
+                            // order so a mid-batch storage failure never leaves partial state.
+                            for &rollback_idx in undone_indices.iter().rev() {
+                                let _ = operations[rollback_idx].apply_redo(storage);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                Ok(focus.clone())
+                if focus.is_empty() {
+                    Ok(fallback_focus)
+                } else {
+                    Ok(focus.clone())
+                }
             }
         }
     }
@@ -371,10 +410,31 @@ impl UndoOperation {
                 Ok(focus.clone())
             }
             Self::Batch { operations, focus } => {
+                let mut redone_count = 0usize;
+                let mut fallback_focus = UndoFocusHint::default();
                 for op in operations {
-                    let _ = op.apply_redo(storage)?;
+                    match op.apply_redo(storage) {
+                        Ok(sub_focus) => {
+                            redone_count += 1;
+                            if !sub_focus.is_empty() {
+                                fallback_focus = sub_focus;
+                            }
+                        }
+                        Err(err) => {
+                            // Best-effort rollback of already-redone sub-operations in reverse
+                            // order so a mid-batch storage failure never leaves partial state.
+                            for rollback_op in operations[..redone_count].iter().rev() {
+                                let _ = rollback_op.apply_undo(storage);
+                            }
+                            return Err(err);
+                        }
+                    }
                 }
-                Ok(focus.clone())
+                if focus.is_empty() {
+                    Ok(fallback_focus)
+                } else {
+                    Ok(focus.clone())
+                }
             }
         }
     }
@@ -801,6 +861,68 @@ pub fn record_sort_order_change(
             focus,
         },
     )
+}
+
+/// Formats a concise Simplified Chinese label for batch task mutations, e.g.
+/// `format_batch_action("批量完成", 4)` -> `"批量完成 4 项任务"`.
+pub fn format_batch_action(verb: &str, count: usize) -> String {
+    let trimmed = verb.trim();
+    if trimmed.is_empty() {
+        format!("批量修改 {count} 项任务")
+    } else {
+        format!("{trimmed} {count} 项任务")
+    }
+}
+
+/// Flattens nested [`UndoOperation::Batch`] operations in order into a flat vector of leaf
+/// operations so multi-step batch edits remain compact and deterministic.
+pub fn flatten_batch_operations(operations: Vec<UndoOperation>) -> Vec<UndoOperation> {
+    let mut flat = Vec::with_capacity(operations.len());
+    for op in operations {
+        match op {
+            UndoOperation::Batch {
+                operations: nested, ..
+            } => {
+                flat.extend(flatten_batch_operations(nested));
+            }
+            leaf => flat.push(leaf),
+        }
+    }
+    flat
+}
+
+/// Builds a single compound [`UndoEntry`] wrapping `operations` inside [`UndoOperation::Batch`],
+/// flattening any nested batches in execution order.
+///
+/// Returns `None` if `operations` contains zero leaf operations.
+pub fn record_batch(
+    label: impl Into<String>,
+    operations: Vec<UndoOperation>,
+    focus: UndoFocusHint,
+) -> Option<UndoEntry> {
+    let flat = flatten_batch_operations(operations);
+    if flat.is_empty() {
+        return None;
+    }
+    Some(UndoEntry::new(
+        label,
+        UndoOperation::Batch {
+            operations: flat,
+            focus,
+        },
+    ))
+}
+
+/// Convenience helper combining multiple already-built [`UndoEntry`] values into a single atomic
+/// [`UndoOperation::Batch`] entry so one `Ctrl+Z` reverses the entire batch in reverse order and
+/// one `Ctrl+Y` replays it in forward order.
+pub fn record_batch_entries(
+    label: impl Into<String>,
+    entries: Vec<UndoEntry>,
+    focus: UndoFocusHint,
+) -> Option<UndoEntry> {
+    let operations = entries.into_iter().map(|entry| entry.operation).collect();
+    record_batch(label, operations, focus)
 }
 
 // ---------------------------------------------------------------------------
@@ -1904,5 +2026,328 @@ mod tests {
             "核心安全网"
         );
         assert!(storage.get_perspective(persp.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_undo_and_redo_reverses_mixed_multi_task_mutations_atomically() {
+        use fovea_core::{CreateProjectInput, CreateTagInput, normalize_defer_at};
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut stack = UndoStack::new();
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+
+        let project = storage
+            .create_project(CreateProjectInput {
+                title: "季度发布".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let tag_a = storage
+            .create_tag(CreateTagInput {
+                title: "高优".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let tag_b = storage
+            .create_tag(CreateTagInput {
+                title: "待评审".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Task 1: regular inbox task -> will be moved to project, tagged, flagged, scheduled.
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "整理发布清单".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Task 2: repeating task -> will be completed in the same batch (spawning successor).
+        let t2 = storage
+            .create_task(CreateTaskInput {
+                title: "每日构建巡检".to_string(),
+                due_at: Some(normalize_due_at("2026-12-08 18:00").unwrap()),
+                repeat_rule: Some(RepeatRule {
+                    anchor: RepeatAnchor::FixedSchedule,
+                    unit: RepeatUnit::Days,
+                    interval: 1,
+                    weekdays: Vec::new(),
+                    anchor_day: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Task 3 + Child 3a: action group subtree -> will be soft-deleted in the same batch.
+        let t3_parent = storage
+            .create_task(CreateTaskInput {
+                title: "清理旧环境".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let t3_child = storage
+            .create_task(CreateTaskInput {
+                title: "删除过期快照".to_string(),
+                parent_task_id: Some(t3_parent.id),
+                ..Default::default()
+            })
+            .unwrap();
+        storage.set_task_tags(t3_child.id, &[tag_a.id]).unwrap();
+
+        // Execute all three heterogeneous mutations and wrap them in ONE UndoOperation::Batch.
+        let mut batch_entries = Vec::new();
+
+        // 1) Update t1 project + defer + due + flag + tags
+        let before_t1 = capture_task_before(&storage, t1.id).unwrap().unwrap();
+        storage
+            .update_task(
+                t1.id,
+                UpdateTaskInput {
+                    project_id: Some(Some(project.id)),
+                    defer_at: Some(Some(normalize_defer_at("2026-12-09 09:00").unwrap())),
+                    due_at: Some(Some(normalize_due_at("2026-12-12 23:59").unwrap())),
+                    flagged: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        storage.set_task_tags(t1.id, &[tag_a.id, tag_b.id]).unwrap();
+        batch_entries.push(
+            record_task_updated(&storage, "批量更新任务", before_t1)
+                .unwrap()
+                .unwrap(),
+        );
+
+        // 2) Complete repeating task t2 (spawns successor)
+        let before_t2 = capture_task_before(&storage, t2.id).unwrap().unwrap();
+        let complete_res = storage
+            .set_task_status_at(t2.id, TaskLifecycleStatus::Completed, now)
+            .unwrap();
+        let spawned_t2_id = complete_res.spawned_next_task.as_ref().unwrap().task.id;
+        batch_entries.push(
+            record_task_completion(&storage, "批量完成任务", before_t2, &complete_res, None)
+                .unwrap()
+                .unwrap(),
+        );
+
+        // 3) Soft-delete action group subtree (t3_parent + t3_child)
+        let deleted_t3 = capture_task_subtree_before(&storage, t3_parent.id)
+            .unwrap()
+            .unwrap();
+        storage.soft_delete_task(t3_parent.id).unwrap();
+        batch_entries.push(record_task_deleted("批量删除任务", deleted_t3));
+
+        let batch_entry = record_batch_entries(
+            format_batch_action("批量操作", 3),
+            batch_entries,
+            UndoFocusHint::task(t1.id, Some(project.id)),
+        )
+        .expect("non-empty batch entry");
+        assert_eq!(batch_entry.operation.operation_count(), 3);
+        stack.push(batch_entry);
+        assert_eq!(stack.undo_len(), 1);
+
+        // Verify post-mutation state before Undo.
+        let active_tag_ids = |storage: &Storage, id: Uuid| -> Vec<Uuid> {
+            storage.capture_task_snapshot(id).unwrap().unwrap().tag_ids
+        };
+        assert_eq!(
+            storage.get_task(t1.id).unwrap().unwrap().project_id,
+            Some(project.id)
+        );
+        assert!(storage.get_task(t1.id).unwrap().unwrap().flagged);
+        assert_eq!(active_tag_ids(&storage, t1.id), vec![tag_a.id, tag_b.id]);
+        assert_eq!(
+            storage.get_task(t2.id).unwrap().unwrap().lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+        assert!(storage.get_task(spawned_t2_id).unwrap().is_some());
+        assert!(storage.get_task(t3_parent.id).unwrap().is_none());
+        assert!(storage.get_task(t3_child.id).unwrap().is_none());
+
+        // Single Ctrl+Z undoes ALL 3 mutations cleanly in reverse order!
+        let undone = stack.undo(&mut storage).unwrap().unwrap();
+        assert_eq!(undone.label, "批量操作 3 项任务");
+        assert_eq!(undone.focus, UndoFocusHint::task(t1.id, Some(project.id)));
+
+        let t1_after_undo = storage.get_task(t1.id).unwrap().unwrap();
+        assert_eq!(t1_after_undo.project_id, None);
+        assert_eq!(t1_after_undo.defer_at, None);
+        assert_eq!(t1_after_undo.due_at, None);
+        assert!(!t1_after_undo.flagged);
+        assert!(active_tag_ids(&storage, t1.id).is_empty());
+
+        let t2_after_undo = storage.get_task(t2.id).unwrap().unwrap();
+        assert_eq!(
+            t2_after_undo.lifecycle_status(),
+            TaskLifecycleStatus::Active
+        );
+        assert!(storage.get_task(spawned_t2_id).unwrap().is_none());
+
+        let t3_parent_resurrected = storage.get_task(t3_parent.id).unwrap().unwrap();
+        let t3_child_resurrected = storage.get_task(t3_child.id).unwrap().unwrap();
+        assert_eq!(t3_parent_resurrected.title, "清理旧环境");
+        assert_eq!(t3_child_resurrected.parent_task_id, Some(t3_parent.id));
+        assert_eq!(active_tag_ids(&storage, t3_child.id), vec![tag_a.id]);
+
+        // Single Ctrl+Y reapplies ALL 3 mutations in forward order!
+        let redone = stack.redo(&mut storage).unwrap().unwrap();
+        assert_eq!(redone.label, "批量操作 3 项任务");
+        assert_eq!(
+            storage.get_task(t1.id).unwrap().unwrap().project_id,
+            Some(project.id)
+        );
+        assert!(storage.get_task(t1.id).unwrap().unwrap().flagged);
+        assert_eq!(active_tag_ids(&storage, t1.id), vec![tag_a.id, tag_b.id]);
+        assert_eq!(
+            storage.get_task(t2.id).unwrap().unwrap().lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+        assert!(storage.get_task(spawned_t2_id).unwrap().is_some());
+        assert!(storage.get_task(t3_parent.id).unwrap().is_none());
+        assert!(storage.get_task(t3_child.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn batch_undo_executes_reverse_order_and_redo_executes_forward_order() {
+        use fovea_core::CreateTagInput;
+
+        let mut storage = Storage::open_in_memory().unwrap();
+        let mut stack = UndoStack::new();
+
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "顺序验证".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "阶段 A".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Two sequential mutations to the SAME task inside one Batch:
+        // Op 1: "阶段 A" -> "阶段 B" + attach tag
+        // Op 2: "阶段 B" -> "阶段 C" + flagged = true
+        // If Undo ran forward (Op 1 then Op 2), title would end up at "阶段 B" (WRONG!).
+        // Reverse Undo (Op 2 then Op 1) restores "阶段 A", unflagged, zero tags.
+        // Forward Redo (Op 1 then Op 2) restores "阶段 C", flagged, with tag.
+        let before_1 = capture_task_before(&storage, task.id).unwrap().unwrap();
+        storage
+            .update_task(
+                task.id,
+                UpdateTaskInput {
+                    title: Some("阶段 B".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        storage.set_task_tags(task.id, &[tag.id]).unwrap();
+        let op1 = record_task_updated(&storage, "步 1", before_1)
+            .unwrap()
+            .unwrap();
+
+        let before_2 = capture_task_before(&storage, task.id).unwrap().unwrap();
+        storage
+            .update_task(
+                task.id,
+                UpdateTaskInput {
+                    title: Some("阶段 C".to_string()),
+                    flagged: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let op2 = record_task_updated(&storage, "步 2", before_2)
+            .unwrap()
+            .unwrap();
+
+        let batch = record_batch_entries("两步组合变更", vec![op1, op2], UndoFocusHint::default())
+            .expect("batch created");
+        stack.push(batch);
+
+        // Undo in reverse: must reach "阶段 A", unflagged, 0 tags, with fallback focus on task.id.
+        let undone = stack.undo(&mut storage).unwrap().unwrap();
+        assert_eq!(undone.focus.task_id, Some(task.id));
+        let reverted = storage.get_task(task.id).unwrap().unwrap();
+        assert_eq!(reverted.title, "阶段 A");
+        assert!(!reverted.flagged);
+        assert!(
+            storage
+                .capture_task_snapshot(task.id)
+                .unwrap()
+                .unwrap()
+                .tag_ids
+                .is_empty()
+        );
+
+        // Redo in forward order: must reach "阶段 C", flagged, 1 tag.
+        let redone = stack.redo(&mut storage).unwrap().unwrap();
+        assert_eq!(redone.focus.task_id, Some(task.id));
+        let reapplied = storage.get_task(task.id).unwrap().unwrap();
+        assert_eq!(reapplied.title, "阶段 C");
+        assert!(reapplied.flagged);
+        assert_eq!(
+            storage
+                .capture_task_snapshot(task.id)
+                .unwrap()
+                .unwrap()
+                .tag_ids,
+            vec![tag.id]
+        );
+    }
+
+    #[test]
+    fn record_batch_flattens_nested_batches_and_handles_empty_inputs() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        assert!(record_batch("空批量", Vec::new(), UndoFocusHint::default()).is_none());
+        assert!(record_batch_entries("空批量", Vec::new(), UndoFocusHint::default()).is_none());
+        assert_eq!(format_batch_action("批量标旗", 5), "批量标旗 5 项任务");
+        assert_eq!(format_batch_action("   ", 2), "批量修改 2 项任务");
+
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "任务一".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        let t2 = storage
+            .create_task(CreateTaskInput {
+                title: "任务二".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let e1 = record_task_created(&storage, "创建1", t1.id)
+            .unwrap()
+            .unwrap();
+        let e2 = record_task_created(&storage, "创建2", t2.id)
+            .unwrap()
+            .unwrap();
+
+        let inner = record_batch("内层", vec![e1.operation], UndoFocusHint::default()).unwrap();
+        let outer = record_batch(
+            "外层组合",
+            vec![inner.operation, e2.operation],
+            UndoFocusHint::task(t2.id, None),
+        )
+        .unwrap();
+
+        assert_eq!(outer.operation.operation_count(), 2);
+        match &outer.operation {
+            UndoOperation::Batch { operations, focus } => {
+                assert_eq!(operations.len(), 2);
+                assert!(matches!(operations[0], UndoOperation::CreateTask { .. }));
+                assert!(matches!(operations[1], UndoOperation::CreateTask { .. }));
+                assert_eq!(focus.task_id, Some(t2.id));
+            }
+            other => panic!("expected flattened Batch, got {other:?}"),
+        }
     }
 }

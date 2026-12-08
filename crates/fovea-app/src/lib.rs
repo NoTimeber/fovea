@@ -20,6 +20,7 @@ pub mod forecast_ui;
 pub mod global_hotkey;
 pub mod inline_edit;
 mod inspector;
+pub mod multi_select;
 pub mod notifier;
 mod outline;
 pub mod paths;
