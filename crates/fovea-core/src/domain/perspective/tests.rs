@@ -2514,3 +2514,125 @@ fn five_thousand_generated_tasks_match_an_independent_oracle() {
     all_matches.sort_unstable();
     assert_eq!(partitioned, all_matches);
 }
+
+// ---------------------------------------------------------------------------
+// OPT-17: TaskDateField::Planned codec, validation & evaluation tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn opt17_planned_date_field_label_and_all_listing() {
+    assert_eq!(TaskDateField::Planned.as_str(), "planned");
+    assert_eq!(TaskDateField::Planned.label_zh(), "计划日期");
+    assert_eq!(
+        "planned".parse::<TaskDateField>().unwrap(),
+        TaskDateField::Planned
+    );
+    assert!(TaskDateField::ALL.contains(&TaskDateField::Planned));
+}
+
+#[test]
+fn opt17_planned_date_field_codec_round_trip_and_overdue_rejection() {
+    let conditions = [
+        DateCondition::Exists,
+        DateCondition::Missing,
+        DateCondition::Today,
+        DateCondition::NextDays(5),
+        DateCondition::LastDays(3),
+        DateCondition::Before(date(2026, 12, 10)),
+        DateCondition::On(date(2026, 12, 4)),
+        DateCondition::After(date(2026, 12, 4)),
+        DateCondition::Between {
+            start: date(2026, 12, 1),
+            end: date(2026, 12, 15),
+        },
+    ];
+    for condition in conditions {
+        let rule = PerspectiveRule::date(TaskDateField::Planned, condition);
+        let encoded = rule.to_json_string().unwrap();
+        assert!(encoded.contains(r#""field":"planned""#));
+        let decoded = PerspectiveRule::from_json_str(&encoded).unwrap();
+        assert_eq!(decoded, rule);
+    }
+
+    // Overdue and DueSoon are strictly rejected for Planned.
+    for invalid_cond in [DateCondition::Overdue, DateCondition::DueSoon] {
+        let bad = PerspectiveRule::date(TaskDateField::Planned, invalid_cond);
+        assert!(bad.validate().is_err());
+        let raw = format!(
+            r#"{{"version":1,"rule":{{"kind":"date","field":"planned","match":"{}"}}}}"#,
+            invalid_cond.match_str()
+        );
+        assert!(PerspectiveRule::from_json_str(&raw).is_err());
+    }
+}
+
+#[test]
+fn opt17_planned_date_rule_evaluates_direct_and_inherited_planned_at() {
+    let mut t_none = task("无计划");
+    let mut t_past = task("过去计划");
+    t_past.task.planned_at = Some(floating("2026-12-02T09:00"));
+    t_past.effective.effective_planned_at = Some(floating("2026-12-02T09:00"));
+
+    let mut t_today = task("今日计划");
+    t_today.task.planned_at = Some(floating("2026-12-04T09:00"));
+    t_today.effective.effective_planned_at = Some(floating("2026-12-04T09:00"));
+
+    let mut t_inherited = task("继承项目计划");
+    t_inherited.effective.effective_planned_at = Some(floating("2026-12-07T00:00"));
+
+    let mut t_far = task("远期计划");
+    t_far.task.planned_at = Some(floating("2026-12-20T09:00"));
+    t_far.effective.effective_planned_at = Some(floating("2026-12-20T09:00"));
+
+    // Keep unused mutable warning clean.
+    t_none.task.planned_at = None;
+    let tasks = vec![t_none, t_past, t_today, t_inherited, t_far];
+
+    let eval_titles = |cond: DateCondition| -> Vec<String> {
+        let spec = PerspectiveSpec {
+            rule: PerspectiveRule::date(TaskDateField::Planned, cond),
+            group_by: PerspectiveGroupBy::None,
+            sort_by: PerspectiveSortBy::Manual,
+            sort_order: SortOrder::Asc,
+        };
+        let res = evaluate_perspective(&spec, &tasks, &ctx()).unwrap();
+        res.matches
+            .into_iter()
+            .map(|idx| tasks[idx].task.title.clone())
+            .collect()
+    };
+
+    assert_eq!(eval_titles(DateCondition::Missing), vec!["无计划"]);
+    assert_eq!(
+        eval_titles(DateCondition::Exists),
+        vec!["过去计划", "今日计划", "继承项目计划", "远期计划"]
+    );
+    assert_eq!(eval_titles(DateCondition::Today), vec!["今日计划"]);
+    assert_eq!(
+        eval_titles(DateCondition::LastDays(3)),
+        vec!["过去计划", "今日计划"]
+    );
+    assert_eq!(
+        eval_titles(DateCondition::NextDays(4)),
+        vec!["今日计划", "继承项目计划"]
+    );
+    assert_eq!(
+        eval_titles(DateCondition::Before(date(2026, 12, 4))),
+        vec!["过去计划"]
+    );
+    assert_eq!(
+        eval_titles(DateCondition::On(date(2026, 12, 7))),
+        vec!["继承项目计划"]
+    );
+    assert_eq!(
+        eval_titles(DateCondition::After(date(2026, 12, 7))),
+        vec!["远期计划"]
+    );
+    assert_eq!(
+        eval_titles(DateCondition::Between {
+            start: date(2026, 12, 4),
+            end: date(2026, 12, 7),
+        }),
+        vec!["今日计划", "继承项目计划"]
+    );
+}

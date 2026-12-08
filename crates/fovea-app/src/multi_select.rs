@@ -42,8 +42,10 @@ use fovea_core::{
 use uuid::Uuid;
 
 use crate::inspector::{
-    ScheduleInputPreview, date_from_calendar, parse_schedule_input_at, preview_schedule_input,
-    render_calendar_time_preset_bar, to_cpui_date,
+    ScheduleInputPreview, apply_planned_quick_offset, date_from_calendar,
+    parse_planned_schedule_input_at, parse_schedule_input_at, planned_date_from_calendar,
+    preview_planned_schedule_input, preview_schedule_input, render_calendar_time_preset_bar,
+    render_planned_time_preset_bar, to_cpui_date,
 };
 use crate::theme::{
     COLOR_PROJECTS, COLOR_TAGS, Palette, format_inspector_schedule, project_status_label,
@@ -657,6 +659,8 @@ pub struct BatchSelectionSummary {
     pub partial_tags: Vec<BatchTagItem>,
     pub defer_at: BatchFieldValue<Option<FloatingLocalDateTime>>,
     pub any_defer_set: bool,
+    pub planned_at: BatchFieldValue<Option<FloatingLocalDateTime>>,
+    pub any_planned_set: bool,
     pub due_at: BatchFieldValue<Option<FloatingLocalDateTime>>,
     pub any_due_set: bool,
 }
@@ -684,6 +688,8 @@ pub fn summarize_batch_selection(
             partial_tags: Vec::new(),
             defer_at: BatchFieldValue::Uniform(None),
             any_defer_set: false,
+            planned_at: BatchFieldValue::Uniform(None),
+            any_planned_set: false,
             due_at: BatchFieldValue::Uniform(None),
             any_due_set: false,
         };
@@ -696,6 +702,7 @@ pub fn summarize_batch_selection(
     let mut flagged_count = 0usize;
     let mut effective_flagged_count = 0usize;
     let mut any_defer_set = false;
+    let mut any_planned_set = false;
     let mut any_due_set = false;
 
     let first_status = first.task.lifecycle_status();
@@ -709,6 +716,9 @@ pub fn summarize_batch_selection(
 
     let first_defer = &first.task.defer_at;
     let mut defer_uniform = true;
+
+    let first_planned = &first.task.planned_at;
+    let mut planned_uniform = true;
 
     let first_due = &first.task.due_at;
     let mut due_uniform = true;
@@ -743,6 +753,12 @@ pub fn summarize_batch_selection(
         }
         if &task.defer_at != first_defer {
             defer_uniform = false;
+        }
+        if task.planned_at.is_some() {
+            any_planned_set = true;
+        }
+        if &task.planned_at != first_planned {
+            planned_uniform = false;
         }
         if task.due_at.is_some() {
             any_due_set = true;
@@ -842,6 +858,12 @@ pub fn summarize_batch_selection(
             BatchFieldValue::Mixed
         },
         any_defer_set,
+        planned_at: if planned_uniform {
+            BatchFieldValue::Uniform(first_planned.clone())
+        } else {
+            BatchFieldValue::Mixed
+        },
+        any_planned_set,
         due_at: if due_uniform {
             BatchFieldValue::Uniform(first_due.clone())
         } else {
@@ -860,6 +882,16 @@ pub fn resolve_batch_quick_offset(
     kind: ScheduleKind,
 ) -> CoreResult<FloatingLocalDateTime> {
     apply_quick_offset(current, today, offset, kind)
+}
+
+/// Computes the resulting planned timestamp for one task under a batch quick-offset button
+/// (`今天` / `+1 天` / `+1 周` / `+1 个月`, `OPT-17`).
+pub fn resolve_batch_planned_quick_offset(
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+    offset: ScheduleQuickOffset,
+) -> CoreResult<FloatingLocalDateTime> {
+    apply_planned_quick_offset(current, today, offset)
 }
 
 // ---------------------------------------------------------------------------
@@ -898,6 +930,19 @@ pub enum BatchInspectorAction {
     ReportValidationError(String),
 }
 
+/// Typed batch mutation for the third schedule tier (`计划于` / `planned_at`, `OPT-17`).
+///
+/// Queued on [`BatchInspectorState::pending_planned_actions`] and drained via
+/// [`BatchInspectorState::take_planned_actions`] so existing [`BatchInspectorAction`] consumers
+/// stay compile-compatible while integration wires atomic batch `planned_at` Undo in one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BatchPlannedAction {
+    /// Set every selected task's `planned_at` to a concrete timestamp (or `None` to clear).
+    SetPlanned(Option<FloatingLocalDateTime>),
+    /// Shift every selected task's `planned_at` using `ScheduleQuickOffset`.
+    OffsetPlanned(ScheduleQuickOffset),
+}
+
 /// Read-only cached context passed into [`render_batch_inspector`] each frame (zero SQLite I/O).
 pub struct BatchInspectorContext<'a> {
     pub selected_tasks: &'a [&'a TaskItemView],
@@ -912,14 +957,19 @@ pub struct BatchInspectorState {
     pub project_filter: String,
     pub tag_filter: String,
     pub defer_text: String,
+    pub planned_text: String,
     pub due_text: String,
     project_filter_was_focused: bool,
     tag_filter_was_focused: bool,
     defer_was_focused: bool,
+    planned_was_focused: bool,
     due_was_focused: bool,
     selection_fingerprint: Vec<Uuid>,
     last_synced_defer: BatchFieldValue<Option<FloatingLocalDateTime>>,
+    last_synced_planned: BatchFieldValue<Option<FloatingLocalDateTime>>,
     last_synced_due: BatchFieldValue<Option<FloatingLocalDateTime>>,
+    /// Pending batch planned-date mutations (`OPT-17`), drained via [`Self::take_planned_actions`].
+    pub pending_planned_actions: Vec<BatchPlannedAction>,
 }
 
 impl Default for BatchInspectorState {
@@ -935,15 +985,25 @@ impl BatchInspectorState {
             project_filter: String::new(),
             tag_filter: String::new(),
             defer_text: String::new(),
+            planned_text: String::new(),
             due_text: String::new(),
             project_filter_was_focused: false,
             tag_filter_was_focused: false,
             defer_was_focused: false,
+            planned_was_focused: false,
             due_was_focused: false,
             selection_fingerprint: Vec::new(),
             last_synced_defer: BatchFieldValue::Uniform(None),
+            last_synced_planned: BatchFieldValue::Uniform(None),
             last_synced_due: BatchFieldValue::Uniform(None),
+            pending_planned_actions: Vec::new(),
         }
+    }
+
+    /// Drains all pending batch planned-date mutations queued during [`render_batch_inspector`]
+    /// (`OPT-17`).
+    pub fn take_planned_actions(&mut self) -> Vec<BatchPlannedAction> {
+        std::mem::take(&mut self.pending_planned_actions)
     }
 
     /// Returns `true` if any batch inspector input field currently holds editing focus
@@ -952,6 +1012,7 @@ impl BatchInspectorState {
         self.project_filter_was_focused
             || self.tag_filter_was_focused
             || self.defer_was_focused
+            || self.planned_was_focused
             || self.due_was_focused
     }
 
@@ -960,6 +1021,7 @@ impl BatchInspectorState {
         self.project_filter_was_focused = false;
         self.tag_filter_was_focused = false;
         self.defer_was_focused = false;
+        self.planned_was_focused = false;
         self.due_was_focused = false;
     }
 
@@ -977,8 +1039,10 @@ impl BatchInspectorState {
             self.project_filter.clear();
             self.tag_filter.clear();
             self.defer_text = schedule_draft_for_summary(&summary.defer_at);
+            self.planned_text = schedule_draft_for_summary(&summary.planned_at);
             self.due_text = schedule_draft_for_summary(&summary.due_at);
             self.last_synced_defer = summary.defer_at.clone();
+            self.last_synced_planned = summary.planned_at.clone();
             self.last_synced_due = summary.due_at.clone();
             self.clear_focus_flags();
             return;
@@ -987,6 +1051,10 @@ impl BatchInspectorState {
         if !self.defer_was_focused && self.last_synced_defer != summary.defer_at {
             self.defer_text = schedule_draft_for_summary(&summary.defer_at);
             self.last_synced_defer = summary.defer_at.clone();
+        }
+        if !self.planned_was_focused && self.last_synced_planned != summary.planned_at {
+            self.planned_text = schedule_draft_for_summary(&summary.planned_at);
+            self.last_synced_planned = summary.planned_at.clone();
         }
         if !self.due_was_focused && self.last_synced_due != summary.due_at {
             self.due_text = schedule_draft_for_summary(&summary.due_at);
@@ -1821,6 +1889,33 @@ fn render_schedule_card(
 
             batch_card_divider(ui, palette);
 
+            // Planned sub-section (`OPT-17`, between 推迟至 and 截止于)
+            let planned_labels = BatchScheduleLabels {
+                heading: "计划于",
+                input_aria: "批量计划日期输入",
+                calendar_aria: "批量选择计划日期",
+                time_preset_aria_prefix: "批量计划时刻",
+                today_aria: "批量计划：今天",
+                plus_day_aria: "批量计划：+1 天",
+                plus_week_aria: "批量计划：+1 周",
+                plus_month_aria: "批量计划：+1 个月",
+                clear_aria: "批量清除计划",
+            };
+            render_batch_planned_subsection(
+                ui,
+                palette,
+                &planned_labels,
+                &mut state.planned_text,
+                &mut state.planned_was_focused,
+                &summary.planned_at,
+                summary.any_planned_set,
+                now_local,
+                actions,
+                &mut state.pending_planned_actions,
+            );
+
+            batch_card_divider(ui, palette);
+
             // Due sub-section
             let due_labels = BatchScheduleLabels {
                 heading: "截止于",
@@ -2000,6 +2095,222 @@ fn render_batch_schedule_subsection(
         // 5-segment quick offset bar: `今天 | +1 天 | +1 周 | +1 个月 | ✕`
         batch_quick_date_offset_bar(ui, palette, kind, labels, any_set, actions);
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_batch_planned_subsection(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    labels: &BatchScheduleLabels<'_>,
+    draft: &mut String,
+    was_focused: &mut bool,
+    field_value: &BatchFieldValue<Option<FloatingLocalDateTime>>,
+    any_set: bool,
+    now_local: NaiveDateTime,
+    actions: &mut Vec<BatchInspectorAction>,
+    planned_actions: &mut Vec<BatchPlannedAction>,
+) {
+    let today = now_local.date();
+    let uniform_dt = field_value.uniform().and_then(|opt| opt.as_ref());
+
+    ui.column().w_fill().gap(4).children(|ui| {
+        // Heading + uniform / mixed badge
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .children(|ui| {
+                batch_section_heading(ui, palette, labels.heading);
+                match field_value {
+                    BatchFieldValue::Uniform(Some(dt)) => {
+                        ui.text(format_inspector_schedule(dt))
+                            .text_size(11)
+                            .mono()
+                            .text_color(palette.text_secondary);
+                    }
+                    BatchFieldValue::Uniform(None) => {
+                        ui.text("无").text_size(11).text_color(palette.text_muted);
+                    }
+                    BatchFieldValue::Mixed => {
+                        mixed_indicator_pill(ui, palette, "多项不同");
+                    }
+                }
+            });
+
+        // Smart natural-language date TextInput + Calendar & Time Preset Popover
+        let placeholder = if field_value.is_mixed() {
+            "多项不同（如 明天 / 周五 / +2d）"
+        } else {
+            "无（如 明天 / 周五 / +2d）"
+        };
+
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            let input_resp = ui
+                .text_input(draft)
+                .small()
+                .placeholder(placeholder)
+                .aria_label(labels.input_aria)
+                .w_fill()
+                .response();
+            *was_focused = input_resp.focused();
+
+            if input_resp.submitted() {
+                match parse_planned_schedule_input_at(draft, now_local) {
+                    Ok(parsed) => {
+                        *draft = parsed
+                            .as_ref()
+                            .map(format_inspector_schedule)
+                            .unwrap_or_default();
+                        planned_actions.push(BatchPlannedAction::SetPlanned(parsed));
+                    }
+                    Err(msg) => {
+                        actions.push(BatchInspectorAction::ReportValidationError(msg));
+                    }
+                }
+            }
+
+            let cal_btn = ui
+                .button("选择日期")
+                .icon(IconName::Calendar)
+                .icon_only()
+                .outline()
+                .small()
+                .aria_label(labels.calendar_aria)
+                .tooltip("打开日历批量设置计划日期与时刻")
+                .response();
+
+            ui.popover(&cal_btn).align(Align::End).children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    let mut picked_date = uniform_dt.and_then(to_cpui_date);
+                    if ui.calendar(&mut picked_date).changed()
+                        && let Some(date) = picked_date
+                    {
+                        match planned_date_from_calendar(date, uniform_dt) {
+                            Ok(dt) => {
+                                *draft = format_inspector_schedule(&dt);
+                                planned_actions.push(BatchPlannedAction::SetPlanned(Some(dt)));
+                                ui.close_popover();
+                            }
+                            Err(err) => {
+                                actions.push(BatchInspectorAction::ReportValidationError(
+                                    err.to_string(),
+                                ));
+                            }
+                        }
+                    }
+
+                    batch_card_divider(ui, palette);
+
+                    if let Some(updated) = render_planned_time_preset_bar(
+                        ui,
+                        palette,
+                        uniform_dt,
+                        today,
+                        labels.time_preset_aria_prefix,
+                    ) {
+                        *draft = format_inspector_schedule(&updated);
+                        planned_actions.push(BatchPlannedAction::SetPlanned(Some(updated)));
+                    }
+                });
+            });
+        });
+
+        // Live natural-language parsing preview (`OPT-06` + `OPT-17`)
+        match preview_planned_schedule_input(draft, now_local) {
+            ScheduleInputPreview::Hidden => {}
+            ScheduleInputPreview::Resolved { preview, .. } => {
+                ui.text(&preview)
+                    .text_size(11)
+                    .text_color(palette.text_muted)
+                    .truncate();
+            }
+            ScheduleInputPreview::Invalid(err_hint) => {
+                ui.text(&err_hint)
+                    .text_size(11)
+                    .text_color(palette.overdue)
+                    .truncate();
+            }
+        }
+
+        // 5-segment quick offset bar: `今天 | +1 天 | +1 周 | +1 个月 | ✕`
+        batch_planned_quick_date_offset_bar(ui, palette, labels, any_set, planned_actions);
+    });
+}
+
+fn batch_planned_quick_date_offset_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    labels: &BatchScheduleLabels<'_>,
+    any_set: bool,
+    planned_actions: &mut Vec<BatchPlannedAction>,
+) {
+    let items: [(&str, ScheduleQuickOffset, &str, &str); 4] = [
+        (
+            "今天",
+            ScheduleQuickOffset::Today,
+            labels.today_aria,
+            "批量设为今天",
+        ),
+        (
+            "+1 天",
+            ScheduleQuickOffset::PlusDays(1),
+            labels.plus_day_aria,
+            "批量延后 1 天",
+        ),
+        (
+            "+1 周",
+            ScheduleQuickOffset::PlusWeeks(1),
+            labels.plus_week_aria,
+            "批量延后 1 周",
+        ),
+        (
+            "+1 个月",
+            ScheduleQuickOffset::PlusMonths(1),
+            labels.plus_month_aria,
+            "批量延后 1 个月",
+        ),
+    ];
+
+    ui.row()
+        .w_fill()
+        .h(26)
+        .p(1)
+        .bg(palette.inspector_field_bg)
+        .rounded(6)
+        .items_center()
+        .children(|ui| {
+            for (idx, &(text, offset, aria, tip)) in items.iter().enumerate() {
+                if idx > 0 {
+                    ui.container(
+                        Style::default()
+                            .w(1)
+                            .h(12)
+                            .bg(palette.inspector_seg_divider),
+                    );
+                }
+                if batch_segment_text_button(ui, palette, text, aria, tip) {
+                    planned_actions.push(BatchPlannedAction::OffsetPlanned(offset));
+                }
+            }
+
+            ui.container(
+                Style::default()
+                    .w(1)
+                    .h(12)
+                    .bg(palette.inspector_seg_divider),
+            );
+
+            if batch_quick_clear_button(
+                ui,
+                palette,
+                labels.clear_aria,
+                "批量清除计划日期",
+                !any_set,
+            ) {
+                planned_actions.push(BatchPlannedAction::SetPlanned(None));
+            }
+        });
 }
 
 fn emit_batch_schedule_set(
@@ -3881,6 +4192,162 @@ mod tests {
                     theme.is_dark()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn opt17_batch_summary_planned_at_uniform_mixed_and_offset() {
+        use super::resolve_batch_planned_quick_offset;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let mut t1 = make_task_item(
+            "计划一",
+            TaskLifecycleStatus::Active,
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        let mut t2 = make_task_item(
+            "计划二",
+            TaskLifecycleStatus::Active,
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+
+        let dt_a = FloatingLocalDateTime::from_date_and_time(today, 9, 0).unwrap();
+        let dt_b = FloatingLocalDateTime::from_date_and_time(
+            NaiveDate::from_ymd_opt(2026, 12, 10).unwrap(),
+            9,
+            0,
+        )
+        .unwrap();
+
+        t1.task.planned_at = Some(dt_a.clone());
+        t2.task.planned_at = Some(dt_a.clone());
+        let uniform = summarize_batch_selection(&[&t1, &t2], &[], &[]);
+        assert_eq!(
+            uniform.planned_at,
+            BatchFieldValue::Uniform(Some(dt_a.clone()))
+        );
+        assert!(uniform.any_planned_set);
+
+        t2.task.planned_at = Some(dt_b);
+        let mixed = summarize_batch_selection(&[&t1, &t2], &[], &[]);
+        assert_eq!(mixed.planned_at, BatchFieldValue::Mixed);
+        assert!(mixed.any_planned_set);
+
+        let shifted = resolve_batch_planned_quick_offset(
+            Some(&dt_a),
+            today,
+            ScheduleQuickOffset::PlusDays(2),
+        )
+        .unwrap();
+        assert_eq!(shifted.as_str(), "2026-12-10T09:00");
+        let defaulted =
+            resolve_batch_planned_quick_offset(None, today, ScheduleQuickOffset::Today).unwrap();
+        assert_eq!(defaulted.as_str(), "2026-12-08T00:00");
+    }
+
+    #[test]
+    fn opt17_batch_inspector_planned_controls_and_30_frame_steady_repaint() {
+        use super::BatchPlannedAction;
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(11, 30, 0)
+            .unwrap();
+        let mut t1 = make_task_item(
+            "批量计划甲",
+            TaskLifecycleStatus::Active,
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        let mut t2 = make_task_item(
+            "批量计划乙",
+            TaskLifecycleStatus::Active,
+            false,
+            None,
+            Vec::new(),
+            None,
+            None,
+        );
+        t1.task.planned_at =
+            Some(FloatingLocalDateTime::from_date_and_time(now.date(), 9, 0).unwrap());
+        t2.task.planned_at = None;
+
+        let mut ctx = new_headless_context(fovea_light_theme());
+        let mut target = Offscreen::new(320.0, 1280.0, 1.0).expect("offscreen");
+        let mut app =
+            BatchInspectorHarness::new(vec![t1, t2], Vec::new(), Vec::new(), now, 320.0, 1280.0);
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // Verify 3-stage vertical ordering: 推迟至 < 计划于 < 截止于.
+        let defer_rect =
+            find_node_bounds(&ctx, Role::TextInput, "批量推迟日期输入").expect("batch defer input");
+        let planned_rect = find_node_bounds(&ctx, Role::TextInput, "批量计划日期输入")
+            .expect("batch planned input");
+        let due_rect =
+            find_node_bounds(&ctx, Role::TextInput, "批量截止日期输入").expect("batch due input");
+        assert!(defer_rect.y0 < planned_rect.y0 && planned_rect.y0 < due_rect.y0);
+
+        // Click `批量计划：今天`, `批量计划：+1 周`, and `批量清除计划`.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "批量计划：今天",
+        );
+        assert_eq!(
+            app.state.take_planned_actions(),
+            vec![BatchPlannedAction::OffsetPlanned(
+                ScheduleQuickOffset::Today
+            )]
+        );
+
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "批量计划：+1 周",
+        );
+        assert_eq!(
+            app.state.take_planned_actions(),
+            vec![BatchPlannedAction::OffsetPlanned(
+                ScheduleQuickOffset::PlusWeeks(1)
+            )]
+        );
+
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "批量清除计划",
+        );
+        assert_eq!(
+            app.state.take_planned_actions(),
+            vec![BatchPlannedAction::SetPlanned(None)]
+        );
+
+        // 30 idle frames maintain repaint == false.
+        settle_frames(&mut ctx, &mut target, &mut app);
+        for frame_idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                !out.repaint,
+                "frame #{frame_idx}: steady-state Batch Inspector with 计划于 must not request repaint"
+            );
         }
     }
 }

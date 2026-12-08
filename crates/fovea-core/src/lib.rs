@@ -34,7 +34,7 @@ pub use domain::{
 pub use error::{CoreError, CoreResult};
 pub use storage::forecast::{
     ForecastFocusItem, ForecastFocusReason, ForecastQueryOptions, ForecastSnapshot,
-    SETTING_FORECAST_SHOW_FLAGGED, SETTING_FORECAST_TAG_ID,
+    SETTING_FORECAST_SHOW_FLAGGED, SETTING_FORECAST_SHOW_PLANNED, SETTING_FORECAST_TAG_ID,
 };
 pub use storage::{
     CreateFolderInput, CreatePerspectiveInput, CreateProjectInput, CreateTagInput, CreateTaskInput,

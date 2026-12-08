@@ -93,6 +93,11 @@ impl<'c, Tz: TimeZone> Evaluator<'c, Tz> {
     fn local_date(&self, field: TaskDateField, view: &TaskItemView) -> Option<NaiveDate> {
         match field {
             TaskDateField::Due => view.effective.effective_due_at.as_ref().map(floating_date),
+            TaskDateField::Planned => view
+                .effective
+                .effective_planned_at
+                .as_ref()
+                .map(floating_date),
             TaskDateField::Defer => view
                 .effective
                 .effective_defer_at

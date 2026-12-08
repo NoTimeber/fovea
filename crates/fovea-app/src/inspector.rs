@@ -47,6 +47,15 @@ pub const DEFER_TIME_PRESETS: [(u32, u32, &str); 5] = [
     (18, 0, "18:00"),
 ];
 
+/// Common wall-clock presets `(hour, minute, label)` for Planned schedule calendar popovers (`OPT-17`).
+pub const PLANNED_TIME_PRESETS: [(u32, u32, &str); 5] = [
+    (0, 0, "00:00"),
+    (9, 0, "09:00"),
+    (12, 0, "12:00"),
+    (14, 0, "14:00"),
+    (18, 0, "18:00"),
+];
+
 /// Common wall-clock presets `(hour, minute, label)` for Due schedule calendar popovers.
 pub const DUE_TIME_PRESETS: [(u32, u32, &str); 5] = [
     (9, 0, "09:00"),
@@ -235,6 +244,23 @@ pub enum InspectorAction {
     ReportValidationError(String),
 }
 
+/// Typed mutation for the third schedule tier (`计划` / `planned_at`, `OPT-17`).
+///
+/// Emitted into [`InspectorState::pending_planned_actions`] and drained via
+/// [`InspectorState::take_planned_actions`] so existing [`InspectorAction`] consumers compile
+/// without breaking while integration wires `planned_at` persistence in one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InspectorPlannedAction {
+    SetTaskPlanned {
+        task_id: Uuid,
+        planned_at: Option<FloatingLocalDateTime>,
+    },
+    SetProjectPlanned {
+        project_id: Uuid,
+        planned_at: Option<FloatingLocalDateTime>,
+    },
+}
+
 /// In-memory editable draft buffers for the currently inspected task (zero SQLite I/O on typing).
 #[derive(Debug, Clone, Default)]
 pub struct TaskInspectorDrafts {
@@ -247,6 +273,10 @@ pub struct TaskInspectorDrafts {
     pub defer_text: String,
     pub last_synced_defer: Option<FloatingLocalDateTime>,
     pub defer_was_focused: bool,
+
+    pub planned_text: String,
+    pub last_synced_planned: Option<FloatingLocalDateTime>,
+    pub planned_was_focused: bool,
 
     pub due_text: String,
     pub last_synced_due: Option<FloatingLocalDateTime>,
@@ -285,6 +315,7 @@ impl TaskInspectorDrafts {
     pub const fn has_focused_input(&self) -> bool {
         self.title_was_focused
             || self.defer_was_focused
+            || self.planned_was_focused
             || self.due_was_focused
             || self.estimate_was_focused
             || self.note_was_focused
@@ -296,6 +327,7 @@ impl TaskInspectorDrafts {
     pub fn clear_focus_flags(&mut self) {
         self.title_was_focused = false;
         self.defer_was_focused = false;
+        self.planned_was_focused = false;
         self.due_was_focused = false;
         self.estimate_was_focused = false;
         self.note_was_focused = false;
@@ -314,6 +346,11 @@ impl TaskInspectorDrafts {
             .as_ref()
             .map(format_inspector_schedule)
             .unwrap_or_default();
+        let synced_planned_str = self
+            .last_synced_planned
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
         let synced_due_str = self
             .last_synced_due
             .as_ref()
@@ -327,6 +364,7 @@ impl TaskInspectorDrafts {
             && self.repeat.interval_text != self.repeat.interval.to_string();
         self.title != self.last_synced_title
             || self.defer_text != synced_defer_str
+            || self.planned_text != synced_planned_str
             || self.due_text != synced_due_str
             || self.estimate_text != synced_est_str
             || self.note != self.last_synced_note
@@ -385,6 +423,14 @@ impl TaskInspectorDrafts {
             self.last_synced_defer = task.defer_at.clone();
             self.defer_was_focused = false;
 
+            self.planned_text = task
+                .planned_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_planned = task.planned_at.clone();
+            self.planned_was_focused = false;
+
             self.due_text = task
                 .due_at
                 .as_ref()
@@ -439,6 +485,22 @@ impl TaskInspectorDrafts {
                 .map(format_inspector_schedule)
                 .unwrap_or_default();
             self.last_synced_defer = task.defer_at.clone();
+        }
+        let synced_planned_str = self
+            .last_synced_planned
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if !self.planned_was_focused
+            && self.planned_text == synced_planned_str
+            && self.last_synced_planned != task.planned_at
+        {
+            self.planned_text = task
+                .planned_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_planned = task.planned_at.clone();
         }
         let synced_due_str = self
             .last_synced_due
@@ -495,6 +557,18 @@ impl TaskInspectorDrafts {
         }
     }
 
+    /// Records a successfully persisted planned schedule in SQLite, advancing the saved baseline (`OPT-17`).
+    #[allow(dead_code)]
+    pub fn mark_planned_saved(
+        &mut self,
+        task_id: Uuid,
+        planned_at: Option<&FloatingLocalDateTime>,
+    ) {
+        if self.task_id == Some(task_id) {
+            self.reset_planned(planned_at);
+        }
+    }
+
     /// Records a successfully persisted due schedule in SQLite, advancing the saved baseline.
     pub fn mark_due_saved(&mut self, task_id: Uuid, due_at: Option<&FloatingLocalDateTime>) {
         if self.task_id == Some(task_id) {
@@ -548,6 +622,65 @@ impl TaskInspectorDrafts {
     pub fn reset_defer(&mut self, defer_at: Option<&FloatingLocalDateTime>) {
         self.defer_text = defer_at.map(format_inspector_schedule).unwrap_or_default();
         self.last_synced_defer = defer_at.cloned();
+    }
+
+    /// Forces the planned draft to match `planned_at` (`OPT-17`).
+    #[allow(dead_code)]
+    pub fn reset_planned(&mut self, planned_at: Option<&FloatingLocalDateTime>) {
+        self.planned_text = planned_at
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        self.last_synced_planned = planned_at.cloned();
+    }
+
+    /// Collects a dirty task planned-date draft commit without advancing `last_synced_planned`
+    /// until SQLite persistence succeeds (`OPT-17`).
+    #[allow(dead_code)]
+    pub fn collect_dirty_planned_action(
+        &mut self,
+        skip_task_id: Option<Uuid>,
+    ) -> (Option<InspectorPlannedAction>, Option<InspectorAction>) {
+        let Some(task_id) = self.task_id else {
+            return (None, None);
+        };
+        if skip_task_id == Some(task_id) {
+            return (None, None);
+        }
+        let synced_planned_str = self
+            .last_synced_planned
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if self.planned_text == synced_planned_str {
+            return (None, None);
+        }
+        let parsed_res = match self.last_now_local {
+            Some(now) => parse_planned_schedule_input_at(&self.planned_text, now),
+            None => parse_planned_schedule_input(&self.planned_text),
+        };
+        match parsed_res {
+            Ok(parsed) => {
+                self.planned_text = parsed
+                    .as_ref()
+                    .map(format_inspector_schedule)
+                    .unwrap_or_default();
+                if parsed != self.last_synced_planned {
+                    (
+                        Some(InspectorPlannedAction::SetTaskPlanned {
+                            task_id,
+                            planned_at: parsed,
+                        }),
+                        None,
+                    )
+                } else {
+                    (None, None)
+                }
+            }
+            Err(msg) => {
+                self.planned_text = synced_planned_str;
+                (None, Some(InspectorAction::ReportValidationError(msg)))
+            }
+        }
     }
 
     /// Forces the due draft to match `due_at`.
@@ -749,6 +882,10 @@ pub struct ProjectInspectorDrafts {
     pub last_synced_defer: Option<FloatingLocalDateTime>,
     pub defer_was_focused: bool,
 
+    pub planned_text: String,
+    pub last_synced_planned: Option<FloatingLocalDateTime>,
+    pub planned_was_focused: bool,
+
     pub due_text: String,
     pub last_synced_due: Option<FloatingLocalDateTime>,
     pub due_was_focused: bool,
@@ -768,6 +905,7 @@ impl ProjectInspectorDrafts {
     pub const fn has_focused_input(&self) -> bool {
         self.title_was_focused
             || self.defer_was_focused
+            || self.planned_was_focused
             || self.due_was_focused
             || self.note_was_focused
     }
@@ -776,6 +914,7 @@ impl ProjectInspectorDrafts {
     pub fn clear_focus_flags(&mut self) {
         self.title_was_focused = false;
         self.defer_was_focused = false;
+        self.planned_was_focused = false;
         self.due_was_focused = false;
         self.note_was_focused = false;
     }
@@ -820,6 +959,14 @@ impl ProjectInspectorDrafts {
             self.last_synced_defer = project.defer_at.clone();
             self.defer_was_focused = false;
 
+            self.planned_text = project
+                .planned_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_planned = project.planned_at.clone();
+            self.planned_was_focused = false;
+
             self.due_text = project
                 .due_at
                 .as_ref()
@@ -858,6 +1005,22 @@ impl ProjectInspectorDrafts {
                 .map(format_inspector_schedule)
                 .unwrap_or_default();
             self.last_synced_defer = project.defer_at.clone();
+        }
+        let synced_planned_str = self
+            .last_synced_planned
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if !self.planned_was_focused
+            && self.planned_text == synced_planned_str
+            && self.last_synced_planned != project.planned_at
+        {
+            self.planned_text = project
+                .planned_at
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            self.last_synced_planned = project.planned_at.clone();
         }
         let synced_due_str = self
             .last_synced_due
@@ -910,6 +1073,18 @@ impl ProjectInspectorDrafts {
         }
     }
 
+    /// Records a successfully persisted project planned schedule in SQLite (`OPT-17`).
+    #[allow(dead_code)]
+    pub fn mark_planned_saved(
+        &mut self,
+        project_id: Uuid,
+        planned_at: Option<&FloatingLocalDateTime>,
+    ) {
+        if self.project_id == Some(project_id) {
+            self.reset_planned(planned_at);
+        }
+    }
+
     /// Records a successfully persisted project due schedule in SQLite.
     pub fn mark_due_saved(&mut self, project_id: Uuid, due_at: Option<&FloatingLocalDateTime>) {
         if self.project_id == Some(project_id) {
@@ -940,6 +1115,64 @@ impl ProjectInspectorDrafts {
     pub fn reset_defer(&mut self, defer_at: Option<&FloatingLocalDateTime>) {
         self.defer_text = defer_at.map(format_inspector_schedule).unwrap_or_default();
         self.last_synced_defer = defer_at.cloned();
+    }
+
+    /// Forces the planned draft to match `planned_at` (`OPT-17`).
+    #[allow(dead_code)]
+    pub fn reset_planned(&mut self, planned_at: Option<&FloatingLocalDateTime>) {
+        self.planned_text = planned_at
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        self.last_synced_planned = planned_at.cloned();
+    }
+
+    /// Collects a dirty project planned-date draft commit without advancing `last_synced_planned`
+    /// until SQLite persistence succeeds (`OPT-17`).
+    #[allow(dead_code)]
+    pub fn collect_dirty_planned_action(
+        &mut self,
+        skip_project_id: Option<Uuid>,
+    ) -> (Option<InspectorPlannedAction>, Option<InspectorAction>) {
+        let Some(project_id) = self.project_id else {
+            return (None, None);
+        };
+        if skip_project_id == Some(project_id) {
+            return (None, None);
+        }
+        let synced_planned_str = self
+            .last_synced_planned
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        if self.planned_text == synced_planned_str {
+            return (None, None);
+        }
+        let now_local = self
+            .last_now_local
+            .unwrap_or_else(|| chrono::Local::now().naive_local());
+        match parse_planned_schedule_input_at(&self.planned_text, now_local) {
+            Ok(parsed) => {
+                self.planned_text = parsed
+                    .as_ref()
+                    .map(format_inspector_schedule)
+                    .unwrap_or_default();
+                if parsed != self.last_synced_planned {
+                    (
+                        Some(InspectorPlannedAction::SetProjectPlanned {
+                            project_id,
+                            planned_at: parsed,
+                        }),
+                        None,
+                    )
+                } else {
+                    (None, None)
+                }
+            }
+            Err(msg) => {
+                self.planned_text = synced_planned_str;
+                (None, Some(InspectorAction::ReportValidationError(msg)))
+            }
+        }
     }
 
     /// Forces the due draft to match `due_at`.
@@ -1057,9 +1290,17 @@ pub struct InspectorState {
     pub focus_request: Option<InspectorFocusRequest>,
     pub task_drafts: TaskInspectorDrafts,
     pub project_drafts: ProjectInspectorDrafts,
+    /// Pending planned-date schedule mutations (`OPT-17`) drained via [`Self::take_planned_actions`].
+    pub pending_planned_actions: Vec<InspectorPlannedAction>,
 }
 
 impl InspectorState {
+    /// Drains all pending planned-date mutations queued during [`render_inspector_panel`] (`OPT-17`).
+    #[allow(dead_code)]
+    pub fn take_planned_actions(&mut self) -> Vec<InspectorPlannedAction> {
+        std::mem::take(&mut self.pending_planned_actions)
+    }
+
     /// Collects all dirty pending draft commits across both task and project inspectors,
     /// optionally skipping one field that the caller is about to write explicitly.
     pub fn collect_all_dirty_actions_except(
@@ -1069,6 +1310,35 @@ impl InspectorState {
         let mut actions = self.task_drafts.collect_dirty_actions_except(skip);
         actions.extend(self.project_drafts.collect_dirty_actions_except(skip));
         actions
+    }
+
+    /// Collects any dirty planned-date draft commits across both task and project inspectors
+    /// (`OPT-17`), returning `(planned_actions, validation_errors)`.
+    #[allow(dead_code)]
+    pub fn collect_all_dirty_planned_actions(
+        &mut self,
+        skip_task: Option<Uuid>,
+        skip_project: Option<Uuid>,
+    ) -> (Vec<InspectorPlannedAction>, Vec<InspectorAction>) {
+        let mut planned = Vec::new();
+        let mut errors = Vec::new();
+        let (task_p, task_err) = self.task_drafts.collect_dirty_planned_action(skip_task);
+        if let Some(act) = task_p {
+            planned.push(act);
+        }
+        if let Some(err) = task_err {
+            errors.push(err);
+        }
+        let (proj_p, proj_err) = self
+            .project_drafts
+            .collect_dirty_planned_action(skip_project);
+        if let Some(act) = proj_p {
+            planned.push(act);
+        }
+        if let Some(err) = proj_err {
+            errors.push(err);
+        }
+        (planned, errors)
     }
 
     /// Clears focus tracking flags across both task and project inspectors.
@@ -1130,7 +1400,7 @@ pub fn render_inspector_panel(
 
     ui.column().fill().bg(palette.inspector_bg).children(|ui| {
         ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().px(12).py(8).gap(4).children(|ui| {
+            ui.column().w_fill().px(12).py(6).gap(3).children(|ui| {
                 if can_switch_mode {
                     let is_project_mode = matches!(target, InspectorTarget::Project(_));
                     render_inspector_mode_switcher(
@@ -1164,6 +1434,7 @@ pub fn render_inspector_panel(
                                     ctx.can_indent_selected_task,
                                     ctx.can_outdent_selected_task,
                                     &mut actions,
+                                    &mut state.pending_planned_actions,
                                 );
                             });
                         }
@@ -1184,6 +1455,7 @@ pub fn render_inspector_panel(
                                     ctx.now_local,
                                     ctx.due_soon_days,
                                     &mut actions,
+                                    &mut state.pending_planned_actions,
                                 );
                             });
                         }
@@ -1219,6 +1491,7 @@ fn render_task_inspector(
     can_indent: bool,
     can_outdent: bool,
     actions: &mut Vec<InspectorAction>,
+    planned_actions: &mut Vec<InspectorPlannedAction>,
 ) {
     let task = &item.task;
     let task_id = task.id;
@@ -1479,6 +1752,55 @@ fn render_task_inspector(
     inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
+    // 5B. `计划` (Planned) section (`OPT-17`, between 推迟 and 截止 matching ui-target.jpg)
+    // -----------------------------------------------------------------------
+    let planned_inherited_hint = (item.effective.effective_planned_at != task.planned_at)
+        .then_some(item.effective.effective_planned_at.as_ref())
+        .flatten()
+        .map(|eff| {
+            let source_label = match item.effective.planned_inheritance_source {
+                Some(InheritanceSource::ParentTask) => "父任务",
+                Some(InheritanceSource::Project) | None => "所属项目",
+            };
+            format!(
+                "有效继承计划：{}（来自{source_label}）",
+                format_inspector_schedule(eff)
+            )
+        });
+
+    let planned_labels = ScheduleSectionLabels {
+        heading: "计划",
+        input_aria: "检查器计划日期",
+        calendar_aria: "选择计划日期",
+        time_preset_aria_prefix: "计划时刻",
+        today_aria: "计划：今天",
+        plus_day_aria: "计划：+1 天",
+        plus_week_aria: "计划：+1 周",
+        plus_month_aria: "计划：+1 个月",
+        clear_aria: "清除计划",
+    };
+
+    if let Some(next_planned) = render_planned_schedule_section(
+        ui,
+        palette,
+        ("inspector_task_planned", task_id),
+        &planned_labels,
+        &mut drafts.planned_text,
+        &mut drafts.planned_was_focused,
+        task.planned_at.as_ref(),
+        planned_inherited_hint.as_deref(),
+        now_local,
+        actions,
+    ) {
+        planned_actions.push(InspectorPlannedAction::SetTaskPlanned {
+            task_id,
+            planned_at: next_planned,
+        });
+    }
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
     // 6. `截止` (Due) section: input + calendar + overdue/due-soon highlight + quick bar
     // -----------------------------------------------------------------------
     let due_inherited_hint = item
@@ -1570,29 +1892,14 @@ fn render_task_inspector(
     inspector_divider(ui, palette);
 
     // -----------------------------------------------------------------------
-    // 7A. `预计时长` section: minutes input + quick presets (5m|15m|30m|60m|✕)
+    // 7A. `预计时长` section: inline label + minutes input + quick presets (5m|15m|30m|60m|✕)
     // -----------------------------------------------------------------------
-    ui.column().w_fill().gap(3).children(|ui| {
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .children(|ui| {
-                section_heading(ui, palette, "预计时长");
-                let summary = task
-                    .estimated_minutes
-                    .map(format_duration_long)
-                    .unwrap_or_else(|| "未设置".to_string());
-                ui.text(&summary)
-                    .text_size(12)
-                    .text_color(if task.estimated_minutes.is_some() {
-                        palette.text_secondary
-                    } else {
-                        palette.text_muted
-                    });
-            });
-
+    ui.column().w_fill().gap(2).children(|ui| {
         ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text("预计时长")
+                .text_size(12)
+                .font_semibold()
+                .text_color(palette.text_primary);
             let out = text_edit.show(
                 ui,
                 TextFieldKey::InspectorTaskEstimate(task_id),
@@ -1601,7 +1908,7 @@ fn render_task_inspector(
                 |ui, buf| {
                     ui.text_input(buf)
                         .small()
-                        .placeholder("输入分钟数，如 30")
+                        .placeholder("如 30")
                         .aria_label("检查器预计时长分钟数")
                         .w_fill()
                         .response()
@@ -1613,7 +1920,13 @@ fn render_task_inspector(
                 commit_task_estimate(task, drafts, actions);
             }
 
-            ui.text("分钟").text_size(12).text_color(palette.text_muted);
+            let suffix = task
+                .estimated_minutes
+                .map(format_duration_long)
+                .unwrap_or_else(|| "分钟".to_string());
+            ui.text(&suffix)
+                .text_size(11)
+                .text_color(palette.text_muted);
         });
 
         if let Some(next_minutes) = quick_duration_bar(ui, palette, task.estimated_minutes) {
@@ -1734,6 +2047,7 @@ fn render_project_inspector(
     now_local: NaiveDateTime,
     due_soon_days: u32,
     actions: &mut Vec<InspectorAction>,
+    planned_actions: &mut Vec<InspectorPlannedAction>,
 ) {
     let project = &summary.project;
     let project_id = project.id;
@@ -1910,7 +2224,7 @@ fn render_project_inspector(
         project.defer_at.as_ref(),
         project.defer_at.as_ref(),
         false,
-        Some("项目推迟日期会自动向下继承至所有子任务"),
+        None,
         TaskUrgency::None,
         now_local,
         actions,
@@ -1918,6 +2232,41 @@ fn render_project_inspector(
         actions.push(InspectorAction::SetProjectDefer {
             project_id,
             defer_at: next_defer,
+        });
+    }
+
+    inspector_divider(ui, palette);
+
+    // -----------------------------------------------------------------------
+    // 5B. Project-level `计划` (Planned) + quick offset bar (`OPT-17`)
+    // -----------------------------------------------------------------------
+    let planned_labels = ScheduleSectionLabels {
+        heading: "计划",
+        input_aria: "检查器项目计划日期",
+        calendar_aria: "选择项目计划日期",
+        time_preset_aria_prefix: "项目计划时刻",
+        today_aria: "项目计划：今天",
+        plus_day_aria: "项目计划：+1 天",
+        plus_week_aria: "项目计划：+1 周",
+        plus_month_aria: "项目计划：+1 个月",
+        clear_aria: "清除项目计划",
+    };
+
+    if let Some(next_planned) = render_planned_schedule_section(
+        ui,
+        palette,
+        ("inspector_project_planned", project_id),
+        &planned_labels,
+        &mut drafts.planned_text,
+        &mut drafts.planned_was_focused,
+        project.planned_at.as_ref(),
+        None,
+        now_local,
+        actions,
+    ) {
+        planned_actions.push(InspectorPlannedAction::SetProjectPlanned {
+            project_id,
+            planned_at: next_planned,
         });
     }
 
@@ -1950,7 +2299,7 @@ fn render_project_inspector(
         project.due_at.as_ref(),
         project.due_at.as_ref(),
         false,
-        Some("项目截止日期与旗标会自动向下继承至所有子任务"),
+        Some("项目排期（推迟 / 计划 / 截止）会自动向下继承至子任务"),
         due_urgency,
         now_local,
         actions,
@@ -3095,162 +3444,156 @@ fn render_schedule_section(
     let mut result: Option<Option<FloatingLocalDateTime>> = None;
     let today = now_local.date();
 
-    ui.column().w_fill().gap(3).children(|ui| {
-        // Section header (with red overdue or warm amber due-soon highlight aligned to effective due)
-        ui.row()
-            .w_fill()
-            .justify_between()
-            .items_center()
-            .gap(6)
-            .children(|ui| {
-                section_heading(ui, palette, labels.heading);
-                match urgency {
-                    TaskUrgency::Overdue => {
-                        let badge = match (effective_value, inherited) {
-                            (Some(dt), true) => {
-                                format!("已逾期 · 继承截止 {}", format_inspector_schedule(dt))
-                            }
-                            (Some(dt), false) => {
-                                format!("已逾期 · {}", format_inspector_schedule(dt))
-                            }
-                            (None, _) => "已逾期".to_string(),
-                        };
-                        ui.text(&badge)
-                            .text_size(11)
-                            .font_semibold()
-                            .text_color(palette.overdue)
-                            .truncate();
+    ui.column().w_fill().gap(2).children(|ui| {
+        // Optional urgency badge row (only rendered for Overdue / DueSoon to keep inspector compact)
+        match urgency {
+            TaskUrgency::Overdue => {
+                let badge = match (effective_value, inherited) {
+                    (Some(dt), true) => {
+                        format!("已逾期 · 继承截止 {}", format_inspector_schedule(dt))
                     }
-                    TaskUrgency::DueSoon => {
-                        let badge = match (effective_value, inherited) {
-                            (Some(dt), true) => {
-                                format!("即将到期 · 继承截止 {}", format_inspector_schedule(dt))
-                            }
-                            (Some(dt), false) => {
-                                format!("即将到期 · {}", format_inspector_schedule(dt))
-                            }
-                            (None, _) => "即将到期".to_string(),
-                        };
-                        ui.row()
-                            .px(6)
-                            .py(1)
-                            .bg(palette.due_soon_bg)
-                            .border(1, palette.due_soon_border)
-                            .rounded(999)
-                            .children(|ui| {
-                                ui.text(&badge)
-                                    .text_size(11)
-                                    .font_semibold()
-                                    .text_color(palette.due_soon)
-                                    .truncate();
-                            });
+                    (Some(dt), false) => {
+                        format!("已逾期 · {}", format_inspector_schedule(dt))
                     }
-                    TaskUrgency::None => {
-                        if let Some(dt) = own_value {
-                            let default_time = match kind {
-                                ScheduleKind::Defer => "00:00",
-                                ScheduleKind::Due => "23:59",
-                            };
-                            if dt.time_part() != default_time {
-                                ui.text(dt.time_part())
-                                    .text_size(11)
-                                    .text_color(palette.text_muted);
-                            }
-                        }
-                    }
-                }
-            });
-
-        // Date text input (`无` placeholder) + Calendar Popover trigger button
-        ui.row()
-            .w_fill()
-            .gap(6)
-            .items_center()
-            .when(urgency == TaskUrgency::Overdue, |r| {
-                r.p(1)
-                    .rounded(6)
-                    .border(1, palette.overdue.alpha(0.65))
-                    .bg(palette.overdue.alpha(0.06))
-            })
-            .when(urgency == TaskUrgency::DueSoon, |r| {
-                r.p(1)
-                    .rounded(6)
-                    .border(1, palette.due_soon_border)
-                    .bg(palette.due_soon_bg.alpha(0.55))
-            })
-            .children(|ui| {
-                let out = text_edit.show(ui, field_key, draft, false, |ui, buf| {
-                    ui.text_input(buf)
-                        .small()
-                        .placeholder("无")
-                        .aria_label(labels.input_aria)
-                        .w_fill()
-                        .response()
+                    (None, _) => "已逾期".to_string(),
+                };
+                ui.row().w_fill().justify_end().children(|ui| {
+                    ui.text(&badge)
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(palette.overdue)
+                        .truncate();
                 });
-                *was_focused = out.focused;
+            }
+            TaskUrgency::DueSoon => {
+                let badge = match (effective_value, inherited) {
+                    (Some(dt), true) => {
+                        format!("即将到期 · 继承截止 {}", format_inspector_schedule(dt))
+                    }
+                    (Some(dt), false) => {
+                        format!("即将到期 · {}", format_inspector_schedule(dt))
+                    }
+                    (None, _) => "即将到期".to_string(),
+                };
+                ui.row().w_fill().justify_end().children(|ui| {
+                    ui.row()
+                        .px(6)
+                        .py(1)
+                        .bg(palette.due_soon_bg)
+                        .border(1, palette.due_soon_border)
+                        .rounded(999)
+                        .children(|ui| {
+                            ui.text(&badge)
+                                .text_size(11)
+                                .font_semibold()
+                                .text_color(palette.due_soon)
+                                .truncate();
+                        });
+                });
+            }
+            TaskUrgency::None => {}
+        }
 
-                if out.submitted || out.blurred {
-                    match parse_schedule_input_at(draft, kind, now_local) {
-                        Ok(parsed) => {
-                            *draft = parsed
-                                .as_ref()
-                                .map(format_inspector_schedule)
-                                .unwrap_or_default();
-                            if parsed.as_ref() != own_value {
-                                result = Some(parsed);
+        // Inline label (`推迟` / `截止`) + Date text input (`无` placeholder) + Calendar Popover trigger.
+        // Keyed stably so transitioning `urgency` (`None` -> `DueSoon` / `Overdue`) never resets
+        // `cal_btn`'s widget identity or closes an open calendar popover.
+        ui.key(("sched_input_row", labels.input_aria), |ui| {
+            ui.row()
+                .w_fill()
+                .gap(6)
+                .items_center()
+                .when(urgency == TaskUrgency::Overdue, |r| {
+                    r.p(1)
+                        .rounded(6)
+                        .border(1, palette.overdue.alpha(0.65))
+                        .bg(palette.overdue.alpha(0.06))
+                })
+                .when(urgency == TaskUrgency::DueSoon, |r| {
+                    r.p(1)
+                        .rounded(6)
+                        .border(1, palette.due_soon_border)
+                        .bg(palette.due_soon_bg.alpha(0.55))
+                })
+                .children(|ui| {
+                    ui.text(labels.heading)
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(palette.text_primary)
+                        .w(28);
+                    let out = text_edit.show(ui, field_key, draft, false, |ui, buf| {
+                        ui.text_input(buf)
+                            .small()
+                            .placeholder("无")
+                            .aria_label(labels.input_aria)
+                            .w_fill()
+                            .response()
+                    });
+                    *was_focused = out.focused;
+
+                    if out.submitted || out.blurred {
+                        match parse_schedule_input_at(draft, kind, now_local) {
+                            Ok(parsed) => {
+                                *draft = parsed
+                                    .as_ref()
+                                    .map(format_inspector_schedule)
+                                    .unwrap_or_default();
+                                if parsed.as_ref() != own_value {
+                                    result = Some(parsed);
+                                }
                             }
-                        }
-                        Err(msg) => {
-                            *draft = own_value.map(format_inspector_schedule).unwrap_or_default();
-                            actions.push(InspectorAction::ReportValidationError(msg));
+                            Err(msg) => {
+                                *draft =
+                                    own_value.map(format_inspector_schedule).unwrap_or_default();
+                                actions.push(InspectorAction::ReportValidationError(msg));
+                            }
                         }
                     }
-                }
 
-                let cal_btn = ui
-                    .button("选择日期")
-                    .icon(IconName::Calendar)
-                    .icon_only()
-                    .outline()
-                    .small()
-                    .aria_label(labels.calendar_aria)
-                    .tooltip("打开日历选择日期与时刻")
-                    .response();
+                    let cal_btn = ui
+                        .button("选择日期")
+                        .icon(IconName::Calendar)
+                        .icon_only()
+                        .outline()
+                        .small()
+                        .aria_label(labels.calendar_aria)
+                        .tooltip("打开日历选择日期与时刻")
+                        .response();
 
-                ui.popover(&cal_btn).align(Align::End).children(|ui| {
-                    ui.column().gap(6).children(|ui| {
-                        let mut picked_date = own_value.and_then(to_cpui_date);
-                        if ui.calendar(&mut picked_date).changed()
-                            && let Some(date) = picked_date
-                        {
-                            match date_from_calendar(date, own_value, kind) {
-                                Ok(dt) => {
-                                    result = Some(Some(dt));
-                                    ui.close_popover();
-                                }
-                                Err(err) => {
-                                    actions.push(InspectorAction::ReportValidationError(
-                                        err.to_string(),
-                                    ));
+                    ui.popover(&cal_btn).align(Align::End).children(|ui| {
+                        ui.column().gap(6).children(|ui| {
+                            let mut picked_date = own_value.and_then(to_cpui_date);
+                            if ui.calendar(&mut picked_date).changed()
+                                && let Some(date) = picked_date
+                            {
+                                match date_from_calendar(date, own_value, kind) {
+                                    Ok(dt) => {
+                                        result = Some(Some(dt));
+                                        ui.close_popover();
+                                    }
+                                    Err(err) => {
+                                        actions.push(InspectorAction::ReportValidationError(
+                                            err.to_string(),
+                                        ));
+                                    }
                                 }
                             }
-                        }
 
-                        inspector_divider(ui, palette);
+                            inspector_divider(ui, palette);
 
-                        if let Some(updated) = render_calendar_time_preset_bar(
-                            ui,
-                            palette,
-                            kind,
-                            own_value,
-                            today,
-                            labels.time_preset_aria_prefix,
-                        ) {
-                            result = Some(Some(updated));
-                        }
+                            if let Some(updated) = render_calendar_time_preset_bar(
+                                ui,
+                                palette,
+                                kind,
+                                own_value,
+                                today,
+                                labels.time_preset_aria_prefix,
+                            ) {
+                                result = Some(Some(updated));
+                            }
+                        });
                     });
                 });
-            });
+        });
 
         // Live natural-language / shorthand parsing preview beneath the date input
         match preview_schedule_input(draft, kind, now_local) {
@@ -3291,6 +3634,222 @@ fn render_schedule_section(
     });
 
     result
+}
+
+/// Reusable planned-date schedule section (`计划`, `OPT-17`) placed between `推迟` and `截止`.
+///
+/// Supports `OPT-06` natural-language shorthands (defaulting date-only inputs to `00:00` via
+/// `DefaultClockPolicy::DeferStartOfDay`), live gray parsing preview, `ui.calendar` popover with
+/// `PLANNED_TIME_PRESETS`, inherited planned-date hints, and the 5-segment quick offset bar
+/// (`今天 | +1 天 | +1 周 | +1 个月 | ✕`). Never renders red overdue warnings.
+#[allow(clippy::too_many_arguments)]
+fn render_planned_schedule_section(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    input_key: impl std::hash::Hash,
+    labels: &ScheduleSectionLabels<'_>,
+    draft: &mut String,
+    was_focused: &mut bool,
+    own_value: Option<&FloatingLocalDateTime>,
+    hint: Option<&str>,
+    now_local: NaiveDateTime,
+    actions: &mut Vec<InspectorAction>,
+) -> Option<Option<FloatingLocalDateTime>> {
+    let mut result: Option<Option<FloatingLocalDateTime>> = None;
+    let today = now_local.date();
+
+    ui.column().w_fill().gap(2).children(|ui| {
+        // Inline label (`计划`) + Date text input (`无` placeholder) + Calendar Popover trigger button
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            ui.text(labels.heading)
+                .text_size(12)
+                .font_semibold()
+                .text_color(palette.text_primary)
+                .w(28);
+            let resp = ui.key(input_key, |ui| {
+                ui.text_input(draft)
+                    .small()
+                    .placeholder("无")
+                    .aria_label(labels.input_aria)
+                    .w_fill()
+                    .response()
+            });
+            let focused = resp.focused();
+            let blurred = *was_focused && !focused;
+            *was_focused = focused;
+
+            if resp.submitted() || blurred {
+                match parse_planned_schedule_input_at(draft, now_local) {
+                    Ok(parsed) => {
+                        *draft = parsed
+                            .as_ref()
+                            .map(format_inspector_schedule)
+                            .unwrap_or_default();
+                        if parsed.as_ref() != own_value {
+                            result = Some(parsed);
+                        }
+                    }
+                    Err(msg) => {
+                        *draft = own_value.map(format_inspector_schedule).unwrap_or_default();
+                        actions.push(InspectorAction::ReportValidationError(msg));
+                    }
+                }
+            }
+
+            let cal_btn = ui
+                .button("选择日期")
+                .icon(IconName::Calendar)
+                .icon_only()
+                .outline()
+                .small()
+                .aria_label(labels.calendar_aria)
+                .tooltip("打开日历选择计划日期与时刻")
+                .response();
+
+            ui.popover(&cal_btn).align(Align::End).children(|ui| {
+                ui.column().gap(6).children(|ui| {
+                    let mut picked_date = own_value.and_then(to_cpui_date);
+                    if ui.calendar(&mut picked_date).changed()
+                        && let Some(date) = picked_date
+                    {
+                        match planned_date_from_calendar(date, own_value) {
+                            Ok(dt) => {
+                                result = Some(Some(dt));
+                                ui.close_popover();
+                            }
+                            Err(err) => {
+                                actions
+                                    .push(InspectorAction::ReportValidationError(err.to_string()));
+                            }
+                        }
+                    }
+
+                    inspector_divider(ui, palette);
+
+                    if let Some(updated) = render_planned_time_preset_bar(
+                        ui,
+                        palette,
+                        own_value,
+                        today,
+                        labels.time_preset_aria_prefix,
+                    ) {
+                        result = Some(Some(updated));
+                    }
+                });
+            });
+        });
+
+        // Live natural-language / shorthand parsing preview beneath the date input
+        match preview_planned_schedule_input(draft, now_local) {
+            ScheduleInputPreview::Hidden => {}
+            ScheduleInputPreview::Resolved { preview, .. } => {
+                ui.text(&preview)
+                    .text_size(11)
+                    .text_color(palette.text_muted)
+                    .truncate();
+            }
+            ScheduleInputPreview::Invalid(err_hint) => {
+                ui.text(&err_hint)
+                    .text_size(11)
+                    .text_color(palette.overdue)
+                    .truncate();
+            }
+        }
+
+        // Optional inherited schedule or propagation micro-hint
+        if let Some(hint_text) = hint {
+            ui.text(hint_text)
+                .text_size(11)
+                .text_color(palette.text_muted)
+                .truncate();
+        }
+
+        // 5-segment OmniFocus quick offset bar: `今天 | +1 天 | +1 周 | +1 个月 | ✕`
+        if let Some(quick_result) = quick_date_offset_bar(
+            ui,
+            palette,
+            own_value,
+            today,
+            ScheduleKind::Defer,
+            labels,
+            actions,
+        ) {
+            result = Some(quick_result);
+        }
+    });
+
+    result
+}
+
+/// Renders the compact wall-clock preset capsule strip for Planned calendar popovers (`OPT-17`):
+/// `00:00 | 09:00 | 12:00 | 14:00 | 18:00`.
+pub fn render_planned_time_preset_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+    aria_prefix: &str,
+) -> Option<FloatingLocalDateTime> {
+    let presets = &PLANNED_TIME_PRESETS;
+    let current_hm = current.map(|dt| {
+        let t = dt.time();
+        (t.hour(), t.minute())
+    });
+    let mut chosen = None;
+
+    ui.column().w_fill().gap(4).children(|ui| {
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .children(|ui| {
+                ui.text("时刻预设")
+                    .text_size(11)
+                    .font_medium()
+                    .text_color(palette.text_secondary);
+                if let Some(dt) = current {
+                    ui.text(dt.time_part())
+                        .text_size(11)
+                        .mono()
+                        .text_color(palette.text_muted);
+                }
+            });
+
+        ui.row()
+            .w_fill()
+            .h(26)
+            .p(1)
+            .bg(palette.inspector_field_bg)
+            .rounded(6)
+            .items_center()
+            .children(|ui| {
+                for (idx, &(hour, minute, label)) in presets.iter().enumerate() {
+                    if idx > 0 {
+                        let prev = presets[idx - 1];
+                        let prev_active = current_hm == Some((prev.0, prev.1));
+                        let this_active = current_hm == Some((hour, minute));
+                        let div_color = if prev_active || this_active {
+                            COLOR_TRANSPARENT
+                        } else {
+                            palette.inspector_seg_divider
+                        };
+                        ui.container(Style::default().w(1).h(12).bg(div_color));
+                    }
+
+                    let active = current_hm == Some((hour, minute));
+                    let aria = format!("{aria_prefix}：{label}");
+                    let tip = format!("将时刻设为 {label}");
+                    if segment_text_button(
+                        ui, palette, label, &aria, &tip, active, false, 44.0, 24.0,
+                    ) && let Ok(dt) = apply_time_preset(current, today, hour, minute)
+                    {
+                        chosen = Some(dt);
+                    }
+                }
+            });
+    });
+
+    chosen
 }
 
 /// Renders the compact wall-clock preset capsule strip at the bottom of a calendar popover:
@@ -3412,7 +3971,7 @@ fn quick_date_offset_bar(
 
     ui.row()
         .w_fill()
-        .h(26)
+        .h(22)
         .p(1)
         .bg(palette.inspector_field_bg)
         .rounded(6)
@@ -3423,11 +3982,11 @@ fn quick_date_offset_bar(
                     ui.container(
                         Style::default()
                             .w(1)
-                            .h(12)
+                            .h(10)
                             .bg(palette.inspector_seg_divider),
                     );
                 }
-                if segment_text_button(ui, palette, text, aria, tip, false, false, 50.0, 24.0) {
+                if segment_text_button(ui, palette, text, aria, tip, false, false, 50.0, 20.0) {
                     match apply_quick_offset(current, today, offset, kind) {
                         Ok(dt) => next_value = Some(Some(dt)),
                         Err(err) => {
@@ -3440,7 +3999,7 @@ fn quick_date_offset_bar(
             ui.container(
                 Style::default()
                     .w(1)
-                    .h(12)
+                    .h(10)
                     .bg(palette.inspector_seg_divider),
             );
 
@@ -3463,7 +4022,7 @@ fn quick_duration_bar(
 
     ui.row()
         .w_fill()
-        .h(26)
+        .h(22)
         .p(1)
         .bg(palette.inspector_field_bg)
         .rounded(6)
@@ -3478,21 +4037,21 @@ fn quick_duration_bar(
                     } else {
                         palette.inspector_seg_divider
                     };
-                    ui.container(Style::default().w(1).h(12).bg(div_color));
+                    ui.container(Style::default().w(1).h(10).bg(div_color));
                 }
 
                 let label = format!("{mins}m");
                 let aria = format!("预计时长：{mins}m");
                 let tip = format!("将预计时长设为 {mins} 分钟");
                 let active = current == Some(mins);
-                if segment_text_button(ui, palette, &label, &aria, &tip, active, false, 48.0, 24.0)
+                if segment_text_button(ui, palette, &label, &aria, &tip, active, false, 48.0, 20.0)
                 {
                     next_value = Some(Some(mins));
                 }
             }
 
             let last_active = current == Some(*QUICK_DURATION_PRESETS.last().unwrap());
-            ui.container(Style::default().w(1).h(12).bg(if last_active {
+            ui.container(Style::default().w(1).h(10).bg(if last_active {
                 COLOR_TRANSPARENT
             } else {
                 palette.inspector_seg_divider
@@ -3592,7 +4151,7 @@ fn quick_clear_segment_button(
     disabled: bool,
 ) -> bool {
     const W: f32 = 30.0;
-    const H: f32 = 24.0;
+    const H: f32 = 20.0;
     let resp = focusable_button_canvas(ui, W, H, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
         .aria_label(aria_label)
@@ -3698,6 +4257,69 @@ pub fn parse_schedule_input(
     kind: ScheduleKind,
 ) -> Result<Option<FloatingLocalDateTime>, String> {
     parse_schedule_input_at(raw, kind, chrono::Local::now().naive_local())
+}
+
+/// Parses a user-typed planned schedule string relative to `now` using the smart natural-language
+/// parser with soft start-of-day defaults (`DefaultClockPolicy::DeferStartOfDay`, `00:00`, `OPT-17`).
+pub fn parse_planned_schedule_input_at(
+    raw: &str,
+    now: NaiveDateTime,
+) -> Result<Option<FloatingLocalDateTime>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    parse_smart_datetime(trimmed, now, DefaultClockPolicy::DeferStartOfDay)
+        .map(Some)
+        .map_err(|_| {
+            "计划日期格式无效，支持 YYYY-MM-DD HH:MM 或简写（如 明天、周五、+2d、12/20）。"
+                .to_string()
+        })
+}
+
+/// Parses a user-typed planned schedule string relative to the current local wall-clock time (`OPT-17`).
+pub fn parse_planned_schedule_input(raw: &str) -> Result<Option<FloatingLocalDateTime>, String> {
+    parse_planned_schedule_input_at(raw, chrono::Local::now().naive_local())
+}
+
+/// Computes the live parsing preview for an in-progress planned-date text draft (`OPT-17`).
+pub fn preview_planned_schedule_input(draft: &str, now: NaiveDateTime) -> ScheduleInputPreview {
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return ScheduleInputPreview::Hidden;
+    }
+    match parse_smart_datetime(trimmed, now, DefaultClockPolicy::DeferStartOfDay) {
+        Ok(parsed) => {
+            if trimmed == format_inspector_schedule(&parsed) {
+                ScheduleInputPreview::Hidden
+            } else {
+                let preview = format_smart_datetime_preview(parsed.to_naive(), now);
+                ScheduleInputPreview::Resolved { parsed, preview }
+            }
+        }
+        Err(_) => {
+            ScheduleInputPreview::Invalid("无法识别日期，支持：明天、周五、+2d、12/20".to_string())
+        }
+    }
+}
+
+/// Applies a quick schedule offset (`今天` / `+1 天` / `+1 周` / `+1 个月`) to a planned date
+/// (`OPT-17`), preserving existing custom `HH:MM` or defaulting to `00:00`.
+pub fn apply_planned_quick_offset(
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+    offset: ScheduleQuickOffset,
+) -> CoreResult<FloatingLocalDateTime> {
+    apply_quick_offset(current, today, offset, ScheduleKind::Defer)
+}
+
+/// Converts a `cpui::Date` selected from a calendar popup into a planned [`FloatingLocalDateTime`]
+/// (`OPT-17`), preserving existing custom `HH:MM` or defaulting to `00:00`.
+pub fn planned_date_from_calendar(
+    cpui_date: Date,
+    current: Option<&FloatingLocalDateTime>,
+) -> CoreResult<FloatingLocalDateTime> {
+    date_from_calendar(cpui_date, current, ScheduleKind::Defer)
 }
 
 /// Computes the live parsing preview shown beneath a schedule text input as the user types.
@@ -4585,5 +5207,205 @@ mod tests {
                 .map(|d| format!("下次检查：{}", d.format("%Y-%m-%d"))),
             inspector_next
         );
+    }
+
+    #[test]
+    fn opt17_planned_schedule_smart_parser_preview_and_quick_offsets() {
+        use super::{
+            PLANNED_TIME_PRESETS, apply_planned_quick_offset, parse_planned_schedule_input_at,
+            planned_date_from_calendar, preview_planned_schedule_input,
+        };
+        use fovea_core::ScheduleQuickOffset;
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 15, 0)
+            .unwrap();
+        let today = now.date();
+
+        assert_eq!(parse_planned_schedule_input_at("", now).unwrap(), None);
+        assert_eq!(
+            parse_planned_schedule_input_at("明天", now)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2026-12-09T00:00"
+        );
+        assert_eq!(
+            parse_planned_schedule_input_at("+2d", now)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2026-12-10T00:00"
+        );
+        assert_eq!(
+            parse_planned_schedule_input_at("周五 09:30", now)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "2026-12-11T09:30"
+        );
+        assert!(parse_planned_schedule_input_at("无效日期xyz", now).is_err());
+
+        // Live preview shows resolved date for shorthand and hides when already canonical.
+        assert_eq!(
+            preview_planned_schedule_input("2026-12-09 00:00", now),
+            ScheduleInputPreview::Hidden
+        );
+        assert!(matches!(
+            preview_planned_schedule_input("明天", now),
+            ScheduleInputPreview::Resolved { ref parsed, .. } if parsed.as_str() == "2026-12-09T00:00"
+        ));
+
+        // Quick offset preserves custom HH:MM or defaults to 00:00.
+        let preset_today =
+            apply_planned_quick_offset(None, today, ScheduleQuickOffset::Today).unwrap();
+        assert_eq!(preset_today.as_str(), "2026-12-08T00:00");
+        let with_custom = normalize_defer_at("2026-12-08T09:30").unwrap();
+        let plus_week = apply_planned_quick_offset(
+            Some(&with_custom),
+            today,
+            ScheduleQuickOffset::PlusWeeks(1),
+        )
+        .unwrap();
+        assert_eq!(plus_week.as_str(), "2026-12-15T09:30");
+
+        let cal_dt =
+            planned_date_from_calendar(Date::new(2026, 12, 20).unwrap(), Some(&with_custom))
+                .unwrap();
+        assert_eq!(cal_dt.as_str(), "2026-12-20T09:30");
+        assert_eq!(PLANNED_TIME_PRESETS.len(), 5);
+    }
+
+    #[test]
+    fn opt17_task_inspector_three_stage_schedule_and_30_frame_steady_repaint() {
+        use super::InspectorPlannedAction;
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let theme = fovea_light_theme();
+        let mut ctx = new_headless_context(theme);
+        let mut target = Offscreen::new(340.0, 1200.0, 1.0).expect("offscreen");
+        let mut app = InspectorHarness::with_task(&theme, now);
+        let task_id = app.task_item.as_ref().unwrap().task.id;
+
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // Verify exact 3-stage vertical ordering: 推迟 < 计划 < 截止.
+        let defer_rect = find_node_bounds(&ctx, Role::TextInput, "检查器推迟日期")
+            .expect("defer input must exist");
+        let planned_rect = find_node_bounds(&ctx, Role::TextInput, "检查器计划日期")
+            .expect("planned input must exist");
+        let due_rect = find_node_bounds(&ctx, Role::TextInput, "检查器截止日期")
+            .expect("due input must exist");
+        assert!(
+            defer_rect.y0 < planned_rect.y0 && planned_rect.y0 < due_rect.y0,
+            "expected vertical order 推迟 < 计划 < 截止, got defer={defer_rect:?}, planned={planned_rect:?}, due={due_rect:?}"
+        );
+
+        // Clicking `计划：今天` emits InspectorPlannedAction::SetTaskPlanned.
+        click_node(&mut ctx, &mut target, &mut app, Role::Button, "计划：今天");
+        let emitted = app.state.take_planned_actions();
+        assert_eq!(
+            emitted,
+            vec![InspectorPlannedAction::SetTaskPlanned {
+                task_id,
+                planned_at: Some(normalize_defer_at("2026-12-08T00:00").unwrap()),
+            }]
+        );
+
+        // Apply planned_at to task model and verify `清除计划` clears it.
+        if let Some(item) = app.task_item.as_mut() {
+            item.task.planned_at = Some(normalize_defer_at("2026-12-08T00:00").unwrap());
+            item.effective.effective_planned_at = item.task.planned_at.clone();
+        }
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        click_node(&mut ctx, &mut target, &mut app, Role::Button, "清除计划");
+        let cleared = app.state.take_planned_actions();
+        assert_eq!(
+            cleared,
+            vec![InspectorPlannedAction::SetTaskPlanned {
+                task_id,
+                planned_at: None,
+            }]
+        );
+
+        // 30 consecutive steady-state frames must maintain repaint == false.
+        settle_frames(&mut ctx, &mut target, &mut app);
+        for frame_idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                !out.repaint,
+                "frame #{frame_idx}: steady-state Task Inspector with 计划 section must not request repaint"
+            );
+        }
+    }
+
+    #[test]
+    fn opt17_project_inspector_planned_schedule_and_dirty_draft_flush() {
+        use super::InspectorPlannedAction;
+
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let theme = fovea_dark_theme();
+        let mut ctx = new_headless_context(theme);
+        let mut target = Offscreen::new(340.0, 1200.0, 1.0).expect("offscreen");
+        let mut app = InspectorHarness::with_project(&theme, now);
+        let project_id = app.project_summary.as_ref().unwrap().project.id;
+
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        let defer_rect = find_node_bounds(&ctx, Role::TextInput, "检查器项目推迟日期")
+            .expect("project defer input");
+        let planned_rect = find_node_bounds(&ctx, Role::TextInput, "检查器项目计划日期")
+            .expect("project planned input");
+        let due_rect = find_node_bounds(&ctx, Role::TextInput, "检查器项目截止日期")
+            .expect("project due input");
+        assert!(defer_rect.y0 < planned_rect.y0 && planned_rect.y0 < due_rect.y0);
+
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "项目计划：+1 天",
+        );
+        let emitted = app.state.take_planned_actions();
+        assert_eq!(
+            emitted,
+            vec![InspectorPlannedAction::SetProjectPlanned {
+                project_id,
+                planned_at: Some(normalize_defer_at("2026-12-09T00:00").unwrap()),
+            }]
+        );
+
+        // Dirty draft flush collects natural-language planned date cleanly.
+        app.state.project_drafts.planned_text = "明天 09:00".to_string();
+        let (flushed, errs) = app.state.collect_all_dirty_planned_actions(None, None);
+        assert!(errs.is_empty());
+        assert_eq!(
+            flushed,
+            vec![InspectorPlannedAction::SetProjectPlanned {
+                project_id,
+                planned_at: Some(normalize_defer_at("2026-12-09T09:00").unwrap()),
+            }]
+        );
+
+        // 30 idle frames maintain repaint == false.
+        settle_frames(&mut ctx, &mut target, &mut app);
+        for frame_idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                !out.repaint,
+                "frame #{frame_idx}: steady-state Project Inspector must not request repaint"
+            );
+        }
     }
 }

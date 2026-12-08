@@ -46,7 +46,10 @@ use fovea_core::{
 };
 use uuid::Uuid;
 
-use crate::inspector::{date_from_calendar, parse_schedule_input_at, to_cpui_date};
+use crate::inspector::{
+    apply_planned_quick_offset, date_from_calendar, parse_planned_schedule_input_at,
+    parse_schedule_input_at, planned_date_from_calendar, to_cpui_date,
+};
 use crate::theme::{
     COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule,
     format_inspector_schedule, tag_status_label, task_urgency,
@@ -94,6 +97,14 @@ pub const DEFER_TIME_PRESETS: [(u32, u32, &str); 4] = [
     (18, 0, "18:00"),
 ];
 
+/// Time-of-day quick preset capsules for Planned Date popovers (`00:00 | 09:00 | 14:00 | 18:00`, `OPT-17`).
+pub const PLANNED_TIME_PRESETS: [(u32, u32, &str); 4] = [
+    (0, 0, "00:00"),
+    (9, 0, "09:00"),
+    (14, 0, "14:00"),
+    (18, 0, "18:00"),
+];
+
 const COLOR_TRANSPARENT: Color = Color::hex(0x000000).alpha(0.0);
 const COLOR_WHITE: Color = Color::hex(0xFFFFFF);
 
@@ -132,6 +143,8 @@ pub enum InlineChipKind {
     Tags,
     /// Due date picker (`ui.calendar` + text input + 5-segment offset + due time presets).
     DueDate,
+    /// Planned date picker (`ui.calendar` + text input + 5-segment offset + planned time presets, `OPT-17`).
+    PlannedDate,
     /// Defer date picker (`ui.calendar` + text input + 5-segment offset + defer time presets).
     DeferDate,
 }
@@ -143,16 +156,17 @@ impl InlineChipKind {
             Self::Project => "所属项目",
             Self::Tags => "标签",
             Self::DueDate => "截止日期",
+            Self::PlannedDate => "计划日期",
             Self::DeferDate => "推迟日期",
         }
     }
 
-    /// Corresponding [`ScheduleKind`] for schedule chip variants.
+    /// Corresponding [`ScheduleKind`] for due/defer schedule chip variants.
     pub const fn schedule_kind(self) -> Option<ScheduleKind> {
         match self {
             Self::DueDate => Some(ScheduleKind::Due),
             Self::DeferDate => Some(ScheduleKind::Defer),
-            Self::Project | Self::Tags => None,
+            Self::Project | Self::Tags | Self::PlannedDate => None,
         }
     }
 
@@ -160,10 +174,22 @@ impl InlineChipKind {
     pub const fn time_presets(self) -> &'static [(u32, u32, &'static str)] {
         match self {
             Self::DueDate => &DUE_TIME_PRESETS,
+            Self::PlannedDate => &PLANNED_TIME_PRESETS,
             Self::DeferDate => &DEFER_TIME_PRESETS,
             Self::Project | Self::Tags => &[],
         }
     }
+}
+
+/// Typed planned-date commit emitted by the inline `计划` chip popover (`OPT-17`).
+///
+/// Queued on [`InlineOutlineState::pending_planned_commits`] and drained via
+/// [`InlineOutlineState::take_planned_commits`] so existing [`InlineEditCommit`] consumers
+/// compile without breaking while integration wires `planned_at` persistence in one step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlinePlannedCommit {
+    pub task_id: Uuid,
+    pub planned_at: Option<FloatingLocalDateTime>,
 }
 
 /// Typed mutation emitted by inline outline editing for `FoveaApp` to persist and record in Undo.
@@ -343,9 +369,11 @@ impl InlineChipPopoverSession {
         opened_programmatically: bool,
     ) -> Self {
         let schedule_text = match kind {
-            InlineChipKind::DueDate | InlineChipKind::DeferDate => current_schedule
-                .map(format_inspector_schedule)
-                .unwrap_or_default(),
+            InlineChipKind::DueDate | InlineChipKind::PlannedDate | InlineChipKind::DeferDate => {
+                current_schedule
+                    .map(format_inspector_schedule)
+                    .unwrap_or_default()
+            }
             InlineChipKind::Project | InlineChipKind::Tags => String::new(),
         };
         Self {
@@ -379,12 +407,20 @@ pub struct InlineOutlineState {
     note_session: Option<InlineNoteSession>,
     popover: Option<InlineChipPopoverSession>,
     close_native_popover_requested: bool,
+    /// Pending inline planned-date commits (`OPT-17`), drained via [`Self::take_planned_commits`].
+    pub pending_planned_commits: Vec<InlinePlannedCommit>,
 }
 
 impl InlineOutlineState {
     /// Creates an idle [`InlineOutlineState`] with no active editors or popovers.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Drains all pending inline planned-date commits queued during [`render_inline_meta_chips`]
+    /// (`OPT-17`).
+    pub fn take_planned_commits(&mut self) -> Vec<InlinePlannedCommit> {
+        std::mem::take(&mut self.pending_planned_commits)
     }
 
     /// Starts in-place title editing for `task_id`, flushing any other active text draft and
@@ -1038,7 +1074,7 @@ pub fn render_inline_meta_chips(
 ) -> InlineChipsRenderResult {
     let task = &item.task;
     let mut commits = Vec::new();
-    let mut responses = Vec::with_capacity(4);
+    let mut responses = Vec::with_capacity(5);
     let mut any_clicked = false;
     let ref_year = ctx.now_local.year();
 
@@ -1288,6 +1324,61 @@ pub fn render_inline_meta_chips(
         },
     );
     responses.push(defer_resp);
+
+    // 5. Planned Date chip + anchored Planned Date popover (`OPT-17`)
+    let (planned_label, planned_fg, planned_value) = match &item.effective.effective_planned_at {
+        Some(planned) => {
+            let compact = format_compact_schedule(planned, "00:00", ref_year);
+            (
+                format!("计划 {compact}"),
+                palette.selected_meta_fg,
+                format_inspector_schedule(planned),
+            )
+        }
+        None => (
+            "计划".to_string(),
+            palette.selected_placeholder_fg,
+            "未设置".to_string(),
+        ),
+    };
+    let planned_active = state.active_chip(task.id) == Some(InlineChipKind::PlannedDate);
+    let planned_resp = ui.key(("inline_chip_planned", task.id), |ui| {
+        inline_meta_chip_button(
+            ui,
+            palette,
+            InlineChipStyle {
+                icon: IconName::Calendar,
+                label: &planned_label,
+                fg: planned_fg,
+                bg: None,
+                border: None,
+                bold: false,
+                active: planned_active,
+                aria_label: "行内编辑计划日期",
+                aria_value: &planned_value,
+                tooltip: "点击就地设置计划日期与时刻（温和排期，不触发逾期红灯）",
+                disabled: ctx.drag_active,
+            },
+        )
+    });
+    any_clicked |= planned_resp.clicked();
+    let mut planned_commits = Vec::new();
+    render_chip_popover_host(
+        ui,
+        palette,
+        state,
+        &planned_resp,
+        task.id,
+        InlineChipKind::PlannedDate,
+        task.planned_at.as_ref(),
+        INLINE_SCHEDULE_POPOVER_WIDTH,
+        &mut commits,
+        |ui, palette, session, _commits| {
+            render_planned_popover_body(ui, palette, session, item, ctx, &mut planned_commits)
+        },
+    );
+    state.pending_planned_commits.extend(planned_commits);
+    responses.push(planned_resp);
 
     InlineChipsRenderResult {
         commits,
@@ -2277,6 +2368,227 @@ fn render_schedule_popover_body(
     should_close
 }
 
+/// Planned schedule popover body (`OPT-17`): text input (`OPT-06` natural-language parser with soft
+/// start-of-day defaults), 5-segment quick offset bar (`今天 | +1 天 | +1 周 | +1 个月 | 清除`),
+/// `ui.calendar`, and 4 time-of-day preset capsules (`00:00 | 09:00 | 14:00 | 18:00`).
+fn render_planned_popover_body(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    session: &mut InlineChipPopoverSession,
+    item: &TaskItemView,
+    ctx: &InlineEditContext<'_>,
+    planned_commits: &mut Vec<InlinePlannedCommit>,
+) -> bool {
+    let task_id = item.task.id;
+    let current = item.task.planned_at.as_ref();
+    let effective = item.effective.effective_planned_at.as_ref();
+    let today = ctx.now_local.date();
+    let mut should_close = false;
+
+    ui.column().w_fill().gap(7).children(|ui| {
+        // Header: title + current formatted value
+        ui.row()
+            .w_fill()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .children(|ui| {
+                ui.text(InlineChipKind::PlannedDate.label())
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(palette.text_primary);
+                let current_label = current
+                    .map(format_inspector_schedule)
+                    .unwrap_or_else(|| "未设置".to_string());
+                ui.text(&current_label)
+                    .text_size(11)
+                    .text_color(palette.text_muted);
+            });
+
+        if current != effective
+            && let Some(eff) = effective
+        {
+            ui.text(format!(
+                "继承有效计划日期：{}",
+                format_inspector_schedule(eff)
+            ))
+            .text_size(11)
+            .text_color(palette.text_muted)
+            .truncate();
+        }
+
+        // Date text input supporting OPT-06 natural language shorthands
+        let mut date_el = ui
+            .text_input(&mut session.schedule_text)
+            .small()
+            .placeholder("YYYY-MM-DD 或自然语言（如 明天、周五、+2d）…")
+            .aria_label("行内计划日期输入")
+            .w_fill();
+        if session.focus_requested {
+            date_el = date_el.autofocus();
+        }
+        let date_resp = date_el.response();
+        let just_focused = std::mem::take(&mut session.focus_requested);
+        if just_focused {
+            ui.focus(&date_resp);
+        }
+        session.input_was_focused = date_resp.focused() || just_focused;
+        if date_resp.changed() {
+            session.schedule_error = None;
+        }
+
+        if date_resp.submitted() {
+            match parse_planned_schedule_input_at(&session.schedule_text, ctx.now_local) {
+                Ok(parsed) => {
+                    session.schedule_error = None;
+                    planned_commits.push(InlinePlannedCommit {
+                        task_id,
+                        planned_at: parsed,
+                    });
+                    should_close = true;
+                    return;
+                }
+                Err(msg) => {
+                    session.schedule_error = Some(msg);
+                }
+            }
+        }
+
+        // Inline live preview or validation error hint
+        if let Some(err) = &session.schedule_error {
+            ui.text(err)
+                .text_size(11)
+                .text_color(palette.overdue)
+                .truncate();
+        } else if !session.schedule_text.trim().is_empty()
+            && let Ok(Some(preview_dt)) =
+                parse_planned_schedule_input_at(&session.schedule_text, ctx.now_local)
+        {
+            ui.text(format!("→ {}", format_inspector_schedule(&preview_dt)))
+                .text_size(11)
+                .text_color(palette.toolbar_active_fg)
+                .truncate();
+        }
+
+        // 5-segment quick offset capsule bar: `今天 | +1 天 | +1 周 | +1 个月 | 清除`
+        if let Some(quick_val) = inline_planned_quick_offset_bar(ui, palette, current, today) {
+            planned_commits.push(InlinePlannedCommit {
+                task_id,
+                planned_at: quick_val,
+            });
+            should_close = true;
+            return;
+        }
+
+        // Embedded CPUI Calendar
+        let mut picked = current.and_then(to_cpui_date);
+        ui.row().w_fill().justify_center().children(|ui| {
+            if ui.calendar(&mut picked).changed()
+                && let Some(date) = picked
+            {
+                match planned_date_from_calendar(date, current) {
+                    Ok(dt) => {
+                        planned_commits.push(InlinePlannedCommit {
+                            task_id,
+                            planned_at: Some(dt),
+                        });
+                        should_close = true;
+                    }
+                    Err(err) => {
+                        session.schedule_error = Some(err.to_string());
+                    }
+                }
+            }
+        });
+        if should_close {
+            return;
+        }
+
+        // 4-segment time-of-day preset capsules
+        ui.column().w_fill().gap(4).children(|ui| {
+            ui.text("常用时刻")
+                .text_size(11)
+                .font_medium()
+                .text_color(palette.text_secondary);
+            if let Some(preset_dt) =
+                inline_time_preset_bar(ui, palette, current, today, InlineChipKind::PlannedDate)
+            {
+                planned_commits.push(InlinePlannedCommit {
+                    task_id,
+                    planned_at: Some(preset_dt),
+                });
+                should_close = true;
+            }
+        });
+    });
+
+    should_close
+}
+
+fn inline_planned_quick_offset_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+) -> Option<Option<FloatingLocalDateTime>> {
+    let items: [(&str, ScheduleQuickOffset, &str); 4] = [
+        ("今天", ScheduleQuickOffset::Today, "设为今天"),
+        ("+1 天", ScheduleQuickOffset::PlusDays(1), "延后 1 天"),
+        ("+1 周", ScheduleQuickOffset::PlusWeeks(1), "延后 1 周"),
+        ("+1 个月", ScheduleQuickOffset::PlusMonths(1), "延后 1 个月"),
+    ];
+    let mut chosen: Option<Option<FloatingLocalDateTime>> = None;
+
+    ui.row()
+        .w_fill()
+        .h(26)
+        .p(1)
+        .bg(palette.inspector_field_bg)
+        .rounded(6)
+        .items_center()
+        .children(|ui| {
+            for (idx, &(text, offset, tip)) in items.iter().enumerate() {
+                if idx > 0 {
+                    ui.container(
+                        Style::default()
+                            .w(1)
+                            .h(12)
+                            .bg(palette.inspector_seg_divider),
+                    );
+                }
+                let aria = format!("行内计划：{text}");
+                if inline_segment_button(ui, palette, text, &aria, tip, false, false, 48.0, 24.0)
+                    && let Ok(dt) = apply_planned_quick_offset(current, today, offset)
+                {
+                    chosen = Some(Some(dt));
+                }
+            }
+
+            ui.container(
+                Style::default()
+                    .w(1)
+                    .h(12)
+                    .bg(palette.inspector_seg_divider),
+            );
+
+            if inline_segment_button(
+                ui,
+                palette,
+                "清除",
+                "行内计划：清除",
+                "清除计划日期",
+                false,
+                current.is_none(),
+                42.0,
+                24.0,
+            ) {
+                chosen = Some(None);
+            }
+        });
+
+    chosen
+}
+
 fn inline_quick_offset_bar(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -2357,6 +2669,7 @@ fn inline_time_preset_bar(
     let presets = kind.time_presets();
     let prefix = match kind {
         InlineChipKind::DueDate => "截止时刻",
+        InlineChipKind::PlannedDate => "计划时刻",
         InlineChipKind::DeferDate => "推迟时刻",
         InlineChipKind::Project | InlineChipKind::Tags => return None,
     };
@@ -3859,7 +4172,7 @@ mod tests {
             settle_frames(&mut ctx, &mut target, &mut app);
 
             // All 4 metadata chips must have crisp non-clipped bounds inside the card.
-            assert_eq!(app.chip_rects.len(), 4, "{name}: expected 4 metadata chips");
+            assert_eq!(app.chip_rects.len(), 5, "{name}: expected 5 metadata chips");
             for (idx, rect) in app.chip_rects.iter().enumerate() {
                 assert!(
                     rect.w >= 44.0 && rect.h >= 20.0,
@@ -4085,6 +4398,107 @@ mod tests {
             vec![InlineEditCommit::Project {
                 task_id,
                 project_id: Some(proj_id),
+            }]
+        );
+    }
+
+    #[test]
+    fn opt17_inline_planned_chip_popover_commits_and_30_frame_steady_repaint() {
+        use super::InlinePlannedCommit;
+
+        let task_id = Uuid::new_v4();
+        let mut item = make_task_item(task_id, "行内计划芯片验证");
+        item.task.planned_at = Some(normalize_defer_at("2026-12-05T09:00").unwrap());
+        item.effective.effective_planned_at = item.task.planned_at.clone();
+
+        let mut target = Offscreen::new(760.0, 520.0, 1.0).expect("offscreen");
+        let mut ctx = new_headless_context(fovea_light_theme());
+        let mut app = InlineCardHarness::new(item);
+
+        let mut t = Instant::now();
+        ctx.input.time = Some(t);
+        let _ = ctx.frame(&mut target, &mut app);
+        t += Duration::from_millis(20);
+        ctx.input.time = Some(t);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        // Planned chip renders and opens its anchored popover.
+        assert!(find_node_bounds(&ctx, Role::Button, "行内编辑计划日期").is_some());
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内编辑计划日期",
+            t + Duration::from_millis(40),
+        );
+        assert_eq!(
+            app.state.active_chip(task_id),
+            Some(InlineChipKind::PlannedDate)
+        );
+        assert!(find_node_bounds(&ctx, Role::TextInput, "行内计划日期输入").is_some());
+
+        // Clicking `行内计划：今天` preserves 09:00 custom wall clock and emits InlinePlannedCommit.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内计划：今天",
+            t + Duration::from_millis(80),
+        );
+        assert_eq!(app.state.active_chip(task_id), None);
+        assert_eq!(
+            app.state.take_planned_commits(),
+            vec![InlinePlannedCommit {
+                task_id,
+                planned_at: Some(normalize_defer_at("2026-12-08T09:00").unwrap()),
+            }]
+        );
+
+        // 30 consecutive idle frames must report repaint == false.
+        t += Duration::from_millis(120);
+        for frame_idx in 0..30 {
+            t += Duration::from_millis(16);
+            ctx.input.time = Some(t);
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                !out.repaint,
+                "frame #{frame_idx}: steady-state inline card with Planned chip must not request repaint"
+            );
+        }
+    }
+
+    #[test]
+    fn opt17_inline_planned_popover_natural_language_and_clear() {
+        use super::InlinePlannedCommit;
+
+        let task_id = Uuid::new_v4();
+        let item = make_task_item(task_id, "自然语言计划输入");
+        let mut target = Offscreen::new(760.0, 520.0, 1.0).expect("offscreen");
+        let mut ctx = new_headless_context(fovea_dark_theme());
+        let mut app = InlineCardHarness::new(item);
+
+        let mut t = Instant::now();
+        app.state
+            .open_chip_popover(task_id, InlineChipKind::PlannedDate, None);
+        ctx.input.time = Some(t);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        // Type shorthand "+2d" and press Enter -> resolves to 2026-12-10 00:00.
+        t += Duration::from_millis(30);
+        ctx.input.text = "+2d".to_string();
+        ctx.input.push_key(Key::Enter);
+        ctx.input.time = Some(t);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        assert_eq!(app.state.active_chip(task_id), None);
+        assert_eq!(
+            app.state.take_planned_commits(),
+            vec![InlinePlannedCommit {
+                task_id,
+                planned_at: Some(normalize_defer_at("2026-12-10T00:00").unwrap()),
             }]
         );
     }

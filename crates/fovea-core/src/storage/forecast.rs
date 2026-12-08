@@ -33,14 +33,36 @@ pub const SETTING_FORECAST_TAG_ID: &str = "forecast_tag_id";
 /// sub-list (`settings.key`, `OPT-15`; defaults to `"false"`).
 pub const SETTING_FORECAST_SHOW_FLAGGED: &str = "forecast_show_flagged";
 
-/// Optional Forecast coordination filters for surfacing flexible tasks in Today (`OPT-15`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+/// Setting key storing whether tasks with an effective planned date (`effective_planned_at`) are
+/// surfaced in their corresponding Forecast calendar buckets (`settings.key`, `OPT-17`; defaults
+/// to `"true"` to match OmniFocus 4.7+).
+pub const SETTING_FORECAST_SHOW_PLANNED: &str = "forecast_show_planned";
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Optional Forecast coordination filters for surfacing flexible & planned tasks (`OPT-15`, `OPT-17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForecastQueryOptions {
     /// Optional Forecast Tag UUID whose active incomplete tasks are surfaced under Today.
     pub forecast_tag_id: Option<Uuid>,
     /// Whether effectively flagged incomplete tasks are surfaced under Today.
     pub include_flagged: bool,
+    /// Whether tasks with `effective_planned_at` are bucketed into Forecast (`OPT-17`, default `true`).
+    #[serde(default = "default_true")]
+    pub include_planned: bool,
+}
+
+impl Default for ForecastQueryOptions {
+    fn default() -> Self {
+        Self {
+            forecast_tag_id: None,
+            include_flagged: false,
+            include_planned: true,
+        }
+    }
 }
 
 /// Classification of why a flexible task was surfaced in [`ForecastSnapshot::today_focus_items`].
@@ -76,18 +98,22 @@ pub struct ForecastFocusItem {
 }
 
 /// Enhanced Forecast view snapshot combining chronological schedule buckets with Today's
-/// deduplicated Forecast Tag / Flagged coordination list (`OPT-15`).
+/// deduplicated Forecast Tag / Flagged coordination list (`OPT-15`, `OPT-17`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForecastSnapshot {
-    /// Standard chronological Forecast buckets (`past_overdue`, `days`, `future`).
+    /// Standard chronological Forecast buckets (`past_overdue`, `past_planned`, `days`, `future`, `future_planned`).
     pub view: ForecastView,
     /// Configured Forecast Tag UUID applied to this snapshot (if any).
     pub forecast_tag_id: Option<Uuid>,
     /// Whether effectively flagged tasks were included in `today_focus_items`.
     pub include_flagged: bool,
+    /// Whether tasks with `effective_planned_at` were bucketed into Forecast (`OPT-17`).
+    #[serde(default = "default_true")]
+    pub include_planned: bool,
     /// Deduplicated incomplete, non-on-hold tasks matched by `forecast_tag_id` and/or
-    /// `include_flagged` that are not already present in `past_overdue` or Today's regular bucket.
+    /// `include_flagged` that are not already present in `past_overdue`, `past_planned`, or
+    /// Today's regular/planned bucket.
     pub today_focus_items: Vec<ForecastFocusItem>,
 }
 
@@ -144,11 +170,39 @@ impl Storage {
         )
     }
 
-    /// Loads both Forecast Tag and Flagged options from persisted workspace settings (`OPT-15`).
+    /// Reads whether Forecast should include planned dates (`effective_planned_at`) from
+    /// `settings.forecast_show_planned` (`OPT-17`), defaulting to `true` (OmniFocus 4.7+).
+    pub fn get_forecast_show_planned(&self) -> CoreResult<bool> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                [SETTING_FORECAST_SHOW_PLANNED],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(true);
+        };
+        Ok(parse_forecast_bool_json(&raw).unwrap_or(true))
+    }
+
+    /// Persists whether Forecast includes planned dates (`effective_planned_at`) to
+    /// `settings.forecast_show_planned` (`OPT-17`).
+    pub fn set_forecast_show_planned(&mut self, show_planned: bool) -> CoreResult<()> {
+        self.set_setting_string(
+            SETTING_FORECAST_SHOW_PLANNED,
+            if show_planned { "true" } else { "false" },
+        )
+    }
+
+    /// Loads Forecast Tag, Flagged, and Planned options from persisted workspace settings
+    /// (`OPT-15`, `OPT-17`).
     pub fn get_forecast_query_options(&self) -> CoreResult<ForecastQueryOptions> {
         Ok(ForecastQueryOptions {
             forecast_tag_id: self.get_forecast_tag_id()?,
             include_flagged: self.get_forecast_show_flagged()?,
+            include_planned: self.get_forecast_show_planned()?,
         })
     }
 
@@ -215,7 +269,9 @@ impl Storage {
                 is_today: offset == 0,
                 due_count: 0,
                 deferred_count: 0,
+                planned_count: 0,
                 items: Vec::new(),
+                planned_items: Vec::new(),
             });
         }
 
@@ -224,7 +280,9 @@ impl Storage {
         let all_views = evaluate_all_active_workspace_tasks(&self.conn, now_local)?;
 
         let mut past_overdue: Vec<ForecastItem> = Vec::new();
+        let mut past_planned: Vec<ForecastItem> = Vec::new();
         let mut future: Vec<ForecastItem> = Vec::new();
+        let mut future_planned: Vec<ForecastItem> = Vec::new();
         let mut today_focus_items: Vec<ForecastFocusItem> = Vec::new();
         let mut seen_focus_ids: HashSet<Uuid> = HashSet::new();
 
@@ -241,9 +299,15 @@ impl Storage {
 
             let due = view.effective.effective_due_at.clone();
             let defer = view.effective.effective_defer_at.clone();
+            let planned = if options.include_planned {
+                view.effective.effective_planned_at.clone()
+            } else {
+                None
+            };
             let closed = view.is_effectively_closed();
 
             // Determine where `due` lands (if present).
+            #[derive(Clone, Copy, PartialEq, Eq)]
             enum DuePlacement {
                 None,
                 PastOverdue,
@@ -270,6 +334,7 @@ impl Storage {
             };
 
             // Determine where `defer` lands (if present and on/after `today`).
+            #[derive(Clone, Copy, PartialEq, Eq)]
             enum DeferPlacement {
                 None,
                 DayIndex(usize),
@@ -288,11 +353,43 @@ impl Storage {
                 _ => DeferPlacement::None,
             };
 
+            // Determine where `planned` lands (`OPT-17`; past planned dates never enter
+            // `past_overdue` and never produce `TaskUrgency::Overdue`).
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum PlannedPlacement {
+                None,
+                PastPlanned,
+                DayIndex(usize),
+                Future,
+            }
+
+            let planned_placement = match &planned {
+                Some(planned_dt) => {
+                    if planned_dt.date() < today {
+                        if closed {
+                            PlannedPlacement::None
+                        } else {
+                            PlannedPlacement::PastPlanned
+                        }
+                    } else if planned_dt.date() < horizon_end {
+                        let idx = (planned_dt.date() - today).num_days() as usize;
+                        PlannedPlacement::DayIndex(idx)
+                    } else {
+                        PlannedPlacement::Future
+                    }
+                }
+                None => PlannedPlacement::None,
+            };
+
             let placed_in_today_or_overdue =
                 matches!(
                     due_placement,
                     DuePlacement::PastOverdue | DuePlacement::DayIndex(0)
-                ) || matches!(defer_placement, DeferPlacement::DayIndex(0));
+                ) || matches!(defer_placement, DeferPlacement::DayIndex(0))
+                    || matches!(
+                        planned_placement,
+                        PlannedPlacement::PastPlanned | PlannedPlacement::DayIndex(0)
+                    );
 
             let focus_reason =
                 if focus_enabled && !placed_in_today_or_overdue && is_task_focus_eligible(&view) {
@@ -310,9 +407,12 @@ impl Storage {
                 });
             }
 
-            if due.is_none() && defer.is_none() {
+            if due.is_none() && defer.is_none() && planned_placement == PlannedPlacement::None {
                 continue;
             }
+
+            let planned_date = planned.as_ref().map(|d| d.date());
+            let mut planned_coalesced = false;
 
             // Check same-day coalescing when both `due` and `defer` fall on the exact same date.
             match (due_placement, defer_placement) {
@@ -320,51 +420,89 @@ impl Storage {
                     if due_idx == defer_idx =>
                 {
                     let due_dt = due.expect("due present");
+                    let has_planned = planned_placement == PlannedPlacement::DayIndex(due_idx);
+                    if has_planned {
+                        planned_coalesced = true;
+                    }
                     let bucket = &mut days[due_idx];
                     bucket.due_count += 1;
                     bucket.deferred_count += 1;
+                    if has_planned {
+                        bucket.planned_count += 1;
+                    }
                     bucket.items.push(ForecastItem {
-                        task: view,
+                        task: view.clone(),
                         kind: ForecastEntryKind::DeferredAndDue,
                         bucket_time: due_dt,
+                        has_planned,
+                        is_planned_entry: false,
                     });
                 }
                 (DuePlacement::Future, DeferPlacement::Future)
                     if due.as_ref().map(|d| d.date()) == defer.as_ref().map(|d| d.date()) =>
                 {
                     let due_dt = due.expect("due present");
+                    let has_planned = planned_placement == PlannedPlacement::Future
+                        && planned_date == Some(due_dt.date());
+                    if has_planned {
+                        planned_coalesced = true;
+                    }
                     future.push(ForecastItem {
-                        task: view,
+                        task: view.clone(),
                         kind: ForecastEntryKind::DeferredAndDue,
                         bucket_time: due_dt,
+                        has_planned,
+                        is_planned_entry: false,
                     });
                 }
                 (due_p, defer_p) => {
                     match due_p {
                         DuePlacement::PastOverdue => {
                             let due_dt = due.expect("due present");
+                            let has_planned = planned_placement == PlannedPlacement::PastPlanned;
+                            if has_planned {
+                                planned_coalesced = true;
+                            }
                             past_overdue.push(ForecastItem {
                                 task: view.clone(),
                                 kind: ForecastEntryKind::Due,
                                 bucket_time: due_dt,
+                                has_planned,
+                                is_planned_entry: false,
                             });
                         }
                         DuePlacement::DayIndex(idx) => {
                             let due_dt = due.expect("due present");
+                            let has_planned = planned_placement == PlannedPlacement::DayIndex(idx);
+                            if has_planned {
+                                planned_coalesced = true;
+                            }
                             let bucket = &mut days[idx];
                             bucket.due_count += 1;
+                            if has_planned {
+                                bucket.planned_count += 1;
+                            }
                             bucket.items.push(ForecastItem {
                                 task: view.clone(),
                                 kind: ForecastEntryKind::Due,
                                 bucket_time: due_dt,
+                                has_planned,
+                                is_planned_entry: false,
                             });
                         }
                         DuePlacement::Future => {
                             let due_dt = due.expect("due present");
+                            let has_planned = planned_placement == PlannedPlacement::Future
+                                && planned_date == Some(due_dt.date());
+                            if has_planned {
+                                planned_coalesced = true;
+                            }
                             future.push(ForecastItem {
                                 task: view.clone(),
                                 kind: ForecastEntryKind::Due,
                                 bucket_time: due_dt,
+                                has_planned,
+                                is_planned_entry: false,
                             });
                         }
                         DuePlacement::None => {}
@@ -373,33 +511,92 @@ impl Storage {
                     match defer_p {
                         DeferPlacement::DayIndex(idx) => {
                             let defer_dt = defer.expect("defer present");
+                            let has_planned = !planned_coalesced
+                                && planned_placement == PlannedPlacement::DayIndex(idx);
+                            if has_planned {
+                                planned_coalesced = true;
+                            }
                             let bucket = &mut days[idx];
                             bucket.deferred_count += 1;
+                            if has_planned {
+                                bucket.planned_count += 1;
+                            }
                             bucket.items.push(ForecastItem {
-                                task: view,
+                                task: view.clone(),
                                 kind: ForecastEntryKind::DeferredAvailable,
                                 bucket_time: defer_dt,
+                                has_planned,
+                                is_planned_entry: false,
                             });
                         }
                         DeferPlacement::Future => {
                             let defer_dt = defer.expect("defer present");
+                            let has_planned = !planned_coalesced
+                                && planned_placement == PlannedPlacement::Future
+                                && planned_date == Some(defer_dt.date());
+                            if has_planned {
+                                planned_coalesced = true;
+                            }
                             future.push(ForecastItem {
-                                task: view,
+                                task: view.clone(),
                                 kind: ForecastEntryKind::DeferredAvailable,
                                 bucket_time: defer_dt,
+                                has_planned,
+                                is_planned_entry: false,
                             });
                         }
                         DeferPlacement::None => {}
                     }
                 }
             }
+
+            if !planned_coalesced {
+                match planned_placement {
+                    PlannedPlacement::PastPlanned => {
+                        let planned_dt = planned.expect("planned present");
+                        past_planned.push(ForecastItem {
+                            task: view,
+                            kind: ForecastEntryKind::DeferredAvailable,
+                            bucket_time: planned_dt,
+                            has_planned: true,
+                            is_planned_entry: true,
+                        });
+                    }
+                    PlannedPlacement::DayIndex(idx) => {
+                        let planned_dt = planned.expect("planned present");
+                        let bucket = &mut days[idx];
+                        bucket.planned_count += 1;
+                        bucket.planned_items.push(ForecastItem {
+                            task: view,
+                            kind: ForecastEntryKind::DeferredAvailable,
+                            bucket_time: planned_dt,
+                            has_planned: true,
+                            is_planned_entry: true,
+                        });
+                    }
+                    PlannedPlacement::Future => {
+                        let planned_dt = planned.expect("planned present");
+                        future_planned.push(ForecastItem {
+                            task: view,
+                            kind: ForecastEntryKind::DeferredAvailable,
+                            bucket_time: planned_dt,
+                            has_planned: true,
+                            is_planned_entry: true,
+                        });
+                    }
+                    PlannedPlacement::None => {}
+                }
+            }
         }
 
         sort_forecast_items(&mut past_overdue);
+        sort_forecast_items(&mut past_planned);
         for bucket in &mut days {
             sort_forecast_items(&mut bucket.items);
+            sort_forecast_items(&mut bucket.planned_items);
         }
         sort_forecast_items(&mut future);
+        sort_forecast_items(&mut future_planned);
         sort_focus_items(&mut today_focus_items);
 
         Ok(ForecastSnapshot {
@@ -407,11 +604,14 @@ impl Storage {
                 today,
                 horizon_days,
                 past_overdue,
+                past_planned,
                 days,
                 future,
+                future_planned,
             },
             forecast_tag_id: options.forecast_tag_id,
             include_flagged: options.include_flagged,
+            include_planned: options.include_planned,
             today_focus_items,
         })
     }
@@ -576,6 +776,7 @@ mod tests {
             ForecastQueryOptions {
                 forecast_tag_id: None,
                 include_flagged: false,
+                include_planned: true,
             }
         );
 
@@ -606,6 +807,7 @@ mod tests {
             ForecastQueryOptions {
                 forecast_tag_id: Some(tag.id),
                 include_flagged: true,
+                include_planned: true,
             }
         );
 
@@ -701,6 +903,7 @@ mod tests {
                 ForecastQueryOptions {
                     forecast_tag_id: Some(focus_tag.id),
                     include_flagged: false,
+                    ..ForecastQueryOptions::default()
                 },
             )
             .unwrap();
@@ -725,6 +928,7 @@ mod tests {
                 ForecastQueryOptions {
                     forecast_tag_id: None,
                     include_flagged: true,
+                    ..ForecastQueryOptions::default()
                 },
             )
             .unwrap();
@@ -748,6 +952,7 @@ mod tests {
                 ForecastQueryOptions {
                     forecast_tag_id: Some(focus_tag.id),
                     include_flagged: true,
+                    ..ForecastQueryOptions::default()
                 },
             )
             .unwrap();
@@ -839,6 +1044,7 @@ mod tests {
                 ForecastQueryOptions {
                     forecast_tag_id: Some(focus_tag.id),
                     include_flagged: true,
+                    ..ForecastQueryOptions::default()
                 },
             )
             .unwrap();
@@ -956,6 +1162,7 @@ mod tests {
                     ForecastQueryOptions {
                         forecast_tag_id: Some(focus_tag.id),
                         include_flagged: true,
+                        ..ForecastQueryOptions::default()
                     },
                 )
                 .unwrap();
@@ -990,6 +1197,7 @@ mod tests {
                 ForecastQueryOptions {
                     forecast_tag_id: Some(focus_tag.id),
                     include_flagged: true,
+                    ..ForecastQueryOptions::default()
                 },
             )
             .unwrap();
@@ -1023,6 +1231,7 @@ mod tests {
                 ForecastQueryOptions {
                     forecast_tag_id: Some(focus_tag.id),
                     include_flagged: true,
+                    ..ForecastQueryOptions::default()
                 },
             )
             .unwrap();
@@ -1075,6 +1284,7 @@ mod tests {
         let opts = ForecastQueryOptions {
             forecast_tag_id: Some(focus_tag.id),
             include_flagged: false,
+            ..ForecastQueryOptions::default()
         };
         let remaining = storage
             .get_forecast_snapshot(today, 14, TaskViewFilter::Remaining, now, opts)
@@ -1129,5 +1339,341 @@ mod tests {
             .get_forecast_view(today, 14, TaskViewFilter::Remaining, now)
             .unwrap();
         assert_eq!(legacy, snap.view);
+    }
+
+    #[test]
+    fn opt17_forecast_show_planned_setting_defaults_true_and_toggles() {
+        let mut storage = Storage::open_in_memory().unwrap();
+
+        // OmniFocus 4.7+ default: planned dates shown in Forecast by default.
+        assert!(storage.get_forecast_show_planned().unwrap());
+        assert!(
+            storage
+                .get_forecast_query_options()
+                .unwrap()
+                .include_planned
+        );
+
+        storage.set_forecast_show_planned(false).unwrap();
+        assert!(!storage.get_forecast_show_planned().unwrap());
+        assert_eq!(
+            storage
+                .get_setting_string(crate::SETTING_FORECAST_SHOW_PLANNED)
+                .unwrap(),
+            Some("false".to_string())
+        );
+        assert!(
+            !storage
+                .get_forecast_query_options()
+                .unwrap()
+                .include_planned
+        );
+
+        storage.set_forecast_show_planned(true).unwrap();
+        assert!(storage.get_forecast_show_planned().unwrap());
+        assert_eq!(
+            storage
+                .get_setting_string(crate::SETTING_FORECAST_SHOW_PLANNED)
+                .unwrap(),
+            Some("true".to_string())
+        );
+
+        // Malformed values fall back safely to `true`.
+        storage
+            .set_setting_string(crate::SETTING_FORECAST_SHOW_PLANNED, "not-a-bool")
+            .unwrap();
+        assert!(storage.get_forecast_show_planned().unwrap());
+    }
+
+    #[test]
+    fn opt17_forecast_planned_date_bucketing_today_horizon_and_future() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+
+        let planned_project = storage
+            .create_project(CreateProjectInput {
+                title: "季度推进项目".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-06T09:00").unwrap()),
+                ..CreateProjectInput::default()
+            })
+            .unwrap();
+
+        let today_planned = storage
+            .create_task(CreateTaskInput {
+                title: "今天计划推进".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-04T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let inherited_planned = storage
+            .create_task(CreateTaskInput {
+                title: "继承项目计划日期".to_string(),
+                project_id: Some(planned_project.id),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let future_planned = storage
+            .create_task(CreateTaskInput {
+                title: "远期计划任务".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-28T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let snap = storage
+            .get_forecast_snapshot_from_settings(today, 14, TaskViewFilter::Remaining, now)
+            .unwrap();
+
+        assert!(snap.include_planned);
+        assert!(snap.view.past_overdue.is_empty());
+        assert!(snap.view.past_planned.is_empty());
+
+        // Day 0 (2026-12-04): standalone planned task
+        assert_eq!(snap.view.days[0].planned_count, 1);
+        assert_eq!(snap.view.days[0].due_count, 0);
+        assert_eq!(snap.view.days[0].deferred_count, 0);
+        assert_eq!(snap.view.days[0].planned_items.len(), 1);
+        assert_eq!(
+            snap.view.days[0].planned_items[0].task.task.id,
+            today_planned.id
+        );
+        assert!(snap.view.days[0].planned_items[0].has_planned);
+        assert!(snap.view.days[0].planned_items[0].is_planned_entry);
+        assert!(snap.view.days[0].contains_task(today_planned.id));
+
+        // Day 2 (2026-12-06): inherited planned date from owning project
+        assert_eq!(snap.view.days[2].planned_count, 1);
+        assert_eq!(snap.view.days[2].planned_items.len(), 1);
+        assert_eq!(
+            snap.view.days[2].planned_items[0].task.task.id,
+            inherited_planned.id
+        );
+
+        // Beyond horizon: future_planned
+        assert_eq!(snap.view.future_planned.len(), 1);
+        assert_eq!(snap.view.future_planned[0].task.task.id, future_planned.id);
+        assert!(snap.view.future_planned[0].has_planned);
+        assert!(snap.view.future_planned[0].is_planned_entry);
+    }
+
+    #[test]
+    fn opt17_forecast_past_planned_never_triggers_overdue_red_warning() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+
+        let past_planned_open = storage
+            .create_task(CreateTaskInput {
+                title: "昨天计划但尚未完成".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-02T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let past_planned_done = storage
+            .create_task(CreateTaskInput {
+                title: "已完成的历史计划任务".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-01T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        storage
+            .set_task_status(past_planned_done.id, TaskLifecycleStatus::Completed)
+            .unwrap();
+
+        for filter in [TaskViewFilter::Remaining, TaskViewFilter::All] {
+            let snap = storage
+                .get_forecast_snapshot_from_settings(today, 14, filter, now)
+                .unwrap();
+
+            // Must NEVER enter `past_overdue` and NEVER report `TaskUrgency::Overdue`.
+            assert!(
+                snap.view.past_overdue.is_empty(),
+                "past planned tasks must never enter past_overdue"
+            );
+            assert_eq!(snap.view.past_planned.len(), 1);
+            let entry = &snap.view.past_planned[0];
+            assert_eq!(entry.task.task.id, past_planned_open.id);
+            assert!(entry.has_planned);
+            assert!(entry.is_planned_entry);
+            assert_eq!(entry.task.urgency(now), crate::TaskUrgency::None);
+        }
+    }
+
+    #[test]
+    fn opt17_forecast_planned_strictly_deduplicates_with_same_day_due_defer_and_focus() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+
+        let focus_tag = storage
+            .create_tag(CreateTagInput {
+                title: "今日重点".to_string(),
+                ..CreateTagInput::default()
+            })
+            .unwrap();
+
+        // 1. Same-day Due + Planned (today)
+        let same_day_due_planned = storage
+            .create_task(CreateTaskInput {
+                title: "今日截止且今日计划".to_string(),
+                due_at: Some(normalize_due_at("2026-12-04T18:00").unwrap()),
+                planned_at: Some(normalize_defer_at("2026-12-04T09:00").unwrap()),
+                flagged: true,
+                tag_ids: vec![focus_tag.id],
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        // 2. Same-day Defer + Planned (day +1)
+        let same_day_defer_planned = storage
+            .create_task(CreateTaskInput {
+                title: "明日推迟且明日计划".to_string(),
+                defer_at: Some(normalize_defer_at("2026-12-05T08:00").unwrap()),
+                planned_at: Some(normalize_defer_at("2026-12-05T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        // 3. Same-day Defer + Due + Planned (day +2)
+        let triple_same_day = storage
+            .create_task(CreateTaskInput {
+                title: "同日三段排期".to_string(),
+                defer_at: Some(normalize_defer_at("2026-12-06T08:00").unwrap()),
+                planned_at: Some(normalize_defer_at("2026-12-06T10:00").unwrap()),
+                due_at: Some(normalize_due_at("2026-12-06T18:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        // 4. Past Overdue + Past Planned -> coalesced into past_overdue, not duplicated in past_planned
+        let past_both = storage
+            .create_task(CreateTaskInput {
+                title: "已逾期且过去计划".to_string(),
+                due_at: Some(normalize_due_at("2026-12-03T18:00").unwrap()),
+                planned_at: Some(normalize_defer_at("2026-12-02T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        // 5. Today standalone planned + flagged + forecast tag -> deduplicated from today_focus_items
+        let today_planned_tagged = storage
+            .create_task(CreateTaskInput {
+                title: "今日计划且标旗".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-04T11:00").unwrap()),
+                flagged: true,
+                tag_ids: vec![focus_tag.id],
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        let snap = storage
+            .get_forecast_snapshot(
+                today,
+                14,
+                TaskViewFilter::Remaining,
+                now,
+                ForecastQueryOptions {
+                    forecast_tag_id: Some(focus_tag.id),
+                    include_flagged: true,
+                    include_planned: true,
+                },
+            )
+            .unwrap();
+
+        // Past: coalesced into past_overdue with has_planned == true; past_planned stays empty
+        assert_eq!(snap.view.past_overdue.len(), 1);
+        assert_eq!(snap.view.past_overdue[0].task.task.id, past_both.id);
+        assert!(snap.view.past_overdue[0].has_planned);
+        assert!(snap.view.past_planned.is_empty());
+
+        // Day 0: due+planned coalesced in items, standalone today_planned_tagged in planned_items
+        assert_eq!(snap.view.days[0].items.len(), 1);
+        assert_eq!(
+            snap.view.days[0].items[0].task.task.id,
+            same_day_due_planned.id
+        );
+        assert!(snap.view.days[0].items[0].has_planned);
+        assert!(!snap.view.days[0].items[0].is_planned_entry);
+        assert_eq!(snap.view.days[0].planned_items.len(), 1);
+        assert_eq!(
+            snap.view.days[0].planned_items[0].task.task.id,
+            today_planned_tagged.id
+        );
+        assert_eq!(snap.view.days[0].due_count, 1);
+        assert_eq!(snap.view.days[0].planned_count, 2);
+
+        // Neither task duplicates into today_focus_items
+        assert!(snap.today_focus_items.is_empty());
+
+        // Day 1: defer+planned coalesced cleanly
+        assert_eq!(snap.view.days[1].items.len(), 1);
+        assert_eq!(
+            snap.view.days[1].items[0].task.task.id,
+            same_day_defer_planned.id
+        );
+        assert!(snap.view.days[1].items[0].has_planned);
+        assert!(snap.view.days[1].planned_items.is_empty());
+        assert_eq!(snap.view.days[1].deferred_count, 1);
+        assert_eq!(snap.view.days[1].planned_count, 1);
+
+        // Day 2: defer+due+planned coalesced cleanly into single DeferredAndDue entry
+        assert_eq!(snap.view.days[2].items.len(), 1);
+        assert_eq!(snap.view.days[2].items[0].task.task.id, triple_same_day.id);
+        assert_eq!(
+            snap.view.days[2].items[0].kind,
+            crate::ForecastEntryKind::DeferredAndDue
+        );
+        assert!(snap.view.days[2].items[0].has_planned);
+        assert!(snap.view.days[2].planned_items.is_empty());
+        assert_eq!(snap.view.days[2].due_count, 1);
+        assert_eq!(snap.view.days[2].deferred_count, 1);
+        assert_eq!(snap.view.days[2].planned_count, 1);
+    }
+
+    #[test]
+    fn opt17_forecast_show_planned_false_hides_all_planned_entries_and_flags() {
+        let mut storage = Storage::open_in_memory().unwrap();
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+
+        storage
+            .create_task(CreateTaskInput {
+                title: "过去计划".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-02T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        let both = storage
+            .create_task(CreateTaskInput {
+                title: "今日截止且今日计划".to_string(),
+                due_at: Some(normalize_due_at("2026-12-04T18:00").unwrap()),
+                planned_at: Some(normalize_defer_at("2026-12-04T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+        storage
+            .create_task(CreateTaskInput {
+                title: "远期计划".to_string(),
+                planned_at: Some(normalize_defer_at("2026-12-30T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .unwrap();
+
+        storage.set_forecast_show_planned(false).unwrap();
+        let snap = storage
+            .get_forecast_snapshot_from_settings(today, 14, TaskViewFilter::Remaining, now)
+            .unwrap();
+
+        assert!(!snap.include_planned);
+        assert!(snap.view.past_planned.is_empty());
+        assert!(snap.view.future_planned.is_empty());
+        assert!(snap.view.days.iter().all(|b| b.planned_items.is_empty()));
+        assert!(snap.view.days.iter().all(|b| b.planned_count == 0));
+
+        // Due task remains visible without `has_planned` marker.
+        assert_eq!(snap.view.days[0].items.len(), 1);
+        assert_eq!(snap.view.days[0].items[0].task.task.id, both.id);
+        assert!(!snap.view.days[0].items[0].has_planned);
     }
 }

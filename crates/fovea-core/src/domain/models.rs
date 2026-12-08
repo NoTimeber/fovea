@@ -709,7 +709,7 @@ pub enum ForecastEntryKind {
     DeferredAndDue,
 }
 
-/// Single task entry inside a Forecast bucket (`F-51`).
+/// Single task entry inside a Forecast bucket (`F-51`, `OPT-17`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForecastItem {
@@ -717,6 +717,14 @@ pub struct ForecastItem {
     pub kind: ForecastEntryKind,
     /// Primary schedule timestamp used to order entries within the bucket.
     pub bucket_time: FloatingLocalDateTime,
+    /// `true` when the task's `effective_planned_at` also lands in this bucket (either coalesced
+    /// with a same-day due/defer entry or as a standalone planned entry, `OPT-17`).
+    #[serde(default)]
+    pub has_planned: bool,
+    /// `true` when this entry was placed in the bucket solely because of `effective_planned_at`
+    /// (neither due nor deferred-available on this date, `OPT-17`).
+    #[serde(default)]
+    pub is_planned_entry: bool,
 }
 
 /// Single calendar day bucket in the Forecast horizon (`today .. today + horizon_days`).
@@ -727,18 +735,49 @@ pub struct ForecastDayBucket {
     pub is_today: bool,
     pub due_count: usize,
     pub deferred_count: usize,
+    /// Count of tasks whose `effective_planned_at` lands on this calendar date (including both
+    /// standalone planned entries and entries coalesced with same-day due/defer items, `OPT-17`).
+    #[serde(default)]
+    pub planned_count: usize,
     pub items: Vec<ForecastItem>,
+    /// Standalone planned-date entries for this calendar date (`OPT-17`), strictly deduplicated
+    /// against `items` (same-day due/defer items set `has_planned = true` instead of duplicating).
+    #[serde(default)]
+    pub planned_items: Vec<ForecastItem>,
 }
 
-/// Complete Forecast view snapshot (`F-51`).
+impl ForecastDayBucket {
+    /// Returns an iterator over all scheduled entries in this day bucket (`items` followed by
+    /// standalone `planned_items`).
+    pub fn all_items(&self) -> impl Iterator<Item = &ForecastItem> {
+        self.items.iter().chain(self.planned_items.iter())
+    }
+
+    /// Returns `true` when `task_id` appears in this day bucket (either in `items` or
+    /// `planned_items`).
+    pub fn contains_task(&self, task_id: Uuid) -> bool {
+        self.all_items().any(|item| item.task.task.id == task_id)
+    }
+}
+
+/// Complete Forecast view snapshot (`F-51`, `OPT-17`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForecastView {
     pub today: NaiveDate,
     pub horizon_days: u32,
     pub past_overdue: Vec<ForecastItem>,
+    /// Incomplete tasks whose `effective_planned_at` is earlier than `today` and not already in
+    /// `past_overdue` (`OPT-17`). Kept strictly separate from `past_overdue` so elapsed planned
+    /// dates never trigger `TaskUrgency::Overdue` red overdue warnings.
+    #[serde(default)]
+    pub past_planned: Vec<ForecastItem>,
     pub days: Vec<ForecastDayBucket>,
     pub future: Vec<ForecastItem>,
+    /// Tasks whose `effective_planned_at` falls on or after `today + horizon_days` and is not
+    /// already coalesced into a same-date entry in `future` (`OPT-17`).
+    #[serde(default)]
+    pub future_planned: Vec<ForecastItem>,
 }
 
 /// Hydrated project entry in the periodic Review queue (`F-52`).

@@ -305,6 +305,8 @@ snake_case_enum! {
     TaskDateField, "perspective date field" {
         /// `effective.effective_due_at` (earliest due along project -> ancestors -> task).
         Due => "due", "截止日期";
+        /// `effective.effective_planned_at` (nearest planned date along task -> ancestors -> project, `OPT-17`).
+        Planned => "planned", "计划日期";
         /// `effective.effective_defer_at` (latest defer along project -> ancestors -> task).
         Defer => "defer", "推迟日期";
         /// `task.completed_at` (UTC, converted to the context time zone).

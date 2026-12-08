@@ -25,7 +25,7 @@
 //! | `project` | `match`: `any_of` with `project_ids` (array of UUID strings), or `inbox` |
 //! | `flagged` | `is`: boolean |
 //! | `estimate` | `match`: `at_most` / `at_least` with `minutes`; `between` with `min` and `max`; or `missing` |
-//! | `date` | `field`: `due` \| `defer` \| `completed` \| `created` \| `modified`; `match`: `exists`, `missing`, `today`, `overdue`, `due_soon`; `before` / `on` / `after` with `date`; `between` with `start` and `end`; `next_days` / `last_days` with `days` |
+//! | `date` | `field`: `due` \| `planned` \| `defer` \| `completed` \| `created` \| `modified`; `match`: `exists`, `missing`, `today`, `overdue`, `due_soon`; `before` / `on` / `after` with `date`; `between` with `start` and `end`; `next_days` / `last_days` with `days` |
 //!
 //! Dates are strict `YYYY-MM-DD`; counts are non-negative JSON integers.
 //!

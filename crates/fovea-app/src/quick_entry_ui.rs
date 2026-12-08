@@ -43,8 +43,8 @@ use cpui::{
     Ui,
 };
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, ProjectSummary, ScheduleKind, ScheduleQuickOffset,
-    TagStatus, TagSummary, apply_quick_offset,
+    CreateTaskInput, FloatingLocalDateTime, ProjectStatus, ProjectSummary, ScheduleKind,
+    ScheduleQuickOffset, TagStatus, TagSummary, apply_quick_offset,
 };
 use uuid::Uuid;
 
@@ -52,8 +52,10 @@ use crate::inline_edit::{
     filter_active_projects, filter_tags, inbox_project_option_matches, normalize_note_text,
 };
 use crate::inspector::{
-    ScheduleInputPreview, apply_time_preset, date_from_calendar, parse_schedule_input,
-    parse_schedule_input_at, preview_schedule_input, schedule_time_presets, to_cpui_date,
+    PLANNED_TIME_PRESETS, ScheduleInputPreview, apply_planned_quick_offset, apply_time_preset,
+    date_from_calendar, parse_planned_schedule_input, parse_planned_schedule_input_at,
+    parse_schedule_input, parse_schedule_input_at, planned_date_from_calendar,
+    preview_planned_schedule_input, preview_schedule_input, schedule_time_presets, to_cpui_date,
 };
 use crate::theme::{
     COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette, format_compact_schedule,
@@ -106,6 +108,8 @@ pub enum QuickEntryPickerKind {
     Tags,
     /// Due date picker (natural language input + quick offsets + `ui.calendar` + time presets).
     DueDate,
+    /// Planned date picker (natural language input + quick offsets + `ui.calendar` + time presets, `OPT-17`).
+    PlannedDate,
     /// Defer date picker (natural language input + quick offsets + `ui.calendar` + time presets).
     DeferDate,
 }
@@ -117,16 +121,17 @@ impl QuickEntryPickerKind {
             Self::Project => "选择所属项目",
             Self::Tags => "选择或新建标签",
             Self::DueDate => "设置截止日期",
+            Self::PlannedDate => "设置计划日期",
             Self::DeferDate => "设置推迟日期",
         }
     }
 
-    /// Corresponding [`ScheduleKind`] for date pickers.
+    /// Corresponding [`ScheduleKind`] for due/defer date pickers.
     pub const fn schedule_kind(self) -> Option<ScheduleKind> {
         match self {
             Self::DueDate => Some(ScheduleKind::Due),
             Self::DeferDate => Some(ScheduleKind::Defer),
-            Self::Project | Self::Tags => None,
+            Self::Project | Self::Tags | Self::PlannedDate => None,
         }
     }
 }
@@ -144,6 +149,8 @@ pub struct QuickEntryDraftPayload {
     pub new_tag_names: Vec<String>,
     /// Optional explicit due timestamp.
     pub due_at: Option<FloatingLocalDateTime>,
+    /// Optional explicit planned timestamp (`OPT-17`).
+    pub planned_at: Option<FloatingLocalDateTime>,
     /// Optional explicit defer timestamp.
     pub defer_at: Option<FloatingLocalDateTime>,
     /// Whether the created task should be flagged.
@@ -159,9 +166,26 @@ impl QuickEntryDraftPayload {
             && self.tag_ids.is_empty()
             && self.new_tag_names.is_empty()
             && self.due_at.is_none()
+            && self.planned_at.is_none()
             && self.defer_at.is_none()
             && !self.flagged
             && self.note.is_empty()
+    }
+
+    /// Maps this Quick Entry payload into a [`CreateTaskInput`] carrying `defer_at`, `planned_at`,
+    /// `due_at`, `project_id`, `flagged`, and `note` (`OPT-17`).
+    pub fn to_create_task_input(&self) -> CreateTaskInput {
+        let note = (!self.note.trim().is_empty()).then(|| self.note.clone());
+        CreateTaskInput {
+            title: self.title.trim().to_string(),
+            note,
+            project_id: self.project_id,
+            defer_at: self.defer_at.clone(),
+            planned_at: self.planned_at.clone(),
+            due_at: self.due_at.clone(),
+            flagged: self.flagged,
+            ..CreateTaskInput::default()
+        }
     }
 }
 
@@ -221,6 +245,8 @@ pub struct QuickEntryModalState {
     pub new_tag_names: Vec<String>,
     /// Optional due date/time draft.
     pub due_at: Option<FloatingLocalDateTime>,
+    /// Optional planned date/time draft (`OPT-17`).
+    pub planned_at: Option<FloatingLocalDateTime>,
     /// Optional defer date/time draft.
     pub defer_at: Option<FloatingLocalDateTime>,
     /// Whether the draft task is flagged.
@@ -282,6 +308,7 @@ impl QuickEntryModalState {
             tag_ids: Vec::new(),
             new_tag_names: Vec::new(),
             due_at: None,
+            planned_at: None,
             defer_at: None,
             flagged: false,
             note: String::new(),
@@ -358,6 +385,7 @@ impl QuickEntryModalState {
         self.tag_ids.clear();
         self.new_tag_names.clear();
         self.due_at = None;
+        self.planned_at = None;
         self.defer_at = None;
         self.flagged = false;
         self.note.clear();
@@ -403,6 +431,7 @@ impl QuickEntryModalState {
             tag_ids: self.tag_ids.clone(),
             new_tag_names: self.new_tag_names.clone(),
             due_at: self.due_at.clone(),
+            planned_at: self.planned_at.clone(),
             defer_at: self.defer_at.clone(),
             flagged: self.flagged,
             note: normalize_note_text(&self.note),
@@ -485,6 +514,13 @@ impl QuickEntryModalState {
                     .map(format_inspector_schedule)
                     .unwrap_or_default();
             }
+            QuickEntryPickerKind::PlannedDate => {
+                self.schedule_input = self
+                    .planned_at
+                    .as_ref()
+                    .map(format_inspector_schedule)
+                    .unwrap_or_default();
+            }
             QuickEntryPickerKind::DeferDate => {
                 self.schedule_input = self
                     .defer_at
@@ -553,6 +589,37 @@ impl QuickEntryModalState {
     ) -> Result<Option<FloatingLocalDateTime>, String> {
         let parsed = parse_schedule_input(&self.schedule_input, kind)?;
         self.set_schedule(kind, parsed.clone());
+        self.schedule_input = parsed
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        self.schedule_error = None;
+        Ok(parsed)
+    }
+
+    /// Parses [`Self::schedule_input`] relative to `now_local` via
+    /// [`crate::inspector::parse_planned_schedule_input_at`] and updates `planned_at` (`OPT-17`).
+    pub fn apply_planned_schedule_input_at(
+        &mut self,
+        now_local: NaiveDateTime,
+    ) -> Result<Option<FloatingLocalDateTime>, String> {
+        let parsed = parse_planned_schedule_input_at(&self.schedule_input, now_local)?;
+        self.planned_at = parsed.clone();
+        self.schedule_input = parsed
+            .as_ref()
+            .map(format_inspector_schedule)
+            .unwrap_or_default();
+        self.schedule_error = None;
+        Ok(parsed)
+    }
+
+    /// Parses [`Self::schedule_input`] relative to the system local wall clock and updates
+    /// `planned_at` (`OPT-17`).
+    pub fn apply_planned_schedule_input(
+        &mut self,
+    ) -> Result<Option<FloatingLocalDateTime>, String> {
+        let parsed = parse_planned_schedule_input(&self.schedule_input)?;
+        self.planned_at = parsed.clone();
         self.schedule_input = parsed
             .as_ref()
             .map(format_inspector_schedule)
@@ -1055,6 +1122,12 @@ fn render_metadata_capsule_bar(
         .map(|dt| format!("截止 {}", format_compact_schedule(dt, "23:59", ref_year)))
         .unwrap_or_else(|| "+ 截止".to_string());
 
+    let planned_label = state
+        .planned_at
+        .as_ref()
+        .map(|dt| format!("计划 {}", format_compact_schedule(dt, "00:00", ref_year)))
+        .unwrap_or_else(|| "+ 计划".to_string());
+
     let defer_label = state
         .defer_at
         .as_ref()
@@ -1143,6 +1216,25 @@ fn render_metadata_capsule_bar(
                 },
             ) {
                 state.toggle_picker(QuickEntryPickerKind::DueDate);
+            }
+
+            // 3B. Planned date capsule (`OPT-17`)
+            if metadata_capsule_button(
+                ui,
+                palette,
+                CapsuleSpec {
+                    icon: IconName::Calendar,
+                    use_solid_flag: false,
+                    label: &planned_label,
+                    accent: palette.toolbar_active_fg,
+                    filled: state.planned_at.is_some(),
+                    open: state.active_picker == Some(QuickEntryPickerKind::PlannedDate),
+                    aria_label: "快速入口设置计划日期",
+                    aria_value: &planned_label,
+                    tooltip: "设置计划日期（温和安排推进日，不会触发红色逾期）",
+                },
+            ) {
+                state.toggle_picker(QuickEntryPickerKind::PlannedDate);
             }
 
             // 4. Defer date capsule
@@ -1395,6 +1487,13 @@ fn render_active_picker_panel(
                             state,
                             ctx,
                             ScheduleKind::Due,
+                            picker_input_focused_now,
+                        ),
+                        QuickEntryPickerKind::PlannedDate => render_planned_picker_body(
+                            ui,
+                            palette,
+                            state,
+                            ctx,
                             picker_input_focused_now,
                         ),
                         QuickEntryPickerKind::DeferDate => render_schedule_picker_body(
@@ -1751,6 +1850,235 @@ fn render_schedule_picker_body(
     });
 
     should_close
+}
+
+fn render_planned_picker_body(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    state: &mut QuickEntryModalState,
+    ctx: &QuickEntryRenderContext<'_>,
+    picker_input_focused_now: &mut bool,
+) -> bool {
+    let today = ctx.now_local.date();
+    let current = state.planned_at.clone();
+    let mut should_close = false;
+
+    ui.column().w_fill().gap(7).children(|ui| {
+        // Natural-language / shorthand date text input
+        let date_resp = ui
+            .text_input(&mut state.schedule_input)
+            .small()
+            .placeholder("支持 明天、周五、+2d、12/20，回车确认…")
+            .aria_label("快速入口计划日期输入")
+            .w_fill()
+            .response();
+        let just_focused = std::mem::take(&mut state.focus_picker_input_requested);
+        if just_focused {
+            ui.focus(&date_resp);
+        }
+        *picker_input_focused_now = date_resp.focused() || just_focused;
+        if date_resp.changed() {
+            state.schedule_error = None;
+        }
+
+        if date_resp.submitted() {
+            match state.apply_planned_schedule_input_at(ctx.now_local) {
+                Ok(_) => {
+                    should_close = true;
+                    return;
+                }
+                Err(msg) => {
+                    state.schedule_error = Some(msg);
+                }
+            }
+        }
+
+        // Live natural-language parsing preview or validation hint
+        if let Some(err) = &state.schedule_error {
+            ui.text(err)
+                .text_size(11)
+                .text_color(palette.overdue)
+                .truncate();
+        } else {
+            match preview_planned_schedule_input(&state.schedule_input, ctx.now_local) {
+                ScheduleInputPreview::Hidden => {}
+                ScheduleInputPreview::Resolved { preview, .. } => {
+                    ui.text(&preview)
+                        .text_size(11)
+                        .text_color(palette.toolbar_active_fg)
+                        .truncate();
+                }
+                ScheduleInputPreview::Invalid(hint) => {
+                    ui.text(&hint)
+                        .text_size(11)
+                        .text_color(palette.overdue)
+                        .truncate();
+                }
+            }
+        }
+
+        // 5-segment quick offset bar: `今天 | +1 天 | +1 周 | +1 个月 | 清除`
+        if let Some(next_val) = quick_planned_offset_bar(ui, palette, current.as_ref(), today) {
+            state.planned_at = next_val.clone();
+            state.schedule_input = next_val
+                .as_ref()
+                .map(format_inspector_schedule)
+                .unwrap_or_default();
+            state.schedule_error = None;
+            should_close = true;
+            return;
+        }
+
+        // Embedded CPUI Calendar
+        let mut picked = current.as_ref().and_then(to_cpui_date);
+        ui.row().w_fill().justify_center().children(|ui| {
+            if ui.calendar(&mut picked).changed()
+                && let Some(date) = picked
+            {
+                match planned_date_from_calendar(date, current.as_ref()) {
+                    Ok(dt) => {
+                        state.planned_at = Some(dt.clone());
+                        state.schedule_input = format_inspector_schedule(&dt);
+                        state.schedule_error = None;
+                        should_close = true;
+                    }
+                    Err(err) => {
+                        state.schedule_error = Some(err.to_string());
+                    }
+                }
+            }
+        });
+        if should_close {
+            return;
+        }
+
+        // Wall-clock time-of-day preset strip
+        if let Some(dt) = quick_planned_time_preset_bar(ui, palette, current.as_ref(), today) {
+            state.planned_at = Some(dt.clone());
+            state.schedule_input = format_inspector_schedule(&dt);
+            state.schedule_error = None;
+            should_close = true;
+        }
+    });
+
+    should_close
+}
+
+fn quick_planned_offset_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+) -> Option<Option<FloatingLocalDateTime>> {
+    let items: [(&str, ScheduleQuickOffset, &str); 4] = [
+        ("今天", ScheduleQuickOffset::Today, "设为今天"),
+        ("+1 天", ScheduleQuickOffset::PlusDays(1), "延后 1 天"),
+        ("+1 周", ScheduleQuickOffset::PlusWeeks(1), "延后 1 周"),
+        ("+1 个月", ScheduleQuickOffset::PlusMonths(1), "延后 1 个月"),
+    ];
+    let mut chosen: Option<Option<FloatingLocalDateTime>> = None;
+
+    ui.row()
+        .w_fill()
+        .h(26)
+        .p(1)
+        .bg(palette.inspector_field_bg)
+        .rounded(6)
+        .items_center()
+        .children(|ui| {
+            for (idx, &(text, offset, tip)) in items.iter().enumerate() {
+                if idx > 0 {
+                    ui.container(
+                        Style::default()
+                            .w(1)
+                            .h(12)
+                            .bg(palette.inspector_seg_divider),
+                    );
+                }
+                let aria = format!("快速入口计划：{text}");
+                if segment_pill_button(ui, palette, text, &aria, tip, false, false, 48.0, 24.0)
+                    && let Ok(dt) = apply_planned_quick_offset(current, today, offset)
+                {
+                    chosen = Some(Some(dt));
+                }
+            }
+
+            ui.container(
+                Style::default()
+                    .w(1)
+                    .h(12)
+                    .bg(palette.inspector_seg_divider),
+            );
+
+            if segment_pill_button(
+                ui,
+                palette,
+                "清除",
+                "快速入口计划：清除",
+                "清除计划日期",
+                false,
+                current.is_none(),
+                42.0,
+                24.0,
+            ) {
+                chosen = Some(None);
+            }
+        });
+
+    chosen
+}
+
+fn quick_planned_time_preset_bar(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+) -> Option<FloatingLocalDateTime> {
+    let presets = &PLANNED_TIME_PRESETS;
+    let current_hm = current.map(|dt| {
+        let t = dt.time();
+        (t.hour(), t.minute())
+    });
+    let mut chosen: Option<FloatingLocalDateTime> = None;
+
+    ui.column().w_fill().gap(4).children(|ui| {
+        ui.text("常用时刻")
+            .text_size(11)
+            .font_medium()
+            .text_color(palette.text_secondary);
+        ui.row()
+            .w_fill()
+            .h(26)
+            .p(1)
+            .bg(palette.inspector_field_bg)
+            .rounded(6)
+            .items_center()
+            .children(|ui| {
+                for (idx, &(hour, minute, label)) in presets.iter().enumerate() {
+                    let active = current_hm == Some((hour, minute));
+                    if idx > 0 {
+                        let prev = presets[idx - 1];
+                        let prev_active = current_hm == Some((prev.0, prev.1));
+                        let div_color = if prev_active || active {
+                            COLOR_TRANSPARENT
+                        } else {
+                            palette.inspector_seg_divider
+                        };
+                        ui.container(Style::default().w(1).h(12).bg(div_color));
+                    }
+                    let aria = format!("快速入口计划时刻：{label}");
+                    let tip = format!("将计划时刻设为 {label}");
+                    if segment_pill_button(
+                        ui, palette, label, &aria, &tip, active, false, 48.0, 24.0,
+                    ) && let Ok(dt) = apply_time_preset(current, today, hour, minute)
+                    {
+                        chosen = Some(dt);
+                    }
+                }
+            });
+    });
+
+    chosen
 }
 
 fn quick_offset_bar(
@@ -2401,6 +2729,7 @@ mod tests {
                 tag_ids: vec![tag_existing],
                 new_tag_names: vec!["高优先级".to_string()],
                 due_at: Some(due),
+                planned_at: None,
                 defer_at: Some(defer),
                 flagged: true,
                 note: "第一行\n第二行".to_string(),
@@ -2766,6 +3095,7 @@ mod tests {
                     tag_ids: vec![tag_a],
                     new_tag_names: vec!["头脑风暴".to_string()],
                     due_at: Some(normalize_due_at("2026-12-09T18:00").unwrap()),
+                    planned_at: None,
                     defer_at: Some(normalize_defer_at("2026-12-09T09:00").unwrap()),
                     flagged: true,
                     note: "检查所有胶囊交互".to_string(),
@@ -3122,5 +3452,101 @@ mod tests {
         );
         assert_eq!(app.state.due_at, None);
         assert_eq!(app.state.active_picker, None);
+    }
+
+    #[test]
+    fn opt17_quick_entry_planned_capsule_payload_and_create_input() {
+        let mut target = Offscreen::new(960.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = new_headless_context(fovea_light_theme());
+        let mut app = QuickEntryHarness::new(Vec::new(), Vec::new());
+
+        let mut t = Instant::now();
+        app.state.open();
+        app.state.title = "周三推进架构重构".to_string();
+        ctx.input.time = Some(t);
+        let _ = ctx.frame(&mut target, &mut app);
+
+        // Click `+ 计划` capsule to open PlannedDate picker.
+        t += Duration::from_millis(40);
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "快速入口设置计划日期",
+            t,
+        );
+        assert_eq!(
+            app.state.active_picker,
+            Some(QuickEntryPickerKind::PlannedDate)
+        );
+        assert!(find_node_bounds(&ctx, Role::TextInput, "快速入口计划日期输入").is_some());
+
+        // Click quick offset `+1 天` -> sets planned_at to 2026-12-09T00:00 and closes picker.
+        t += Duration::from_millis(40);
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "快速入口计划：+1 天",
+            t,
+        );
+        let expected_planned = normalize_defer_at("2026-12-09T00:00").unwrap();
+        assert_eq!(app.state.planned_at, Some(expected_planned.clone()));
+        assert_eq!(app.state.active_picker, None);
+
+        // Submit and verify QuickEntryDraftPayload & CreateTaskInput carry `planned_at`.
+        t += Duration::from_millis(40);
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "添加到收件箱",
+            t,
+        );
+        assert_eq!(app.actions.len(), 1);
+        match &app.actions[0] {
+            QuickEntryModalAction::SubmitAndClose(payload) => {
+                assert_eq!(payload.planned_at, Some(expected_planned.clone()));
+                assert!(!payload.is_plain_inbox_capture());
+                let create_input = payload.to_create_task_input();
+                assert_eq!(create_input.planned_at, Some(expected_planned));
+            }
+            other => panic!("expected SubmitAndClose, got {other:?}"),
+        }
+
+        // prepare_next_capture clears planned_at cleanly.
+        app.state.planned_at = Some(normalize_defer_at("2026-12-10T09:00").unwrap());
+        app.state.prepare_next_capture();
+        assert_eq!(app.state.planned_at, None);
+    }
+
+    #[test]
+    fn opt17_quick_entry_with_planned_capsule_30_frame_steady_repaint() {
+        let mut target = Offscreen::new(960.0, 680.0, 1.0).expect("offscreen");
+        let mut ctx = new_headless_context(fovea_dark_theme());
+        let mut app = QuickEntryHarness::new(Vec::new(), Vec::new());
+
+        let mut t = Instant::now();
+        app.state.open();
+        app.state.open_picker(QuickEntryPickerKind::PlannedDate);
+        for _ in 0..3 {
+            t += Duration::from_millis(16);
+            ctx.input.time = Some(t);
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+
+        for frame_idx in 0..30 {
+            t += Duration::from_millis(16);
+            ctx.input.time = Some(t);
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                !out.repaint,
+                "frame #{frame_idx}: open Quick Entry Planned picker must maintain repaint == false"
+            );
+        }
     }
 }

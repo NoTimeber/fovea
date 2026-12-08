@@ -320,7 +320,8 @@ impl DateMatchMode {
     pub const fn options_for(field: TaskDateField) -> &'static [Self] {
         match field {
             TaskDateField::Due => Self::DUE_OPTIONS,
-            TaskDateField::Defer
+            TaskDateField::Planned
+            | TaskDateField::Defer
             | TaskDateField::Completed
             | TaskDateField::Created
             | TaskDateField::Modified => Self::GENERAL_OPTIONS,
@@ -4309,5 +4310,108 @@ mod tests {
             })
             .expect("Save should succeed");
         assert_eq!(saved.title, "本周冲刺清单");
+    }
+
+    #[test]
+    fn opt17_editor_planned_date_field_round_trip_and_overdue_auto_reset() {
+        // Planned supports general date comparators and strictly excludes Overdue / DueSoon.
+        let planned_modes = DateMatchMode::options_for(TaskDateField::Planned);
+        assert!(planned_modes.contains(&DateMatchMode::Today));
+        assert!(planned_modes.contains(&DateMatchMode::NextDays));
+        assert!(planned_modes.contains(&DateMatchMode::LastDays));
+        assert!(planned_modes.contains(&DateMatchMode::Exists));
+        assert!(planned_modes.contains(&DateMatchMode::Missing));
+        assert!(!planned_modes.contains(&DateMatchMode::Overdue));
+        assert!(!planned_modes.contains(&DateMatchMode::DueSoon));
+
+        // Lossless round-trip of a perspective filtering by TaskDateField::Planned.
+        let spec = PerspectiveSpec {
+            rule: PerspectiveRule::all([
+                PerspectiveRule::Status(StatusCondition::Available),
+                PerspectiveRule::date(TaskDateField::Planned, DateCondition::NextDays(5)),
+            ]),
+            group_by: PerspectiveGroupBy::None,
+            sort_by: PerspectiveSortBy::Manual,
+            sort_order: SortOrder::Asc,
+        };
+        let state = PerspectiveEditorState::open_from_spec("本周计划清单", None, spec.clone());
+        let payload = state
+            .to_validated_payload()
+            .expect("planned date perspective must validate");
+        assert_eq!(payload.spec, spec);
+        assert!(payload.filter_rules_json.contains(r#""field":"planned""#));
+
+        // Invalid Overdue on Planned is rejected with a Simplified Chinese message.
+        let mut bad_state = PerspectiveEditorState::open_create();
+        bad_state.title = "非法逾期计划".to_string();
+        bad_state.root = super::RuleDraftNode {
+            id: 1,
+            kind: RuleDraftKind::Date {
+                field: TaskDateField::Planned,
+                mode: DateMatchMode::Overdue,
+                days_text: "7".to_string(),
+                date_text: "2026-12-08".to_string(),
+                end_date_text: "2026-12-15".to_string(),
+            },
+        };
+        let err = bad_state.to_validated_payload().unwrap_err();
+        assert!(err.contains("截止日期"));
+        assert!(err.contains("计划日期"));
+    }
+
+    #[test]
+    fn opt17_editor_offscreen_displays_planned_date_option_and_30_frame_steady_repaint() {
+        let mut target = Offscreen::new(1120.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = new_headless_context(Theme::light());
+        let spec = PerspectiveSpec {
+            rule: PerspectiveRule::all([PerspectiveRule::date(
+                TaskDateField::Due,
+                DateCondition::Overdue,
+            )]),
+            group_by: PerspectiveGroupBy::None,
+            sort_by: PerspectiveSortBy::Manual,
+            sort_order: SortOrder::Asc,
+        };
+        let mut app = EditorTestHarness {
+            state: PerspectiveEditorState::open_from_spec("今日计划透视", None, spec),
+            tags: Vec::new(),
+            projects: Vec::new(),
+            preview_count: 1,
+            actions: Vec::new(),
+        };
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        let leaf_id = match &app.state.root.kind {
+            RuleDraftKind::All(children) => children[0].id,
+            other => panic!("expected All root, got {other:?}"),
+        };
+        let field_btn = format!("条件 #{leaf_id} 日期字段：计划日期");
+        assert!(
+            find_node_bounds(&ctx, Role::Button, &field_btn).is_some(),
+            "date field picker must expose 计划日期 button"
+        );
+        // Clicking `计划日期` switches field from Due(Overdue) to Planned(Today).
+        click_node(&mut ctx, &mut target, &mut app, Role::Button, &field_btn);
+        match &app.state.root.kind {
+            RuleDraftKind::All(children) => match &children[0].kind {
+                RuleDraftKind::Date { field, mode, .. } => {
+                    assert_eq!(*field, TaskDateField::Planned);
+                    assert_eq!(*mode, DateMatchMode::Today);
+                }
+                other => panic!("expected Date leaf, got {other:?}"),
+            },
+            other => panic!("expected All root, got {other:?}"),
+        }
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        // 30 consecutive idle frames must report repaint == false.
+        for frame_idx in 0..30 {
+            let out = ctx.frame(&mut target, &mut app);
+            assert!(out.drawn);
+            assert!(
+                !out.repaint,
+                "frame #{frame_idx}: steady-state perspective editor must not request repaint"
+            );
+        }
     }
 }
