@@ -32,6 +32,7 @@ pub mod perspective_ui;
 pub mod preferences_ui;
 pub mod quick_entry_ui;
 pub mod quick_open;
+pub mod rail_and_archive;
 pub mod repeat_ui;
 pub mod review_ui;
 pub mod search_ui;
