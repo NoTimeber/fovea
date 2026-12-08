@@ -24,14 +24,17 @@ use cpui::accesskit::Role;
 use cpui::{
     Color, CursorIcon, Font, FontWeight, IconName, Key, Painter, Rect, Response, Sizing, Theme, Ui,
 };
-use fovea_core::{TaskLifecycleStatus, TaskViewFilter};
+use fovea_core::{CoreResult, Storage, TaskLifecycleStatus, TaskViewFilter};
 use uuid::Uuid;
 
-use crate::theme::Palette;
+use crate::theme::{COLOR_PROJECTS, Palette};
 use crate::widgets::{canvas_activated, focusable_button_canvas};
 
 /// SQLite `settings` key persisting the user's preferred [`CleanUpMode`].
 pub const SETTING_CLEANUP_MODE: &str = "cleanup_mode";
+
+/// SQLite `settings` key persisting the Inbox clarification criteria (`OPT-29`).
+pub const SETTING_INBOX_CLEANUP_CRITERIA: &str = "inbox_cleanup_criteria";
 
 /// Default grace window duration before closed rows auto-clean in [`CleanUpMode::GraceWindow`].
 pub const DEFAULT_GRACE_DURATION: Duration = Duration::from_millis(3000);
@@ -134,33 +137,152 @@ impl CleanUpMode {
     }
 }
 
+/// Criteria determining when an Inbox task is treated as clarified and held in-place awaiting
+/// Clean Up (`Ctrl+K`, view switch, or grace expiry) (`OPT-29`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InboxCleanUpCriteria {
+    /// Default: assigning a project marks the Inbox task as clarified.
+    #[default]
+    AssignedProject,
+    /// Assigning at least one tag marks the Inbox task as clarified.
+    AssignedTag,
+    /// Assigning either a project OR at least one tag marks the Inbox task as clarified.
+    AssignedEither,
+    /// Assigning both a project AND at least one tag marks the Inbox task as clarified.
+    AssignedBoth,
+}
+
+impl InboxCleanUpCriteria {
+    /// All supported Inbox clean-up criteria in Preferences display order.
+    pub const ALL: [Self; 4] = [
+        Self::AssignedProject,
+        Self::AssignedTag,
+        Self::AssignedEither,
+        Self::AssignedBoth,
+    ];
+
+    /// Canonical wire string persisted under [`SETTING_INBOX_CLEANUP_CRITERIA`].
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AssignedProject => "assigned_project",
+            Self::AssignedTag => "assigned_tag",
+            Self::AssignedEither => "assigned_either",
+            Self::AssignedBoth => "assigned_both",
+        }
+    }
+
+    /// Strict case-insensitive parser accepting canonical values and concise aliases.
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "assigned_project" | "project" | "has_project" => Some(Self::AssignedProject),
+            "assigned_tag" | "tag" | "has_tag" => Some(Self::AssignedTag),
+            "assigned_either" | "either" | "project_or_tag" => Some(Self::AssignedEither),
+            "assigned_both" | "both" | "project_and_tag" => Some(Self::AssignedBoth),
+            _ => None,
+        }
+    }
+
+    /// Lossy parser gracefully falling back to [`Self::AssignedProject`] on invalid input.
+    pub fn from_persisted_lossy(raw: &str) -> Self {
+        Self::from_str_loose(raw).unwrap_or_default()
+    }
+
+    /// Concise Simplified Chinese label for Preferences controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AssignedProject => "分配项目后",
+            Self::AssignedTag => "添加标签后",
+            Self::AssignedEither => "分配项目或标签后",
+            Self::AssignedBoth => "同时分配项目与标签后",
+        }
+    }
+
+    /// Descriptive Simplified Chinese explanation for Preferences controls and tooltips.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::AssignedProject => {
+                "收件箱任务分配所属项目后视为已厘清，原地保留待清理，便于继续补充日期或备注。"
+            }
+            Self::AssignedTag => "收件箱任务打上任意标签后即视为已厘清，等待清理或切换视图时归位。",
+            Self::AssignedEither => {
+                "收件箱任务分配项目或添加任意标签即视为已厘清，原地保留待清理。"
+            }
+            Self::AssignedBoth => {
+                "收件箱任务同时指定所属项目与至少一个标签后，才视为已厘清待清理。"
+            }
+        }
+    }
+
+    /// Evaluates whether an Inbox task with `has_project` / `has_tag` satisfies this clean-up criterion.
+    pub const fn is_clarified(self, has_project: bool, has_tag: bool) -> bool {
+        match self {
+            Self::AssignedProject => has_project,
+            Self::AssignedTag => has_tag,
+            Self::AssignedEither => has_project || has_tag,
+            Self::AssignedBoth => has_project && has_tag,
+        }
+    }
+
+    /// Loads [`InboxCleanUpCriteria`] from SQLite `settings` under [`SETTING_INBOX_CLEANUP_CRITERIA`].
+    pub fn load_from_storage(storage: &Storage) -> CoreResult<Self> {
+        Ok(storage
+            .get_setting_string(SETTING_INBOX_CLEANUP_CRITERIA)?
+            .map(|raw| Self::from_persisted_lossy(&raw))
+            .unwrap_or_default())
+    }
+
+    /// Persists [`InboxCleanUpCriteria`] to SQLite `settings` under [`SETTING_INBOX_CLEANUP_CRITERIA`].
+    pub fn save_to_storage(self, storage: &mut Storage) -> CoreResult<()> {
+        storage.set_setting_string(SETTING_INBOX_CLEANUP_CRITERIA, self.as_str())
+    }
+}
+
+/// Semantic reason a task is currently held in-place inside [`CleanUpGraceState`] (`OPT-02` / `OPT-29`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum GraceReason {
+    /// Task was marked `Completed` or `Dropped` inside a filtered view (`OPT-02`).
+    #[default]
+    Closed,
+    /// Inbox task was clarified (assigned a project and/or tag) and stays in-place inside Inbox
+    /// so the user can finish setting dates/notes before Clean Up (`Ctrl+K`) or switching views (`OPT-29`).
+    InboxClarified {
+        /// Display title of the target project if one was assigned (e.g. `Some("Q4 冲刺")`).
+        target_project_title: Option<String>,
+    },
+}
+
 // ---------------------------------------------------------------------------
 // 2. Grace State Machine & Visible List Merger
 // ---------------------------------------------------------------------------
 
-/// Metadata recorded for a task that was just marked `Completed` or `Dropped` in a filtered view.
+/// Metadata recorded for a task held in-place inside [`CleanUpGraceState`] (either recently
+/// closed in a filtered view or clarified inside Inbox awaiting Clean Up).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraceEntry {
-    /// Identifier of the completed or dropped task.
+    /// Identifier of the buffered task.
     pub task_id: Uuid,
     /// Lifecycle status prior to closing (typically [`TaskLifecycleStatus::Active`]).
     pub previous_status: TaskStatus,
-    /// Closed lifecycle status applied (`Completed` or `Dropped`).
+    /// Lifecycle status applied (`Completed` or `Dropped` for [`GraceReason::Closed`];
+    /// `Active` for [`GraceReason::InboxClarified`]).
     pub closed_status: TaskStatus,
-    /// Monotonic timestamp when the task was closed.
+    /// Monotonic timestamp when the task entered the grace buffer.
     pub closed_at: Instant,
-    /// Zero-based visual row index in the visible list right before closing.
+    /// Zero-based visual row index in the visible list right before buffering.
     pub original_index_hint: Option<usize>,
-    /// Task ID immediately preceding this row before closing, used as a stable anchor when
+    /// Task ID immediately preceding this row before buffering, used as a stable anchor when
     /// reinserting into the filtered list without visual jump.
     pub anchor_after_task_id: Option<Uuid>,
     /// Next-occurrence task ID spawned by a repeating task completion, if any, so reverting
     /// during the grace window can roll back the spawned occurrence atomically.
     pub spawned_recurring_task_id: Option<Uuid>,
+    /// Semantic reason for holding this task in the grace buffer (`Closed` vs `InboxClarified`).
+    pub reason: GraceReason,
 }
 
 impl GraceEntry {
-    /// Creates a new [`GraceEntry`] defaulting `previous_status` to [`TaskLifecycleStatus::Active`].
+    /// Creates a new [`GraceEntry`] for a closed task, defaulting `previous_status` to
+    /// [`TaskLifecycleStatus::Active`] and `reason` to [`GraceReason::Closed`].
     pub fn new(task_id: Uuid, closed_status: TaskStatus, closed_at: Instant) -> Self {
         Self {
             task_id,
@@ -170,6 +292,51 @@ impl GraceEntry {
             original_index_hint: None,
             anchor_after_task_id: None,
             spawned_recurring_task_id: None,
+            reason: GraceReason::Closed,
+        }
+    }
+
+    /// Creates a new [`GraceEntry`] for an Inbox task clarified by assigning a project/tag (`OPT-29`).
+    pub fn new_inbox_clarified(
+        task_id: Uuid,
+        target_project_title: Option<String>,
+        clarified_at: Instant,
+    ) -> Self {
+        Self {
+            task_id,
+            previous_status: TaskLifecycleStatus::Active,
+            closed_status: TaskLifecycleStatus::Active,
+            closed_at: clarified_at,
+            original_index_hint: None,
+            anchor_after_task_id: None,
+            spawned_recurring_task_id: None,
+            reason: GraceReason::InboxClarified {
+                target_project_title,
+            },
+        }
+    }
+
+    /// Overrides the semantic [`GraceReason`] on this entry.
+    pub fn with_reason(mut self, reason: GraceReason) -> Self {
+        self.reason = reason;
+        self
+    }
+
+    /// Returns `true` when this entry is holding a clarified Inbox task awaiting Clean Up (`OPT-29`).
+    pub const fn is_inbox_clarified(&self) -> bool {
+        matches!(self.reason, GraceReason::InboxClarified { .. })
+    }
+
+    /// Returns the target project title when this entry is [`GraceReason::InboxClarified`].
+    pub fn clarified_project_title(&self) -> Option<&str> {
+        match &self.reason {
+            GraceReason::InboxClarified {
+                target_project_title,
+            } => target_project_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            GraceReason::Closed => None,
         }
     }
 
@@ -180,7 +347,7 @@ impl GraceEntry {
     }
 
     /// Sets visual position hints (`original_index_hint`, `anchor_after_task_id`) used to keep
-    /// the closed row in its original slot without jumping.
+    /// the row in its original slot without jumping.
     pub const fn with_position_hint(
         mut self,
         original_index_hint: Option<usize>,
@@ -227,11 +394,44 @@ impl GraceEntry {
             original_index_hint,
             anchor_after_task_id,
             spawned_recurring_task_id,
+            reason: GraceReason::Closed,
+        }
+    }
+
+    /// Captures visual position hints directly from the current rendered Inbox `visible` slice
+    /// right before clarifying `task_id` (`OPT-29`).
+    pub fn capture_inbox_clarified_from_visible<T, F>(
+        visible: &[T],
+        id_of: F,
+        task_id: Uuid,
+        target_project_title: Option<String>,
+        clarified_at: Instant,
+    ) -> Self
+    where
+        F: Fn(&T) -> Uuid,
+    {
+        let original_index_hint = visible.iter().position(|item| id_of(item) == task_id);
+        let anchor_after_task_id = original_index_hint
+            .and_then(|idx| idx.checked_sub(1))
+            .and_then(|prev_idx| visible.get(prev_idx))
+            .map(id_of);
+        Self {
+            task_id,
+            previous_status: TaskLifecycleStatus::Active,
+            closed_status: TaskLifecycleStatus::Active,
+            closed_at: clarified_at,
+            original_index_hint,
+            anchor_after_task_id,
+            spawned_recurring_task_id: None,
+            reason: GraceReason::InboxClarified {
+                target_project_title,
+            },
         }
     }
 }
 
-/// In-memory state machine tracking recently closed tasks awaiting auto-expiry or manual Clean Up.
+/// In-memory state machine tracking recently closed tasks and clarified Inbox tasks awaiting
+/// auto-expiry or manual Clean Up.
 ///
 /// Designed for zero steady-state repaint overhead: callers query [`Self::next_expiry_deadline`]
 /// (or [`Self::next_expiry_remaining`]) to arm the desktop background wake timer and call
@@ -239,6 +439,7 @@ impl GraceEntry {
 #[derive(Debug, Clone)]
 pub struct CleanUpGraceState {
     mode: CleanUpMode,
+    inbox_criteria: InboxCleanUpCriteria,
     grace_duration: Duration,
     entries: Vec<GraceEntry>,
 }
@@ -250,13 +451,21 @@ impl Default for CleanUpGraceState {
 }
 
 impl CleanUpGraceState {
-    /// Creates a new grace state machine using `mode` and [`DEFAULT_GRACE_DURATION`] (3 s).
+    /// Creates a new grace state machine using `mode`, default [`InboxCleanUpCriteria::AssignedProject`],
+    /// and [`DEFAULT_GRACE_DURATION`] (3 s).
     pub fn new(mode: CleanUpMode) -> Self {
         Self {
             mode,
+            inbox_criteria: InboxCleanUpCriteria::default(),
             grace_duration: DEFAULT_GRACE_DURATION,
             entries: Vec::new(),
         }
+    }
+
+    /// Overrides the Inbox clarification criteria (`OPT-29`).
+    pub const fn with_inbox_criteria(mut self, inbox_criteria: InboxCleanUpCriteria) -> Self {
+        self.inbox_criteria = inbox_criteria;
+        self
     }
 
     /// Overrides the grace window duration (useful for tests or custom user configurations).
@@ -268,6 +477,16 @@ impl CleanUpGraceState {
     /// Returns the active [`CleanUpMode`].
     pub const fn mode(&self) -> CleanUpMode {
         self.mode
+    }
+
+    /// Returns the active [`InboxCleanUpCriteria`] (`OPT-29`).
+    pub const fn inbox_criteria(&self) -> InboxCleanUpCriteria {
+        self.inbox_criteria
+    }
+
+    /// Updates the active [`InboxCleanUpCriteria`] (`OPT-29`).
+    pub fn set_inbox_criteria(&mut self, criteria: InboxCleanUpCriteria) {
+        self.inbox_criteria = criteria;
     }
 
     /// Updates the active [`CleanUpMode`].
@@ -298,9 +517,31 @@ impl CleanUpGraceState {
         self.entries.is_empty()
     }
 
-    /// Number of recently closed tasks currently held in the grace buffer.
+    /// Number of tasks (closed or Inbox-clarified) currently held in the grace buffer.
     pub fn pending_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Number of buffered tasks held specifically for Inbox clarification (`OPT-29`).
+    pub fn pending_inbox_clarified_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.is_inbox_clarified())
+            .count()
+    }
+
+    /// Number of buffered tasks held for completion/dropping (`OPT-02`).
+    pub fn pending_closed_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| !entry.is_inbox_clarified())
+            .count()
+    }
+
+    /// Returns `true` if `task_id` is currently held as an Inbox-clarified entry (`OPT-29`).
+    pub fn is_inbox_clarified(&self, task_id: Uuid) -> bool {
+        self.get(task_id)
+            .is_some_and(GraceEntry::is_inbox_clarified)
     }
 
     /// Returns `true` if `task_id` is currently held in the grace buffer.
@@ -344,6 +585,67 @@ impl CleanUpGraceState {
         true
     }
 
+    /// Records an Inbox task that was just clarified (e.g. assigned a project/tag) so it stays
+    /// pinned in-place inside the Inbox list until Clean Up (`Ctrl+K`), view switch, or grace
+    /// window expiry (`OPT-29`).
+    ///
+    /// Returns `true` when buffered (in [`CleanUpMode::ManualCleanUp`] or
+    /// [`CleanUpMode::GraceWindow`]), or `false` in [`CleanUpMode::Immediate`].
+    pub fn record_inbox_clarified(&mut self, mut entry: GraceEntry) -> bool {
+        if !self.mode.uses_grace_buffer() {
+            return false;
+        }
+        if !entry.is_inbox_clarified() {
+            entry.reason = GraceReason::InboxClarified {
+                target_project_title: None,
+            };
+        }
+        if let Some(existing) = self
+            .entries
+            .iter_mut()
+            .find(|item| item.task_id == entry.task_id)
+        {
+            // Preserve the original visual slot if this task was already buffered in Inbox.
+            if entry.original_index_hint.is_none() {
+                entry.original_index_hint = existing.original_index_hint;
+            }
+            if entry.anchor_after_task_id.is_none() {
+                entry.anchor_after_task_id = existing.anchor_after_task_id;
+            }
+            *existing = entry;
+        } else {
+            self.entries.push(entry);
+        }
+        true
+    }
+
+    /// Evaluates [`Self::inbox_criteria`] for an edited Inbox task:
+    /// - When clarified (`criteria.is_clarified(has_project, has_tag)`), buffers or updates an
+    ///   in-place [`GraceReason::InboxClarified`] entry (returning `true` if buffered);
+    /// - When no longer clarified (e.g. user cleared the project back to Inbox), removes any
+    ///   existing `InboxClarified` entry for `task_id` and returns `false`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_inbox_clarified(
+        &mut self,
+        task_id: Uuid,
+        has_project: bool,
+        has_tag: bool,
+        target_project_title: Option<String>,
+        original_index_hint: Option<usize>,
+        anchor_after_task_id: Option<Uuid>,
+        now: Instant,
+    ) -> bool {
+        if !self.inbox_criteria.is_clarified(has_project, has_tag) {
+            if self.is_inbox_clarified(task_id) {
+                self.remove(task_id);
+            }
+            return false;
+        }
+        let entry = GraceEntry::new_inbox_clarified(task_id, target_project_title, now)
+            .with_position_hint(original_index_hint, anchor_after_task_id);
+        self.record_inbox_clarified(entry)
+    }
+
     /// Removes and returns the buffered [`GraceEntry`] for `task_id` (e.g., when the user clicks
     /// the completion circle again, activates the row `[撤回]` pill, or invokes `Ctrl+Z`).
     pub fn remove(&mut self, task_id: Uuid) -> Option<GraceEntry> {
@@ -364,11 +666,14 @@ impl CleanUpGraceState {
 
     /// Synchronizes the buffer when the active [`VisibilityFilter`] changes.
     ///
-    /// Switching to [`TaskViewFilter::All`] clears buffered entries because `All` natively renders
-    /// closed tasks; switching among filtered views preserves pending entries.
+    /// Switching to [`TaskViewFilter::All`] clears buffered [`GraceReason::Closed`] entries
+    /// because `All` natively renders closed tasks, while preserving any in-place
+    /// [`GraceReason::InboxClarified`] entries until explicit Clean Up or view switch.
     pub fn on_view_filter_changed(&mut self, next_filter: VisibilityFilter) -> usize {
         if !filter_uses_cleanup_grace(next_filter) {
-            self.clean_up_all()
+            let before = self.entries.len();
+            self.entries.retain(GraceEntry::is_inbox_clarified);
+            before.saturating_sub(self.entries.len())
         } else {
             0
         }
@@ -1062,8 +1367,84 @@ pub(crate) fn render_grace_undo_pill_with_response(
     (action, resp)
 }
 
-/// Renders the row-end grace controls cluster: a soft status badge (`已完成` / `已放弃`) paired
-/// with the compact `[撤回]` micro-capsule button.
+/// Formats the soft row-end status capsule text for an Inbox-clarified task awaiting Clean Up
+/// (`OPT-29`): `"↪ 已归入「<项目>」· 待清理"` (or `"↪ 已厘清 · 待清理"` when clarified without
+/// a named project).
+pub fn format_inbox_clarified_pill_label(target_project_title: Option<&str>) -> String {
+    match target_project_title
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        Some(project) => format!("↪ 已归入「{project}」· 待清理"),
+        None => "↪ 已厘清 · 待清理".to_string(),
+    }
+}
+
+/// Renders the soft row-end status capsule (`"↪ 已归入「<项目>」· 待清理"`) for an Inbox task
+/// that was assigned a project/tag and is held in-place awaiting Clean Up (`OPT-29`), deriving
+/// [`Palette`] from the active theme.
+pub fn render_inbox_clarified_pill(
+    ui: &mut Ui<'_>,
+    target_project_title: Option<&str>,
+    selected: bool,
+) -> Response {
+    let palette = Palette::from_theme(&ui.theme());
+    render_inbox_clarified_pill_with_palette(ui, &palette, target_project_title, selected)
+}
+
+/// Renders the soft row-end Inbox-clarified status capsule reusing an already-resolved [`Palette`]
+/// (`OPT-29`). Zero steady-state repaint overhead.
+pub fn render_inbox_clarified_pill_with_palette(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    target_project_title: Option<&str>,
+    selected: bool,
+) -> Response {
+    let label = format_inbox_clarified_pill_label(target_project_title);
+    let accent = if palette.is_dark {
+        Color::hex(0x7CC4FF)
+    } else {
+        COLOR_PROJECTS
+    };
+    let bg = if selected {
+        accent.alpha(if palette.is_dark { 0.24 } else { 0.14 })
+    } else {
+        accent.alpha(if palette.is_dark { 0.16 } else { 0.09 })
+    };
+    let border = accent.alpha(if selected {
+        if palette.is_dark { 0.48 } else { 0.36 }
+    } else if palette.is_dark {
+        0.34
+    } else {
+        0.24
+    });
+
+    let (_, resp) = ui
+        .row()
+        .px(7)
+        .py(2)
+        .items_center()
+        .bg(bg)
+        .border(1, border)
+        .rounded(999)
+        .children_with_response(|ui| {
+            ui.text(&label)
+                .text_size(10.5)
+                .font_medium()
+                .text_color(accent);
+        });
+
+    ui.tooltip(
+        &resp,
+        "已厘清并原地保留，可继续补充日期或备注；按 Ctrl+K 或切换视图即可正式移出收件箱",
+    );
+    resp
+}
+
+/// Renders the row-end grace controls cluster:
+/// - For [`GraceReason::Closed`]: a soft status badge (`已完成` / `已放弃`) paired with `[撤回]`;
+/// - For [`GraceReason::InboxClarified`]: a soft `"↪ 已归入「<项目>」· 待清理"` capsule paired
+///   with `[撤回]`.
 pub fn render_grace_row_controls(
     ui: &mut Ui<'_>,
     entry: &GraceEntry,
@@ -1083,6 +1464,33 @@ pub(crate) fn render_grace_row_controls_with_palette(
     task_title: &str,
     selected: bool,
 ) -> (Option<CleanUpUiAction>, Response) {
+    if let GraceReason::InboxClarified {
+        target_project_title,
+    } = &entry.reason
+    {
+        return ui
+            .row()
+            .gap(6)
+            .items_center()
+            .layout_priority(1.0)
+            .children_with_response(|ui| {
+                let _ = render_inbox_clarified_pill_with_palette(
+                    ui,
+                    palette,
+                    target_project_title.as_deref(),
+                    selected,
+                );
+                render_grace_undo_pill_with_response(
+                    ui,
+                    palette,
+                    entry.task_id,
+                    task_title,
+                    selected,
+                )
+                .0
+            });
+    }
+
     let style = grace_row_style_with_palette(palette, entry.closed_status, selected);
     let status_label = grace_status_label(entry.closed_status);
 
@@ -1954,5 +2362,317 @@ mod tests {
         ctx.input.time = Some(expired_now);
         assert!(ctx.frame(&mut target, &mut app).drawn);
         assert!(find_node_bounds(&ctx, Role::Button, "清理已完成项 (2)").is_none());
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-29: Inbox Clarified Clean Up Grace Buffer Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inbox_cleanup_criteria_round_trip_persistence_and_evaluation() {
+        use fovea_core::Storage;
+
+        use super::{InboxCleanUpCriteria, SETTING_INBOX_CLEANUP_CRITERIA};
+
+        assert_eq!(SETTING_INBOX_CLEANUP_CRITERIA, "inbox_cleanup_criteria");
+        assert_eq!(
+            InboxCleanUpCriteria::default(),
+            InboxCleanUpCriteria::AssignedProject
+        );
+
+        for criteria in InboxCleanUpCriteria::ALL {
+            let wire = criteria.as_str();
+            assert_eq!(InboxCleanUpCriteria::from_str_loose(wire), Some(criteria));
+            assert_eq!(InboxCleanUpCriteria::from_persisted_lossy(wire), criteria);
+            assert!(!criteria.label().is_empty());
+            assert!(!criteria.description().is_empty());
+        }
+        assert_eq!(
+            InboxCleanUpCriteria::from_persisted_lossy("garbage"),
+            InboxCleanUpCriteria::AssignedProject
+        );
+
+        // Truth table across all 4 clarification criteria
+        assert!(InboxCleanUpCriteria::AssignedProject.is_clarified(true, false));
+        assert!(!InboxCleanUpCriteria::AssignedProject.is_clarified(false, true));
+        assert!(InboxCleanUpCriteria::AssignedTag.is_clarified(false, true));
+        assert!(!InboxCleanUpCriteria::AssignedTag.is_clarified(true, false));
+        assert!(InboxCleanUpCriteria::AssignedEither.is_clarified(true, false));
+        assert!(InboxCleanUpCriteria::AssignedEither.is_clarified(false, true));
+        assert!(!InboxCleanUpCriteria::AssignedEither.is_clarified(false, false));
+        assert!(InboxCleanUpCriteria::AssignedBoth.is_clarified(true, true));
+        assert!(!InboxCleanUpCriteria::AssignedBoth.is_clarified(true, false));
+        assert!(!InboxCleanUpCriteria::AssignedBoth.is_clarified(false, true));
+
+        // SQLite `settings` persistence round-trip
+        let mut storage = Storage::open_in_memory().expect("in-memory sqlite");
+        assert_eq!(
+            InboxCleanUpCriteria::load_from_storage(&storage).unwrap(),
+            InboxCleanUpCriteria::AssignedProject
+        );
+        InboxCleanUpCriteria::AssignedBoth
+            .save_to_storage(&mut storage)
+            .expect("save criteria");
+        assert_eq!(
+            InboxCleanUpCriteria::load_from_storage(&storage).unwrap(),
+            InboxCleanUpCriteria::AssignedBoth
+        );
+    }
+
+    #[test]
+    fn inbox_clarified_holds_task_in_place_until_ctrl_k_or_view_switch() {
+        use super::{GraceReason, format_inbox_clarified_pill_label};
+
+        let t0 = StubTask::active("收件箱第 1 项：回复客户邮件");
+        let t1 = StubTask::active("收件箱第 2 项：整理 Q4 规划");
+        let t2 = StubTask::active("收件箱第 3 项：预订会议室");
+
+        let before_inbox = vec![t0.clone(), t1.clone(), t2.clone()];
+        let now = Instant::now();
+
+        let entry = GraceEntry::capture_inbox_clarified_from_visible(
+            &before_inbox,
+            |t| t.id,
+            t1.id,
+            Some("Q4 冲刺".to_string()),
+            now,
+        );
+        assert!(entry.is_inbox_clarified());
+        assert_eq!(entry.clarified_project_title(), Some("Q4 冲刺"));
+        assert_eq!(
+            entry.reason,
+            GraceReason::InboxClarified {
+                target_project_title: Some("Q4 冲刺".to_string())
+            }
+        );
+        assert_eq!(
+            format_inbox_clarified_pill_label(entry.clarified_project_title()),
+            "↪ 已归入「Q4 冲刺」· 待清理"
+        );
+        assert_eq!(format_inbox_clarified_pill_label(None), "↪ 已厘清 · 待清理");
+
+        let mut grace = CleanUpGraceState::new(CleanUpMode::ManualCleanUp);
+        assert!(grace.record_inbox_clarified(entry));
+        assert_eq!(grace.pending_count(), 1);
+        assert_eq!(grace.pending_inbox_clarified_count(), 1);
+        assert_eq!(grace.pending_closed_count(), 0);
+        assert!(grace.is_inbox_clarified(t1.id));
+
+        // Underlying Inbox query (`project_id IS NULL`) no longer returns `t1` once project is assigned.
+        let mut store = HashMap::new();
+        store.insert(t1.id, t1.clone());
+        let visible_after_assign = vec![t0.clone(), t2.clone()];
+        let merged = merge_grace_tasks_into_visible(
+            &grace,
+            visible_after_assign.clone(),
+            |t| t.id,
+            |id| store.get(&id).cloned(),
+        );
+        assert_eq!(
+            merged.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t0.id, t1.id, t2.id],
+            "clarified Inbox task must remain pinned at slot 1 without teleporting away"
+        );
+
+        // Switching view filter to `All` clears closed entries only, keeping InboxClarified intact.
+        assert_eq!(grace.on_view_filter_changed(TaskViewFilter::All), 0);
+        assert!(grace.is_inbox_clarified(t1.id));
+
+        // Invoking Ctrl+K (`clean_up_all`) or switching views moves `t1` cleanly out of Inbox.
+        assert_eq!(grace.clean_up_all(), 1);
+        assert!(grace.is_empty());
+        let after_cleanup = merge_grace_tasks_into_visible(
+            &grace,
+            visible_after_assign,
+            |t| t.id,
+            |id| store.get(&id).cloned(),
+        );
+        assert_eq!(
+            after_cleanup.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![t0.id, t2.id]
+        );
+    }
+
+    #[test]
+    fn inbox_clarified_grace_window_expiry_and_sync_unclarified_removal() {
+        use super::InboxCleanUpCriteria;
+
+        let t0 = Instant::now();
+        let task_id = Uuid::new_v4();
+        let mut grace = CleanUpGraceState::new(CleanUpMode::GraceWindow)
+            .with_inbox_criteria(InboxCleanUpCriteria::AssignedBoth);
+
+        // Only project assigned when criteria is AssignedBoth -> not clarified yet
+        assert!(!grace.sync_inbox_clarified(
+            task_id,
+            true,
+            false,
+            Some("项目 A".to_string()),
+            Some(0),
+            None,
+            t0,
+        ));
+        assert!(grace.is_empty());
+
+        // Both project and tag assigned -> buffered in-place
+        assert!(grace.sync_inbox_clarified(
+            task_id,
+            true,
+            true,
+            Some("项目 A".to_string()),
+            Some(0),
+            None,
+            t0,
+        ));
+        assert_eq!(grace.pending_inbox_clarified_count(), 1);
+        assert_eq!(
+            grace.next_expiry_deadline(),
+            Some(t0 + DEFAULT_GRACE_DURATION)
+        );
+
+        // Reassigning to another project updates the label while preserving original slot hint
+        assert!(grace.sync_inbox_clarified(
+            task_id,
+            true,
+            true,
+            Some("项目 B".to_string()),
+            None,
+            None,
+            t0 + Duration::from_millis(500),
+        ));
+        let updated = grace.get(task_id).expect("still buffered");
+        assert_eq!(updated.clarified_project_title(), Some("项目 B"));
+        assert_eq!(updated.original_index_hint, Some(0));
+
+        // Clearing project back to Inbox removes the InboxClarified buffer entry
+        assert!(!grace.sync_inbox_clarified(
+            task_id,
+            false,
+            true,
+            None,
+            None,
+            None,
+            t0 + Duration::from_millis(700),
+        ));
+        assert!(grace.is_empty());
+
+        // Re-add and verify GraceWindow auto-expiry at 3000 ms
+        assert!(grace.sync_inbox_clarified(
+            task_id,
+            true,
+            true,
+            Some("项目 B".to_string()),
+            Some(0),
+            None,
+            t0,
+        ));
+        assert!(!grace.sweep_expired(t0 + Duration::from_millis(2999)));
+        assert!(grace.sweep_expired(t0 + Duration::from_millis(3000)));
+        assert!(grace.is_empty());
+
+        // Immediate mode never buffers InboxClarified entries
+        grace.set_mode(CleanUpMode::Immediate);
+        assert!(!grace.sync_inbox_clarified(
+            task_id,
+            true,
+            true,
+            Some("项目 B".to_string()),
+            Some(0),
+            None,
+            t0,
+        ));
+        assert!(grace.is_empty());
+    }
+
+    #[test]
+    fn offscreen_inbox_clarified_pill_and_cleanup_150_dpi_light_dark_steady_state() {
+        struct InboxClarifiedHarness {
+            grace: CleanUpGraceState,
+            task_id: Uuid,
+            actions: Vec<CleanUpUiAction>,
+        }
+
+        impl App for InboxClarifiedHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w(560).p(12).gap(10).children(|ui| {
+                    ui.row().w_fill().gap(8).items_center().children(|ui| {
+                        ui.text("收件箱").text_size(20).font_bold().w_fill();
+                        if let Some(act) = render_cleanup_bar_pill(
+                            ui,
+                            self.grace.pending_count(),
+                            self.grace.mode(),
+                        ) {
+                            self.actions.push(act);
+                            if act == CleanUpUiAction::CleanUpNow {
+                                self.grace.clean_up_all();
+                            }
+                        }
+                    });
+
+                    if let Some(entry) = self.grace.get(self.task_id).cloned() {
+                        ui.row().w_fill().gap(8).items_center().children(|ui| {
+                            ui.text("规划发布清单").w_fill();
+                            if let Some(act) =
+                                render_grace_row_controls(ui, &entry, "规划发布清单", false)
+                            {
+                                self.actions.push(act);
+                            }
+                        });
+                    }
+                });
+            }
+        }
+
+        for (theme_name, theme) in [("light", fovea_light_theme()), ("dark", fovea_dark_theme())] {
+            let task_id = Uuid::new_v4();
+            let mut grace = CleanUpGraceState::new(CleanUpMode::ManualCleanUp);
+            grace.record_inbox_clarified(GraceEntry::new_inbox_clarified(
+                task_id,
+                Some("Q4 冲刺".to_string()),
+                Instant::now(),
+            ));
+
+            let mut app = InboxClarifiedHarness {
+                grace,
+                task_id,
+                actions: Vec::new(),
+            };
+            let mut ctx = new_headless_context(theme);
+            let mut target = Offscreen::new(600.0, 200.0, 1.5).expect("150% DPI offscreen");
+
+            for _ in 0..3 {
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+            }
+
+            assert!(
+                has_label_text(&ctx, "↪ 已归入「Q4 冲刺」· 待清理"),
+                "{theme_name}: expected soft InboxClarified status capsule"
+            );
+            assert!(
+                find_node_bounds(&ctx, Role::Button, "清理已完成项 (1)").is_some(),
+                "{theme_name}: expected Clean Up header pill"
+            );
+
+            // 30 consecutive steady-state frames at 150% DPI must keep `repaint == false`
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(
+                    !out.repaint,
+                    "{theme_name} 150% DPI InboxClarified steady-state frame #{frame_idx} must keep repaint == false"
+                );
+            }
+
+            // Clicking Clean Up pill clears the clarified Inbox task
+            click_node(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                Role::Button,
+                "清理已完成项 (1)",
+            );
+            assert!(app.grace.is_empty());
+            assert!(app.actions.contains(&CleanUpUiAction::CleanUpNow));
+            assert!(!has_label_text(&ctx, "↪ 已归入「Q4 冲刺」· 待清理"));
+        }
     }
 }

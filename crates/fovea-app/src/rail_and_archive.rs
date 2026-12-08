@@ -43,6 +43,12 @@ use fovea_core::{
 use uuid::Uuid;
 
 use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
+use crate::multi_select::ClickModifiers;
+use crate::note_links::{
+    ExpandedNoteCardAction, ExpandedNotesState, extract_note_urls_from_opt,
+    note_expand_toggle_button, render_inline_expanded_note_card_with_palette,
+    render_note_link_pills_with_palette,
+};
 use crate::perspective_ui::{
     PerspectiveOutlineItem, PerspectiveSelection, built_in_today_accent, perspective_accent,
 };
@@ -1565,6 +1571,76 @@ pub enum CompletedArchiveAction {
     CollapseAllGroups,
 }
 
+/// Upgraded deferred action set emitted by [`render_completed_archive_stage_with_options`]
+/// (`OPT-23` / `OPT-24`), adding `ClickModifiers` pass-through for multi-selection, inline note
+/// expand/collapse, and clickable `🔗` URL launches.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CompletedArchiveStageAction {
+    /// Clicking a closed task's status circle reopens (reactivates) it through the host Undo stack.
+    ReopenTask(Uuid),
+    /// Clicking an archived task row selects it with desktop modifier keys (`Ctrl/Cmd`, `Shift`).
+    SelectTask {
+        task_id: Uuid,
+        modifiers: ClickModifiers,
+    },
+    /// Right-clicking an archived task row opens the desktop context menu at `point`.
+    OpenContextMenu { task_id: Uuid, point: Point },
+    /// Toggled the archive scope capsule (`仅已完成` vs `含已放弃`).
+    ScopeChanged(CompletedArchiveScope),
+    /// Updated the in-view keyword filter text.
+    FilterQueryChanged(String),
+    /// Toggled collapse state of a time-bucket header.
+    ToggleGroupCollapsed(String),
+    /// Expanded all time-bucket groups.
+    ExpandAllGroups,
+    /// Collapsed all time-bucket groups.
+    CollapseAllGroups,
+    /// Clicked the row's note indicator icon or expanded card's「收起」button (`OPT-08` / `OPT-24`).
+    ToggleNoteExpanded(Uuid),
+    /// Clicked the expanded note card's「编辑」button (`OPT-24`).
+    EditTaskNote(Uuid),
+    /// Clicked a validated `http://` / `https://` hyperlink capsule inside a task's note (`OPT-08`).
+    OpenNoteUrl { task_id: Uuid, url: String },
+}
+
+impl CompletedArchiveStageAction {
+    /// Projects this upgraded action into a legacy [`CompletedArchiveAction`] when representable.
+    pub fn into_legacy(self) -> Option<CompletedArchiveAction> {
+        match self {
+            Self::ReopenTask(id) => Some(CompletedArchiveAction::ReopenTask(id)),
+            Self::SelectTask { task_id, .. } => Some(CompletedArchiveAction::SelectTask(task_id)),
+            Self::OpenContextMenu { task_id, point } => {
+                Some(CompletedArchiveAction::OpenContextMenu { task_id, point })
+            }
+            Self::ScopeChanged(scope) => Some(CompletedArchiveAction::ScopeChanged(scope)),
+            Self::FilterQueryChanged(q) => Some(CompletedArchiveAction::FilterQueryChanged(q)),
+            Self::ToggleGroupCollapsed(g) => Some(CompletedArchiveAction::ToggleGroupCollapsed(g)),
+            Self::ExpandAllGroups => Some(CompletedArchiveAction::ExpandAllGroups),
+            Self::CollapseAllGroups => Some(CompletedArchiveAction::CollapseAllGroups),
+            Self::ToggleNoteExpanded(_) | Self::EditTaskNote(_) | Self::OpenNoteUrl { .. } => None,
+        }
+    }
+}
+
+/// Returns all currently visible (non-collapsed) archived task IDs in exact display order,
+/// suitable for passing as `visible_order` into [`crate::multi_select::MultiSelectState`]
+/// (`Shift+Click` range selection and `Ctrl+A` select-all) (`OPT-23`).
+pub fn visible_archive_task_ids(
+    snapshot: &CompletedArchiveSnapshot,
+    state: &CompletedArchiveState,
+) -> Vec<Uuid> {
+    let mut ids = Vec::with_capacity(snapshot.matched_count);
+    for group in &snapshot.groups {
+        if state.is_group_collapsed(&group.group_id) {
+            continue;
+        }
+        for row in &group.tasks {
+            ids.push(row.task_id);
+        }
+    }
+    ids
+}
+
 /// Transient UI state for the independent「已完成」Completed Archive stage: scope toggle,
 /// in-view keyword filter, collapsed time buckets, and viewport virtualization telemetry.
 #[derive(Debug, Clone)]
@@ -1773,10 +1849,13 @@ struct ArchiveVirtualIndex {
 }
 
 impl ArchiveVirtualIndex {
+    #[allow(clippy::too_many_arguments)]
     fn build(
         groups: &[CompletedArchiveGroup],
         collapsed_groups: &HashSet<String>,
-        selected_task_id: Option<Uuid>,
+        primary_selected_task_id: Option<Uuid>,
+        selected_task_ids: &HashSet<Uuid>,
+        expanded_note_ids: Option<&HashSet<Uuid>>,
         header_h: f32,
         unselected_h: f32,
         selected_h: f32,
@@ -1794,15 +1873,17 @@ impl ArchiveVirtualIndex {
             let (row_count, selected_positions, height) = if collapsed {
                 (1usize, Vec::new(), header_h)
             } else {
-                let selected_positions: Vec<usize> = match selected_task_id {
-                    Some(sel_id) => group
-                        .tasks
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, row)| (row.task_id == sel_id).then_some(i))
-                        .collect(),
-                    None => Vec::new(),
-                };
+                let selected_positions: Vec<usize> = group
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, row)| {
+                        let is_tall = primary_selected_task_id == Some(row.task_id)
+                            || selected_task_ids.contains(&row.task_id)
+                            || expanded_note_ids.is_some_and(|set| set.contains(&row.task_id));
+                        is_tall.then_some(i)
+                    })
+                    .collect();
                 let task_count = group.tasks.len();
                 let sel_count = selected_positions.len();
                 let h = header_h
@@ -1943,10 +2024,13 @@ pub fn compute_archive_virtual_slice(
     selected_h: f32,
     overscan: usize,
 ) -> ArchiveVirtualSlice {
+    let empty_selected = HashSet::new();
     let index = ArchiveVirtualIndex::build(
         groups,
         collapsed_groups,
         selected_task_id,
+        &empty_selected,
+        None,
         header_h,
         unselected_h,
         selected_h,
@@ -1965,6 +2049,10 @@ pub fn compute_archive_virtual_slice(
 /// - Viewport-virtualized list supporting 5,000+ archived records at O(1) per-frame cost;
 /// - Unified status circle reopening (`ReopenTask`), row selection (`SelectTask`), and right-click
 ///   context menu events (`OpenContextMenu { task_id, point }`).
+///
+/// Preserved verbatim for backwards compatibility; callers integrating `OPT-23` multi-selection
+/// (`ClickModifiers` + `&HashSet<Uuid>`) and `OPT-24` inline note expand/URL pills should prefer
+/// [`render_completed_archive_stage_with_options`].
 pub fn render_completed_archive_stage(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -1973,6 +2061,38 @@ pub fn render_completed_archive_stage(
     state: &mut CompletedArchiveState,
     context_menu: Option<&ContextMenuState>,
 ) -> Vec<CompletedArchiveAction> {
+    let empty_selected = HashSet::new();
+    render_completed_archive_stage_with_options(
+        ui,
+        palette,
+        snapshot,
+        selected_task_id,
+        &empty_selected,
+        None,
+        state,
+        context_menu,
+    )
+    .into_iter()
+    .filter_map(CompletedArchiveStageAction::into_legacy)
+    .collect()
+}
+
+/// Upgraded Completed Archive main stage renderer (`OPT-23` + `OPT-24`):
+/// - Highlights multi-selected rows from `selected_task_ids` and emits [`ClickModifiers`] on click
+///   so archive tasks support `Ctrl/Cmd+Click`, `Shift+Click`, and batch inspector operations;
+/// - Integrates [`crate::note_links`] note expand/collapse icon button (`note_expand_toggle_button`)
+///   and inline multiline note reading card with clickable `🔗` URL hyperlink capsules.
+#[allow(clippy::too_many_arguments)]
+pub fn render_completed_archive_stage_with_options(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    snapshot: &CompletedArchiveSnapshot,
+    primary_selected_task_id: Option<Uuid>,
+    selected_task_ids: &HashSet<Uuid>,
+    expanded_notes: Option<&mut ExpandedNotesState>,
+    state: &mut CompletedArchiveState,
+    context_menu: Option<&ContextMenuState>,
+) -> Vec<CompletedArchiveStageAction> {
     let accent = completed_archive_accent(palette.is_dark);
     let mut actions = Vec::new();
 
@@ -1984,7 +2104,9 @@ pub fn render_completed_archive_stage(
             palette,
             accent,
             snapshot,
-            selected_task_id,
+            primary_selected_task_id,
+            selected_task_ids,
+            expanded_notes,
             state,
             context_menu,
             &mut actions,
@@ -2000,7 +2122,7 @@ fn render_archive_header(
     accent: Color,
     snapshot: &CompletedArchiveSnapshot,
     state: &mut CompletedArchiveState,
-    actions: &mut Vec<CompletedArchiveAction>,
+    actions: &mut Vec<CompletedArchiveStageAction>,
 ) {
     let has_filter = !state.filter_query.trim().is_empty();
     let summary_text = if has_filter {
@@ -2087,7 +2209,7 @@ fn render_archive_header(
                                 {
                                     state.scope = scope;
                                     state.reset_scroll();
-                                    actions.push(CompletedArchiveAction::ScopeChanged(scope));
+                                    actions.push(CompletedArchiveStageAction::ScopeChanged(scope));
                                 }
                             }
                         });
@@ -2106,7 +2228,7 @@ fn render_archive_header(
                     });
                     if state.filter_query != prev_query {
                         state.reset_scroll();
-                        actions.push(CompletedArchiveAction::FilterQueryChanged(
+                        actions.push(CompletedArchiveStageAction::FilterQueryChanged(
                             state.filter_query.clone(),
                         ));
                     }
@@ -2134,7 +2256,7 @@ fn render_archive_header(
                             .clicked()
                     {
                         state.expand_all_groups();
-                        actions.push(CompletedArchiveAction::ExpandAllGroups);
+                        actions.push(CompletedArchiveStageAction::ExpandAllGroups);
                     }
                     if !all_collapsed
                         && ui
@@ -2147,7 +2269,7 @@ fn render_archive_header(
                         state.collapse_all_groups(
                             snapshot.groups.iter().map(|g| g.group_id.clone()),
                         );
-                        actions.push(CompletedArchiveAction::CollapseAllGroups);
+                        actions.push(CompletedArchiveStageAction::CollapseAllGroups);
                     }
                 });
             }
@@ -2213,10 +2335,12 @@ fn render_archive_virtual_list(
     palette: &Palette,
     accent: Color,
     snapshot: &CompletedArchiveSnapshot,
-    selected_task_id: Option<Uuid>,
+    primary_selected_task_id: Option<Uuid>,
+    selected_task_ids: &HashSet<Uuid>,
+    expanded_notes: Option<&mut ExpandedNotesState>,
     state: &mut CompletedArchiveState,
     context_menu: Option<&ContextMenuState>,
-    actions: &mut Vec<CompletedArchiveAction>,
+    actions: &mut Vec<CompletedArchiveStageAction>,
 ) {
     if snapshot.groups.is_empty() {
         state.last_total_rows = 0;
@@ -2242,10 +2366,15 @@ fn render_archive_virtual_list(
         0.0
     };
 
+    let expanded_note_ids = expanded_notes
+        .as_deref()
+        .map(ExpandedNotesState::expanded_ids);
     let virtual_index = ArchiveVirtualIndex::build(
         &snapshot.groups,
         &state.collapsed_groups,
-        selected_task_id,
+        primary_selected_task_id,
+        selected_task_ids,
+        expanded_note_ids,
         state.header_slot_h.max(28.0),
         state.unselected_row_h.max(36.0),
         state.selected_row_h.max(64.0),
@@ -2257,6 +2386,8 @@ fn render_archive_virtual_list(
     let mut measured_selected_h: Option<f32> = None;
     let mut rendered_range = 0..0;
     let mut toggled_groups: Vec<String> = Vec::new();
+    let mut toggled_notes: Vec<Uuid> = Vec::new();
+    let is_multi_select_active = selected_task_ids.len() > 1;
 
     let (content_rect, viewport_resp) = ui.column().fill().children_with_response(|ui| {
         ui.key(("completed_archive_scroll", state.scroll_epoch), |ui| {
@@ -2316,28 +2447,42 @@ fn render_archive_virtual_list(
                             } else {
                                 let row_in_group = local_row - 1;
                                 let row = &group.tasks[row_in_group];
-                                let selected = selected_task_id == Some(row.task_id);
+                                let is_primary = primary_selected_task_id == Some(row.task_id);
+                                let is_selected =
+                                    is_primary || selected_task_ids.contains(&row.task_id);
+                                let is_multi_selected = is_selected && is_multi_select_active;
+                                let is_note_expanded =
+                                    expanded_note_ids.is_some_and(|set| set.contains(&row.task_id));
                                 let next_row = group.tasks.get(row_in_group + 1);
                                 let next_is_task = next_row.is_some();
-                                let next_is_selected =
-                                    next_row.is_some_and(|n| selected_task_id == Some(n.task_id));
+                                let next_is_selected = next_row.is_some_and(|n| {
+                                    primary_selected_task_id == Some(n.task_id)
+                                        || selected_task_ids.contains(&n.task_id)
+                                });
 
                                 let resp = ui.key(
                                     ("archive_task_row", &group.group_id, row.task_id),
                                     |ui| {
                                         let (_, slot_resp) =
                                             ui.column().w_fill().children_with_response(|ui| {
-                                                render_archive_task_row(
+                                                let note_toggled = render_archive_task_row(
                                                     ui,
                                                     palette,
                                                     accent,
                                                     row,
-                                                    selected,
+                                                    is_primary,
+                                                    is_selected,
+                                                    is_multi_selected,
+                                                    is_note_expanded,
                                                     snapshot.today,
                                                     context_menu,
                                                     actions,
                                                 );
-                                                if !selected && next_is_task && !next_is_selected {
+                                                if note_toggled {
+                                                    toggled_notes.push(row.task_id);
+                                                }
+                                                if !is_selected && next_is_task && !next_is_selected
+                                                {
                                                     ui.row().w_fill().px(14).children(|ui| {
                                                         ui.container(
                                                             Style::default()
@@ -2354,10 +2499,10 @@ fn render_archive_virtual_list(
                                     },
                                 );
                                 let h = resp.rect().h;
-                                if h.is_finite() && h > 10.0 {
-                                    if selected && (54.0..=260.0).contains(&h) {
+                                if h.is_finite() && h > 10.0 && !is_note_expanded {
+                                    if is_selected && (54.0..=260.0).contains(&h) {
                                         measured_selected_h = Some(h);
-                                    } else if !selected && (24.0..=140.0).contains(&h) {
+                                    } else if !is_selected && (24.0..=140.0).contains(&h) {
                                         measured_unselected_h = Some(h);
                                     }
                                 }
@@ -2376,7 +2521,12 @@ fn render_archive_virtual_list(
 
     for group_id in toggled_groups {
         state.toggle_group_collapsed(&group_id);
-        actions.push(CompletedArchiveAction::ToggleGroupCollapsed(group_id));
+        actions.push(CompletedArchiveStageAction::ToggleGroupCollapsed(group_id));
+    }
+    if let Some(notes_state) = expanded_notes {
+        for task_id in toggled_notes {
+            notes_state.toggle(task_id);
+        }
     }
 
     state.viewport_rect = viewport_resp.rect();
@@ -2480,17 +2630,29 @@ fn render_archive_task_row(
     palette: &Palette,
     accent: Color,
     row: &CompletedArchiveRow,
-    selected: bool,
+    is_primary: bool,
+    is_selected: bool,
+    is_multi_selected: bool,
+    is_note_expanded: bool,
     today: NaiveDate,
     context_menu: Option<&ContextMenuState>,
-    actions: &mut Vec<CompletedArchiveAction>,
-) {
+    actions: &mut Vec<CompletedArchiveStageAction>,
+) -> bool {
     let time_label = format_archive_timestamp(row.closed_at_local, today, row.lifecycle_status);
     let is_dropped = row.lifecycle_status == TaskLifecycleStatus::Dropped;
+    let note_text = row.note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let has_note = note_text.is_some();
     let note_preview = first_note_line(row.note.as_deref());
-    let mut row_action: Option<CompletedArchiveAction> = None;
+    let mut row_action: Option<CompletedArchiveStageAction> = None;
+    let mut note_toggled = false;
+    let mut child_interacted = false;
 
-    let (_, resp) = if selected {
+    let multi_select_border =
+        palette
+            .toolbar_active_fg
+            .alpha(if palette.is_dark { 0.45 } else { 0.32 });
+
+    let (_, resp) = if is_primary && !is_multi_selected {
         ui.column()
             .w_fill()
             .px(14)
@@ -2499,7 +2661,7 @@ fn render_archive_task_row(
             .bg(palette.selected_card_bg)
             .rounded(10)
             .children_with_response(|ui| {
-                // Row 1: status circle, title, dropped badge, exact timestamp
+                // Row 1: status circle, title, dropped badge, note toggle icon, exact timestamp
                 ui.row().w_fill().gap(10).items_center().children(|ui| {
                     if ui.key(("archive_circle", row.task_id), |ui| {
                         completion_circle_button_with_spec(
@@ -2511,7 +2673,8 @@ fn render_archive_task_row(
                         )
                         .0
                     }) {
-                        row_action = Some(CompletedArchiveAction::ReopenTask(row.task_id));
+                        row_action = Some(CompletedArchiveStageAction::ReopenTask(row.task_id));
+                        child_interacted = true;
                     }
 
                     ui.text(&row.title)
@@ -2523,6 +2686,27 @@ fn render_archive_task_row(
 
                     if is_dropped {
                         render_dropped_micro_badge(ui, palette);
+                    }
+
+                    if has_note {
+                        let (toggled, _) = note_expand_toggle_button(
+                            ui,
+                            palette,
+                            row.task_id,
+                            true,
+                            is_note_expanded,
+                            true,
+                            false,
+                        );
+                        if toggled {
+                            note_toggled = true;
+                            child_interacted = true;
+                            if row_action.is_none() {
+                                row_action = Some(CompletedArchiveStageAction::ToggleNoteExpanded(
+                                    row.task_id,
+                                ));
+                            }
+                        }
                     }
 
                     ui.row().gap(4).items_center().children(|ui| {
@@ -2556,77 +2740,213 @@ fn render_archive_task_row(
                         });
                 }
 
-                // Row 3: optional note preview
-                if let Some(line) = note_preview {
-                    ui.row().w_fill().pl(32).items_center().children(|ui| {
-                        ui.text(line)
-                            .text_size(12)
-                            .text_color(palette.selected_meta_fg)
-                            .truncate();
-                    });
+                // Row 3: full inline expanded note reading card OR compact 1-line preview + URL pills
+                if is_note_expanded
+                    && let Some(full_note) = row.note.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let card = render_inline_expanded_note_card_with_palette(
+                        ui,
+                        palette,
+                        row.task_id,
+                        full_note,
+                        true,
+                        32.0,
+                        false,
+                    );
+                    if card.card_response.clicked()
+                        || card.control_responses.iter().any(Response::clicked)
+                    {
+                        child_interacted = true;
+                    }
+                    if let Some(card_act) = card.action {
+                        child_interacted = true;
+                        match card_act {
+                            ExpandedNoteCardAction::OpenUrl(url) => {
+                                row_action = Some(CompletedArchiveStageAction::OpenNoteUrl {
+                                    task_id: row.task_id,
+                                    url,
+                                });
+                            }
+                            ExpandedNoteCardAction::Collapse(_) => {
+                                note_toggled = true;
+                                row_action = Some(CompletedArchiveStageAction::ToggleNoteExpanded(
+                                    row.task_id,
+                                ));
+                            }
+                            ExpandedNoteCardAction::EditNote(_) => {
+                                row_action =
+                                    Some(CompletedArchiveStageAction::EditTaskNote(row.task_id));
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(line) = note_preview {
+                        ui.row().w_fill().pl(32).items_center().children(|ui| {
+                            ui.text(line)
+                                .text_size(12)
+                                .text_color(palette.selected_meta_fg)
+                                .truncate();
+                        });
+                    }
+                    let note_urls = extract_note_urls_from_opt(row.note.as_deref());
+                    if !note_urls.is_empty() {
+                        ui.row().w_fill().pl(32).children(|ui| {
+                            let pills = render_note_link_pills_with_palette(
+                                ui,
+                                palette,
+                                ("archive_selected_links", row.task_id),
+                                &note_urls,
+                                true,
+                                false,
+                            );
+                            if let Some(url) = pills.clicked_url {
+                                child_interacted = true;
+                                if row_action.is_none() {
+                                    row_action = Some(CompletedArchiveStageAction::OpenNoteUrl {
+                                        task_id: row.task_id,
+                                        url,
+                                    });
+                                }
+                            }
+                        });
+                    }
                 }
             })
     } else {
-        ui.row()
+        ui.column()
             .w_fill()
             .px(14)
             .py(9)
-            .gap(10)
-            .items_center()
+            .gap(4)
             .rounded(8)
-            .hover(|h| h.bg(palette.row_hover))
+            .when(is_selected, |s| s.bg(palette.selected_card_bg))
+            .when(is_multi_selected, |s| s.border(1, multi_select_border))
+            .when(!is_selected, |s| s.hover(|h| h.bg(palette.row_hover)))
             .children_with_response(|ui| {
-                if ui.key(("archive_circle", row.task_id), |ui| {
-                    completion_circle_button_with_spec(
-                        ui,
-                        ("archive", row.task_id),
-                        &row.title,
-                        row.status_circle_spec(),
-                        palette,
-                    )
-                    .0
-                }) {
-                    row_action = Some(CompletedArchiveAction::ReopenTask(row.task_id));
-                }
+                ui.row().w_fill().gap(10).items_center().children(|ui| {
+                    if ui.key(("archive_circle", row.task_id), |ui| {
+                        completion_circle_button_with_spec(
+                            ui,
+                            ("archive", row.task_id),
+                            &row.title,
+                            row.status_circle_spec(),
+                            palette,
+                        )
+                        .0
+                    }) {
+                        row_action = Some(CompletedArchiveStageAction::ReopenTask(row.task_id));
+                        child_interacted = true;
+                    }
 
-                // Center title + metadata line (project capsule & tags)
-                ui.column().w_fill().gap(3).children(|ui| {
-                    ui.text(&row.title)
-                        .text_size(13.5)
-                        .font_medium()
-                        .text_color(if is_dropped {
-                            palette.text_muted
-                        } else {
-                            palette.text_primary
-                        })
-                        .truncate();
+                    // Center title + metadata line (project capsule & tags)
+                    ui.column().w_fill().gap(3).children(|ui| {
+                        ui.text(&row.title)
+                            .text_size(13.5)
+                            .font_medium()
+                            .text_color(if is_selected {
+                                palette.selected_card_fg
+                            } else if is_dropped {
+                                palette.text_muted
+                            } else {
+                                palette.text_primary
+                            })
+                            .truncate();
 
-                    if row.project_path.is_some() || !row.tag_titles.is_empty() {
-                        ui.row().w_fill().gap(5).items_center().children(|ui| {
-                            if let Some(project) = row.project_path.as_deref() {
-                                render_project_micro_capsule(ui, palette, project, false);
+                        if row.project_path.is_some() || !row.tag_titles.is_empty() {
+                            ui.row().w_fill().gap(5).items_center().children(|ui| {
+                                if let Some(project) = row.project_path.as_deref() {
+                                    render_project_micro_capsule(ui, palette, project, is_selected);
+                                }
+                                render_tag_capsules(ui, palette, &row.tag_titles, is_selected);
+                            });
+                        }
+                    });
+
+                    // Trailing note toggle icon + status micro-badge + completion timestamp
+                    ui.row().gap(6).items_center().children(|ui| {
+                        if has_note {
+                            let (toggled, _) = note_expand_toggle_button(
+                                ui,
+                                palette,
+                                row.task_id,
+                                true,
+                                is_note_expanded,
+                                is_selected,
+                                false,
+                            );
+                            if toggled {
+                                note_toggled = true;
+                                child_interacted = true;
+                                if row_action.is_none() {
+                                    row_action =
+                                        Some(CompletedArchiveStageAction::ToggleNoteExpanded(
+                                            row.task_id,
+                                        ));
+                                }
                             }
-                            render_tag_capsules(ui, palette, &row.tag_titles, false);
-                        });
-                    }
+                        }
+                        if is_dropped {
+                            render_dropped_micro_badge(ui, palette);
+                        }
+                        ui.text(&time_label)
+                            .text_size(11.5)
+                            .font_medium()
+                            .text_color(if is_dropped {
+                                if is_selected {
+                                    palette.selected_meta_fg
+                                } else {
+                                    palette.text_muted
+                                }
+                            } else if row.closed_at_local.date() == today {
+                                accent
+                            } else if is_selected {
+                                palette.selected_meta_fg
+                            } else {
+                                palette.text_muted
+                            });
+                    });
                 });
 
-                // Trailing status micro-badge + completion timestamp
-                ui.row().gap(6).items_center().children(|ui| {
-                    if is_dropped {
-                        render_dropped_micro_badge(ui, palette);
+                // Inline expanded multiline note reading card + clickable URL capsules (`OPT-08` / `OPT-24`)
+                if is_note_expanded
+                    && let Some(full_note) = row.note.as_deref().filter(|s| !s.trim().is_empty())
+                {
+                    let card = render_inline_expanded_note_card_with_palette(
+                        ui,
+                        palette,
+                        row.task_id,
+                        full_note,
+                        is_selected,
+                        32.0,
+                        false,
+                    );
+                    if card.card_response.clicked()
+                        || card.control_responses.iter().any(Response::clicked)
+                    {
+                        child_interacted = true;
                     }
-                    ui.text(&time_label)
-                        .text_size(11.5)
-                        .font_medium()
-                        .text_color(if is_dropped {
-                            palette.text_muted
-                        } else if row.closed_at_local.date() == today {
-                            accent
-                        } else {
-                            palette.text_muted
-                        });
-                });
+                    if let Some(card_act) = card.action {
+                        child_interacted = true;
+                        match card_act {
+                            ExpandedNoteCardAction::OpenUrl(url) => {
+                                row_action = Some(CompletedArchiveStageAction::OpenNoteUrl {
+                                    task_id: row.task_id,
+                                    url,
+                                });
+                            }
+                            ExpandedNoteCardAction::Collapse(_) => {
+                                note_toggled = true;
+                                row_action = Some(CompletedArchiveStageAction::ToggleNoteExpanded(
+                                    row.task_id,
+                                ));
+                            }
+                            ExpandedNoteCardAction::EditNote(_) => {
+                                row_action =
+                                    Some(CompletedArchiveStageAction::EditTaskNote(row.task_id));
+                            }
+                        }
+                    }
+                }
             })
     };
 
@@ -2635,15 +2955,24 @@ fn render_archive_task_row(
     }
 
     if let Some(point) = detect_secondary_click_point(ui, &resp, context_menu, false) {
-        actions.push(CompletedArchiveAction::OpenContextMenu {
+        actions.push(CompletedArchiveStageAction::OpenContextMenu {
             task_id: row.task_id,
             point,
         });
     } else if let Some(action) = row_action {
         actions.push(action);
-    } else if resp.clicked() {
-        actions.push(CompletedArchiveAction::SelectTask(row.task_id));
+    } else if !child_interacted && resp.clicked() {
+        let modifiers = ClickModifiers {
+            ctrl_or_cmd: ui.input().command,
+            shift: ui.input().shift,
+        };
+        actions.push(CompletedArchiveStageAction::SelectTask {
+            task_id: row.task_id,
+            modifiers,
+        });
     }
+
+    note_toggled
 }
 
 fn render_project_micro_capsule(
@@ -2744,7 +3073,7 @@ fn render_archive_empty_state(
     accent: Color,
     snapshot: &CompletedArchiveSnapshot,
     state: &mut CompletedArchiveState,
-    actions: &mut Vec<CompletedArchiveAction>,
+    actions: &mut Vec<CompletedArchiveStageAction>,
 ) {
     let has_filter = !state.filter_query.trim().is_empty();
     let title = if has_filter {
@@ -2797,7 +3126,9 @@ fn render_archive_empty_state(
             {
                 state.filter_query.clear();
                 state.reset_scroll();
-                actions.push(CompletedArchiveAction::FilterQueryChanged(String::new()));
+                actions.push(CompletedArchiveStageAction::FilterQueryChanged(
+                    String::new(),
+                ));
             }
         });
 }
@@ -4207,6 +4538,463 @@ mod tests {
                 assert!(
                     !out.repaint,
                     "{name} theme at 150% DPI requested idle repaint on steady-state frame {frame_idx}"
+                );
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-23 / OPT-24: Archive Multi-Select & Inline Note Expand / URL Pills
+    // -----------------------------------------------------------------------
+
+    fn make_closed_task(
+        title: &str,
+        status: TaskLifecycleStatus,
+        closed_rfc3339: &str,
+        project_title: Option<&str>,
+        tags: &[&str],
+        note: Option<&str>,
+    ) -> TaskItemView {
+        let ts = UtcTimestamp::parse(closed_rfc3339).expect("valid rfc3339");
+        let mut item = make_task_item(
+            Uuid::new_v4(),
+            title,
+            status,
+            Some(ts.clone()),
+            ts,
+            project_title,
+            tags,
+        );
+        item.task.note = note.map(str::to_string);
+        item
+    }
+
+    #[test]
+    fn visible_archive_task_ids_respects_group_collapse_and_order() {
+        use super::{CompletedBucketKey, visible_archive_task_ids};
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let tasks = vec![
+            make_closed_task(
+                "今天归档 A",
+                TaskLifecycleStatus::Completed,
+                "2026-12-08T10:00:00.000Z",
+                None,
+                &[],
+                None,
+            ),
+            make_closed_task(
+                "昨天归档 B",
+                TaskLifecycleStatus::Completed,
+                "2026-12-07T15:00:00.000Z",
+                None,
+                &[],
+                None,
+            ),
+        ];
+        let snap = build_completed_archive_snapshot_in_tz(
+            &tasks,
+            today,
+            CompletedArchiveScope::CompletedOnly,
+            "",
+            &HashMap::new(),
+            &Utc,
+        );
+        let mut state = CompletedArchiveState::new();
+        let all_ids = visible_archive_task_ids(&snap, &state);
+        assert_eq!(all_ids, vec![tasks[0].task.id, tasks[1].task.id]);
+
+        state.toggle_group_collapsed(&CompletedBucketKey::Today.group_id());
+        let after_collapse = visible_archive_task_ids(&snap, &state);
+        assert_eq!(after_collapse, vec![tasks[1].task.id]);
+    }
+
+    #[test]
+    fn offscreen_archive_ctrl_and_shift_multi_select_modifiers_and_highlight() {
+        use crate::multi_select::{ClickModifiers, MultiSelectState};
+        use crate::note_links::ExpandedNotesState;
+
+        use super::{
+            CompletedArchiveStageAction, render_completed_archive_stage_with_options,
+            visible_archive_task_ids,
+        };
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let tasks = vec![
+            make_closed_task(
+                "归档多选任务一",
+                TaskLifecycleStatus::Completed,
+                "2026-12-08T14:00:00.000Z",
+                Some("核心项目"),
+                &["文档"],
+                None,
+            ),
+            make_closed_task(
+                "归档多选任务二",
+                TaskLifecycleStatus::Completed,
+                "2026-12-08T12:00:00.000Z",
+                Some("核心项目"),
+                &[],
+                None,
+            ),
+            make_closed_task(
+                "归档多选任务三",
+                TaskLifecycleStatus::Completed,
+                "2026-12-08T10:00:00.000Z",
+                Some("核心项目"),
+                &[],
+                None,
+            ),
+        ];
+        let (id0, id1, id2) = (tasks[0].task.id, tasks[1].task.id, tasks[2].task.id);
+        let snapshot = build_completed_archive_snapshot_in_tz(
+            &tasks,
+            today,
+            CompletedArchiveScope::CompletedOnly,
+            "",
+            &HashMap::new(),
+            &Utc,
+        );
+
+        struct ArchiveMultiSelectHarness {
+            snapshot: CompletedArchiveSnapshot,
+            state: CompletedArchiveState,
+            multi: MultiSelectState,
+            expanded_notes: ExpandedNotesState,
+            actions: Vec<CompletedArchiveStageAction>,
+        }
+
+        impl App for ArchiveMultiSelectHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let palette = Palette::from_theme(&ui.theme());
+                let emitted = render_completed_archive_stage_with_options(
+                    ui,
+                    &palette,
+                    &self.snapshot,
+                    self.multi.primary_id(),
+                    self.multi.selected_set(),
+                    Some(&mut self.expanded_notes),
+                    &mut self.state,
+                    None,
+                );
+                let visible = visible_archive_task_ids(&self.snapshot, &self.state);
+                for act in emitted {
+                    if let CompletedArchiveStageAction::SelectTask { task_id, modifiers } = act {
+                        self.multi.handle_click(task_id, &visible, modifiers);
+                    }
+                    self.actions.push(act);
+                }
+            }
+        }
+
+        let click_text_with_mods = |ctx: &mut Context,
+                                    target: &mut Offscreen,
+                                    app: &mut ArchiveMultiSelectHarness,
+                                    text: &str,
+                                    command: bool,
+                                    shift: bool| {
+            let tree = ctx.accessibility();
+            let bounds = tree
+                .nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some(text))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("expected archive text '{text}'"));
+            let pt = (
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ctx.input.command = command;
+            ctx.input.shift = shift;
+            ctx.input.pointer = Some(pt);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.released = false;
+            ctx.input.command = false;
+            ctx.input.shift = false;
+            ctx.input.pointer = None;
+            assert!(ctx.frame(target, app).drawn);
+        };
+
+        let mut app = ArchiveMultiSelectHarness {
+            snapshot,
+            state: CompletedArchiveState::new(),
+            multi: MultiSelectState::new(),
+            expanded_notes: ExpandedNotesState::new(),
+            actions: Vec::new(),
+        };
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(920.0, 560.0, 1.0).unwrap();
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+
+        // Plain click row 0
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "归档多选任务一",
+            false,
+            false,
+        );
+        assert_eq!(app.multi.selected_ids(), &[id0]);
+        assert!(matches!(
+            app.actions.last(),
+            Some(CompletedArchiveStageAction::SelectTask {
+                task_id,
+                modifiers,
+            }) if *task_id == id0 && *modifiers == ClickModifiers::plain()
+        ));
+
+        // Ctrl+Click row 2 -> discrete multi-select {id0, id2}
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "归档多选任务三",
+            true,
+            false,
+        );
+        assert_eq!(app.multi.len(), 2);
+        assert!(app.multi.is_selected(id0) && app.multi.is_selected(id2));
+        assert!(matches!(
+            app.actions.last(),
+            Some(CompletedArchiveStageAction::SelectTask {
+                task_id,
+                modifiers,
+            }) if *task_id == id2 && *modifiers == ClickModifiers::ctrl()
+        ));
+
+        // Plain click row 0 then Shift+Click row 2 -> contiguous range {id0, id1, id2}
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "归档多选任务一",
+            false,
+            false,
+        );
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "归档多选任务三",
+            false,
+            true,
+        );
+        assert_eq!(app.multi.len(), 3);
+        assert!(
+            app.multi.is_selected(id0) && app.multi.is_selected(id1) && app.multi.is_selected(id2)
+        );
+        assert!(matches!(
+            app.actions.last(),
+            Some(CompletedArchiveStageAction::SelectTask {
+                task_id,
+                modifiers,
+            }) if *task_id == id2 && *modifiers == ClickModifiers::shift()
+        ));
+    }
+
+    #[test]
+    fn offscreen_archive_note_expand_toggle_and_url_pill_click() {
+        use crate::note_links::ExpandedNotesState;
+
+        use super::{CompletedArchiveStageAction, render_completed_archive_stage_with_options};
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let note_body = "第一行会议纪要摘要\n第二行参考文档：https://www.omnigroup.com/omnifocus/";
+        let tasks = vec![make_closed_task(
+            "带链接的已完成任务",
+            TaskLifecycleStatus::Completed,
+            "2026-12-08T11:30:00.000Z",
+            Some("产品调研"),
+            &["参考"],
+            Some(note_body),
+        )];
+        let task_id = tasks[0].task.id;
+        let snapshot = build_completed_archive_snapshot_in_tz(
+            &tasks,
+            today,
+            CompletedArchiveScope::CompletedOnly,
+            "",
+            &HashMap::new(),
+            &Utc,
+        );
+
+        struct ArchiveNoteHarness {
+            snapshot: CompletedArchiveSnapshot,
+            state: CompletedArchiveState,
+            selected_set: HashSet<Uuid>,
+            expanded_notes: ExpandedNotesState,
+            actions: Vec<CompletedArchiveStageAction>,
+        }
+
+        impl App for ArchiveNoteHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let palette = Palette::from_theme(&ui.theme());
+                let emitted = render_completed_archive_stage_with_options(
+                    ui,
+                    &palette,
+                    &self.snapshot,
+                    None,
+                    &self.selected_set,
+                    Some(&mut self.expanded_notes),
+                    &mut self.state,
+                    None,
+                );
+                self.actions.extend(emitted);
+            }
+        }
+
+        let mut app = ArchiveNoteHarness {
+            snapshot,
+            state: CompletedArchiveState::new(),
+            selected_set: HashSet::new(),
+            expanded_notes: ExpandedNotesState::new(),
+            actions: Vec::new(),
+        };
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(920.0, 560.0, 1.0).unwrap();
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+
+        // Click note indicator icon button to expand inline multiline note reading card
+        let toggle_bounds = find_node_bounds(&ctx, Role::Button, "展开行内备注")
+            .expect("archive row with note must render expand note icon button");
+        click_bounds(&mut ctx, &mut target, &mut app, toggle_bounds);
+        assert!(app.expanded_notes.is_expanded(task_id));
+        assert!(
+            app.actions
+                .contains(&CompletedArchiveStageAction::ToggleNoteExpanded(task_id))
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, CompletedArchiveStageAction::SelectTask { .. })),
+            "clicking note expand button must not bubble row selection"
+        );
+        assert!(has_text(&ctx, "第一行会议纪要摘要"));
+
+        // Click the rendered URL hyperlink capsule inside the expanded note card
+        let link_bounds = {
+            let tree = ctx.accessibility();
+            tree.nodes
+                .iter()
+                .find(|(_, n)| {
+                    n.role() == Role::Link
+                        && n.value() == Some("https://www.omnigroup.com/omnifocus/")
+                })
+                .and_then(|(_, n)| n.bounds())
+                .expect("expected clickable URL pill inside expanded archive note card")
+        };
+        click_bounds(&mut ctx, &mut target, &mut app, link_bounds);
+        assert!(
+            app.actions
+                .contains(&CompletedArchiveStageAction::OpenNoteUrl {
+                    task_id,
+                    url: "https://www.omnigroup.com/omnifocus/".to_string(),
+                })
+        );
+
+        // Click「收起」button to collapse the inline note card
+        let collapse_bounds =
+            find_node_bounds(&ctx, Role::Button, "收起备注").expect("collapse button");
+        click_bounds(&mut ctx, &mut target, &mut app, collapse_bounds);
+        assert!(!app.expanded_notes.is_expanded(task_id));
+    }
+
+    #[test]
+    fn offscreen_archive_multi_select_and_expanded_note_150_dpi_light_dark_steady_state() {
+        use crate::note_links::ExpandedNotesState;
+
+        use super::render_completed_archive_stage_with_options;
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 8).unwrap();
+        let tasks = vec![
+            make_closed_task(
+                "150% DPI 归档多选项 A",
+                TaskLifecycleStatus::Completed,
+                "2026-12-08T15:00:00.000Z",
+                Some("稳态工程"),
+                &["验证"],
+                Some("多行备注首行\n参考：https://example.com/archive"),
+            ),
+            make_closed_task(
+                "150% DPI 归档多选项 B",
+                TaskLifecycleStatus::Completed,
+                "2026-12-08T13:00:00.000Z",
+                Some("稳态工程"),
+                &[],
+                None,
+            ),
+        ];
+        let mut selected_set = HashSet::new();
+        selected_set.insert(tasks[0].task.id);
+        selected_set.insert(tasks[1].task.id);
+        let mut expanded_notes = ExpandedNotesState::new();
+        expanded_notes.expand(tasks[0].task.id);
+
+        let snapshot = build_completed_archive_snapshot_in_tz(
+            &tasks,
+            today,
+            CompletedArchiveScope::CompletedOnly,
+            "",
+            &HashMap::new(),
+            &Utc,
+        );
+
+        struct SteadyArchiveHarness {
+            snapshot: CompletedArchiveSnapshot,
+            primary: Option<Uuid>,
+            selected_set: HashSet<Uuid>,
+            expanded_notes: ExpandedNotesState,
+            state: CompletedArchiveState,
+        }
+
+        impl App for SteadyArchiveHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let palette = Palette::from_theme(&ui.theme());
+                let _ = render_completed_archive_stage_with_options(
+                    ui,
+                    &palette,
+                    &self.snapshot,
+                    self.primary,
+                    &self.selected_set,
+                    Some(&mut self.expanded_notes),
+                    &mut self.state,
+                    None,
+                );
+            }
+        }
+
+        for (theme_name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let mut app = SteadyArchiveHarness {
+                snapshot: snapshot.clone(),
+                primary: Some(tasks[0].task.id),
+                selected_set: selected_set.clone(),
+                expanded_notes: expanded_notes.clone(),
+                state: CompletedArchiveState::new(),
+            };
+            let mut ctx = headless_context(theme);
+            let mut target = Offscreen::new(1020.0, 680.0, 1.5).unwrap();
+            for _ in 0..4 {
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+            }
+            assert!(has_text(&ctx, "150% DPI 归档多选项 A"));
+            assert!(has_text(&ctx, "多行备注首行"));
+
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(
+                    !out.repaint,
+                    "{theme_name} 150% DPI archive multi-select+note steady-state frame #{frame_idx} must keep repaint == false"
                 );
             }
         }

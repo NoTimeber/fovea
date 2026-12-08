@@ -5,11 +5,12 @@
 //! projects, tags, and tasks, UTF-8 safe match snippet extraction, and viewport-culled virtual
 //! scrolling for multi-thousand-item result sets.
 
+use std::collections::HashSet;
 use std::ops::Range;
 
 use chrono::{Datelike, NaiveDateTime};
 use cpui::accesskit::Role;
-use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Style, Ui};
+use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Response, Style, Ui};
 use fovea_core::{
     FloatingLocalDateTime, ProjectStatus, ProjectSummary, ProjectType, TagStatus, TagSummary,
     TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
@@ -17,6 +18,12 @@ use fovea_core::{
 use uuid::Uuid;
 
 use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
+use crate::multi_select::ClickModifiers;
+use crate::note_links::{
+    ExpandedNoteCardAction, ExpandedNotesState, extract_note_urls_from_opt,
+    note_expand_toggle_button, render_inline_expanded_note_card_with_palette,
+    render_note_link_pills_with_palette,
+};
 use crate::theme::{
     Palette, format_compact_schedule, project_status_label, project_type_short_label,
     tag_status_label,
@@ -57,6 +64,9 @@ const TASK_SELECTED_SLOT_H: f32 = 88.0;
 
 /// Estimated logical slot height for a selected blue task card with a note snippet.
 const TASK_SELECTED_WITH_SNIPPET_SLOT_H: f32 = 108.0;
+
+/// Extra estimated height added to a task hit row whose inline multiline note card is expanded.
+const TASK_EXPANDED_NOTE_EXTRA_H: f32 = 124.0;
 
 /// Scope controlling whether global search restricts matches to the active view or searches
 /// across the entire workspace (`搜索此处` vs `搜索全部内容`).
@@ -267,6 +277,88 @@ pub enum SearchUiAction {
     ToggleTaskComplete(Uuid),
     ToggleTaskFlag(Uuid),
     ContextMenuTask { task_id: Uuid, anchor: Point },
+}
+
+/// Upgraded interactive action emitted by [`render_global_search_stage_with_options`] (`OPT-23` /
+/// `OPT-24`), adding `ClickModifiers` pass-through for multi-selection, inline note
+/// expand/collapse, and clickable `🔗` URL launches.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SearchStageAction {
+    SetScope(SearchScope),
+    ClearSearch,
+    JumpToProject(Uuid),
+    JumpToTag(Uuid),
+    /// Clicked a task result row with desktop modifier keys (`plain`, `Ctrl/Cmd`, `Shift`).
+    SelectTask {
+        task_id: Uuid,
+        modifiers: ClickModifiers,
+    },
+    JumpToTaskContext(Uuid),
+    ToggleTaskComplete(Uuid),
+    ToggleTaskFlag(Uuid),
+    ContextMenuTask {
+        task_id: Uuid,
+        anchor: Point,
+    },
+    /// Clicked the task row's note icon button or expanded card's「收起」control (`OPT-08` / `OPT-24`).
+    ToggleNoteExpanded(Uuid),
+    /// Clicked the expanded note card's「编辑」control (`OPT-24`).
+    EditTaskNote(Uuid),
+    /// Clicked a validated `http://` / `https://` hyperlink capsule inside a task's note (`OPT-08`).
+    OpenNoteUrl {
+        task_id: Uuid,
+        url: String,
+    },
+}
+
+impl SearchStageAction {
+    /// Projects this upgraded action into a legacy [`SearchUiAction`] when representable.
+    pub fn into_legacy(self) -> Option<SearchUiAction> {
+        match self {
+            Self::SetScope(scope) => Some(SearchUiAction::SetScope(scope)),
+            Self::ClearSearch => Some(SearchUiAction::ClearSearch),
+            Self::JumpToProject(id) => Some(SearchUiAction::JumpToProject(id)),
+            Self::JumpToTag(id) => Some(SearchUiAction::JumpToTag(id)),
+            Self::SelectTask { task_id, .. } => Some(SearchUiAction::SelectTask(task_id)),
+            Self::JumpToTaskContext(id) => Some(SearchUiAction::JumpToTaskContext(id)),
+            Self::ToggleTaskComplete(id) => Some(SearchUiAction::ToggleTaskComplete(id)),
+            Self::ToggleTaskFlag(id) => Some(SearchUiAction::ToggleTaskFlag(id)),
+            Self::ContextMenuTask { task_id, anchor } => {
+                Some(SearchUiAction::ContextMenuTask { task_id, anchor })
+            }
+            Self::ToggleNoteExpanded(_) | Self::EditTaskNote(_) | Self::OpenNoteUrl { .. } => None,
+        }
+    }
+
+    fn from_legacy(action: SearchUiAction) -> Self {
+        match action {
+            SearchUiAction::SetScope(scope) => Self::SetScope(scope),
+            SearchUiAction::ClearSearch => Self::ClearSearch,
+            SearchUiAction::JumpToProject(id) => Self::JumpToProject(id),
+            SearchUiAction::JumpToTag(id) => Self::JumpToTag(id),
+            SearchUiAction::SelectTask(task_id) => Self::SelectTask {
+                task_id,
+                modifiers: ClickModifiers::plain(),
+            },
+            SearchUiAction::JumpToTaskContext(id) => Self::JumpToTaskContext(id),
+            SearchUiAction::ToggleTaskComplete(id) => Self::ToggleTaskComplete(id),
+            SearchUiAction::ToggleTaskFlag(id) => Self::ToggleTaskFlag(id),
+            SearchUiAction::ContextMenuTask { task_id, anchor } => {
+                Self::ContextMenuTask { task_id, anchor }
+            }
+        }
+    }
+}
+
+/// Returns all matched task IDs in visual display order, suitable for passing as `visible_order`
+/// into [`crate::multi_select::MultiSelectState`] (`Shift+Click` range selection and `Ctrl+A`)
+/// (`OPT-23`).
+pub fn visible_search_task_ids(model: &GlobalSearchViewModel) -> Vec<Uuid> {
+    model
+        .matched_tasks
+        .iter()
+        .map(|hit| hit.item.task.id)
+        .collect()
 }
 
 /// Persistent scroll & viewport-culling telemetry retained across frames for
@@ -556,7 +648,9 @@ enum SearchVirtualRow {
 
 fn build_virtual_rows(
     model: &GlobalSearchViewModel,
-    selected_task_id: Option<Uuid>,
+    primary_selected_task_id: Option<Uuid>,
+    selected_task_ids: &HashSet<Uuid>,
+    expanded_note_ids: Option<&HashSet<Uuid>>,
 ) -> (Vec<SearchVirtualRow>, Vec<f32>) {
     let capacity = model.total_hits() + 3;
     let mut rows = Vec::with_capacity(capacity);
@@ -596,14 +690,20 @@ fn build_virtual_rows(
         heights.push(SECTION_HEADER_SLOT_H);
         for (idx, hit) in model.matched_tasks.iter().enumerate() {
             rows.push(SearchVirtualRow::Task(idx));
-            let selected = selected_task_id == Some(hit.item.task.id);
+            let task_id = hit.item.task.id;
+            let selected =
+                primary_selected_task_id == Some(task_id) || selected_task_ids.contains(&task_id);
             let has_snippet = hit.matched_note_snippet.is_some();
-            let h = match (selected, has_snippet) {
+            let note_expanded = expanded_note_ids.is_some_and(|set| set.contains(&task_id));
+            let mut h = match (selected, has_snippet) {
                 (true, true) => TASK_SELECTED_WITH_SNIPPET_SLOT_H,
                 (true, false) => TASK_SELECTED_SLOT_H,
                 (false, true) => TASK_ROW_WITH_SNIPPET_SLOT_H,
                 (false, false) => TASK_ROW_SLOT_H,
             };
+            if note_expanded {
+                h += TASK_EXPANDED_NOTE_EXTRA_H;
+            }
             heights.push(h);
         }
     }
@@ -616,6 +716,10 @@ fn build_virtual_rows(
 /// Resolves colors automatically from `ui.theme()` via Fovea's [`Palette`] so Light and Dark modes
 /// match the rest of the application seamlessly. Returns the first interactive [`SearchUiAction`]
 /// triggered on this frame, if any.
+///
+/// Preserved verbatim for backwards compatibility; callers integrating `OPT-23` multi-selection
+/// (`ClickModifiers` + `&HashSet<Uuid>`) and `OPT-24` inline note expand/URL pills should prefer
+/// [`render_global_search_stage_with_options`].
 pub fn render_global_search_stage(
     ui: &mut Ui<'_>,
     model: &GlobalSearchViewModel,
@@ -646,12 +750,78 @@ pub(crate) fn render_global_search_stage_with_palette(
     scroll_state: &mut SearchStageScrollState,
     context_menu: Option<&ContextMenuState>,
 ) -> Option<SearchUiAction> {
-    let mut action: Option<SearchUiAction> = None;
+    let empty_selected = HashSet::new();
+    render_global_search_stage_with_palette_and_options(
+        ui,
+        palette,
+        model,
+        selected_task_id,
+        &empty_selected,
+        None,
+        now_local,
+        scroll_state,
+        context_menu,
+    )
+    .and_then(SearchStageAction::into_legacy)
+}
+
+/// Upgraded global search stage renderer (`OPT-23` + `OPT-24`), deriving [`Palette`] from the
+/// active CPUI theme:
+/// - Highlights multi-selected task rows from `selected_task_ids` and emits [`ClickModifiers`] on
+///   row click so search results support `Ctrl/Cmd+Click`, `Shift+Click`, and batch editing;
+/// - Integrates [`crate::note_links`] note expand/collapse toggle buttons and inline multiline note
+///   reading cards with clickable `🔗` URL hyperlink capsules.
+#[allow(clippy::too_many_arguments)]
+pub fn render_global_search_stage_with_options(
+    ui: &mut Ui<'_>,
+    model: &GlobalSearchViewModel,
+    primary_selected_task_id: Option<Uuid>,
+    selected_task_ids: &HashSet<Uuid>,
+    expanded_notes: Option<&mut ExpandedNotesState>,
+    now_local: NaiveDateTime,
+    scroll_state: &mut SearchStageScrollState,
+    context_menu: Option<&ContextMenuState>,
+) -> Option<SearchStageAction> {
+    let theme = ui.theme();
+    let palette = Palette::from_theme(&theme);
+    render_global_search_stage_with_palette_and_options(
+        ui,
+        &palette,
+        model,
+        primary_selected_task_id,
+        selected_task_ids,
+        expanded_notes,
+        now_local,
+        scroll_state,
+        context_menu,
+    )
+}
+
+/// Upgraded global search stage renderer reusing an already-resolved [`Palette`] (`OPT-23` +
+/// `OPT-24`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_global_search_stage_with_palette_and_options(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    model: &GlobalSearchViewModel,
+    primary_selected_task_id: Option<Uuid>,
+    selected_task_ids: &HashSet<Uuid>,
+    expanded_notes: Option<&mut ExpandedNotesState>,
+    now_local: NaiveDateTime,
+    scroll_state: &mut SearchStageScrollState,
+    context_menu: Option<&ContextMenuState>,
+) -> Option<SearchStageAction> {
+    let mut action: Option<SearchStageAction> = None;
+    let mut toggled_notes: Vec<Uuid> = Vec::new();
+    let expanded_note_ids = expanded_notes
+        .as_deref()
+        .map(ExpandedNotesState::expanded_ids);
+    let is_multi_select_active = selected_task_ids.len() > 1;
 
     ui.column().fill().bg(palette.stage_bg).children(|ui| {
         // 1. Top search header with title, total hit count, segmented scope toggle, and clear CTA
         if let Some(header_action) = render_search_header(ui, palette, model) {
-            action = Some(header_action);
+            action = Some(SearchStageAction::from_legacy(header_action));
         }
 
         // Hairline header separator
@@ -664,12 +834,17 @@ pub(crate) fn render_global_search_stage_with_palette(
             if let Some(empty_action) = render_empty_search_state(ui, palette, model)
                 && action.is_none()
             {
-                action = Some(empty_action);
+                action = Some(SearchStageAction::from_legacy(empty_action));
             }
             return;
         }
 
-        let (virtual_rows, row_heights) = build_virtual_rows(model, selected_task_id);
+        let (virtual_rows, row_heights) = build_virtual_rows(
+            model,
+            primary_selected_task_id,
+            selected_task_ids,
+            expanded_note_ids,
+        );
         let (_, window_h) = ui.window_size();
         let prev_viewport = scroll_state.viewport_rect;
         let prev_content = scroll_state.content_rect;
@@ -717,7 +892,7 @@ pub(crate) fn render_global_search_stage_with_palette(
                         );
                         rendered_range = window.start_idx..window.end_idx;
 
-                        let mut inner_action: Option<SearchUiAction> = None;
+                        let mut inner_action: Option<SearchStageAction> = None;
                         let (_, content_resp) = ui
                             .column()
                             .w_fill()
@@ -752,6 +927,7 @@ pub(crate) fn render_global_search_stage_with_palette(
                                                     &model.query,
                                                     now_local,
                                                 )
+                                                .map(SearchStageAction::from_legacy)
                                             })
                                         }
                                         SearchVirtualRow::TagsHeader { count } => {
@@ -769,6 +945,7 @@ pub(crate) fn render_global_search_stage_with_palette(
                                             let hit = &model.matched_tags[tag_idx];
                                             ui.key(("search-tag", hit.tag_id), |ui| {
                                                 render_tag_hit_row(ui, palette, hit)
+                                                    .map(SearchStageAction::from_legacy)
                                             })
                                         }
                                         SearchVirtualRow::TasksHeader { count } => {
@@ -784,29 +961,39 @@ pub(crate) fn render_global_search_stage_with_palette(
                                         }
                                         SearchVirtualRow::Task(task_idx) => {
                                             let hit = &model.matched_tasks[task_idx];
-                                            let selected =
-                                                selected_task_id == Some(hit.item.task.id);
+                                            let task_id = hit.item.task.id;
+                                            let is_primary =
+                                                primary_selected_task_id == Some(task_id);
+                                            let is_selected =
+                                                is_primary || selected_task_ids.contains(&task_id);
+                                            let is_multi_selected =
+                                                is_selected && is_multi_select_active;
+                                            let is_note_expanded = expanded_note_ids
+                                                .is_some_and(|set| set.contains(&task_id));
                                             let is_last_task =
                                                 task_idx + 1 == model.matched_tasks.len();
-                                            let next_selected = !is_last_task
-                                                && selected_task_id
-                                                    == Some(
-                                                        model.matched_tasks[task_idx + 1]
-                                                            .item
-                                                            .task
-                                                            .id,
-                                                    );
-                                            ui.key(("search-task", hit.item.task.id), |ui| {
-                                                let act = render_task_hit_row(
+                                            let next_selected = !is_last_task && {
+                                                let next_id =
+                                                    model.matched_tasks[task_idx + 1].item.task.id;
+                                                primary_selected_task_id == Some(next_id)
+                                                    || selected_task_ids.contains(&next_id)
+                                            };
+                                            ui.key(("search-task", task_id), |ui| {
+                                                let (act, note_toggled) = render_task_hit_row(
                                                     ui,
                                                     palette,
                                                     hit,
                                                     &model.query,
-                                                    selected,
+                                                    is_selected,
+                                                    is_multi_selected,
+                                                    is_note_expanded,
                                                     now_local,
                                                     context_menu,
                                                 );
-                                                if !selected && !next_selected && !is_last_task {
+                                                if note_toggled {
+                                                    toggled_notes.push(task_id);
+                                                }
+                                                if !is_selected && !next_selected && !is_last_task {
                                                     ui.row().w_fill().px(14).py(1).children(|ui| {
                                                         ui.container(
                                                             Style::default()
@@ -848,6 +1035,12 @@ pub(crate) fn render_global_search_stage_with_palette(
             action = list_action;
         }
     });
+
+    if let Some(notes_state) = expanded_notes {
+        for task_id in toggled_notes {
+            notes_state.toggle(task_id);
+        }
+    }
 
     action
 }
@@ -1359,26 +1552,36 @@ fn render_tag_hit_row(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_task_hit_row(
     ui: &mut Ui<'_>,
     palette: &Palette,
     hit: &SearchTaskHit,
     query: &str,
     selected: bool,
+    is_multi_selected: bool,
+    is_note_expanded: bool,
     now_local: NaiveDateTime,
     context_menu: Option<&ContextMenuState>,
-) -> Option<SearchUiAction> {
+) -> (Option<SearchStageAction>, bool) {
     let item = &hit.item;
     let task = &item.task;
     let status = task.lifecycle_status();
     let is_closed = status != TaskLifecycleStatus::Active;
-    let mut action: Option<SearchUiAction> = None;
+    let has_note = task.note.as_deref().is_some_and(|n| !n.trim().is_empty());
+    let mut action: Option<SearchStageAction> = None;
+    let mut note_toggled = false;
+    let mut child_interacted = false;
 
     let bg = if selected {
         palette.selected_card_bg
     } else {
         palette.stage_bg
     };
+    let multi_select_border =
+        palette
+            .toolbar_active_fg
+            .alpha(if palette.is_dark { 0.45 } else { 0.32 });
 
     let (bubble_clicked, card_resp) = ui
         .column()
@@ -1388,11 +1591,12 @@ fn render_task_hit_row(
         .gap(5)
         .bg(bg)
         .rounded(8)
+        .when(is_multi_selected, |s| s.border(1, multi_select_border))
         .when(!selected, |s| s.hover(|h| h.bg(palette.row_hover)))
         .children_with_response(|ui| {
             let mut bubble = false;
 
-            // Row 1: completion circle + title + availability/next/urgency badges + context jump + flag
+            // Row 1: completion circle + title + availability/next/urgency badges + note icon + context jump + flag
             ui.row().w_fill().gap(8).items_center().children(|ui| {
                 let circle_spec = StatusCircleSpec::from_task_item(item, hit.urgency);
                 if completion_circle_button_with_spec(
@@ -1404,7 +1608,8 @@ fn render_task_hit_row(
                 )
                 .0
                 {
-                    action = Some(SearchUiAction::ToggleTaskComplete(task.id));
+                    action = Some(SearchStageAction::ToggleTaskComplete(task.id));
+                    child_interacted = true;
                 }
 
                 let title_color = if selected {
@@ -1489,6 +1694,26 @@ fn render_task_hit_row(
                     );
                 }
 
+                // Inline note expand/collapse icon button (`OPT-08` / `OPT-24`)
+                if has_note {
+                    let (toggled, _) = note_expand_toggle_button(
+                        ui,
+                        palette,
+                        task.id,
+                        true,
+                        is_note_expanded,
+                        selected,
+                        false,
+                    );
+                    if toggled {
+                        note_toggled = true;
+                        child_interacted = true;
+                        if action.is_none() {
+                            action = Some(SearchStageAction::ToggleNoteExpanded(task.id));
+                        }
+                    }
+                }
+
                 // Quick icon button: "在所属项目中打开" (or "在收件箱中打开")
                 let jump_tooltip = if hit.project_path.is_some() {
                     "在所属项目中打开"
@@ -1507,11 +1732,13 @@ fn render_task_hit_row(
                     false,
                 ) && action.is_none()
                 {
-                    action = Some(SearchUiAction::JumpToTaskContext(task.id));
+                    action = Some(SearchStageAction::JumpToTaskContext(task.id));
+                    child_interacted = true;
                 }
 
                 if flag_button(ui, palette, task, &item.effective) && action.is_none() {
-                    action = Some(SearchUiAction::ToggleTaskFlag(task.id));
+                    action = Some(SearchStageAction::ToggleTaskFlag(task.id));
+                    child_interacted = true;
                 }
             });
 
@@ -1574,9 +1801,70 @@ fn render_task_hit_row(
                     }
                 });
 
-            // Row 3: highlighted note snippet if present
-            if let Some(snippet) = hit.matched_note_snippet.as_deref() {
-                render_highlighted_snippet_row(ui, palette, snippet, query, selected);
+            // Row 3: full inline expanded note reading card OR highlighted match snippet + URL pills
+            if is_note_expanded
+                && let Some(full_note) = task.note.as_deref().filter(|n| !n.trim().is_empty())
+            {
+                let card = render_inline_expanded_note_card_with_palette(
+                    ui, palette, task.id, full_note, selected, 30.0, false,
+                );
+                if card.card_response.clicked()
+                    || card.control_responses.iter().any(Response::clicked)
+                {
+                    child_interacted = true;
+                }
+                if let Some(card_act) = card.action {
+                    child_interacted = true;
+                    match card_act {
+                        ExpandedNoteCardAction::OpenUrl(url) => {
+                            if action.is_none() {
+                                action = Some(SearchStageAction::OpenNoteUrl {
+                                    task_id: task.id,
+                                    url,
+                                });
+                            }
+                        }
+                        ExpandedNoteCardAction::Collapse(_) => {
+                            note_toggled = true;
+                            if action.is_none() {
+                                action = Some(SearchStageAction::ToggleNoteExpanded(task.id));
+                            }
+                        }
+                        ExpandedNoteCardAction::EditNote(_) => {
+                            if action.is_none() {
+                                action = Some(SearchStageAction::EditTaskNote(task.id));
+                            }
+                        }
+                    }
+                }
+            } else {
+                if let Some(snippet) = hit.matched_note_snippet.as_deref() {
+                    render_highlighted_snippet_row(ui, palette, snippet, query, selected);
+                }
+                if selected {
+                    let note_urls = extract_note_urls_from_opt(task.note.as_deref());
+                    if !note_urls.is_empty() {
+                        ui.row().w_fill().pl(30).children(|ui| {
+                            let pills = render_note_link_pills_with_palette(
+                                ui,
+                                palette,
+                                ("search_selected_links", task.id),
+                                &note_urls,
+                                true,
+                                false,
+                            );
+                            if let Some(url) = pills.clicked_url {
+                                child_interacted = true;
+                                if action.is_none() {
+                                    action = Some(SearchStageAction::OpenNoteUrl {
+                                        task_id: task.id,
+                                        url,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
             }
 
             bubble
@@ -1588,14 +1876,21 @@ fn render_task_hit_row(
     if let Some(cm) = context_menu
         && let Some(anchor) = context_menu_trigger_point(ui, &card_resp, cm, false)
     {
-        action = Some(SearchUiAction::ContextMenuTask {
+        action = Some(SearchStageAction::ContextMenuTask {
             task_id: task.id,
             anchor,
         });
-    } else if action.is_none() && (card_resp.clicked() || bubble_clicked) {
-        action = Some(SearchUiAction::SelectTask(task.id));
+    } else if action.is_none() && !child_interacted && (card_resp.clicked() || bubble_clicked) {
+        let modifiers = ClickModifiers {
+            ctrl_or_cmd: ui.input().command,
+            shift: ui.input().shift,
+        };
+        action = Some(SearchStageAction::SelectTask {
+            task_id: task.id,
+            modifiers,
+        });
     }
-    action
+    (action, note_toggled)
 }
 
 fn render_highlighted_snippet_row(
@@ -1837,6 +2132,13 @@ mod tests {
         ctx
     }
 
+    fn has_text(ctx: &Context, text: &str) -> bool {
+        let tree = ctx.accessibility();
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.value() == Some(text))
+    }
+
     fn find_button_bounds(ctx: &Context, label: &str) -> Option<AccessRect> {
         let tree = ctx.accessibility();
         tree.nodes
@@ -1845,10 +2147,10 @@ mod tests {
             .and_then(|(_, node)| node.bounds())
     }
 
-    fn click_bounds(
+    fn click_bounds<A: App>(
         ctx: &mut Context,
         target: &mut Offscreen,
-        app: &mut SearchHarness,
+        app: &mut A,
         bounds: AccessRect,
     ) {
         let center = (
@@ -2296,5 +2598,469 @@ mod tests {
             "scrolling down should advance virtual window start, got {:?}",
             harness.scroll_state.last_rendered_range
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-23 / OPT-24: Search Multi-Select & Inline Note Expand / URL Pills
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn visible_search_task_ids_and_stage_action_legacy_projection() {
+        use crate::multi_select::ClickModifiers;
+
+        use super::{SearchStageAction, visible_search_task_ids};
+
+        let hit_a = make_task_hit(
+            "搜索排序 A",
+            None,
+            Some("项目 X"),
+            &[],
+            None,
+            TaskUrgency::None,
+            TaskAvailability::Available,
+            true,
+            "搜索",
+        );
+        let hit_b = make_task_hit(
+            "搜索排序 B",
+            None,
+            None,
+            &[],
+            None,
+            TaskUrgency::None,
+            TaskAvailability::Available,
+            false,
+            "搜索",
+        );
+        let (id_a, id_b) = (hit_a.item.task.id, hit_b.item.task.id);
+        let model = GlobalSearchViewModel {
+            query: "搜索".to_string(),
+            scope: SearchScope::Everywhere,
+            current_view_label: None,
+            include_closed: false,
+            matched_projects: Vec::new(),
+            matched_tags: Vec::new(),
+            matched_tasks: vec![hit_a, hit_b],
+        };
+        assert_eq!(visible_search_task_ids(&model), vec![id_a, id_b]);
+
+        assert_eq!(
+            SearchStageAction::SelectTask {
+                task_id: id_a,
+                modifiers: ClickModifiers::ctrl(),
+            }
+            .into_legacy(),
+            Some(SearchUiAction::SelectTask(id_a))
+        );
+        assert_eq!(
+            SearchStageAction::ToggleNoteExpanded(id_a).into_legacy(),
+            None
+        );
+        assert_eq!(
+            SearchStageAction::OpenNoteUrl {
+                task_id: id_a,
+                url: "https://example.com".to_string(),
+            }
+            .into_legacy(),
+            None
+        );
+    }
+
+    #[test]
+    fn offscreen_search_ctrl_and_shift_multi_select_modifiers_and_highlight() {
+        use crate::multi_select::{ClickModifiers, MultiSelectState};
+        use crate::note_links::ExpandedNotesState;
+
+        use super::{
+            SearchStageAction, render_global_search_stage_with_options, visible_search_task_ids,
+        };
+
+        let tasks = vec![
+            make_task_hit(
+                "搜索多选任务一",
+                None,
+                Some("核心项目"),
+                &["电脑"],
+                None,
+                TaskUrgency::None,
+                TaskAvailability::Available,
+                true,
+                "搜索",
+            ),
+            make_task_hit(
+                "搜索多选任务二",
+                None,
+                Some("核心项目"),
+                &[],
+                None,
+                TaskUrgency::None,
+                TaskAvailability::Available,
+                false,
+                "搜索",
+            ),
+            make_task_hit(
+                "搜索多选任务三",
+                None,
+                None,
+                &[],
+                None,
+                TaskUrgency::None,
+                TaskAvailability::Available,
+                false,
+                "搜索",
+            ),
+        ];
+        let (id0, id1, id2) = (
+            tasks[0].item.task.id,
+            tasks[1].item.task.id,
+            tasks[2].item.task.id,
+        );
+
+        struct SearchMultiSelectHarness {
+            model: GlobalSearchViewModel,
+            multi: MultiSelectState,
+            expanded_notes: ExpandedNotesState,
+            scroll_state: SearchStageScrollState,
+            actions: Vec<SearchStageAction>,
+        }
+
+        impl App for SearchMultiSelectHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let act = render_global_search_stage_with_options(
+                    ui,
+                    &self.model,
+                    self.multi.primary_id(),
+                    self.multi.selected_set(),
+                    Some(&mut self.expanded_notes),
+                    sample_now(),
+                    &mut self.scroll_state,
+                    None,
+                );
+                if let Some(a) = act {
+                    if let SearchStageAction::SelectTask { task_id, modifiers } = a {
+                        let visible = visible_search_task_ids(&self.model);
+                        self.multi.handle_click(task_id, &visible, modifiers);
+                    }
+                    self.actions.push(a);
+                }
+            }
+        }
+
+        let click_text_with_mods = |ctx: &mut Context,
+                                    target: &mut Offscreen,
+                                    app: &mut SearchMultiSelectHarness,
+                                    text: &str,
+                                    command: bool,
+                                    shift: bool| {
+            let bounds = ctx
+                .accessibility()
+                .nodes
+                .iter()
+                .find(|(_, n)| n.value() == Some(text))
+                .and_then(|(_, n)| n.bounds())
+                .unwrap_or_else(|| panic!("expected search task text '{text}'"));
+            let pt = (
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            );
+            ctx.input.command = command;
+            ctx.input.shift = shift;
+            ctx.input.pointer = Some(pt);
+            ctx.input.pressed = true;
+            ctx.input.down = true;
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.pressed = false;
+            ctx.input.released = true;
+            ctx.input.down = false;
+            assert!(ctx.frame(target, app).drawn);
+            ctx.input.released = false;
+            ctx.input.command = false;
+            ctx.input.shift = false;
+            ctx.input.pointer = None;
+            assert!(ctx.frame(target, app).drawn);
+        };
+
+        let mut app = SearchMultiSelectHarness {
+            model: GlobalSearchViewModel {
+                query: "搜索".to_string(),
+                scope: SearchScope::Everywhere,
+                current_view_label: None,
+                include_closed: false,
+                matched_projects: Vec::new(),
+                matched_tags: Vec::new(),
+                matched_tasks: tasks,
+            },
+            multi: MultiSelectState::new(),
+            expanded_notes: ExpandedNotesState::new(),
+            scroll_state: SearchStageScrollState::default(),
+            actions: Vec::new(),
+        };
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(900.0, 560.0, 1.0).unwrap();
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+
+        // Plain click row 0
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "搜索多选任务一",
+            false,
+            false,
+        );
+        assert_eq!(app.multi.selected_ids(), &[id0]);
+        assert!(matches!(
+            app.actions.last(),
+            Some(SearchStageAction::SelectTask { task_id, modifiers })
+                if *task_id == id0 && *modifiers == ClickModifiers::plain()
+        ));
+
+        // Ctrl+Click row 2 -> discrete multi-select {id0, id2}
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "搜索多选任务三",
+            true,
+            false,
+        );
+        assert_eq!(app.multi.len(), 2);
+        assert!(app.multi.is_selected(id0) && app.multi.is_selected(id2));
+        assert!(matches!(
+            app.actions.last(),
+            Some(SearchStageAction::SelectTask { task_id, modifiers })
+                if *task_id == id2 && *modifiers == ClickModifiers::ctrl()
+        ));
+
+        // Plain click row 0 then Shift+Click row 2 -> contiguous range {id0, id1, id2}
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "搜索多选任务一",
+            false,
+            false,
+        );
+        click_text_with_mods(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "搜索多选任务三",
+            false,
+            true,
+        );
+        assert_eq!(app.multi.len(), 3);
+        assert!(
+            app.multi.is_selected(id0) && app.multi.is_selected(id1) && app.multi.is_selected(id2)
+        );
+        assert!(matches!(
+            app.actions.last(),
+            Some(SearchStageAction::SelectTask { task_id, modifiers })
+                if *task_id == id2 && *modifiers == ClickModifiers::shift()
+        ));
+    }
+
+    #[test]
+    fn offscreen_search_note_expand_toggle_and_url_pill_click() {
+        use std::collections::HashSet;
+
+        use crate::note_links::ExpandedNotesState;
+
+        use super::{SearchStageAction, render_global_search_stage_with_options};
+
+        let hit = make_task_hit(
+            "带文档链接的搜索任务",
+            Some("第一行需求说明\n第二行接口文档：https://docs.rs/cpui"),
+            Some("研发中心"),
+            &["文档"],
+            None,
+            TaskUrgency::None,
+            TaskAvailability::Available,
+            true,
+            "文档",
+        );
+        let task_id = hit.item.task.id;
+
+        struct SearchNoteHarness {
+            model: GlobalSearchViewModel,
+            selected_set: HashSet<Uuid>,
+            expanded_notes: ExpandedNotesState,
+            scroll_state: SearchStageScrollState,
+            actions: Vec<SearchStageAction>,
+        }
+
+        impl App for SearchNoteHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                if let Some(act) = render_global_search_stage_with_options(
+                    ui,
+                    &self.model,
+                    None,
+                    &self.selected_set,
+                    Some(&mut self.expanded_notes),
+                    sample_now(),
+                    &mut self.scroll_state,
+                    None,
+                ) {
+                    self.actions.push(act);
+                }
+            }
+        }
+
+        let mut app = SearchNoteHarness {
+            model: GlobalSearchViewModel {
+                query: "文档".to_string(),
+                scope: SearchScope::Everywhere,
+                current_view_label: None,
+                include_closed: false,
+                matched_projects: Vec::new(),
+                matched_tags: Vec::new(),
+                matched_tasks: vec![hit],
+            },
+            selected_set: HashSet::new(),
+            expanded_notes: ExpandedNotesState::new(),
+            scroll_state: SearchStageScrollState::default(),
+            actions: Vec::new(),
+        };
+        let mut ctx = headless_context(Theme::light());
+        let mut target = Offscreen::new(900.0, 560.0, 1.0).unwrap();
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+
+        // Click note expand toggle button
+        let toggle_bounds = find_button_bounds(&ctx, "展开行内备注")
+            .expect("search task hit with note must render expand note icon button");
+        click_bounds(&mut ctx, &mut target, &mut app, toggle_bounds);
+        assert!(app.expanded_notes.is_expanded(task_id));
+        assert!(
+            app.actions
+                .contains(&SearchStageAction::ToggleNoteExpanded(task_id))
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|a| matches!(a, SearchStageAction::SelectTask { .. })),
+            "clicking note toggle icon must not bubble row selection"
+        );
+        assert!(has_text(&ctx, "第一行需求说明"));
+
+        // Click URL hyperlink capsule
+        let link_bounds = {
+            let tree = ctx.accessibility();
+            tree.nodes
+                .iter()
+                .find(|(_, n)| n.role() == Role::Link && n.value() == Some("https://docs.rs/cpui"))
+                .and_then(|(_, n)| n.bounds())
+                .expect("expected clickable URL pill inside expanded search note card")
+        };
+        click_bounds(&mut ctx, &mut target, &mut app, link_bounds);
+        assert!(app.actions.contains(&SearchStageAction::OpenNoteUrl {
+            task_id,
+            url: "https://docs.rs/cpui".to_string(),
+        }));
+
+        // Click collapse button
+        let collapse_bounds = find_button_bounds(&ctx, "收起备注").expect("collapse button");
+        click_bounds(&mut ctx, &mut target, &mut app, collapse_bounds);
+        assert!(!app.expanded_notes.is_expanded(task_id));
+    }
+
+    #[test]
+    fn offscreen_search_multi_select_and_expanded_note_150_dpi_light_dark_steady_state() {
+        use std::collections::HashSet;
+
+        use crate::note_links::ExpandedNotesState;
+
+        use super::render_global_search_stage_with_options;
+
+        let tasks = vec![
+            make_task_hit(
+                "150% DPI 搜索多选项 A",
+                Some("稳态备注第一行\n详情：https://example.com/search"),
+                Some("核心工程"),
+                &["高优"],
+                Some("2026-12-09T18:00"),
+                TaskUrgency::DueSoon,
+                TaskAvailability::Available,
+                true,
+                "搜索",
+            ),
+            make_task_hit(
+                "150% DPI 搜索多选项 B",
+                None,
+                None,
+                &[],
+                None,
+                TaskUrgency::None,
+                TaskAvailability::Available,
+                false,
+                "搜索",
+            ),
+        ];
+        let mut selected_set = HashSet::new();
+        selected_set.insert(tasks[0].item.task.id);
+        selected_set.insert(tasks[1].item.task.id);
+        let mut expanded_notes = ExpandedNotesState::new();
+        expanded_notes.expand(tasks[0].item.task.id);
+
+        let model = GlobalSearchViewModel {
+            query: "搜索".to_string(),
+            scope: SearchScope::Everywhere,
+            current_view_label: Some("收件箱".to_string()),
+            include_closed: false,
+            matched_projects: Vec::new(),
+            matched_tags: Vec::new(),
+            matched_tasks: tasks,
+        };
+
+        struct SteadySearchHarness {
+            model: GlobalSearchViewModel,
+            primary: Option<Uuid>,
+            selected_set: HashSet<Uuid>,
+            expanded_notes: ExpandedNotesState,
+            scroll_state: SearchStageScrollState,
+        }
+
+        impl App for SteadySearchHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let _ = render_global_search_stage_with_options(
+                    ui,
+                    &self.model,
+                    self.primary,
+                    &self.selected_set,
+                    Some(&mut self.expanded_notes),
+                    sample_now(),
+                    &mut self.scroll_state,
+                    None,
+                );
+            }
+        }
+
+        for (theme_name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let mut app = SteadySearchHarness {
+                model: model.clone(),
+                primary: Some(model.matched_tasks[0].item.task.id),
+                selected_set: selected_set.clone(),
+                expanded_notes: expanded_notes.clone(),
+                scroll_state: SearchStageScrollState::default(),
+            };
+            let mut ctx = headless_context(theme);
+            let mut target = Offscreen::new(980.0, 680.0, 1.5).unwrap();
+            for _ in 0..4 {
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+            }
+            assert!(has_text(&ctx, "150% DPI 搜索多选项 A"));
+            assert!(has_text(&ctx, "稳态备注第一行"));
+
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(
+                    !out.repaint,
+                    "{theme_name} 150% DPI search multi-select+note steady-state frame #{frame_idx} must keep repaint == false"
+                );
+            }
+        }
     }
 }

@@ -6,22 +6,23 @@
 //! actions for the host shell (`FoveaApp` / `inspector.rs`) to persist.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Datelike;
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui};
 use fovea_core::{
-    DEFAULT_DUE_SOON_DAYS, FloatingLocalDateTime, OrderMode, ProjectType, TaskItemView,
-    TaskViewFilter,
+    CoreResult, DEFAULT_DUE_SOON_DAYS, FloatingLocalDateTime, OrderMode, ProjectType, Storage,
+    TaskItemView, TaskViewFilter,
 };
 use uuid::Uuid;
 
 use crate::theme::{
-    COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette, format_compact_schedule, format_duration_long,
+    COLOR_INBOX, COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule,
+    format_duration_long,
 };
 use crate::views::{AppCommand, BuiltInView};
-use crate::widgets::{canvas_activated, focusable_button_canvas};
+use crate::widgets::{canvas_activated, chevron_toggle_button, focusable_button_canvas};
 
 /// Quick due-soon threshold presets (in days) shown in the topbar Display popover (`F-80`).
 pub const DUE_SOON_PRESETS: [u32; 5] = [1, 2, 3, 7, 14];
@@ -37,6 +38,22 @@ pub const SETTING_ROW_FIELD_VISIBILITY: &str = "row_field_visibility";
 
 /// Persistence setting key for built-in view task sorting mode (`OPT-11`).
 pub const SETTING_BUILTIN_SORT_MODE: &str = "builtin_sort_mode";
+
+/// Persistence setting key for per-view display options (`OPT-27`).
+pub const SETTING_PER_VIEW_DISPLAY_V1: &str = "per_view_display_options_v1";
+
+/// Stable group key used for tasks without an owning project when `group_by_project` is enabled.
+pub const INBOX_PROJECT_GROUP_KEY: &str = "inbox";
+
+/// Primary built-in views with independently persisted display options (`OPT-27`).
+pub const PER_VIEW_DISPLAY_VIEWS: [BuiltInView; 6] = [
+    BuiltInView::Inbox,
+    BuiltInView::Projects,
+    BuiltInView::Tags,
+    BuiltInView::Flagged,
+    BuiltInView::Forecast,
+    BuiltInView::Review,
+];
 
 /// Maximum number of individual tag pills shown on an unselected compact task row before folding
 /// remaining tags into a `+N` overflow badge (`OPT-11`).
@@ -1269,6 +1286,1184 @@ pub fn render_display_options_panel_full_with_palette(
     });
 
     actions
+}
+
+// ---------------------------------------------------------------------------
+// 1B. Per-View Display Options, Fluid Two-Line Density & Project Grouping (`OPT-27`)
+// ---------------------------------------------------------------------------
+
+/// Semantic alias for the 4-level availability filter (`NextOnly | Available | Remaining | All`)
+/// used inside [`ViewDisplayConfig`].
+pub type VisibilityFilter = ViewAvailabilityFilter;
+
+/// Returns `true` for cross-project built-in task list views (`Tags`, `Flagged`) where grouping
+/// rows by owning project provides structured context (`OPT-27`).
+pub const fn view_supports_group_by_project(view: BuiltInView) -> bool {
+    matches!(view, BuiltInView::Tags | BuiltInView::Flagged)
+}
+
+/// Unselected task row layout density (`OPT-27`, aligned with OmniFocus 4 Fluid Outline).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum RowDensity {
+    /// Default compact single-line unselected row (`紧凑单行`).
+    #[default]
+    CompactSingleLine,
+    /// Fluid two-line unselected row: title on line 1 + secondary metadata chips on line 2 (`流体双行`).
+    FluidTwoLine,
+}
+
+impl RowDensity {
+    /// All row densities in segmented-control display order.
+    pub const ALL: [Self; 2] = [Self::CompactSingleLine, Self::FluidTwoLine];
+
+    /// Canonical wire string for SQLite `settings` persistence.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CompactSingleLine => "compact",
+            Self::FluidTwoLine => "fluid",
+        }
+    }
+
+    /// Parses a persisted wire string lossily, defaulting to [`Self::CompactSingleLine`].
+    pub fn from_persisted_lossy(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fluid" | "fluid_two_line" | "two_line" | "twoline" | "comfortable" => {
+                Self::FluidTwoLine
+            }
+            _ => Self::CompactSingleLine,
+        }
+    }
+
+    /// Concise Simplified Chinese label for segmented controls.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CompactSingleLine => "紧凑单行",
+            Self::FluidTwoLine => "流体双行",
+        }
+    }
+
+    /// Descriptive Simplified Chinese explanation rendered beneath the density switcher.
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::CompactSingleLine => "未选中任务单行紧凑排布，同屏浏览更多行动项。",
+            Self::FluidTwoLine => {
+                "未选中任务采用双行流体卡片：首行标题、次行展示项目/标签/时长/推迟芯片。"
+            }
+        }
+    }
+
+    /// Estimated logical height (in px) for an unselected task row in virtualized list layouts.
+    pub const fn estimated_unselected_row_height(self) -> f32 {
+        match self {
+            Self::CompactSingleLine => 36.0,
+            Self::FluidTwoLine => 56.0,
+        }
+    }
+}
+
+/// Complete per-view display configuration (`OPT-27`): availability filter, sort mode,
+/// unselected-row metadata fields, row layout density, and optional cross-project grouping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ViewDisplayConfig {
+    /// Four-level availability filter (`NextOnly | Available | Remaining | All`).
+    pub visibility_filter: VisibilityFilter,
+    /// Built-in view ordering mode (`Manual | DueDateAsc | EstimatedDurationAsc | FlaggedFirst | TitleAsc`).
+    pub sort_mode: BuiltInSortMode,
+    /// Unselected task row metadata field visibility toggles.
+    pub row_fields: RowFieldVisibility,
+    /// Unselected task row density (`CompactSingleLine` vs `FluidTwoLine`).
+    pub row_density: RowDensity,
+    /// Group tasks by owning project in cross-project views (`Tags` / `Flagged`), placing
+    /// unassigned tasks under「收件箱」.
+    pub group_by_project: bool,
+}
+
+impl Default for ViewDisplayConfig {
+    fn default() -> Self {
+        Self::default_for_view(BuiltInView::Inbox)
+    }
+}
+
+impl ViewDisplayConfig {
+    /// Returns the curated default display configuration for `view`:
+    /// - `Tags` defaults to [`VisibilityFilter::Available`] (focusing on actionable context items);
+    /// - All other built-in views default to [`VisibilityFilter::Remaining`].
+    pub fn default_for_view(view: BuiltInView) -> Self {
+        let visibility_filter = match view {
+            BuiltInView::Tags => VisibilityFilter::Available,
+            BuiltInView::Inbox
+            | BuiltInView::Projects
+            | BuiltInView::Flagged
+            | BuiltInView::Forecast
+            | BuiltInView::Review
+            | BuiltInView::Perspectives => VisibilityFilter::Remaining,
+        };
+        Self {
+            visibility_filter,
+            sort_mode: BuiltInSortMode::Manual,
+            row_fields: RowFieldVisibility::default(),
+            row_density: RowDensity::CompactSingleLine,
+            group_by_project: false,
+        }
+    }
+
+    /// Returns `true` if every field matches [`Self::default_for_view`].
+    pub fn is_default_for_view(&self, view: BuiltInView) -> bool {
+        *self == Self::default_for_view(view)
+    }
+
+    /// Returns `true` when project grouping should actively be applied for `view`.
+    pub const fn effective_group_by_project(&self, view: BuiltInView) -> bool {
+        self.group_by_project && view_supports_group_by_project(view)
+    }
+
+    /// Converts `visibility_filter` into `fovea_core::TaskViewFilter`.
+    pub const fn to_core_filter(&self) -> TaskViewFilter {
+        self.visibility_filter.to_core()
+    }
+
+    /// Serializes this single-view config into a compact comma-separated wire string.
+    pub fn to_persisted_string(&self) -> String {
+        const fn bit(val: bool) -> u8 {
+            if val { 1 } else { 0 }
+        }
+        format!(
+            "filter={},sort={},density={},group_project={},project_cross={},project_always={},tags={},duration={},defer={}",
+            self.visibility_filter.as_str(),
+            self.sort_mode.as_str(),
+            self.row_density.as_str(),
+            bit(self.group_by_project),
+            bit(self.row_fields.show_project_in_cross_views),
+            bit(self.row_fields.show_project_always),
+            bit(self.row_fields.show_tags),
+            bit(self.row_fields.show_estimated_minutes),
+            bit(self.row_fields.show_defer_date),
+        )
+    }
+
+    /// Lossily parses a comma-separated single-view config string over `baseline`.
+    pub fn from_persisted_lossy(raw: &str, baseline: Self) -> Self {
+        let mut out = baseline;
+        for token in raw.split([',', ';']) {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((key, val)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let k = key.trim().to_ascii_lowercase();
+            let v = val.trim();
+            match k.as_str() {
+                "filter" | "visibility_filter" => {
+                    if let Some(parsed) = ViewAvailabilityFilter::from_str_loose(v) {
+                        out.visibility_filter = parsed;
+                    }
+                }
+                "sort" | "sort_mode" => {
+                    out.sort_mode = BuiltInSortMode::from_persisted_lossy(v);
+                }
+                "density" | "row_density" => {
+                    out.row_density = RowDensity::from_persisted_lossy(v);
+                }
+                "group_project" | "group_by_project" => {
+                    if let Some(b) = parse_persisted_bool(v) {
+                        out.group_by_project = b;
+                    }
+                }
+                "project_cross" | "show_project_in_cross_views" => {
+                    if let Some(b) = parse_persisted_bool(v) {
+                        out.row_fields.show_project_in_cross_views = b;
+                    }
+                }
+                "project_always" | "show_project_always" => {
+                    if let Some(b) = parse_persisted_bool(v) {
+                        out.row_fields.show_project_always = b;
+                    }
+                }
+                "tags" | "show_tags" => {
+                    if let Some(b) = parse_persisted_bool(v) {
+                        out.row_fields.show_tags = b;
+                    }
+                }
+                "duration" | "show_estimated_minutes" => {
+                    if let Some(b) = parse_persisted_bool(v) {
+                        out.row_fields.show_estimated_minutes = b;
+                    }
+                }
+                "defer" | "show_defer_date" => {
+                    if let Some(b) = parse_persisted_bool(v) {
+                        out.row_fields.show_defer_date = b;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+const fn view_wire_key(view: BuiltInView) -> &'static str {
+    match view {
+        BuiltInView::Inbox => "inbox",
+        BuiltInView::Projects => "projects",
+        BuiltInView::Tags => "tags",
+        BuiltInView::Flagged => "flagged",
+        BuiltInView::Forecast => "forecast",
+        BuiltInView::Review => "review",
+        BuiltInView::Perspectives => "perspectives",
+    }
+}
+
+fn parse_view_wire_key(raw: &str) -> Option<BuiltInView> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "inbox" => Some(BuiltInView::Inbox),
+        "projects" | "project" => Some(BuiltInView::Projects),
+        "tags" | "tag" => Some(BuiltInView::Tags),
+        "flagged" | "flag" => Some(BuiltInView::Flagged),
+        "forecast" => Some(BuiltInView::Forecast),
+        "review" => Some(BuiltInView::Review),
+        "perspectives" | "perspective" => Some(BuiltInView::Perspectives),
+        _ => None,
+    }
+}
+
+/// Multi-view display options store persisting an independent [`ViewDisplayConfig`] for each
+/// built-in view (`Inbox`, `Projects`, `Tags`, `Flagged`, `Forecast`, `Review`) under
+/// [`SETTING_PER_VIEW_DISPLAY_V1`] (`OPT-27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerViewDisplayStore {
+    configs: HashMap<BuiltInView, ViewDisplayConfig>,
+}
+
+impl Default for PerViewDisplayStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PerViewDisplayStore {
+    /// Creates a store initialized with built-in defaults for every view (`Tags` -> `Available`,
+    /// others -> `Remaining`).
+    pub fn new() -> Self {
+        let mut configs = HashMap::with_capacity(BuiltInView::ALL.len());
+        for view in BuiltInView::ALL {
+            configs.insert(view, ViewDisplayConfig::default_for_view(view));
+        }
+        Self { configs }
+    }
+
+    /// Initializes every view from legacy global `OPT-11` settings (`SETTING_ROW_FIELD_VISIBILITY`,
+    /// `SETTING_BUILTIN_SORT_MODE`) and an optional legacy filter for smooth zero-loss migration.
+    pub fn from_legacy_globals(
+        legacy_filter: Option<VisibilityFilter>,
+        legacy_row_fields: Option<RowFieldVisibility>,
+        legacy_sort_mode: Option<BuiltInSortMode>,
+    ) -> Self {
+        let mut store = Self::new();
+        for view in BuiltInView::ALL {
+            let mut cfg = ViewDisplayConfig::default_for_view(view);
+            if let Some(filter) = legacy_filter {
+                cfg.visibility_filter = filter;
+            }
+            if let Some(fields) = legacy_row_fields {
+                cfg.row_fields = fields;
+            }
+            if let Some(sort) = legacy_sort_mode {
+                cfg.sort_mode = sort;
+            }
+            store.configs.insert(view, cfg);
+        }
+        store
+    }
+
+    /// Returns the active [`ViewDisplayConfig`] for `view`.
+    pub fn get(&self, view: BuiltInView) -> ViewDisplayConfig {
+        self.configs
+            .get(&view)
+            .copied()
+            .unwrap_or_else(|| ViewDisplayConfig::default_for_view(view))
+    }
+
+    /// Returns a mutable reference to `view`'s [`ViewDisplayConfig`].
+    pub fn get_mut(&mut self, view: BuiltInView) -> &mut ViewDisplayConfig {
+        self.configs
+            .entry(view)
+            .or_insert_with(|| ViewDisplayConfig::default_for_view(view))
+    }
+
+    /// Replaces `view`'s display config, returning `true` if the configuration changed.
+    pub fn set(&mut self, view: BuiltInView, config: ViewDisplayConfig) -> bool {
+        let prev = self.get(view);
+        if prev == config {
+            return false;
+        }
+        self.configs.insert(view, config);
+        true
+    }
+
+    /// Resets `view` back to [`ViewDisplayConfig::default_for_view`] and returns the restored config.
+    pub fn reset_view(&mut self, view: BuiltInView) -> ViewDisplayConfig {
+        let def = ViewDisplayConfig::default_for_view(view);
+        self.configs.insert(view, def);
+        def
+    }
+
+    /// Returns `true` if `view` currently differs from its built-in default configuration.
+    pub fn is_customized(&self, view: BuiltInView) -> bool {
+        !self.get(view).is_default_for_view(view)
+    }
+
+    /// Serializes all per-view display configs deterministically (one `<view>:<fields>` line per view).
+    pub fn to_persisted_string(&self) -> String {
+        let mut lines = Vec::with_capacity(BuiltInView::ALL.len());
+        for view in PER_VIEW_DISPLAY_VIEWS {
+            let cfg = self.get(view);
+            lines.push(format!(
+                "{}:{}",
+                view_wire_key(view),
+                cfg.to_persisted_string()
+            ));
+        }
+        if let Some(persp) = self.configs.get(&BuiltInView::Perspectives)
+            && !persp.is_default_for_view(BuiltInView::Perspectives)
+        {
+            lines.push(format!(
+                "{}:{}",
+                view_wire_key(BuiltInView::Perspectives),
+                persp.to_persisted_string()
+            ));
+        }
+        lines.join("\n")
+    }
+
+    /// Lossily parses a persisted wire string produced by [`Self::to_persisted_string`],
+    /// preserving defaults for any missing or corrupted view entries.
+    pub fn from_persisted_lossy(raw: &str) -> Self {
+        let mut store = Self::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((view_part, body)) = trimmed.split_once(':') else {
+                continue;
+            };
+            let Some(view) = parse_view_wire_key(view_part) else {
+                continue;
+            };
+            let baseline = ViewDisplayConfig::default_for_view(view);
+            let parsed = ViewDisplayConfig::from_persisted_lossy(body, baseline);
+            store.configs.insert(view, parsed);
+        }
+        store
+    }
+
+    /// Loads per-view display options from SQLite `settings` under [`SETTING_PER_VIEW_DISPLAY_V1`].
+    ///
+    /// **Smooth upgrade migration**: when [`SETTING_PER_VIEW_DISPLAY_V1`] has not yet been written,
+    /// automatically reads existing legacy global settings ([`SETTING_ROW_FIELD_VISIBILITY`] and
+    /// [`SETTING_BUILTIN_SORT_MODE`]) and applies them as the baseline for every view so zero user
+    /// preferences are lost on upgrade.
+    pub fn load_from_storage(storage: &Storage) -> CoreResult<Self> {
+        if let Some(raw) = storage.get_setting_string(SETTING_PER_VIEW_DISPLAY_V1)?
+            && !raw.trim().is_empty()
+        {
+            return Ok(Self::from_persisted_lossy(&raw));
+        }
+
+        let legacy_row_fields = storage
+            .get_setting_string(SETTING_ROW_FIELD_VISIBILITY)?
+            .map(|raw| RowFieldVisibility::from_persisted_lossy(&raw));
+        let legacy_sort_mode = storage
+            .get_setting_string(SETTING_BUILTIN_SORT_MODE)?
+            .map(|raw| BuiltInSortMode::from_persisted_lossy(&raw));
+
+        Ok(Self::from_legacy_globals(
+            None,
+            legacy_row_fields,
+            legacy_sort_mode,
+        ))
+    }
+
+    /// Persists all per-view display options to SQLite `settings` under
+    /// [`SETTING_PER_VIEW_DISPLAY_V1`].
+    pub fn save_to_storage(&self, storage: &mut Storage) -> CoreResult<()> {
+        let wire = self.to_persisted_string();
+        storage.set_setting_string(SETTING_PER_VIEW_DISPLAY_V1, &wire)
+    }
+}
+
+/// Typed deferred action emitted by [`render_display_options_panel_per_view`] (`OPT-27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PerViewDisplayAction {
+    /// Updated the per-view display options for `view`.
+    UpdateViewConfig {
+        view: BuiltInView,
+        config: ViewDisplayConfig,
+    },
+    /// User clicked `[恢复默认]` to restore `view` back to its curated default config.
+    ResetViewToDefault {
+        view: BuiltInView,
+        config: ViewDisplayConfig,
+    },
+    /// User updated the global "即将到期" highlight threshold in days (`F-80`).
+    SetDueSoonDays(u32),
+    /// Validation error message for invalid custom due-soon day input.
+    ReportValidationError(String),
+}
+
+/// Renders the upgraded per-view topbar "显示" popover (`OPT-27`), deriving [`Palette`] from the
+/// active CPUI theme.
+///
+/// Features:
+/// - Header banner clearly displaying `"当前视图：<视图名>（独立保存）"` plus a compact top-right
+///   `[恢复默认]` button;
+/// - Four-level availability filter, due-soon highlight threshold, **row layout density**
+///   (`紧凑单行 | 流体双行`), cross-project **group by project** toggle (in `Tags` / `Flagged`),
+///   unselected-row field toggles, and built-in view sort mode selector.
+pub fn render_display_options_panel_per_view(
+    ui: &mut Ui<'_>,
+    view: BuiltInView,
+    config: &mut ViewDisplayConfig,
+    due_soon_state: &mut DisplayOptionsState,
+) -> Vec<PerViewDisplayAction> {
+    let palette = Palette::from_theme(&ui.theme());
+    render_display_options_panel_per_view_with_palette(ui, &palette, view, config, due_soon_state)
+}
+
+/// Renders [`render_display_options_panel_per_view`] reusing an already-resolved [`Palette`].
+pub fn render_display_options_panel_per_view_with_palette(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    view: BuiltInView,
+    config: &mut ViewDisplayConfig,
+    due_soon_state: &mut DisplayOptionsState,
+) -> Vec<PerViewDisplayAction> {
+    let mut actions = Vec::new();
+    let view_accent = view.accent_color(palette.is_dark);
+    let view_banner_text = format!("当前视图：{}（独立保存）", view.label());
+    let is_default = config.is_default_for_view(view);
+    let mut config_changed = false;
+
+    ui.column().w_fill().min_w(0).p(10).gap(9).children(|ui| {
+        // Panel header: `"当前视图：<视图名>（独立保存）"` + compact `[恢复默认]` button
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(6)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Eye).size(14).text_color(view_accent);
+                        ui.text(&view_banner_text)
+                            .w_fill()
+                            .text_size(12.5)
+                            .font_semibold()
+                            .text_color(palette.text_primary)
+                            .truncate();
+                    });
+
+                if compact_reset_default_button(ui, palette, view, is_default) {
+                    let restored = ViewDisplayConfig::default_for_view(view);
+                    *config = restored;
+                    due_soon_state.filter = restored.visibility_filter;
+                    due_soon_state.row_fields = restored.row_fields;
+                    due_soon_state.sort_mode = restored.sort_mode;
+                    actions.push(PerViewDisplayAction::ResetViewToDefault {
+                        view,
+                        config: restored,
+                    });
+                }
+            });
+
+        // Section 1: Availability 4-level filter (`仅下一步 | 仅可执行 | 剩余 | 全部`)
+        ui.column().w_fill().min_w(0).gap(5).children(|ui| {
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .justify_between()
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.text("任务状态过滤")
+                        .w_fill()
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(palette.text_primary)
+                        .truncate();
+                    ui.text(config.visibility_filter.label())
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(palette.toolbar_active_fg);
+                });
+
+            if let Some(next_filter) =
+                availability_filter_segmented_control(ui, palette, config.visibility_filter)
+                && next_filter != config.visibility_filter
+            {
+                config.visibility_filter = next_filter;
+                due_soon_state.filter = next_filter;
+                config_changed = true;
+            }
+
+            ui.column()
+                .w_fill()
+                .min_w(0)
+                .px(8)
+                .py(5)
+                .bg(palette.inspector_pill_bg)
+                .border(1, palette.inspector_border)
+                .rounded(6)
+                .children(|ui| {
+                    ui.text(config.visibility_filter.description())
+                        .w_fill()
+                        .text_size(10.5)
+                        .text_color(palette.text_secondary);
+                });
+        });
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // Section 2: Row layout density (`紧凑单行 | 流体双行`) + cross-project grouping (`OPT-27`)
+        ui.column().w_fill().min_w(0).gap(5).children(|ui| {
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .justify_between()
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.text("行布局密度")
+                        .w_fill()
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(palette.text_primary)
+                        .truncate();
+                    ui.text(config.row_density.label())
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(palette.toolbar_active_fg);
+                });
+
+            if let Some(next_density) =
+                row_density_segmented_control(ui, palette, config.row_density)
+                && next_density != config.row_density
+            {
+                config.row_density = next_density;
+                config_changed = true;
+            }
+
+            ui.text(config.row_density.description())
+                .w_fill()
+                .text_size(10.5)
+                .text_color(palette.text_muted);
+
+            if view_supports_group_by_project(view)
+                && field_checkbox_button(
+                    ui,
+                    palette,
+                    "按所属项目分组",
+                    "显示选项：按所属项目分组",
+                    "开启后按所属项目分组展示标题栏，无项目任务归入「收件箱」分组",
+                    config.group_by_project,
+                    280.0,
+                )
+            {
+                config.group_by_project = !config.group_by_project;
+                config_changed = true;
+            }
+        });
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // Section 3: Unselected task row display fields
+        ui.column().w_fill().min_w(0).gap(5).children(|ui| {
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .justify_between()
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.text("列表行显示字段")
+                        .w_fill()
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(palette.text_primary)
+                        .truncate();
+                    ui.text(format!(
+                        "已开启 {} 项",
+                        config.row_fields.active_field_count()
+                    ))
+                    .text_size(10.5)
+                    .text_color(palette.text_muted);
+                });
+
+            if let Some(next_fields) =
+                row_field_visibility_checkboxes(ui, palette, config.row_fields)
+                && next_fields != config.row_fields
+            {
+                config.row_fields = next_fields;
+                due_soon_state.row_fields = next_fields;
+                config_changed = true;
+            }
+        });
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // Section 4: Built-in view sorting mode
+        ui.column().w_fill().min_w(0).gap(5).children(|ui| {
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .justify_between()
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.text("列表排序方式")
+                        .w_fill()
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(palette.text_primary)
+                        .truncate();
+                    ui.text(config.sort_mode.label())
+                        .text_size(11)
+                        .font_medium()
+                        .text_color(palette.toolbar_active_fg);
+                });
+
+            if let Some(next_sort) = sort_mode_selector_grid(ui, palette, config.sort_mode)
+                && next_sort != config.sort_mode
+            {
+                config.sort_mode = next_sort;
+                due_soon_state.sort_mode = next_sort;
+                config_changed = true;
+            }
+
+            ui.text(config.sort_mode.description())
+                .w_fill()
+                .text_size(10.5)
+                .text_color(palette.text_muted);
+        });
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // Section 5: Global due-soon threshold presets (`F-80`)
+        ui.column().w_fill().min_w(0).gap(5).children(|ui| {
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .justify_between()
+                .items_center()
+                .gap(8)
+                .children(|ui| {
+                    ui.text("即将到期高亮阈值")
+                        .w_fill()
+                        .text_size(12)
+                        .font_semibold()
+                        .text_color(palette.text_primary)
+                        .truncate();
+                    ui.text(format!("未来 {} 天内", due_soon_state.due_soon_days))
+                        .text_size(11)
+                        .font_semibold()
+                        .text_color(palette.due_soon);
+                });
+
+            if let Some(preset_days) =
+                due_soon_presets_bar(ui, palette, due_soon_state.due_soon_days)
+                && preset_days != due_soon_state.due_soon_days
+            {
+                due_soon_state.due_soon_days = preset_days;
+                due_soon_state.due_soon_text = preset_days.to_string();
+                actions.push(PerViewDisplayAction::SetDueSoonDays(preset_days));
+            }
+
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .gap(8)
+                .items_center()
+                .justify_between()
+                .children(|ui| {
+                    ui.text("自定义天数")
+                        .w_fill()
+                        .text_size(11)
+                        .text_color(palette.text_secondary)
+                        .truncate();
+
+                    ui.row().gap(5).items_center().children(|ui| {
+                        if mini_stepper_button(
+                            ui,
+                            palette,
+                            IconName::Minus,
+                            "减少即将到期天数",
+                            "减少 1 天",
+                            due_soon_state.due_soon_days <= DUE_SOON_MIN_DAYS,
+                        ) {
+                            let next = (due_soon_state.due_soon_days - 1).max(DUE_SOON_MIN_DAYS);
+                            due_soon_state.due_soon_days = next;
+                            due_soon_state.due_soon_text = next.to_string();
+                            actions.push(PerViewDisplayAction::SetDueSoonDays(next));
+                        }
+
+                        let resp = ui
+                            .text_input(&mut due_soon_state.due_soon_text)
+                            .small()
+                            .w(54)
+                            .placeholder("2")
+                            .aria_label("即将到期自定义天数")
+                            .response();
+                        let blurred = due_soon_state.due_soon_was_focused && !resp.focused();
+                        due_soon_state.due_soon_was_focused = resp.focused();
+
+                        if resp.submitted() || blurred {
+                            match parse_due_soon_days_input(&due_soon_state.due_soon_text) {
+                                Ok(parsed) => {
+                                    due_soon_state.due_soon_text = parsed.to_string();
+                                    if parsed != due_soon_state.due_soon_days {
+                                        due_soon_state.due_soon_days = parsed;
+                                        actions.push(PerViewDisplayAction::SetDueSoonDays(parsed));
+                                    }
+                                }
+                                Err(msg) => {
+                                    due_soon_state.due_soon_text =
+                                        due_soon_state.due_soon_days.to_string();
+                                    actions.push(PerViewDisplayAction::ReportValidationError(msg));
+                                }
+                            }
+                        }
+
+                        if mini_stepper_button(
+                            ui,
+                            palette,
+                            IconName::Plus,
+                            "增加即将到期天数",
+                            "增加 1 天",
+                            due_soon_state.due_soon_days >= DUE_SOON_MAX_DAYS,
+                        ) {
+                            let next = (due_soon_state.due_soon_days + 1).min(DUE_SOON_MAX_DAYS);
+                            due_soon_state.due_soon_days = next;
+                            due_soon_state.due_soon_text = next.to_string();
+                            actions.push(PerViewDisplayAction::SetDueSoonDays(next));
+                        }
+
+                        ui.text("天").text_size(11).text_color(palette.text_muted);
+                    });
+                });
+        });
+    });
+
+    if config_changed {
+        actions.push(PerViewDisplayAction::UpdateViewConfig {
+            view,
+            config: *config,
+        });
+    }
+
+    actions
+}
+
+/// Renders the secondary metadata chip line of an unselected task row in
+/// [`RowDensity::FluidTwoLine`] mode (`OPT-27`), deriving [`Palette`] from the active theme.
+///
+/// Returns `true` if any metadata chip was clicked so the surrounding row can bubble selection.
+pub fn render_fluid_two_line_secondary_row(
+    ui: &mut Ui<'_>,
+    item: &TaskItemView,
+    visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    reference_year: i32,
+    indent_px: f32,
+) -> bool {
+    let palette = Palette::from_theme(&ui.theme());
+    render_fluid_two_line_secondary_row_with_palette(
+        ui,
+        &palette,
+        item,
+        visibility,
+        is_cross_project_view,
+        reference_year,
+        indent_px,
+    )
+}
+
+/// Renders the indented secondary metadata line for [`RowDensity::FluidTwoLine`] unselected rows,
+/// combining compact project/tag/duration/defer chips, optional effective planned date, and an
+/// optional first-line note hint. Returns `true` if any chip or hint was clicked.
+#[allow(clippy::too_many_arguments)]
+pub fn render_fluid_two_line_secondary_row_with_palette(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    item: &TaskItemView,
+    visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    reference_year: i32,
+    indent_px: f32,
+) -> bool {
+    let plan =
+        compute_unselected_row_meta_chips(item, visibility, is_cross_project_view, reference_year);
+    let planned_label = item.effective.effective_planned_at.as_ref().map(|planned| {
+        format!(
+            "计划 {}",
+            format_compact_schedule(planned, "09:00", reference_year)
+        )
+    });
+    let note_hint = first_note_line(item.task.note.as_deref());
+
+    if plan.is_empty() && planned_label.is_none() && note_hint.is_none() {
+        return false;
+    }
+
+    let mut clicked = false;
+    ui.row()
+        .w_fill()
+        .min_w(0)
+        .pl(indent_px.max(0.0))
+        .pt(2)
+        .gap(5)
+        .items_center()
+        .children(|ui| {
+            if !plan.is_empty() {
+                clicked |= render_unselected_row_meta_chips_with_palette(
+                    ui,
+                    palette,
+                    item,
+                    visibility,
+                    is_cross_project_view,
+                    reference_year,
+                );
+            }
+
+            if let Some(planned_text) = &planned_label {
+                let fg = if palette.is_dark {
+                    Color::hex(0x34D399)
+                } else {
+                    Color::hex(0x059669)
+                };
+                let bg = fg.alpha(if palette.is_dark { 0.16 } else { 0.10 });
+                let border = fg.alpha(if palette.is_dark { 0.36 } else { 0.26 });
+                let tip = format!("生效计划日期：{planned_text}");
+                clicked |= compact_meta_chip(
+                    ui,
+                    Some(IconName::Calendar),
+                    planned_text,
+                    None,
+                    fg,
+                    bg,
+                    border,
+                    &tip,
+                );
+            }
+
+            if let Some(note_line) = note_hint {
+                let (_, resp) = ui
+                    .row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(3)
+                    .items_center()
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::FileText)
+                            .size(10)
+                            .text_color(palette.text_muted);
+                        ui.text(note_line)
+                            .w_fill()
+                            .text_size(10.5)
+                            .text_color(palette.text_muted)
+                            .truncate();
+                    });
+                clicked |= resp.clicked();
+            }
+        });
+
+    clicked
+}
+
+/// Renders a complete standalone two-line Fluid Outline unselected task row body (line 1: title +
+/// optional due date; line 2: indented metadata chips via
+/// [`render_fluid_two_line_secondary_row_with_palette`]).
+///
+/// Useful both for host stage wiring and direct headless `cpui::Offscreen` verification.
+#[allow(clippy::too_many_arguments)]
+pub fn render_unselected_fluid_two_line_row_with_palette(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    item: &TaskItemView,
+    visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    reference_year: i32,
+) -> bool {
+    let due_label = item
+        .effective
+        .effective_due_at
+        .as_ref()
+        .map(|due| format_compact_schedule(due, "23:59", reference_year));
+
+    let (chip_clicked, row_resp) = ui
+        .column()
+        .w_fill()
+        .min_w(0)
+        .px(12)
+        .py(7)
+        .gap(3)
+        .rounded(8)
+        .hover(|s| s.bg(palette.row_hover))
+        .children_with_response(|ui| {
+            // Line 1: title + trailing due date
+            ui.row()
+                .w_fill()
+                .min_w(0)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    ui.text(&item.task.title)
+                        .w_fill()
+                        .text_size(13.5)
+                        .font_medium()
+                        .text_color(palette.text_primary)
+                        .truncate();
+                    if let Some(due) = &due_label {
+                        ui.text(due).text_size(11).text_color(palette.text_muted);
+                    }
+                });
+
+            // Line 2: metadata chips
+            render_fluid_two_line_secondary_row_with_palette(
+                ui,
+                palette,
+                item,
+                visibility,
+                is_cross_project_view,
+                reference_year,
+                0.0,
+            )
+        });
+
+    chip_clicked || row_resp.clicked()
+}
+
+/// Returns the deterministic collapse/UI group key for an owning project (`Some(id)` ->
+/// `"project:<uuid>"`, `None` -> [`INBOX_PROJECT_GROUP_KEY`]).
+pub fn project_group_key(project_id: Option<Uuid>) -> String {
+    match project_id {
+        Some(id) => format!("project:{id}"),
+        None => INBOX_PROJECT_GROUP_KEY.to_string(),
+    }
+}
+
+/// Group header metadata emitted by [`group_tasks_by_project`] (`OPT-27`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTaskGroupHeader {
+    /// Owning project UUID, or `None` for the「收件箱」group.
+    pub project_id: Option<Uuid>,
+    /// Deterministic group key (`"project:<uuid>"` or `"inbox"`) for collapse state and CPUI keying.
+    pub group_key: String,
+    /// Display title (project title, or `"收件箱"` when `project_id` is `None`).
+    pub title: String,
+    /// Total number of tasks belonging to this group.
+    pub task_count: usize,
+}
+
+/// Flattened virtualized list row produced by [`group_tasks_by_project`] (`OPT-27`).
+#[derive(Debug, Clone)]
+pub enum GroupedTaskListRow {
+    /// Collapsible project (or「收件箱」) section header.
+    GroupHeader(ProjectTaskGroupHeader),
+    /// Task belonging to `group_key`.
+    Task {
+        group_key: String,
+        item: Box<TaskItemView>,
+    },
+}
+
+/// Groups a slice of tasks by their owning project into a flat virtualized row stream (`OPT-27`).
+///
+/// - Tasks with `project_id == Some(pid)` are grouped under their project title (falling back to
+///   `"未命名项目"` if `project_title` is absent).
+/// - Tasks with `project_id == None` are grouped under「收件箱」(`group_key = "inbox"`), placed
+///   after named project groups.
+/// - When `project_order` is supplied, named project groups follow that explicit outline order
+///   before any remaining projects in first-seen order; tasks within each group preserve their
+///   input order (respecting any prior [`sort_builtin_task_items`] pass).
+/// - Groups whose `group_key` is present in `collapsed_groups` emit only their
+///   [`GroupedTaskListRow::GroupHeader`] and hide their child task rows.
+pub fn group_tasks_by_project(
+    items: &[TaskItemView],
+    project_order: Option<&[Uuid]>,
+    collapsed_groups: &HashSet<String>,
+) -> Vec<GroupedTaskListRow> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+
+    let mut project_buckets: HashMap<Uuid, (String, Vec<TaskItemView>)> = HashMap::new();
+    let mut first_seen_projects: Vec<Uuid> = Vec::new();
+    let mut inbox_tasks: Vec<TaskItemView> = Vec::new();
+
+    for item in items {
+        match item.task.project_id {
+            Some(pid) => {
+                let title = item
+                    .project_title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("未命名项目");
+                match project_buckets.get_mut(&pid) {
+                    Some((_, bucket)) => bucket.push(item.clone()),
+                    None => {
+                        first_seen_projects.push(pid);
+                        project_buckets.insert(pid, (title.to_string(), vec![item.clone()]));
+                    }
+                }
+            }
+            None => inbox_tasks.push(item.clone()),
+        }
+    }
+
+    let mut ordered_project_ids: Vec<Uuid> = Vec::with_capacity(first_seen_projects.len());
+    let mut emitted_projects: HashSet<Uuid> = HashSet::with_capacity(first_seen_projects.len());
+    if let Some(preferred) = project_order {
+        for &pid in preferred {
+            if project_buckets.contains_key(&pid) && emitted_projects.insert(pid) {
+                ordered_project_ids.push(pid);
+            }
+        }
+    }
+    for pid in first_seen_projects {
+        if emitted_projects.insert(pid) {
+            ordered_project_ids.push(pid);
+        }
+    }
+
+    let mut flat = Vec::with_capacity(items.len() + ordered_project_ids.len() + 1);
+
+    for pid in ordered_project_ids {
+        let Some((title, tasks)) = project_buckets.remove(&pid) else {
+            continue;
+        };
+        let group_key = project_group_key(Some(pid));
+        let collapsed = collapsed_groups.contains(&group_key);
+        flat.push(GroupedTaskListRow::GroupHeader(ProjectTaskGroupHeader {
+            project_id: Some(pid),
+            group_key: group_key.clone(),
+            title,
+            task_count: tasks.len(),
+        }));
+        if !collapsed {
+            for item in tasks {
+                flat.push(GroupedTaskListRow::Task {
+                    group_key: group_key.clone(),
+                    item: Box::new(item),
+                });
+            }
+        }
+    }
+
+    if !inbox_tasks.is_empty() {
+        let group_key = project_group_key(None);
+        let collapsed = collapsed_groups.contains(&group_key);
+        flat.push(GroupedTaskListRow::GroupHeader(ProjectTaskGroupHeader {
+            project_id: None,
+            group_key: group_key.clone(),
+            title: "收件箱".to_string(),
+            task_count: inbox_tasks.len(),
+        }));
+        if !collapsed {
+            for item in inbox_tasks {
+                flat.push(GroupedTaskListRow::Task {
+                    group_key: group_key.clone(),
+                    item: Box::new(item),
+                });
+            }
+        }
+    }
+
+    flat
+}
+
+/// Renders a collapsible project (or「收件箱」) section header row for cross-project grouped lists
+/// (`OPT-27`). Returns `true` when clicked to toggle collapse state.
+pub fn render_project_group_header(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    header: &ProjectTaskGroupHeader,
+    collapsed: bool,
+) -> bool {
+    let is_inbox = header.project_id.is_none();
+    let accent = if is_inbox {
+        if palette.is_dark {
+            Color::hex(0x7C88E8)
+        } else {
+            COLOR_INBOX
+        }
+    } else if palette.is_dark {
+        Color::hex(0x53A8FF)
+    } else {
+        COLOR_PROJECTS
+    };
+    let icon = if is_inbox {
+        IconName::Inbox
+    } else {
+        IconName::Folder
+    };
+    let aria = format!("折叠或展开项目分组：{}", header.title);
+    let count_text = format!("{} 项", header.task_count);
+
+    let (chevron_clicked, resp) = ui
+        .row()
+        .w_fill()
+        .px(10)
+        .pt(8)
+        .pb(5)
+        .gap(6)
+        .items_center()
+        .rounded(6)
+        .hover(|h| h.bg(palette.row_hover))
+        .children_with_response(|ui| {
+            let chev = ui.key(("proj_group_chev", &header.group_key), |ui| {
+                chevron_toggle_button(ui, palette, collapsed, &aria)
+            });
+            ui.icon(icon).size(13).text_color(accent);
+            ui.text(&header.title)
+                .text_size(12.5)
+                .font_semibold()
+                .text_color(palette.text_primary)
+                .truncate();
+            ui.row()
+                .px(6)
+                .py(1)
+                .bg(accent.alpha(if palette.is_dark { 0.20 } else { 0.11 }))
+                .rounded(999)
+                .children(|ui| {
+                    ui.text(&count_text)
+                        .text_size(10)
+                        .font_medium()
+                        .text_color(accent);
+                });
+            ui.spacer();
+            chev
+        });
+
+    if resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(
+        &resp,
+        if collapsed {
+            format!("点击展开「{}」（{} 项）", header.title, header.task_count)
+        } else {
+            format!("点击折叠「{}」", header.title)
+        },
+    );
+    chevron_clicked || resp.clicked()
 }
 
 // ---------------------------------------------------------------------------
@@ -2625,6 +3820,112 @@ fn sort_mode_selector_grid(
     chosen
 }
 
+fn row_density_segmented_control(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    current: RowDensity,
+) -> Option<RowDensity> {
+    let mut chosen = None;
+    ui.row()
+        .w_fill()
+        .h(28)
+        .p(2)
+        .bg(palette.inspector_field_bg)
+        .rounded(7)
+        .items_center()
+        .children(|ui| {
+            for (idx, &density) in RowDensity::ALL.iter().enumerate() {
+                if idx > 0 {
+                    let div_color = COLOR_TRANSPARENT;
+                    ui.container(Style::default().w(1).h(14).bg(div_color));
+                }
+                let aria = format!("行布局密度：{}", density.label());
+                if segment_text_button(
+                    ui,
+                    palette,
+                    density.label(),
+                    &aria,
+                    density.description(),
+                    density == current,
+                    false,
+                    128.0,
+                    24.0,
+                ) {
+                    chosen = Some(density);
+                }
+            }
+        });
+    chosen
+}
+
+fn compact_reset_default_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    view: BuiltInView,
+    disabled: bool,
+) -> bool {
+    const LABEL: &str = "恢复默认";
+    const WIDTH: f32 = 64.0;
+    const HEIGHT: f32 = 22.0;
+
+    let aria_label = format!("恢复默认显示选项：{}", view.label());
+    let tooltip = if disabled {
+        format!("「{}」当前已使用默认显示选项", view.label())
+    } else {
+        format!("将「{}」的显示选项恢复为默认配置", view.label())
+    };
+    let resp = focusable_button_canvas(ui, WIDTH, HEIGHT, &[Key::Space, Key::Enter])
+        .aria_role(Role::Button)
+        .aria_label(&aria_label)
+        .aria_value(if disabled { "已为默认" } else { LABEL })
+        .rounded(5)
+        .paint(|p| {
+            let hovered = !disabled && p.response().hovered();
+            let pressed = !disabled && p.response().pressed();
+            let accent = palette.toolbar_active_fg;
+            let (bg, border, fg) = if disabled {
+                (
+                    palette.inspector_pill_bg.alpha(0.65),
+                    palette.inspector_border.alpha(0.60),
+                    palette.text_muted.alpha(0.70),
+                )
+            } else if pressed {
+                (
+                    accent.alpha(if palette.is_dark { 0.28 } else { 0.18 }),
+                    accent.alpha(0.62),
+                    accent,
+                )
+            } else if hovered {
+                (
+                    accent.alpha(if palette.is_dark { 0.20 } else { 0.12 }),
+                    accent.alpha(0.48),
+                    accent,
+                )
+            } else {
+                (
+                    palette.inspector_pill_bg,
+                    palette.inspector_border,
+                    palette.text_secondary,
+                )
+            };
+
+            p.rounded(Rect::new(0.0, 0.0, WIDTH, HEIGHT), 5.0, border);
+            p.rounded(Rect::new(1.0, 1.0, WIDTH - 2.0, HEIGHT - 2.0), 4.0, bg);
+
+            let font = Font::ui(10.5).weight(FontWeight::MEDIUM);
+            let tw = p.measure(font, LABEL);
+            let tx = ((WIDTH - tw) / 2.0).max(2.0);
+            let ty = ((HEIGHT - 12.5) / 2.0).max(1.0);
+            p.text(font, (tx, ty), LABEL, fg);
+        });
+
+    if !disabled && resp.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    ui.tooltip(&resp, &tooltip);
+    canvas_activated(ui, &resp, disabled)
+}
+
 #[cfg(test)]
 mod tests {
     use cpui::accesskit::{Rect as AccessRect, Role};
@@ -2706,7 +4007,7 @@ mod tests {
             .any(|(_, node)| node.role() == Role::Label && node.value() == Some(text))
     }
 
-    fn settle_frames(ctx: &mut Context, target: &mut Offscreen, app: &mut DisplaySuiteHarness) {
+    fn settle_frames<A: App>(ctx: &mut Context, target: &mut Offscreen, app: &mut A) {
         ctx.input.pointer = None;
         ctx.input.pressed = false;
         ctx.input.released = false;
@@ -2716,10 +4017,10 @@ mod tests {
         }
     }
 
-    fn click_node(
+    fn click_node<A: App>(
         ctx: &mut Context,
         target: &mut Offscreen,
-        app: &mut DisplaySuiteHarness,
+        app: &mut A,
         role: Role,
         label: &str,
     ) {
@@ -4199,6 +5500,586 @@ mod tests {
                 app.chip_clicked_count >= 1,
                 "clicking a compact meta chip must bubble click to select the task row"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-27: Per-View Display Options, Fluid Two-Line & Project Grouping Tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn per_view_display_store_isolates_views_and_persists_across_sqlite() {
+        use std::collections::HashSet;
+
+        use fovea_core::Storage;
+
+        use super::{
+            PER_VIEW_DISPLAY_VIEWS, PerViewDisplayStore, RowDensity, SETTING_PER_VIEW_DISPLAY_V1,
+            ViewDisplayConfig, VisibilityFilter,
+        };
+
+        let mut store = PerViewDisplayStore::new();
+        assert_eq!(
+            store.get(BuiltInView::Inbox).visibility_filter,
+            VisibilityFilter::Remaining
+        );
+        assert_eq!(
+            store.get(BuiltInView::Tags).visibility_filter,
+            VisibilityFilter::Available
+        );
+        assert!(!store.is_customized(BuiltInView::Inbox));
+        assert!(!store.is_customized(BuiltInView::Tags));
+
+        // Configure Inbox: Remaining + Manual + CompactSingleLine
+        let inbox_cfg = ViewDisplayConfig {
+            visibility_filter: VisibilityFilter::Remaining,
+            sort_mode: BuiltInSortMode::Manual,
+            row_fields: RowFieldVisibility {
+                show_defer_date: true,
+                ..RowFieldVisibility::default()
+            },
+            row_density: RowDensity::CompactSingleLine,
+            group_by_project: false,
+        };
+        assert!(store.set(BuiltInView::Inbox, inbox_cfg));
+
+        // Configure Tags: Available + EstimatedDurationAsc + group_by_project + FluidTwoLine
+        let tags_cfg = ViewDisplayConfig {
+            visibility_filter: VisibilityFilter::Available,
+            sort_mode: BuiltInSortMode::EstimatedDurationAsc,
+            row_fields: RowFieldVisibility {
+                show_project_in_cross_views: true,
+                show_project_always: true,
+                show_tags: false,
+                show_estimated_minutes: true,
+                show_defer_date: true,
+            },
+            row_density: RowDensity::FluidTwoLine,
+            group_by_project: true,
+        };
+        assert!(store.set(BuiltInView::Tags, tags_cfg));
+
+        // Verify Flagged & Projects remain untouched at their defaults
+        assert_eq!(
+            store.get(BuiltInView::Flagged),
+            ViewDisplayConfig::default_for_view(BuiltInView::Flagged)
+        );
+        assert_eq!(
+            store.get(BuiltInView::Projects),
+            ViewDisplayConfig::default_for_view(BuiltInView::Projects)
+        );
+        assert!(store.is_customized(BuiltInView::Tags));
+        assert!(
+            store
+                .get(BuiltInView::Tags)
+                .effective_group_by_project(BuiltInView::Tags)
+        );
+        assert!(
+            !store
+                .get(BuiltInView::Tags)
+                .effective_group_by_project(BuiltInView::Inbox)
+        );
+
+        // Persist into SQLite `settings` and restore into a brand-new store
+        let mut storage = Storage::open_in_memory().expect("in-memory sqlite");
+        store
+            .save_to_storage(&mut storage)
+            .expect("save per-view display store");
+        let raw = storage
+            .get_setting_string(SETTING_PER_VIEW_DISPLAY_V1)
+            .expect("read setting")
+            .expect("per-view display setting must be stored");
+        assert!(raw.contains("inbox:"));
+        assert!(raw.contains("tags:"));
+
+        let restored = PerViewDisplayStore::load_from_storage(&storage).expect("reload store");
+        assert_eq!(restored.get(BuiltInView::Inbox), inbox_cfg);
+        assert_eq!(restored.get(BuiltInView::Tags), tags_cfg);
+        for view in PER_VIEW_DISPLAY_VIEWS {
+            assert_eq!(restored.get(view), store.get(view));
+        }
+
+        // Resetting Tags only resets Tags, never touching Inbox
+        let reset_tags = store.reset_view(BuiltInView::Tags);
+        assert_eq!(
+            reset_tags,
+            ViewDisplayConfig::default_for_view(BuiltInView::Tags)
+        );
+        assert_eq!(store.get(BuiltInView::Inbox), inbox_cfg);
+        let _ = HashSet::<String>::new();
+    }
+
+    #[test]
+    fn per_view_display_store_migrates_legacy_global_settings_smoothly() {
+        use fovea_core::Storage;
+
+        use super::{
+            PER_VIEW_DISPLAY_VIEWS, PerViewDisplayStore, RowDensity, SETTING_PER_VIEW_DISPLAY_V1,
+            VisibilityFilter,
+        };
+
+        let mut storage = Storage::open_in_memory().expect("in-memory sqlite");
+        let legacy_fields = RowFieldVisibility {
+            show_project_in_cross_views: true,
+            show_project_always: true,
+            show_tags: false,
+            show_estimated_minutes: true,
+            show_defer_date: true,
+        };
+        storage
+            .set_setting_string(
+                SETTING_ROW_FIELD_VISIBILITY,
+                &legacy_fields.to_persisted_string(),
+            )
+            .expect("write legacy row fields");
+        storage
+            .set_setting_string(
+                SETTING_BUILTIN_SORT_MODE,
+                BuiltInSortMode::DueDateAsc.as_str(),
+            )
+            .expect("write legacy sort mode");
+
+        // New key is absent: load must migrate legacy globals smoothly across all views
+        assert!(
+            storage
+                .get_setting_string(SETTING_PER_VIEW_DISPLAY_V1)
+                .unwrap()
+                .is_none()
+        );
+        let migrated = PerViewDisplayStore::load_from_storage(&storage).expect("migrate legacy");
+        for view in PER_VIEW_DISPLAY_VIEWS {
+            let cfg = migrated.get(view);
+            assert_eq!(cfg.row_fields, legacy_fields);
+            assert_eq!(cfg.sort_mode, BuiltInSortMode::DueDateAsc);
+            assert_eq!(cfg.row_density, RowDensity::CompactSingleLine);
+            let expected_filter = if view == BuiltInView::Tags {
+                VisibilityFilter::Available
+            } else {
+                VisibilityFilter::Remaining
+            };
+            assert_eq!(cfg.visibility_filter, expected_filter);
+        }
+
+        // Once saved under the new key, subsequent loads read per-view overrides directly
+        let mut updated = migrated;
+        updated.get_mut(BuiltInView::Inbox).sort_mode = BuiltInSortMode::TitleAsc;
+        updated
+            .save_to_storage(&mut storage)
+            .expect("save migrated store");
+        let reloaded = PerViewDisplayStore::load_from_storage(&storage).expect("reload v1");
+        assert_eq!(
+            reloaded.get(BuiltInView::Inbox).sort_mode,
+            BuiltInSortMode::TitleAsc
+        );
+        assert_eq!(
+            reloaded.get(BuiltInView::Flagged).sort_mode,
+            BuiltInSortMode::DueDateAsc
+        );
+    }
+
+    #[test]
+    fn group_tasks_by_project_orders_projects_places_inbox_last_and_respects_collapse() {
+        use std::collections::HashSet;
+
+        use super::{
+            GroupedTaskListRow, INBOX_PROJECT_GROUP_KEY, group_tasks_by_project, project_group_key,
+        };
+
+        let proj_a = Uuid::new_v4();
+        let proj_b = Uuid::new_v4();
+
+        let make_item = |title: &str, pid: Option<Uuid>, ptitle: Option<&str>| {
+            let now = UtcTimestamp::parse("2026-12-08T10:00:00.000Z").unwrap();
+            TaskItemView {
+                task: Task {
+                    id: Uuid::new_v4(),
+                    title: title.to_string(),
+                    note: None,
+                    project_id: pid,
+                    parent_task_id: None,
+                    order_mode: OrderMode::Parallel,
+                    sort_key: "a0".to_string(),
+                    flagged: false,
+                    defer_at: None,
+                    planned_at: None,
+                    due_at: None,
+                    estimated_minutes: None,
+                    repeat_rule: None,
+                    completed_at: None,
+                    dropped_at: None,
+                    created_at: now.clone(),
+                    modified_at: now,
+                    deleted_at: None,
+                    notification_offsets_json: None,
+                },
+                tags: Vec::new(),
+                effective: EffectiveTaskAttributes::default(),
+                due_soon_days: 2,
+                availability: TaskAvailability::Available,
+                block_reason: None,
+                is_next_action: false,
+                project_title: ptitle.map(str::to_string),
+                project_type: pid.map(|_| ProjectType::Parallel),
+                project_status: None,
+                has_closed_ancestor: false,
+                depth: 0,
+                subtask_count: 0,
+                completed_subtask_count: 0,
+            }
+        };
+
+        let items = vec![
+            make_item("收件箱零散项 1", None, None),
+            make_item("项目 B 任务 1", Some(proj_b), Some("前端重构")),
+            make_item("项目 A 任务 1", Some(proj_a), Some("后端内核")),
+            make_item("收件箱零散项 2", None, None),
+            make_item("项目 A 任务 2", Some(proj_a), Some("后端内核")),
+        ];
+
+        // Explicit project order: proj_a before proj_b, unassigned placed in「收件箱」group at end
+        let collapsed = HashSet::new();
+        let rows = group_tasks_by_project(&items, Some(&[proj_a, proj_b]), &collapsed);
+        let labels: Vec<String> = rows
+            .iter()
+            .map(|r| match r {
+                GroupedTaskListRow::GroupHeader(h) => format!("H:{}({})", h.title, h.task_count),
+                GroupedTaskListRow::Task { item, .. } => format!("T:{}", item.task.title),
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            vec![
+                "H:后端内核(2)",
+                "T:项目 A 任务 1",
+                "T:项目 A 任务 2",
+                "H:前端重构(1)",
+                "T:项目 B 任务 1",
+                "H:收件箱(2)",
+                "T:收件箱零散项 1",
+                "T:收件箱零散项 2",
+            ]
+        );
+
+        // Collapse proj_a and Inbox: headers remain with accurate counts, child tasks hidden
+        let mut collapsed = HashSet::new();
+        collapsed.insert(project_group_key(Some(proj_a)));
+        collapsed.insert(INBOX_PROJECT_GROUP_KEY.to_string());
+        let rows_collapsed = group_tasks_by_project(&items, Some(&[proj_a, proj_b]), &collapsed);
+        let labels_collapsed: Vec<String> = rows_collapsed
+            .iter()
+            .map(|r| match r {
+                GroupedTaskListRow::GroupHeader(h) => format!("H:{}({})", h.title, h.task_count),
+                GroupedTaskListRow::Task { item, .. } => format!("T:{}", item.task.title),
+            })
+            .collect();
+        assert_eq!(
+            labels_collapsed,
+            vec![
+                "H:后端内核(2)",
+                "H:前端重构(1)",
+                "T:项目 B 任务 1",
+                "H:收件箱(2)",
+            ]
+        );
+    }
+
+    #[test]
+    fn offscreen_per_view_display_popover_switches_density_group_by_project_and_resets_default() {
+        use super::{
+            PerViewDisplayAction, PerViewDisplayStore, RowDensity, ViewDisplayConfig,
+            render_display_options_panel_per_view,
+        };
+
+        struct PerViewPopoverHarness {
+            active_view: BuiltInView,
+            store: PerViewDisplayStore,
+            due_soon: DisplayOptionsState,
+            actions: Vec<PerViewDisplayAction>,
+        }
+
+        impl App for PerViewPopoverHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                ui.column().w(340).p(8).children(|ui| {
+                    let cfg = self.store.get_mut(self.active_view);
+                    let emitted = render_display_options_panel_per_view(
+                        ui,
+                        self.active_view,
+                        cfg,
+                        &mut self.due_soon,
+                    );
+                    self.actions.extend(emitted);
+                });
+            }
+        }
+
+        let mut ctx = new_headless_context(Theme::light());
+        let mut target = Offscreen::new(380.0, 820.0, 1.0).unwrap();
+        let mut app = PerViewPopoverHarness {
+            active_view: BuiltInView::Tags,
+            store: PerViewDisplayStore::new(),
+            due_soon: DisplayOptionsState::default(),
+            actions: Vec::new(),
+        };
+
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+
+        // Header clearly displays current view + independent save note
+        assert!(has_label_text(&ctx, "当前视图：标签（独立保存）"));
+        // Cross-project view (`Tags`) exposes "按所属项目分组" checkbox
+        assert!(find_node_bounds(&ctx, Role::CheckBox, "显示选项：按所属项目分组").is_some());
+
+        // Switch density to FluidTwoLine
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行布局密度：流体双行",
+        );
+        assert_eq!(
+            app.store.get(BuiltInView::Tags).row_density,
+            RowDensity::FluidTwoLine
+        );
+
+        // Enable group_by_project
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::CheckBox,
+            "显示选项：按所属项目分组",
+        );
+        assert!(app.store.get(BuiltInView::Tags).group_by_project);
+
+        // Switch active view to Inbox: Inbox retains its own defaults and hides project grouping
+        app.active_view = BuiltInView::Inbox;
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+        assert!(has_label_text(&ctx, "当前视图：收件箱（独立保存）"));
+        assert!(find_node_bounds(&ctx, Role::CheckBox, "显示选项：按所属项目分组").is_none());
+        assert_eq!(
+            app.store.get(BuiltInView::Inbox).row_density,
+            RowDensity::CompactSingleLine
+        );
+
+        // Switch back to Tags and click [恢复默认]
+        app.active_view = BuiltInView::Tags;
+        for _ in 0..3 {
+            assert!(ctx.frame(&mut target, &mut app).drawn);
+        }
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "恢复默认显示选项：标签",
+        );
+        assert_eq!(
+            app.store.get(BuiltInView::Tags),
+            ViewDisplayConfig::default_for_view(BuiltInView::Tags)
+        );
+        assert!(app.actions.iter().any(|a| matches!(
+            a,
+            PerViewDisplayAction::ResetViewToDefault {
+                view: BuiltInView::Tags,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn offscreen_fluid_two_line_and_project_group_header_150_dpi_light_dark_steady_state() {
+        use std::collections::HashSet;
+
+        use super::{
+            GroupedTaskListRow, PerViewDisplayStore, RowDensity, group_tasks_by_project,
+            render_display_options_panel_per_view, render_project_group_header,
+            render_unselected_fluid_two_line_row_with_palette,
+        };
+        use crate::theme::Palette;
+
+        let proj_id = Uuid::new_v4();
+        let now = UtcTimestamp::parse("2026-12-08T09:00:00.000Z").unwrap();
+        let tag_work = Tag {
+            id: Uuid::new_v4(),
+            title: "办公桌".to_string(),
+            sort_key: "a0".to_string(),
+            parent_tag_id: None,
+            status: TagStatus::Active,
+            children_mutually_exclusive: false,
+            created_at: now.clone(),
+            modified_at: now.clone(),
+            deleted_at: None,
+        };
+        let items = vec![
+            TaskItemView {
+                task: Task {
+                    id: Uuid::new_v4(),
+                    title: "梳理架构评审材料".to_string(),
+                    note: Some("汇总性能基线与监控指标".to_string()),
+                    project_id: Some(proj_id),
+                    parent_task_id: None,
+                    order_mode: OrderMode::Parallel,
+                    sort_key: "a0".to_string(),
+                    flagged: true,
+                    defer_at: Some(normalize_defer_at("2026-12-09").unwrap()),
+                    planned_at: Some(normalize_defer_at("2026-12-10").unwrap()),
+                    due_at: Some(normalize_due_at("2026-12-12").unwrap()),
+                    estimated_minutes: Some(45),
+                    repeat_rule: None,
+                    completed_at: None,
+                    dropped_at: None,
+                    created_at: now.clone(),
+                    modified_at: now.clone(),
+                    deleted_at: None,
+                    notification_offsets_json: None,
+                },
+                tags: vec![tag_work],
+                effective: EffectiveTaskAttributes {
+                    effective_defer_at: Some(normalize_defer_at("2026-12-09").unwrap()),
+                    effective_planned_at: Some(normalize_defer_at("2026-12-10").unwrap()),
+                    effective_due_at: Some(normalize_due_at("2026-12-12").unwrap()),
+                    effective_flagged: true,
+                    ..EffectiveTaskAttributes::default()
+                },
+                due_soon_days: 2,
+                availability: TaskAvailability::Available,
+                block_reason: None,
+                is_next_action: true,
+                project_title: Some("Q4 架构升级".to_string()),
+                project_type: Some(ProjectType::Parallel),
+                project_status: None,
+                has_closed_ancestor: false,
+                depth: 0,
+                subtask_count: 0,
+                completed_subtask_count: 0,
+            },
+            TaskItemView {
+                task: Task {
+                    id: Uuid::new_v4(),
+                    title: "收件箱待整理事项".to_string(),
+                    note: None,
+                    project_id: None,
+                    parent_task_id: None,
+                    order_mode: OrderMode::Parallel,
+                    sort_key: "a1".to_string(),
+                    flagged: false,
+                    defer_at: None,
+                    planned_at: None,
+                    due_at: None,
+                    estimated_minutes: Some(15),
+                    repeat_rule: None,
+                    completed_at: None,
+                    dropped_at: None,
+                    created_at: now.clone(),
+                    modified_at: now,
+                    deleted_at: None,
+                    notification_offsets_json: None,
+                },
+                tags: Vec::new(),
+                effective: EffectiveTaskAttributes::default(),
+                due_soon_days: 2,
+                availability: TaskAvailability::Available,
+                block_reason: None,
+                is_next_action: false,
+                project_title: None,
+                project_type: None,
+                project_status: None,
+                has_closed_ancestor: false,
+                depth: 0,
+                subtask_count: 0,
+                completed_subtask_count: 0,
+            },
+        ];
+
+        struct FluidGroupedHarness {
+            store: PerViewDisplayStore,
+            due_soon: DisplayOptionsState,
+            items: Vec<TaskItemView>,
+            collapsed: HashSet<String>,
+        }
+
+        impl App for FluidGroupedHarness {
+            fn ui(&mut self, ui: &mut Ui<'_>) {
+                let palette = Palette::from_theme(&ui.theme());
+                let cfg = self.store.get_mut(BuiltInView::Tags);
+                ui.row().fill().p(10).gap(12).children(|ui| {
+                    ui.column().w(330).children(|ui| {
+                        let _ = render_display_options_panel_per_view(
+                            ui,
+                            BuiltInView::Tags,
+                            cfg,
+                            &mut self.due_soon,
+                        );
+                    });
+                    ui.column().w_fill().gap(4).children(|ui| {
+                        let rows = group_tasks_by_project(&self.items, None, &self.collapsed);
+                        for row in rows {
+                            match row {
+                                GroupedTaskListRow::GroupHeader(header) => {
+                                    let is_col = self.collapsed.contains(&header.group_key);
+                                    if render_project_group_header(ui, &palette, &header, is_col) {
+                                        if is_col {
+                                            self.collapsed.remove(&header.group_key);
+                                        } else {
+                                            self.collapsed.insert(header.group_key);
+                                        }
+                                    }
+                                }
+                                GroupedTaskListRow::Task { item, .. } => {
+                                    let _ = render_unselected_fluid_two_line_row_with_palette(
+                                        ui,
+                                        &palette,
+                                        &item,
+                                        cfg.row_fields,
+                                        true,
+                                        2026,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                });
+            }
+        }
+
+        for (theme_name, theme) in [("light", Theme::light()), ("dark", Theme::dark())] {
+            let mut store = PerViewDisplayStore::new();
+            store.get_mut(BuiltInView::Tags).row_density = RowDensity::FluidTwoLine;
+            store.get_mut(BuiltInView::Tags).group_by_project = true;
+            store.get_mut(BuiltInView::Tags).row_fields.show_defer_date = true;
+
+            let mut app = FluidGroupedHarness {
+                store,
+                due_soon: DisplayOptionsState::default(),
+                items: items.clone(),
+                collapsed: HashSet::new(),
+            };
+            let mut ctx = new_headless_context(theme);
+            let mut target = Offscreen::new(980.0, 840.0, 1.5).unwrap();
+
+            for _ in 0..4 {
+                assert!(ctx.frame(&mut target, &mut app).drawn);
+            }
+
+            assert!(has_label_text(&ctx, "当前视图：标签（独立保存）"));
+            assert!(has_label_text(&ctx, "Q4 架构升级"));
+            assert!(has_label_text(&ctx, "收件箱"));
+            assert!(has_label_text(&ctx, "梳理架构评审材料"));
+            assert!(has_label_text(&ctx, "45m"));
+            assert!(has_label_text(&ctx, "办公桌"));
+
+            // 30 consecutive steady-state frames at 150% DPI must report `repaint == false`
+            for frame_idx in 0..30 {
+                let out = ctx.frame(&mut target, &mut app);
+                assert!(
+                    !out.repaint,
+                    "{theme_name} 150% DPI fluid+grouped steady-state frame #{frame_idx} must keep repaint == false"
+                );
+            }
         }
     }
 }
