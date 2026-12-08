@@ -383,6 +383,9 @@ pub enum ContextMenuAction {
     MarkProjectReviewed {
         project_id: Uuid,
     },
+    FocusProject {
+        project_id: Uuid,
+    },
     DeleteProject {
         project_id: Uuid,
     },
@@ -401,6 +404,10 @@ pub enum ContextMenuAction {
         folder_id: Uuid,
         status: FolderStatus,
     },
+    FocusFolder {
+        folder_id: Uuid,
+    },
+    ExitFocus,
     DeleteFolder {
         folder_id: Uuid,
     },
@@ -987,6 +994,8 @@ pub struct ProjectContextMenuInput {
     pub title: String,
     pub status: ProjectStatus,
     pub project_type: ProjectType,
+    /// Whether this project is already an active global Focus target (`OPT-14`).
+    pub is_focused: bool,
 }
 
 /// Builds the right-click context menu for a project row in the Projects outline.
@@ -1035,6 +1044,22 @@ pub fn build_project_context_menu(input: &ProjectContextMenuInput) -> Vec<Contex
     })
     .collect();
 
+    let focus_item = if input.is_focused {
+        ContextMenuItem::new(
+            "project.exit_focus",
+            "退出聚焦",
+            ContextMenuAction::ExitFocus,
+        )
+        .icon(IconName::Close)
+    } else {
+        ContextMenuItem::new(
+            "project.focus",
+            "聚焦此项目",
+            ContextMenuAction::FocusProject { project_id },
+        )
+        .icon(IconName::Eye)
+    };
+
     vec![
         ContextMenuEntry::Item(
             ContextMenuItem::new(
@@ -1052,6 +1077,7 @@ pub fn build_project_context_menu(input: &ProjectContextMenuInput) -> Vec<Contex
             )
             .icon(IconName::Edit),
         ),
+        ContextMenuEntry::Item(focus_item),
         ContextMenuEntry::Separator,
         ContextMenuEntry::Submenu(
             ContextMenuSubmenu::new("project.status", "切换项目状态", status_children)
@@ -1089,6 +1115,8 @@ pub struct FolderContextMenuInput {
     pub folder_id: Uuid,
     pub title: String,
     pub status: FolderStatus,
+    /// Whether this folder is already an active global Focus target (`OPT-14`).
+    pub is_focused: bool,
 }
 
 /// Builds the right-click context menu for a folder row in the Projects outline.
@@ -1122,6 +1150,22 @@ pub fn build_folder_context_menu(input: &FolderContextMenuInput) -> Vec<ContextM
         ),
     ];
 
+    let focus_item = if input.is_focused {
+        ContextMenuItem::new(
+            "folder.exit_focus",
+            "退出聚焦",
+            ContextMenuAction::ExitFocus,
+        )
+        .icon(IconName::Close)
+    } else {
+        ContextMenuItem::new(
+            "folder.focus",
+            "聚焦此文件夹",
+            ContextMenuAction::FocusFolder { folder_id },
+        )
+        .icon(IconName::Eye)
+    };
+
     vec![
         ContextMenuEntry::Item(
             ContextMenuItem::new(
@@ -1147,6 +1191,7 @@ pub fn build_folder_context_menu(input: &FolderContextMenuInput) -> Vec<ContextM
             )
             .icon(IconName::Edit),
         ),
+        ContextMenuEntry::Item(focus_item),
         ContextMenuEntry::Separator,
         ContextMenuEntry::Submenu(
             ContextMenuSubmenu::new("folder.status", "切换文件夹状态", status_children)
@@ -2747,6 +2792,7 @@ mod tests {
             title: "年度规划".to_string(),
             status: ProjectStatus::OnHold,
             project_type: ProjectType::Sequential,
+            is_focused: false,
         });
 
         let status_sub = find_submenu(&active_proj, "project.status").unwrap();
@@ -2784,7 +2830,9 @@ mod tests {
             title: "已完结项目".to_string(),
             status: ProjectStatus::Completed,
             project_type: ProjectType::SingleActions,
+            is_focused: true,
         });
+        assert!(find_item(&closed_proj, "project.exit_focus").is_some());
         assert!(
             !find_item(&closed_proj, "project.mark_reviewed")
                 .unwrap()
@@ -2796,7 +2844,9 @@ mod tests {
             folder_id,
             title: "工作".to_string(),
             status: FolderStatus::Dropped,
+            is_focused: false,
         });
+        assert!(find_item(&folder_menu, "folder.focus").is_some());
         assert!(find_item(&folder_menu, "folder.create_project").is_some());
         assert!(find_item(&folder_menu, "folder.create_subfolder").is_some());
         assert!(find_item(&folder_menu, "folder.rename").is_some());

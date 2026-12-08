@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Utc};
+use chrono::{
+    DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone, Timelike, Utc,
+};
 use cpui::{
     Align, App, Appearance, Color, CursorIcon, IconName, Key, KeyCode, Mods, Place, Rect, Response,
     Shortcut, Side, Style, Ui, Waker, Window,
@@ -17,13 +19,13 @@ use cpui::{
 use fovea_core::{
     BlockReason, CoreError, CoreResult, CreateFolderInput, CreatePerspectiveInput, CreateTagInput,
     CreateTaskInput, DAILY_BACKUP_RETENTION, DOABLE_TODAY_TITLE, DueNotification,
-    DueNotificationKind, ExportSummary, FloatingLocalDateTime, Folder,
-    ForecastEntryKind as CoreForecastEntryKind, ImportReport, InsertPosition, MAX_HIERARCHY_DEPTH,
-    OrderMode, Perspective, PerspectiveContext, PerspectiveSpec, ProjectStatus, ProjectSummary,
-    ProjectType, RepeatRule, Storage, TagStatus, TagSummary, TaskAvailability,
-    TaskCompletionUndoSnapshot, TaskItemView, TaskLifecycleStatus, TaskUrgency, TaskViewFilter,
-    ThemePreference, UpdateFolderInput, UpdateProjectInput, UpdateTagInput, UpdateTaskInput,
-    UtcTimestamp, WorkspaceCounts, evaluate_perspective, normalize_defer_at, normalize_due_at,
+    DueNotificationKind, ExportSummary, FloatingLocalDateTime, Folder, ImportReport,
+    InsertPosition, MAX_HIERARCHY_DEPTH, OrderMode, Perspective, PerspectiveContext,
+    PerspectiveSpec, ProjectStatus, ProjectSummary, ProjectType, RepeatRule, ScheduleKind, Storage,
+    TagStatus, TagSummary, TaskAvailability, TaskCompletionUndoSnapshot, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency, TaskViewFilter, ThemePreference, UpdateFolderInput,
+    UpdateProjectInput, UpdateTagInput, UpdateTaskInput, UtcTimestamp, WorkspaceCounts,
+    evaluate_perspective, normalize_defer_at, normalize_due_at,
 };
 use uuid::Uuid;
 
@@ -49,20 +51,28 @@ use crate::data_transfer::{
     resolve_export_destination,
 };
 use crate::display_popover::{
-    AvailabilityBadgeKind, DisplayOptionsState, DisplayPanelAction, ViewAvailabilityFilter,
-    render_availability_badge_with_palette, render_display_options_panel_with_palette,
+    AvailabilityBadgeKind, BuiltInSortMode, DisplayOptionsAction, DisplayOptionsState,
+    RowFieldVisibility, SETTING_BUILTIN_SORT_MODE, SETTING_ROW_FIELD_VISIBILITY,
+    ViewAvailabilityFilter, is_cross_project_builtin_view, render_availability_badge_with_palette,
+    render_display_options_panel_full_with_palette, render_unselected_row_meta_chips_with_palette,
+    sort_builtin_task_items,
 };
 use crate::drag_drop::{
-    ContainerTargetId, DragDropState, DragPayload, DropCommand, DropZoneKind,
-    drop_container_highlight_style, folder_would_create_cycle, render_drag_ghost_overlay,
-    render_drop_insertion_line,
+    ContainerTargetId, DragDropState, DragPayload, DropCommand, DropReleaseOutcome, DropZoneKind,
+    ForecastDropCommand, apply_forecast_drop_date, drop_container_highlight_style,
+    folder_would_create_cycle, render_drag_ghost_overlay, render_drop_insertion_line,
 };
 use crate::drawer::{DrawerLayout, DrawerSide, sample_progress as sample_drawer_progress};
 use crate::error::AppResult;
+use crate::focus_mode::{
+    FocusRenderContext, FocusState, FocusTarget, FocusUiAction, render_focus_banner_with_palette,
+    render_focus_picker_popover_with_palette, resolve_visible_folder_ids,
+    toolbar_focus_button_response,
+};
 use crate::forecast_ui::{
-    DEFAULT_FORECAST_HORIZON_DAYS, ForecastEntryKind, ForecastFilterSelection,
-    ForecastInspectorField, ForecastTaskRow, ForecastUiAction, ForecastUiModel, ForecastUiState,
-    render_forecast_stage_with_appear,
+    DEFAULT_FORECAST_HORIZON_DAYS, ForecastAdvancedAction, ForecastFilterSelection,
+    ForecastInspectorField, ForecastTagOption, ForecastUiAction, ForecastUiModel, ForecastUiState,
+    render_forecast_stage_advanced,
 };
 use crate::global_hotkey::{
     DEFAULT_QUICK_ENTRY_HOTKEY, GlobalHotkeyController, GlobalHotkeyControllerGuard, HotkeyCombo,
@@ -75,6 +85,11 @@ use crate::inline_edit::{
 use crate::inspector::{
     InspectorAction, InspectorDirtySkip, InspectorFocusRequest, InspectorRenderContext,
     InspectorState, parse_schedule_input_at, render_inspector_panel,
+};
+use crate::multi_select::{
+    BatchInspectorAction, BatchInspectorContext, BatchInspectorState, ClickModifiers,
+    MultiSelectKeyAction, MultiSelectState, detect_multi_select_key_action, render_batch_inspector,
+    resolve_batch_quick_offset,
 };
 use crate::notifier::{
     ActiveDueToast, DueAlertKind, DueNotificationScheduler, DuePollOutcome, NotificationUiAction,
@@ -97,6 +112,10 @@ use crate::perspective_ui::{
 use crate::preferences_ui::{
     AppearanceModeUi, GlobalHotkeyStatusUi, PREFERENCES_PANEL_WIDTH, PreferencesAction,
     PreferencesPanelState, parse_global_hotkey_input, render_preferences_panel_with_palette,
+};
+use crate::quick_entry_ui::{
+    QuickEntryDraftPayload, QuickEntryModalAction, QuickEntryModalState, QuickEntryRenderContext,
+    render_quick_entry_modal_v2_with_palette,
 };
 use crate::quick_open::{
     QuickOpenAction, QuickOpenDestination, QuickOpenIndexInput, QuickOpenItem, QuickOpenState,
@@ -125,13 +144,13 @@ use crate::theme::{
 };
 use crate::undo::{
     UndoEntry, UndoFocusHint, UndoOperation, UndoStack, UndoToastAction, UndoToastState,
-    capture_task_before, capture_task_subtree_before, format_labeled_action, record_folder_created,
-    record_folder_deleted, record_folder_updated, record_perspective_created,
-    record_perspective_deleted, record_perspective_updated, record_project_created,
-    record_project_deleted, record_project_updated, record_sort_order_change, record_tag_created,
-    record_tag_deleted, record_tag_updated, record_task_completion, record_task_created,
-    record_task_deleted, record_task_subtree_updated, record_task_updated, render_undo_toast,
-    should_route_global_undo_shortcut,
+    capture_task_before, capture_task_subtree_before, format_batch_action, format_labeled_action,
+    record_batch_entries, record_folder_created, record_folder_deleted, record_folder_updated,
+    record_perspective_created, record_perspective_deleted, record_perspective_updated,
+    record_project_created, record_project_deleted, record_project_updated,
+    record_sort_order_change, record_tag_created, record_tag_deleted, record_tag_updated,
+    record_task_completion, record_task_created, record_task_deleted, record_task_subtree_updated,
+    record_task_updated, render_undo_toast, should_route_global_undo_shortcut,
 };
 use crate::views::{AppCommand, BuiltInView};
 use crate::widgets::{
@@ -309,7 +328,6 @@ enum DeferredShellAction {
     MoveTagDown(Uuid),
     DeleteTag(Uuid),
     TagOutline(TagOutlineAction),
-    SubmitQuickCapture,
     TaskRow(TaskRowAction),
     ClearSearch,
     SetSearchScope(SearchScope),
@@ -351,12 +369,27 @@ enum DeferredShellAction {
     },
     /// Persist Fluid Outline inline commits (`OPT-05` + `OPT-06`).
     InlineEditCommits(Vec<InlineEditCommit>),
+    /// Persist unselected task row field visibility (`OPT-11`).
+    SetRowFieldVisibility(RowFieldVisibility),
+    /// Persist built-in view task sort mode (`OPT-11`).
+    SetBuiltInSortMode(BuiltInSortMode),
+    /// Submit enhanced Quick Entry v2 payload (`OPT-07`).
+    SubmitQuickEntry {
+        payload: QuickEntryDraftPayload,
+        keep_open: bool,
+    },
+    /// Toggle top-bar Focus range picker popover (`OPT-14`).
+    ToggleFocusPicker,
+    /// Handle Focus banner or picker actions (`OPT-14`).
+    Focus(FocusUiAction),
+    /// Handle Forecast Tag / Flagged / Drag-reschedule actions (`OPT-15`).
+    ForecastAdvanced(ForecastAdvancedAction),
 }
 
 /// Deferred row-level interaction emitted during task list rendering and executed right after
 /// exiting the scroll closure.
 enum TaskRowAction {
-    Select(Uuid),
+    Select(Uuid, ClickModifiers),
     ToggleComplete(Uuid),
     RevertGrace(Uuid),
     ToggleFlag(Uuid),
@@ -544,6 +577,18 @@ pub struct FoveaApp {
     subtask_tree: SubtaskTreeState,
     /// Reusable O(N) visible task index buffer for main-stage virtualization (`OPT-10`).
     visible_task_indices: Vec<usize>,
+    /// Desktop task list multi-selection state machine (`OPT-04`, `F-15`).
+    multi_select: MultiSelectState,
+    /// Right-hand Batch Inspector draft & popover state (`OPT-04`, `F-15`).
+    batch_inspector: BatchInspectorState,
+    /// Global Focus (`聚焦`) mode scope and picker UI state (`OPT-14`).
+    focus: FocusState,
+    /// Anchor rectangle of the topbar "聚焦" button from the most recent pass (`OPT-14`).
+    focus_button_rect: Rect,
+    /// Persisted unselected task row metadata field visibility (`OPT-11`).
+    row_field_visibility: RowFieldVisibility,
+    /// Persisted built-in view task sort mode (`OPT-11`).
+    builtin_sort_mode: BuiltInSortMode,
     /// Deterministic UTC wall-clock override for headless tests (`None` in production).
     test_clock_utc: Option<DateTime<Utc>>,
     /// Deterministic monotonic clock override for headless tests (`None` in production).
@@ -564,6 +609,8 @@ pub struct FoveaApp {
     journal_mode: String,
     due_soon_days: u32,
     tasks: Vec<TaskItemView>,
+    /// All active workspace folders (unfiltered by Focus mode) for Focus picker & breadcrumbs.
+    all_folders: Vec<Folder>,
     folders: Vec<Folder>,
     /// All non-soft-deleted projects (active, on-hold, completed, dropped) for inspector dropdowns.
     all_projects: Vec<ProjectSummary>,
@@ -598,12 +645,9 @@ pub struct FoveaApp {
     next_edit_seq: u64,
 
     quick_capture_draft: String,
-    /// Whether the on-demand centered Quick Entry (`快速入口`, `F-01` / `F-03`) modal card is open.
-    quick_entry_open: bool,
-    /// Tracks a pointer press that started on the dimmed Quick Entry backdrop so releasing closes
-    /// the modal cleanly without clicking through to background widgets.
-    quick_entry_backdrop_pressed: bool,
-    focus_quick_capture_requested: bool,
+    last_synced_quick_capture_draft: String,
+    /// Enhanced Quick Entry v2 modal state machine (`OPT-07`, `F-01` / `F-03`).
+    quick_entry: QuickEntryModalState,
     focus_search_requested: bool,
     sync_rail_focus_requested: bool,
     rail_handled_plain_nav_key: bool,
@@ -699,6 +743,14 @@ impl FoveaApp {
             .get_setting_string(SETTING_CLEANUP_MODE)?
             .map(|raw| CleanUpMode::from_persisted_lossy(&raw))
             .unwrap_or_default();
+        let row_field_visibility = storage
+            .get_setting_string(SETTING_ROW_FIELD_VISIBILITY)?
+            .map(|raw| RowFieldVisibility::from_persisted_lossy(&raw))
+            .unwrap_or_default();
+        let builtin_sort_mode = storage
+            .get_setting_string(SETTING_BUILTIN_SORT_MODE)?
+            .map(|raw| BuiltInSortMode::from_persisted_lossy(&raw))
+            .unwrap_or_default();
         let initial_hotkey_status = GlobalHotkeyStatusUi::from_registration_result(
             configured_global_hotkey.as_deref(),
             None,
@@ -719,7 +771,9 @@ impl FoveaApp {
             display_options: DisplayOptionsState::new(
                 ViewAvailabilityFilter::Remaining,
                 due_soon_days,
-            ),
+            )
+            .with_row_fields(row_field_visibility)
+            .with_sort_mode(builtin_sort_mode),
             search_query: String::new(),
             last_synced_search_query: String::new(),
             search_scope: SearchScope::CurrentView,
@@ -805,6 +859,12 @@ impl FoveaApp {
             quick_open_items: Vec::new(),
             subtask_tree: SubtaskTreeState::new(),
             visible_task_indices: Vec::new(),
+            multi_select: MultiSelectState::new(),
+            batch_inspector: BatchInspectorState::new(),
+            focus: FocusState::new(),
+            focus_button_rect: Rect::default(),
+            row_field_visibility,
+            builtin_sort_mode,
             test_clock_utc: None,
             test_monotonic_now: None,
             show_sidebar: true,
@@ -820,6 +880,7 @@ impl FoveaApp {
             journal_mode,
             due_soon_days,
             tasks: Vec::new(),
+            all_folders: Vec::new(),
             folders: Vec::new(),
             all_projects: Vec::new(),
             projects: Vec::new(),
@@ -848,9 +909,8 @@ impl FoveaApp {
             focus_project_note_requested: false,
             next_edit_seq: 1,
             quick_capture_draft: String::new(),
-            quick_entry_open: false,
-            quick_entry_backdrop_pressed: false,
-            focus_quick_capture_requested: false,
+            last_synced_quick_capture_draft: String::new(),
+            quick_entry: QuickEntryModalState::new(),
             focus_search_requested: false,
             sync_rail_focus_requested: false,
             rail_handled_plain_nav_key: false,
@@ -1063,8 +1123,7 @@ impl FoveaApp {
         if self.preferences_open {
             self.close_preferences_panel();
         } else if self.flush_pending_edits() {
-            self.quick_entry_open = false;
-            self.quick_entry_backdrop_pressed = false;
+            self.hide_quick_entry_preserving_draft();
             self.drag_drop.cancel();
             self.drag_reveal_projects_outline = false;
             self.preferences_open = true;
@@ -1379,8 +1438,7 @@ impl FoveaApp {
         }
         self.close_preferences_panel();
         self.context_menu.close();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.drag_drop.cancel();
         self.drag_reveal_projects_outline = false;
         self.inline_edit.close_chip_popover();
@@ -1419,8 +1477,7 @@ impl FoveaApp {
                 self.clear_grace_buffer_quietly();
                 self.context_menu.close();
                 self.clear_search_buffers();
-                self.quick_entry_open = false;
-                self.quick_entry_backdrop_pressed = false;
+                self.hide_quick_entry_preserving_draft();
                 self.cancel_all_inline_editors();
                 self.push_view_history(BuiltInView::Perspectives);
                 self.appear.clear();
@@ -1732,7 +1789,9 @@ impl FoveaApp {
         }
         if self.show_inspector
             && (self.inspector.task_drafts.has_focused_input()
-                || self.inspector.project_drafts.has_focused_input())
+                || self.inspector.project_drafts.has_focused_input()
+                || (self.multi_select.is_multi_select()
+                    && self.batch_inspector.has_focused_input()))
         {
             return true;
         }
@@ -1751,6 +1810,12 @@ impl FoveaApp {
             return true;
         }
         if self.inline_edit.has_active_text_editor() {
+            return true;
+        }
+        if self.quick_entry.has_focused_text_input() {
+            return true;
+        }
+        if self.focus.has_focused_text_input() {
             return true;
         }
         if self.quick_open.is_open {
@@ -2175,20 +2240,1291 @@ impl FoveaApp {
 
     /// Returns whether the on-demand Quick Entry (`快速入口`, `F-01` / `F-03`) modal card is open.
     pub const fn is_quick_entry_open(&self) -> bool {
-        self.quick_entry_open
+        self.quick_entry.is_open
     }
 
     /// Returns whether the top toolbar `快速入口` (`F-01`) Inbox-capture modal is currently open.
     pub const fn is_inbox_quick_entry_mode(&self) -> bool {
-        self.quick_entry_open
+        self.quick_entry.is_open
+    }
+
+    /// Returns a read-only reference to the enhanced Quick Entry v2 modal state (`OPT-07`).
+    pub const fn quick_entry(&self) -> &QuickEntryModalState {
+        &self.quick_entry
+    }
+
+    /// Returns a mutable reference to the enhanced Quick Entry v2 modal state (`OPT-07`).
+    pub fn quick_entry_mut(&mut self) -> &mut QuickEntryModalState {
+        &mut self.quick_entry
+    }
+
+    /// Hides the Quick Entry modal without erasing `quick_capture_draft` (used when switching views
+    /// or opening another editor so half-typed drafts are not unexpectedly discarded).
+    fn hide_quick_entry_preserving_draft(&mut self) {
+        self.quick_entry.is_open = false;
+        self.quick_entry.close_picker();
+        self.quick_entry.focus_title_requested = false;
+        self.quick_entry.focus_note_requested = false;
     }
 
     /// Closes the Quick Entry modal without creating a task and clears any unsubmitted draft.
     fn close_quick_entry_cancel(&mut self) {
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
-        self.focus_quick_capture_requested = false;
+        self.quick_entry.close();
         self.quick_capture_draft.clear();
+        self.last_synced_quick_capture_draft.clear();
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-04 Multi-Selection & Batch Inspector Helpers
+    // -----------------------------------------------------------------------
+
+    /// Returns the desktop list multi-selection state (`OPT-04`, `F-15`).
+    pub const fn multi_select(&self) -> &MultiSelectState {
+        &self.multi_select
+    }
+
+    /// Returns the currently selected task IDs in stable selection order (`OPT-04`).
+    pub fn selected_task_ids(&self) -> &[Uuid] {
+        self.multi_select.selected_ids()
+    }
+
+    /// Returns task IDs in their current visible display order for range selection (`OPT-04`).
+    fn visible_task_ids(&self) -> Vec<Uuid> {
+        if self.is_main_fluid_outline_active() && !self.visible_task_indices.is_empty() {
+            self.visible_task_indices
+                .iter()
+                .filter_map(|&idx| self.tasks.get(idx).map(|item| item.task.id))
+                .collect()
+        } else {
+            self.tasks.iter().map(|item| item.task.id).collect()
+        }
+    }
+
+    /// Selects a single task, keeping `selected_task_id` and `multi_select` strictly synchronized.
+    fn set_single_task_selection(&mut self, task_id: Option<Uuid>) {
+        self.selected_task_id = task_id;
+        match task_id {
+            Some(id) => self.multi_select.select_single(id),
+            None => self.multi_select.clear(),
+        }
+    }
+
+    /// Clears any multi-selection when switching primary views or outline containers.
+    fn reset_multi_selection(&mut self) {
+        self.multi_select.clear();
+        self.batch_inspector.reset();
+    }
+
+    /// Filters `selected_ids` down to topmost roots whose ancestors are not also in `selected_ids`
+    /// so subtree mutations (project moves, soft-deletes) never touch a child twice.
+    fn topmost_selected_task_ids(&self, ordered_ids: &[Uuid]) -> Vec<Uuid> {
+        let selected_set: HashSet<Uuid> = ordered_ids.iter().copied().collect();
+        let parent_map: HashMap<Uuid, Option<Uuid>> = self
+            .workspace_tasks_cache
+            .iter()
+            .chain(self.tasks.iter())
+            .map(|item| (item.task.id, item.task.parent_task_id))
+            .collect();
+
+        ordered_ids
+            .iter()
+            .copied()
+            .filter(|&tid| {
+                let mut cursor = parent_map.get(&tid).copied().flatten();
+                let mut guard = 0usize;
+                while let Some(pid) = cursor {
+                    if selected_set.contains(&pid) {
+                        return false;
+                    }
+                    guard += 1;
+                    if guard > MAX_HIERARCHY_DEPTH + 4 {
+                        break;
+                    }
+                    cursor = parent_map.get(&pid).copied().flatten();
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Executes one or more [`BatchInspectorAction`]s emitted by [`render_batch_inspector`],
+    /// wrapping every batch mutation into a single atomic [`UndoOperation::Batch`] (`OPT-04`).
+    fn apply_batch_inspector_actions(&mut self, actions: Vec<BatchInspectorAction>) -> bool {
+        let mut changed = false;
+        for action in actions {
+            match action {
+                BatchInspectorAction::ClearMultiSelect => {
+                    if self.multi_select.collapse_to_primary() {
+                        self.selected_task_id = self.multi_select.primary_id();
+                        self.batch_inspector.clear_focus_flags();
+                        changed = true;
+                    }
+                }
+                BatchInspectorAction::ReportValidationError(msg) => {
+                    self.last_error = Some(msg);
+                    changed = true;
+                }
+                BatchInspectorAction::SetStatus(status) => {
+                    changed |= self.batch_set_selected_tasks_status(status);
+                }
+                BatchInspectorAction::SetFlagged(flagged) => {
+                    changed |= self.batch_set_selected_tasks_flagged(flagged);
+                }
+                BatchInspectorAction::AssignProject(project_id) => {
+                    changed |= self.batch_assign_selected_tasks_project(project_id);
+                }
+                BatchInspectorAction::AddTag { tag_id } => {
+                    changed |= self.batch_add_tag_to_selected_tasks(tag_id);
+                }
+                BatchInspectorAction::RemoveTag { tag_id } => {
+                    changed |= self.batch_remove_tag_from_selected_tasks(tag_id);
+                }
+                BatchInspectorAction::CreateAndAddTag { title } => {
+                    changed |= self.batch_create_and_add_tag_to_selected_tasks(title);
+                }
+                BatchInspectorAction::SetDefer(defer_at) => {
+                    changed |=
+                        self.batch_set_selected_tasks_schedule(ScheduleKind::Defer, defer_at);
+                }
+                BatchInspectorAction::OffsetDefer(offset) => {
+                    changed |=
+                        self.batch_offset_selected_tasks_schedule(ScheduleKind::Defer, offset);
+                }
+                BatchInspectorAction::SetDue(due_at) => {
+                    changed |= self.batch_set_selected_tasks_schedule(ScheduleKind::Due, due_at);
+                }
+                BatchInspectorAction::OffsetDue(offset) => {
+                    changed |= self.batch_offset_selected_tasks_schedule(ScheduleKind::Due, offset);
+                }
+                BatchInspectorAction::DeleteSelected => {
+                    changed |= self.batch_soft_delete_selected_tasks();
+                }
+            }
+        }
+        changed
+    }
+
+    fn batch_set_selected_tasks_status(&mut self, status: TaskLifecycleStatus) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let target_ids = self.multi_select.selected_in_visible_order(&visible_order);
+        if target_ids.is_empty() {
+            return false;
+        }
+
+        let now_local = self.now_local();
+        let mono_now = self.monotonic_now();
+        let mut undo_entries: Vec<UndoEntry> = Vec::with_capacity(target_ids.len());
+        let mut grace_records: Vec<(Uuid, GraceEntry, Option<TaskCompletionUndoSnapshot>)> =
+            Vec::new();
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &target_ids {
+            let before_task = capture_task_before(&self.storage, *tid).ok().flatten();
+            let Some(before) = before_task else {
+                continue;
+            };
+            let prev_status = before.task.lifecycle_status();
+            if prev_status == status {
+                continue;
+            }
+            let auto_completed_project_before = before
+                .task
+                .project_id
+                .and_then(|pid| self.storage.get_project(pid).ok().flatten());
+            let grace_candidate = (status.is_closed() && !prev_status.is_closed()).then(|| {
+                GraceEntry::capture_from_visible(
+                    &self.tasks,
+                    |item| item.task.id,
+                    *tid,
+                    prev_status,
+                    status,
+                    mono_now,
+                    None,
+                )
+            });
+
+            self.sqlite_io_count += 1;
+            match self.storage.set_task_status_at(*tid, status, now_local) {
+                Ok(outcome) => {
+                    let spawned_id = outcome.spawned_next_task.as_ref().map(|d| d.task.id);
+                    let mut snap_for_grace: Option<TaskCompletionUndoSnapshot> = None;
+                    if let Ok(Some(entry)) = record_task_completion(
+                        &self.storage,
+                        format_labeled_action("批量更新状态", &before.task.title),
+                        before,
+                        &outcome,
+                        auto_completed_project_before,
+                    ) {
+                        if let UndoOperation::TaskCompletion { ref snapshot } = entry.operation {
+                            snap_for_grace = Some((**snapshot).clone());
+                        }
+                        undo_entries.push(entry);
+                    }
+                    if let Some(mut ge) = grace_candidate {
+                        ge.spawned_recurring_task_id = spawned_id;
+                        grace_records.push((*tid, ge, snap_for_grace));
+                    } else if !status.is_closed() {
+                        self.cleanup_grace.remove(*tid);
+                        self.grace_completion_snapshots.remove(tid);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        for (tid, grace_entry, snap) in grace_records {
+            if self
+                .cleanup_grace
+                .record_closed(grace_entry, self.view_filter)
+                && let Some(s) = snap
+            {
+                self.grace_completion_snapshots.insert(tid, s);
+            }
+        }
+
+        let count = undo_entries.len();
+        let verb = match status {
+            TaskLifecycleStatus::Completed => "批量完成",
+            TaskLifecycleStatus::Dropped => "批量放弃",
+            TaskLifecycleStatus::Active => "批量重新激活",
+        };
+        let label = format_batch_action(verb, count);
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, None))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    fn batch_set_selected_tasks_flagged(&mut self, flagged: bool) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let target_ids = self.multi_select.selected_in_visible_order(&visible_order);
+        if target_ids.is_empty() {
+            return false;
+        }
+
+        let mut undo_entries = Vec::with_capacity(target_ids.len());
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &target_ids {
+            let Some(before) = capture_task_before(&self.storage, *tid).ok().flatten() else {
+                continue;
+            };
+            if before.task.flagged == flagged {
+                continue;
+            }
+            self.sqlite_io_count += 1;
+            match self.storage.update_task(
+                *tid,
+                UpdateTaskInput {
+                    flagged: Some(flagged),
+                    ..UpdateTaskInput::default()
+                },
+            ) {
+                Ok(updated) => {
+                    if let Ok(Some(entry)) = record_task_updated(
+                        &self.storage,
+                        format_labeled_action("批量切换旗标", &updated.title),
+                        before,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let verb = if flagged {
+            "批量标上旗标"
+        } else {
+            "批量取消旗标"
+        };
+        let label = format_batch_action(verb, undo_entries.len());
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, None))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    fn batch_assign_selected_tasks_project(&mut self, project_id: Option<Uuid>) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let selected_ordered = self.multi_select.selected_in_visible_order(&visible_order);
+        let root_ids = self.topmost_selected_task_ids(&selected_ordered);
+        if root_ids.is_empty() {
+            return false;
+        }
+
+        let mut undo_entries = Vec::with_capacity(root_ids.len());
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &root_ids {
+            let Some(before) = capture_task_subtree_before(&self.storage, *tid)
+                .ok()
+                .flatten()
+            else {
+                continue;
+            };
+            if before
+                .tasks
+                .first()
+                .is_some_and(|root| root.task.project_id == project_id)
+            {
+                continue;
+            }
+            self.sqlite_io_count += 1;
+            match self.storage.update_task(
+                *tid,
+                UpdateTaskInput {
+                    project_id: Some(project_id),
+                    ..UpdateTaskInput::default()
+                },
+            ) {
+                Ok(updated) => {
+                    if let Ok(Some(entry)) = record_task_subtree_updated(
+                        &self.storage,
+                        format_labeled_action("批量移动项目", &updated.title),
+                        before,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let verb = if project_id.is_some() {
+            "批量分配项目"
+        } else {
+            "批量移回收件箱"
+        };
+        let label = format_batch_action(verb, undo_entries.len());
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, project_id))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    fn batch_add_tag_to_selected_tasks(&mut self, tag_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let target_ids = self.multi_select.selected_in_visible_order(&visible_order);
+        if target_ids.is_empty() {
+            return false;
+        }
+
+        let mut undo_entries = Vec::with_capacity(target_ids.len());
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &target_ids {
+            let Some(before) = capture_task_before(&self.storage, *tid).ok().flatten() else {
+                continue;
+            };
+            if before.tag_ids.contains(&tag_id) {
+                continue;
+            }
+            self.sqlite_io_count += 1;
+            match self.storage.add_task_tag(*tid, tag_id) {
+                Ok(_) => {
+                    let title = before.task.title.clone();
+                    if let Ok(Some(entry)) = record_task_updated(
+                        &self.storage,
+                        format_labeled_action("批量添加标签", &title),
+                        before,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let label = format_batch_action("批量添加标签", undo_entries.len());
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, None))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    fn batch_remove_tag_from_selected_tasks(&mut self, tag_id: Uuid) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let target_ids = self.multi_select.selected_in_visible_order(&visible_order);
+        if target_ids.is_empty() {
+            return false;
+        }
+
+        let mut undo_entries = Vec::with_capacity(target_ids.len());
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &target_ids {
+            let Some(before) = capture_task_before(&self.storage, *tid).ok().flatten() else {
+                continue;
+            };
+            if !before.tag_ids.contains(&tag_id) {
+                continue;
+            }
+            self.sqlite_io_count += 1;
+            match self.storage.remove_task_tag(*tid, tag_id) {
+                Ok(_) => {
+                    let title = before.task.title.clone();
+                    if let Ok(Some(entry)) = record_task_updated(
+                        &self.storage,
+                        format_labeled_action("批量移除标签", &title),
+                        before,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let label = format_batch_action("批量移除标签", undo_entries.len());
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, None))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    fn batch_create_and_add_tag_to_selected_tasks(&mut self, raw_title: String) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let trimmed = raw_title.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let target_ids = self.multi_select.selected_in_visible_order(&visible_order);
+        if target_ids.is_empty() {
+            return false;
+        }
+
+        let mut undo_entries: Vec<UndoEntry> = Vec::with_capacity(target_ids.len() + 1);
+        let tag_id = if let Some(existing) = self
+            .tags
+            .iter()
+            .find(|s| s.tag.title.trim().eq_ignore_ascii_case(trimmed))
+        {
+            existing.tag.id
+        } else {
+            self.sqlite_io_count += 1;
+            match self.storage.create_tag(CreateTagInput {
+                title: trimmed.to_string(),
+                ..CreateTagInput::default()
+            }) {
+                Ok(tag) => {
+                    if let Ok(Some(entry)) = record_tag_created(
+                        &self.storage,
+                        format_labeled_action("新建标签", &tag.title),
+                        tag.id,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                    tag.id
+                }
+                Err(err) => {
+                    self.handle_mutation_error(err);
+                    return false;
+                }
+            }
+        };
+
+        let mut first_err: Option<CoreError> = None;
+        let mut updated_tasks = 0usize;
+        for tid in &target_ids {
+            let Some(before) = capture_task_before(&self.storage, *tid).ok().flatten() else {
+                continue;
+            };
+            if before.tag_ids.contains(&tag_id) {
+                continue;
+            }
+            self.sqlite_io_count += 1;
+            match self.storage.add_task_tag(*tid, tag_id) {
+                Ok(_) => {
+                    updated_tasks += 1;
+                    let title = before.task.title.clone();
+                    if let Ok(Some(entry)) = record_task_updated(
+                        &self.storage,
+                        format_labeled_action("批量添加标签", &title),
+                        before,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let label = format_batch_action("批量添加标签", updated_tasks.max(1));
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, None))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    fn batch_set_selected_tasks_schedule(
+        &mut self,
+        kind: ScheduleKind,
+        value: Option<FloatingLocalDateTime>,
+    ) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let target_ids = self.multi_select.selected_in_visible_order(&visible_order);
+        if target_ids.is_empty() {
+            return false;
+        }
+
+        let mut undo_entries = Vec::with_capacity(target_ids.len());
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &target_ids {
+            let Some(before) = capture_task_before(&self.storage, *tid).ok().flatten() else {
+                continue;
+            };
+            let current = match kind {
+                ScheduleKind::Defer => &before.task.defer_at,
+                ScheduleKind::Due => &before.task.due_at,
+            };
+            if current == &value {
+                continue;
+            }
+            let input = match kind {
+                ScheduleKind::Defer => UpdateTaskInput {
+                    defer_at: Some(value.clone()),
+                    ..UpdateTaskInput::default()
+                },
+                ScheduleKind::Due => UpdateTaskInput {
+                    due_at: Some(value.clone()),
+                    ..UpdateTaskInput::default()
+                },
+            };
+            self.sqlite_io_count += 1;
+            match self.storage.update_task(*tid, input) {
+                Ok(updated) => {
+                    if let Ok(Some(entry)) = record_task_updated(
+                        &self.storage,
+                        format_labeled_action("批量调整日期", &updated.title),
+                        before,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let verb = match (kind, value.is_some()) {
+            (ScheduleKind::Defer, true) => "批量设置推迟日期",
+            (ScheduleKind::Defer, false) => "批量清除推迟日期",
+            (ScheduleKind::Due, true) => "批量设置截止日期",
+            (ScheduleKind::Due, false) => "批量清除截止日期",
+        };
+        let label = format_batch_action(verb, undo_entries.len());
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, None))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    fn batch_offset_selected_tasks_schedule(
+        &mut self,
+        kind: ScheduleKind,
+        offset: fovea_core::ScheduleQuickOffset,
+    ) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let target_ids = self.multi_select.selected_in_visible_order(&visible_order);
+        if target_ids.is_empty() {
+            return false;
+        }
+
+        let today = self.now_local().date();
+        let mut undo_entries = Vec::with_capacity(target_ids.len());
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &target_ids {
+            let Some(before) = capture_task_before(&self.storage, *tid).ok().flatten() else {
+                continue;
+            };
+            let current = match kind {
+                ScheduleKind::Defer => before.task.defer_at.as_ref(),
+                ScheduleKind::Due => before.task.due_at.as_ref(),
+            };
+            let next_dt = match resolve_batch_quick_offset(current, today, offset, kind) {
+                Ok(dt) => dt,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            if current == Some(&next_dt) {
+                continue;
+            }
+            let input = match kind {
+                ScheduleKind::Defer => UpdateTaskInput {
+                    defer_at: Some(Some(next_dt)),
+                    ..UpdateTaskInput::default()
+                },
+                ScheduleKind::Due => UpdateTaskInput {
+                    due_at: Some(Some(next_dt)),
+                    ..UpdateTaskInput::default()
+                },
+            };
+            self.sqlite_io_count += 1;
+            match self.storage.update_task(*tid, input) {
+                Ok(updated) => {
+                    if let Ok(Some(entry)) = record_task_updated(
+                        &self.storage,
+                        format_labeled_action("批量顺延日期", &updated.title),
+                        before,
+                    ) {
+                        undo_entries.push(entry);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let verb = match kind {
+            ScheduleKind::Defer => "批量偏移推迟日期",
+            ScheduleKind::Due => "批量偏移截止日期",
+        };
+        let label = format_batch_action(verb, undo_entries.len());
+        let focus = self
+            .selected_task_id
+            .map(|id| UndoFocusHint::task(id, None))
+            .unwrap_or_default();
+        self.record_undo(record_batch_entries(label, undo_entries, focus));
+        self.reload_all_recording_error();
+        true
+    }
+
+    /// Soft-deletes all currently multi-selected tasks as a single atomic [`UndoOperation::Batch`]
+    /// (`OPT-04`, `F-15`), displaying the bottom Undo toast and selecting an adjacent remaining task.
+    pub fn batch_soft_delete_selected_tasks(&mut self) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let visible_order = self.visible_task_ids();
+        let selected_ordered = self.multi_select.selected_in_visible_order(&visible_order);
+        if selected_ordered.is_empty() {
+            return false;
+        }
+        if selected_ordered.len() == 1 {
+            return self.soft_delete_task(selected_ordered[0]);
+        }
+
+        let first_idx = selected_ordered
+            .first()
+            .and_then(|first_id| self.tasks.iter().position(|t| t.task.id == *first_id));
+        let root_ids = self.topmost_selected_task_ids(&selected_ordered);
+        let mut undo_entries = Vec::with_capacity(root_ids.len());
+        let mut deleted_total = 0usize;
+        let mut first_err: Option<CoreError> = None;
+
+        for tid in &root_ids {
+            let subtree_snap = capture_task_subtree_before(&self.storage, *tid)
+                .ok()
+                .flatten();
+            self.sqlite_io_count += 1;
+            match self.storage.soft_delete_task(*tid) {
+                Ok(_) => {
+                    if let Some(snap) = subtree_snap {
+                        deleted_total += snap.tasks.len();
+                        let title = snap
+                            .tasks
+                            .first()
+                            .map(|t| t.task.title.clone())
+                            .unwrap_or_default();
+                        for item in &snap.tasks {
+                            self.appear.remove(AppearEntity::Task(item.task.id));
+                            self.cleanup_grace.remove(item.task.id);
+                            self.grace_completion_snapshots.remove(&item.task.id);
+                        }
+                        undo_entries.push(record_task_deleted(
+                            format_labeled_action("删除任务", &title),
+                            snap,
+                        ));
+                    } else {
+                        deleted_total += 1;
+                        self.appear.remove(AppearEntity::Task(*tid));
+                        self.cleanup_grace.remove(*tid);
+                        self.grace_completion_snapshots.remove(tid);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            self.handle_mutation_error(err);
+        }
+        if undo_entries.is_empty() {
+            return false;
+        }
+
+        let label = format_batch_action("批量删除", deleted_total);
+        self.record_undo(record_batch_entries(
+            label,
+            undo_entries,
+            UndoFocusHint::default(),
+        ));
+        let mono_now = self.monotonic_now();
+        self.undo_toast.show_action_recorded(
+            format_batch_action("已批量删除", deleted_total),
+            true,
+            mono_now,
+        );
+        self.reset_multi_selection();
+        self.selected_task_id = None;
+        self.reload_all_recording_error();
+        self.select_neighbor_at(first_idx);
+        self.multi_select.sync_from_primary(self.selected_task_id);
+        self.sync_specialized_view_selection(None);
+        true
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-11 Display Options (Row Field Visibility & Built-In Sort Mode)
+    // -----------------------------------------------------------------------
+
+    /// Returns the persisted unselected-row metadata field visibility (`OPT-11`).
+    pub const fn row_field_visibility(&self) -> RowFieldVisibility {
+        self.row_field_visibility
+    }
+
+    /// Returns the persisted built-in view task sort mode (`OPT-11`).
+    pub const fn builtin_sort_mode(&self) -> BuiltInSortMode {
+        self.builtin_sort_mode
+    }
+
+    /// Persists unselected-row metadata field visibility to SQLite `settings` (`OPT-11`).
+    pub fn set_row_field_visibility(&mut self, visibility: RowFieldVisibility) -> bool {
+        if self.row_field_visibility == visibility {
+            self.display_options.row_fields = visibility;
+            return true;
+        }
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.sqlite_io_count += 1;
+        match self.storage.set_setting_string(
+            SETTING_ROW_FIELD_VISIBILITY,
+            &visibility.to_persisted_string(),
+        ) {
+            Ok(()) => {
+                self.row_field_visibility = visibility;
+                self.display_options.row_fields = visibility;
+                self.last_error = None;
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Persists built-in view task sort mode to SQLite `settings` and immediately re-sorts the
+    /// active task list (`OPT-11`).
+    pub fn set_builtin_sort_mode(&mut self, mode: BuiltInSortMode) -> bool {
+        if self.builtin_sort_mode == mode {
+            self.display_options.sort_mode = mode;
+            return true;
+        }
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.sqlite_io_count += 1;
+        match self
+            .storage
+            .set_setting_string(SETTING_BUILTIN_SORT_MODE, mode.as_str())
+        {
+            Ok(()) => {
+                self.builtin_sort_mode = mode;
+                self.display_options.sort_mode = mode;
+                self.reset_task_list_scroll_cache();
+                self.reload_current_view_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-14 Global Focus (`聚焦`) Mode Helpers
+    // -----------------------------------------------------------------------
+
+    /// Returns a read-only reference to the global Focus state (`OPT-14`).
+    pub const fn focus(&self) -> &FocusState {
+        &self.focus
+    }
+
+    /// Returns `true` when global Focus mode is currently active (`OPT-14`).
+    pub fn is_focus_active(&self) -> bool {
+        self.focus.is_active()
+    }
+
+    /// Resolves the currently selected folder or project as a one-click Focus target (`OPT-14`).
+    fn current_focus_selection_target(&self) -> Option<FocusTarget> {
+        match self.active_view {
+            BuiltInView::Projects => {
+                if let Some(pid) = self.selected_project_id
+                    && self.all_projects.iter().any(|p| p.project.id == pid)
+                {
+                    return Some(FocusTarget::Project(pid));
+                }
+                if let Some(fid) = self.selected_folder_id
+                    && self.all_folders.iter().any(|f| f.id == fid)
+                {
+                    return Some(FocusTarget::Folder(fid));
+                }
+                None
+            }
+            BuiltInView::Review => self
+                .selected_review_project_id
+                .filter(|pid| self.all_projects.iter().any(|p| p.project.id == *pid))
+                .map(FocusTarget::Project),
+            _ => self
+                .selected_task()
+                .and_then(|item| item.task.project_id)
+                .filter(|pid| self.all_projects.iter().any(|p| p.project.id == *pid))
+                .map(FocusTarget::Project),
+        }
+    }
+
+    /// Focuses the entire workspace onto a single project (`OPT-14`).
+    pub fn focus_project(&mut self, project_id: Uuid) -> bool {
+        self.set_focus_targets(vec![FocusTarget::Project(project_id)])
+    }
+
+    /// Focuses the entire workspace onto a folder and its recursive subfolder subtree (`OPT-14`).
+    pub fn focus_folder(&mut self, folder_id: Uuid) -> bool {
+        self.set_focus_targets(vec![FocusTarget::Folder(folder_id)])
+    }
+
+    /// Sets the active global Focus targets and reloads cached views cleanly (`OPT-14`).
+    pub fn set_focus_targets(&mut self, targets: Vec<FocusTarget>) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.focus
+            .set_targets(targets, &self.all_folders, &self.all_projects);
+        self.context_menu.close();
+        self.reset_task_list_scroll_cache();
+        self.appear.clear();
+        self.reload_current_view_recording_error();
+        true
+    }
+
+    /// Exits global Focus mode and immediately restores full workspace visibility (`OPT-14`).
+    pub fn exit_focus(&mut self) -> bool {
+        if !self.focus.is_active() {
+            self.focus.close_picker();
+            return false;
+        }
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.focus.clear();
+        self.focus.close_picker();
+        self.context_menu.close();
+        self.reset_task_list_scroll_cache();
+        self.appear.clear();
+        self.reload_current_view_recording_error();
+        true
+    }
+
+    /// Opens the topbar Focus range picker popover (`OPT-14`).
+    pub fn open_focus_picker(&mut self) {
+        if !self.flush_pending_edits() {
+            return;
+        }
+        self.close_preferences_panel();
+        self.hide_quick_entry_preserving_draft();
+        self.quick_open.close();
+        self.context_menu.close();
+        self.drag_drop.cancel();
+        self.drag_reveal_projects_outline = false;
+        self.focus.open_picker();
+    }
+
+    /// Closes the topbar Focus range picker popover (`OPT-14`).
+    pub fn close_focus_picker(&mut self) {
+        self.focus.close_picker();
+    }
+
+    /// Toggles the topbar Focus range picker popover (`OPT-14`).
+    pub fn toggle_focus_picker(&mut self) {
+        if self.focus.picker_open {
+            self.close_focus_picker();
+        } else {
+            self.open_focus_picker();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // OPT-15 Forecast Advanced Options & Drag-to-Date-Tile Rescheduling
+    // -----------------------------------------------------------------------
+
+    /// Persists the Forecast Tag (`settings.forecast_tag_id`) and reloads Forecast (`OPT-15`).
+    pub fn set_forecast_tag_id(&mut self, tag_id: Option<Uuid>) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.sqlite_io_count += 1;
+        match self.storage.set_forecast_tag_id(tag_id) {
+            Ok(()) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Persists whether Flagged tasks appear in Today's Forecast section (`OPT-15`).
+    pub fn set_forecast_show_flagged(&mut self, show_flagged: bool) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        self.sqlite_io_count += 1;
+        match self.storage.set_forecast_show_flagged(show_flagged) {
+            Ok(()) => {
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Reschedules `task_id`'s due date to `target_date` (preserving existing `HH:MM` or
+    /// defaulting to `23:59` via [`apply_forecast_drop_date`]) and records an Undo step (`OPT-15`).
+    pub fn reschedule_task_due_to_date(&mut self, task_id: Uuid, target_date: NaiveDate) -> bool {
+        if !self.flush_pending_edits() {
+            return false;
+        }
+        let Some(before) = capture_task_before(&self.storage, task_id).ok().flatten() else {
+            return false;
+        };
+        let existing_due = before.task.due_at.as_ref().map(|dt| dt.to_naive());
+        let next_naive = apply_forecast_drop_date(existing_due, target_date);
+        let Ok(next_due) = FloatingLocalDateTime::from_date_and_time(
+            next_naive.date(),
+            next_naive.hour(),
+            next_naive.minute(),
+        ) else {
+            return false;
+        };
+        if before.task.due_at.as_ref() == Some(&next_due) {
+            return false;
+        }
+
+        self.sqlite_io_count += 1;
+        match self.storage.update_task(
+            task_id,
+            UpdateTaskInput {
+                due_at: Some(Some(next_due)),
+                ..UpdateTaskInput::default()
+            },
+        ) {
+            Ok(updated) => {
+                let label = format_labeled_action("拖拽改期任务", &updated.title);
+                if let Ok(entry) = record_task_updated(&self.storage, label.clone(), before) {
+                    self.record_undo(entry);
+                }
+                let mono_now = self.monotonic_now();
+                self.undo_toast.show_action_recorded(
+                    format!(
+                        "已将「{}」改期至 {}",
+                        updated.title,
+                        target_date.format("%m/%d")
+                    ),
+                    true,
+                    mono_now,
+                );
+                self.appear.clear();
+                self.reload_all_recording_error();
+                true
+            }
+            Err(err) => {
+                self.handle_mutation_error(err);
+                false
+            }
+        }
+    }
+
+    /// Creates a task from an enhanced Quick Entry v2 payload (`OPT-07`), creating any on-the-fly
+    /// new tags and recording a single atomic Undo entry (`Ctrl+Z`).
+    pub fn submit_quick_entry_payload(
+        &mut self,
+        payload: QuickEntryDraftPayload,
+        keep_open: bool,
+    ) -> Option<Uuid> {
+        if !self.flush_pending_edits() {
+            return None;
+        }
+        let trimmed_title = payload.title.trim().to_string();
+        if trimmed_title.is_empty() {
+            return None;
+        }
+
+        let mut created_tag_entries: Vec<UndoEntry> = Vec::new();
+        let mut resolved_tag_ids: Vec<Uuid> =
+            Vec::with_capacity(payload.tag_ids.len() + payload.new_tag_names.len());
+        for tid in payload.tag_ids {
+            if !resolved_tag_ids.contains(&tid) {
+                resolved_tag_ids.push(tid);
+            }
+        }
+
+        for raw_tag in &payload.new_tag_names {
+            let trimmed_tag = raw_tag.trim();
+            if trimmed_tag.is_empty() {
+                continue;
+            }
+            if let Some(existing) = self
+                .tags
+                .iter()
+                .find(|s| s.tag.title.trim().eq_ignore_ascii_case(trimmed_tag))
+            {
+                if !resolved_tag_ids.contains(&existing.tag.id) {
+                    resolved_tag_ids.push(existing.tag.id);
+                }
+                continue;
+            }
+            self.sqlite_io_count += 1;
+            match self.storage.create_tag(CreateTagInput {
+                title: trimmed_tag.to_string(),
+                ..CreateTagInput::default()
+            }) {
+                Ok(tag) => {
+                    if let Ok(Some(entry)) = record_tag_created(
+                        &self.storage,
+                        format_labeled_action("新建标签", &tag.title),
+                        tag.id,
+                    ) {
+                        created_tag_entries.push(entry);
+                    }
+                    if !resolved_tag_ids.contains(&tag.id) {
+                        resolved_tag_ids.push(tag.id);
+                    }
+                }
+                Err(err) => {
+                    self.handle_mutation_error(err);
+                    return None;
+                }
+            }
+        }
+
+        let note = (!payload.note.trim().is_empty()).then_some(payload.note);
+        let target_project_id = payload.project_id;
+        self.sqlite_io_count += 1;
+        let task = match self.storage.create_task(CreateTaskInput {
+            title: trimmed_title,
+            note,
+            project_id: target_project_id,
+            defer_at: payload.defer_at,
+            due_at: payload.due_at,
+            flagged: payload.flagged,
+            ..CreateTaskInput::default()
+        }) {
+            Ok(task) => task,
+            Err(err) => {
+                self.handle_mutation_error(err);
+                return None;
+            }
+        };
+
+        let task_id = task.id;
+        for tid in &resolved_tag_ids {
+            self.sqlite_io_count += 1;
+            let _ = self.storage.add_task_tag(task_id, *tid);
+        }
+
+        if let Ok(Some(task_entry)) = record_task_created(
+            &self.storage,
+            format_labeled_action("快速收集任务", &task.title),
+            task_id,
+        ) {
+            if created_tag_entries.is_empty() {
+                self.record_undo(Some(task_entry));
+            } else {
+                created_tag_entries.push(task_entry);
+                let label = format_labeled_action("快速收集任务", &task.title);
+                self.record_undo(record_batch_entries(
+                    label,
+                    created_tag_entries,
+                    UndoFocusHint::task(task_id, target_project_id),
+                ));
+            }
+        }
+
+        if !keep_open {
+            self.quick_entry.close();
+            self.quick_capture_draft.clear();
+        } else {
+            self.quick_capture_draft.clear();
+        }
+
+        let viewing_target = !self.is_searching()
+            && ((target_project_id.is_none() && self.active_view == BuiltInView::Inbox)
+                || (target_project_id.is_some()
+                    && self.active_view == BuiltInView::Projects
+                    && self.selected_project_id == target_project_id));
+        if viewing_target {
+            self.set_single_task_selection(Some(task_id));
+            self.inspector.inspect_project_override = false;
+            self.appear.mark_new(AppearEntity::Task(task_id));
+            self.pending_scroll_to_task = Some(task_id);
+        }
+
+        self.reload_all_recording_error();
+        if viewing_target && self.tasks.iter().any(|item| item.task.id == task_id) {
+            self.set_single_task_selection(Some(task_id));
+        }
+        Some(task_id)
     }
 
     /// Returns a shared reference to the underlying [`Storage`].
@@ -2503,9 +3839,9 @@ impl FoveaApp {
             self.active_view = self.view_history[self.history_index];
             self.clear_grace_buffer_quietly();
             self.context_menu.close();
+            self.reset_multi_selection();
             self.inspector.inspect_project_override = false;
-            self.quick_entry_open = false;
-            self.quick_entry_backdrop_pressed = false;
+            self.hide_quick_entry_preserving_draft();
             self.reset_task_list_scroll_cache();
             self.appear.clear();
             self.clear_search_buffers();
@@ -2524,9 +3860,9 @@ impl FoveaApp {
             self.active_view = self.view_history[self.history_index];
             self.clear_grace_buffer_quietly();
             self.context_menu.close();
+            self.reset_multi_selection();
             self.inspector.inspect_project_override = false;
-            self.quick_entry_open = false;
-            self.quick_entry_backdrop_pressed = false;
+            self.hide_quick_entry_preserving_draft();
             self.reset_task_list_scroll_cache();
             self.appear.clear();
             self.clear_search_buffers();
@@ -2543,8 +3879,7 @@ impl FoveaApp {
         }
         let was_searching = self.is_searching();
         self.clear_search_buffers();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         if self.active_view != view {
             self.view_history.truncate(self.history_index + 1);
             self.view_history.push(view);
@@ -2552,6 +3887,7 @@ impl FoveaApp {
             self.active_view = view;
             self.clear_grace_buffer_quietly();
             self.context_menu.close();
+            self.reset_multi_selection();
             self.inspector.inspect_project_override = false;
             self.reset_task_list_scroll_cache();
             self.appear.clear();
@@ -2560,6 +3896,7 @@ impl FoveaApp {
         } else if was_searching {
             self.clear_grace_buffer_quietly();
             self.context_menu.close();
+            self.reset_multi_selection();
             self.reset_task_list_scroll_cache();
             self.appear.clear_tasks();
             self.reload_current_view_recording_error();
@@ -3157,28 +4494,46 @@ impl FoveaApp {
         self.counts =
             self.storage
                 .get_workspace_counts_filtered_at(now_local, now_utc, self.view_filter)?;
-        self.display_options.sync_from(
+        self.display_options.sync_all(
             ViewAvailabilityFilter::from_core(self.view_filter),
             self.due_soon_days,
+            self.row_field_visibility,
+            self.builtin_sort_mode,
         );
-        self.folders = self.storage.list_active_folders()?;
-        self.drag_drop.sync_folder_parents(&self.folders);
+        self.all_folders = self.storage.list_active_folders()?;
+        self.drag_drop.sync_folder_parents(&self.all_folders);
         self.all_projects = self.storage.list_projects(true)?;
-        let include_closed = self.include_closed();
-        self.projects = if include_closed {
-            self.all_projects.clone()
-        } else {
-            self.all_projects
+        self.focus.refresh(&self.all_folders, &self.all_projects);
+        let focus_active = self.focus.is_active();
+        if focus_active {
+            let visible_folder_ids = resolve_visible_folder_ids(
+                self.focus.targets(),
+                &self.all_folders,
+                &self.all_projects,
+            );
+            self.folders = self
+                .all_folders
                 .iter()
-                .filter(|s| {
-                    matches!(
+                .filter(|f| visible_folder_ids.contains(&f.id))
+                .cloned()
+                .collect();
+        } else {
+            self.folders = self.all_folders.clone();
+        }
+        let include_closed = self.include_closed();
+        self.projects = self
+            .all_projects
+            .iter()
+            .filter(|s| {
+                let status_ok = include_closed
+                    || matches!(
                         s.project.status,
                         ProjectStatus::Active | ProjectStatus::OnHold
-                    )
-                })
-                .cloned()
-                .collect()
-        };
+                    );
+                status_ok && self.focus.allows_project(s.project.id)
+            })
+            .cloned()
+            .collect();
         self.tags = self.storage.list_tags(true)?;
         self.perspectives = self.storage.list_perspectives()?;
         self.workspace_tasks_cache = self.storage.list_workspace_tasks_at(now_local)?;
@@ -3267,7 +4622,8 @@ impl FoveaApp {
             .all_projects
             .iter()
             .map(|summary| {
-                let mut crumbs = folder_breadcrumb_path(&self.folders, summary.project.folder_id);
+                let mut crumbs =
+                    folder_breadcrumb_path(&self.all_folders, summary.project.folder_id);
                 crumbs.push(summary.project.title.clone());
                 (summary.project.id, crumbs.join(" / "))
             })
@@ -3279,12 +4635,26 @@ impl FoveaApp {
             .collect();
         let perspective_ctx =
             PerspectiveContext::new(now_local, Local).with_due_soon_days(self.due_soon_days);
+        let focused_perspective_tasks: Vec<TaskItemView> = if focus_active {
+            self.workspace_tasks_cache
+                .iter()
+                .filter(|t| self.focus.allows_task_project(t.task.project_id))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let perspective_source_tasks: &[TaskItemView] = if focus_active {
+            &focused_perspective_tasks
+        } else {
+            &self.workspace_tasks_cache
+        };
 
         if self.active_view == BuiltInView::Perspectives {
             let model = PerspectiveUiModel::evaluate_workspace(
                 &self.perspectives,
                 self.active_perspective_selection,
-                &self.workspace_tasks_cache,
+                perspective_source_tasks,
                 &perspective_ctx,
                 &project_paths,
                 &tag_names,
@@ -3296,7 +4666,7 @@ impl FoveaApp {
         } else {
             let today_spec = PerspectiveSpec::doable_today();
             let today_res =
-                evaluate_perspective(&today_spec, &self.workspace_tasks_cache, &perspective_ctx)?;
+                evaluate_perspective(&today_spec, perspective_source_tasks, &perspective_ctx)?;
             self.perspective_today_count = today_res.len();
         }
         if self.perspective_editor.is_open {
@@ -3306,16 +4676,22 @@ impl FoveaApp {
 
         let search = self.search_query.trim().to_string();
         if !search.is_empty() && self.search_scope == SearchScope::Everywhere {
-            let res = self
+            let mut res = self
                 .storage
                 .search_workspace(&search, self.view_filter, now_local)?;
+            if focus_active {
+                res.projects
+                    .retain(|hit| self.focus.allows_project(hit.summary.project.id));
+                res.tasks
+                    .retain(|item| self.focus.allows_task_project(item.task.project_id));
+            }
 
             let matched_projects: Vec<SearchProjectHit> = res
                 .projects
                 .iter()
                 .map(|hit| {
                     let folder_path =
-                        folder_breadcrumb_path(&self.folders, hit.summary.project.folder_id);
+                        folder_breadcrumb_path(&self.all_folders, hit.summary.project.folder_id);
                     SearchProjectHit::from_summary(&hit.summary, folder_path, &search, 72)
                 })
                 .collect();
@@ -3376,6 +4752,10 @@ impl FoveaApp {
                 self.tasks = self
                     .storage
                     .list_flagged_tasks_filtered(self.view_filter, now_local)?;
+                if focus_active {
+                    self.tasks
+                        .retain(|item| self.focus.allows_task_project(item.task.project_id));
+                }
             }
             BuiltInView::Projects => {
                 if let Some(fid) = self.selected_folder_id
@@ -3443,73 +4823,60 @@ impl FoveaApp {
                     }
                     None => Vec::new(),
                 };
+                if focus_active {
+                    self.tasks
+                        .retain(|item| self.focus.allows_task_project(item.task.project_id));
+                }
             }
             BuiltInView::Forecast => {
-                let forecast = self.storage.get_forecast_view(
+                let mut snapshot = self.storage.get_forecast_snapshot_from_settings(
                     today,
                     DEFAULT_FORECAST_HORIZON_DAYS as u32,
                     self.view_filter,
                     now_local,
                 )?;
-                let mut rows = Vec::new();
+                if focus_active {
+                    snapshot
+                        .view
+                        .past_overdue
+                        .retain(|item| self.focus.allows_task_project(item.task.task.project_id));
+                    for bucket in &mut snapshot.view.days {
+                        bucket.items.retain(|item| {
+                            self.focus.allows_task_project(item.task.task.project_id)
+                        });
+                    }
+                    snapshot
+                        .view
+                        .future
+                        .retain(|item| self.focus.allows_task_project(item.task.task.project_id));
+                    snapshot
+                        .today_focus_items
+                        .retain(|item| self.focus.allows_task_project(item.task.task.project_id));
+                }
+
                 let mut seen_task_ids = HashSet::new();
                 let mut unique_tasks = Vec::new();
-
-                for item in forecast.past_overdue {
+                for item in &snapshot.view.past_overdue {
                     if seen_task_ids.insert(item.task.task.id) {
                         unique_tasks.push(item.task.clone());
                     }
-                    rows.push(ForecastTaskRow::from_task_item(
-                        &item.task,
-                        ForecastEntryKind::Overdue,
-                        item.bucket_time.date(),
-                        now_local,
-                        self.due_soon_days,
-                    ));
                 }
-                for bucket in forecast.days {
-                    for item in bucket.items {
+                for bucket in &snapshot.view.days {
+                    for item in &bucket.items {
                         if seen_task_ids.insert(item.task.task.id) {
                             unique_tasks.push(item.task.clone());
                         }
-                        let kind = match item.kind {
-                            CoreForecastEntryKind::Due => ForecastEntryKind::DueOnDate,
-                            CoreForecastEntryKind::DeferredAvailable => {
-                                ForecastEntryKind::DeferredOnDate
-                            }
-                            CoreForecastEntryKind::DeferredAndDue => {
-                                ForecastEntryKind::BothDueAndDeferred
-                            }
-                        };
-                        rows.push(ForecastTaskRow::from_task_item(
-                            &item.task,
-                            kind,
-                            bucket.date,
-                            now_local,
-                            self.due_soon_days,
-                        ));
                     }
                 }
-                for item in forecast.future {
+                for item in &snapshot.view.future {
                     if seen_task_ids.insert(item.task.task.id) {
                         unique_tasks.push(item.task.clone());
                     }
-                    let kind = match item.kind {
-                        CoreForecastEntryKind::Due => ForecastEntryKind::DueOnDate,
-                        CoreForecastEntryKind::DeferredAvailable => {
-                            ForecastEntryKind::DeferredOnDate
-                        }
-                        CoreForecastEntryKind::DeferredAndDue => {
-                            ForecastEntryKind::BothDueAndDeferred
-                        }
-                    };
-                    rows.push(ForecastTaskRow::from_task_item(
-                        &item.task,
-                        kind,
-                        item.bucket_time.date(),
-                        now_local,
-                        self.due_soon_days,
-                    ));
+                }
+                for focus_item in &snapshot.today_focus_items {
+                    if seen_task_ids.insert(focus_item.task.task.id) {
+                        unique_tasks.push(focus_item.task.clone());
+                    }
                 }
 
                 self.tasks = unique_tasks;
@@ -3519,10 +4886,20 @@ impl FoveaApp {
                         .filter_tasks_by_query(std::mem::take(&mut self.tasks), &search)?;
                 }
                 self.reconcile_selected_task();
-                self.forecast_model = ForecastUiModel::from_rows(
-                    today,
+                let available_tags: Vec<ForecastTagOption> = self
+                    .tags
+                    .iter()
+                    .filter(|s| s.tag.status == TagStatus::Active)
+                    .map(|s| ForecastTagOption {
+                        id: s.tag.id,
+                        title: s.tag.title.clone(),
+                    })
+                    .collect();
+                self.forecast_model = ForecastUiModel::from_snapshot(
+                    &snapshot,
+                    available_tags,
                     now_local,
-                    rows,
+                    self.due_soon_days,
                     self.forecast_filter,
                     self.forecast_show_deferred,
                     self.selected_task_id,
@@ -3530,14 +4907,17 @@ impl FoveaApp {
                 return Ok(());
             }
             BuiltInView::Review => {
-                let core_projects = self
+                let mut core_projects = self
                     .storage
                     .list_review_projects_at(false, now_local, now_utc)?;
+                if focus_active {
+                    core_projects.retain(|item| self.focus.allows_project(item.project.id));
+                }
                 let ui_projects: Vec<ReviewUiProjectItem> = core_projects
                     .into_iter()
                     .map(|item| {
                         let folder_path =
-                            folder_breadcrumb_path(&self.folders, item.project.folder_id);
+                            folder_breadcrumb_path(&self.all_folders, item.project.folder_id);
                         let next_review_date = item
                             .next_review_at
                             .as_ref()
@@ -3707,18 +5087,31 @@ impl FoveaApp {
                 .storage
                 .filter_tasks_by_query(std::mem::take(&mut self.tasks), &search)?;
         }
+        if self.builtin_sort_mode != BuiltInSortMode::Manual {
+            self.tasks = sort_builtin_task_items(&self.tasks, self.builtin_sort_mode);
+        }
         self.reconcile_selected_task();
         Ok(())
     }
 
     fn reconcile_selected_task(&mut self) {
+        let valid_ids: Vec<Uuid> = self.tasks.iter().map(|item| item.task.id).collect();
         if let Some(id) = self.selected_task_id
-            && !self.tasks.iter().any(|item| item.task.id == id)
+            && !valid_ids.contains(&id)
         {
             self.selected_task_id = None;
         }
+        if self.multi_select.is_multi_select() {
+            self.multi_select.prune_to_visible(&valid_ids);
+            self.selected_task_id = self.multi_select.primary_id();
+        } else {
+            self.multi_select.sync_from_primary(self.selected_task_id);
+        }
+        if !self.multi_select.is_multi_select() {
+            self.batch_inspector.clear_focus_flags();
+        }
         if let Some(tid) = self.inspector.task_drafts.task_id
-            && !self.tasks.iter().any(|item| item.task.id == tid)
+            && !valid_ids.contains(&tid)
         {
             // Never silently discard uncommitted dirty drafts (e.g. a task temporarily left
             // search results after another field changed, or while a write lock blocked flush).
@@ -3758,8 +5151,7 @@ impl FoveaApp {
             return;
         }
         self.clear_search_buffers();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         if self.active_perspective_selection != selection {
             self.clear_grace_buffer_quietly();
         }
@@ -3862,8 +5254,7 @@ impl FoveaApp {
                     self.active_perspective_selection = PerspectiveSelection::Custom(updated.id);
                     self.selected_task_id = None;
                     self.inspector.inspect_project_override = false;
-                    self.quick_entry_open = false;
-                    self.quick_entry_backdrop_pressed = false;
+                    self.hide_quick_entry_preserving_draft();
                     self.clear_search_buffers();
                     self.push_view_history(BuiltInView::Perspectives);
                     self.perspective_ui_state.reset_scroll();
@@ -3894,8 +5285,7 @@ impl FoveaApp {
                     self.active_perspective_selection = PerspectiveSelection::Custom(created.id);
                     self.selected_task_id = None;
                     self.inspector.inspect_project_override = false;
-                    self.quick_entry_open = false;
-                    self.quick_entry_backdrop_pressed = false;
+                    self.hide_quick_entry_preserving_draft();
                     self.clear_search_buffers();
                     self.push_view_history(BuiltInView::Perspectives);
                     self.perspective_ui_state.reset_scroll();
@@ -4090,8 +5480,7 @@ impl FoveaApp {
         self.clear_search_buffers();
         self.clear_grace_buffer_quietly();
         self.context_menu.close();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.cancel_project_inline_editors();
         self.selected_folder_id = Some(folder_id);
         self.selected_project_id = None;
@@ -4113,8 +5502,7 @@ impl FoveaApp {
             self.cancel_project_inline_editors();
         }
         self.context_menu.close();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.selected_folder_id = None;
         self.selected_project_id = Some(project_id);
         self.selected_task_id = None;
@@ -4134,8 +5522,7 @@ impl FoveaApp {
             self.clear_grace_buffer_quietly();
         }
         self.context_menu.close();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.selected_tag_id = Some(tag_id);
         self.inspector.inspect_project_override = false;
         self.reset_task_list_scroll_cache();
@@ -5246,20 +6633,25 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return None;
         }
+        if self.quick_entry.is_open {
+            if self.quick_entry.title.trim().is_empty()
+                && !self.quick_capture_draft.trim().is_empty()
+            {
+                self.quick_entry.title = self.quick_capture_draft.clone();
+            }
+            if let Some(payload) = self.quick_entry.build_payload() {
+                return self.submit_quick_entry_payload(payload, false);
+            }
+            return None;
+        }
         let trimmed = self.quick_capture_draft.trim().to_string();
         if trimmed.is_empty() {
             return None;
         }
-        let created = if self.quick_entry_open {
-            self.create_inbox_task_via_quick_entry(trimmed)
-        } else {
-            self.create_task_in_context(trimmed)
-        };
+        let created = self.create_task_in_context(trimmed);
         if created.is_some() {
             self.quick_capture_draft.clear();
-            self.quick_entry_open = false;
-            self.quick_entry_backdrop_pressed = false;
-            self.focus_quick_capture_requested = false;
+            self.quick_entry.close();
         }
         created
     }
@@ -5273,8 +6665,7 @@ impl FoveaApp {
         if !self.flush_pending_edits() {
             return None;
         }
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         let trimmed = self.quick_capture_draft.trim().to_string();
         let (title, used_draft) = if !trimmed.is_empty() {
             (trimmed, true)
@@ -5286,43 +6677,6 @@ impl FoveaApp {
             self.quick_capture_draft.clear();
         }
         created
-    }
-
-    /// `F-01` Quick Entry capture: always creates an unassigned Inbox task (`project_id = None`,
-    /// no view tags, unflagged) without switching away from the currently active view.
-    fn create_inbox_task_via_quick_entry(&mut self, title: String) -> Option<Uuid> {
-        let input = CreateTaskInput {
-            title,
-            ..CreateTaskInput::default()
-        };
-        match self.storage.create_task(input) {
-            Ok(task) => {
-                let id = task.id;
-                if let Ok(entry) = record_task_created(
-                    &self.storage,
-                    format_labeled_action("新建任务", &task.title),
-                    id,
-                ) {
-                    self.record_undo(entry);
-                }
-                let viewing_inbox = self.active_view == BuiltInView::Inbox && !self.is_searching();
-                if viewing_inbox {
-                    self.selected_task_id = Some(id);
-                    self.inspector.inspect_project_override = false;
-                    self.appear.mark_new(AppearEntity::Task(id));
-                    self.pending_scroll_to_task = Some(id);
-                }
-                self.reload_all_recording_error();
-                if viewing_inbox && self.tasks.iter().any(|item| item.task.id == id) {
-                    self.selected_task_id = Some(id);
-                }
-                Some(id)
-            }
-            Err(err) => {
-                self.handle_mutation_error(err);
-                None
-            }
-        }
     }
 
     fn create_task_in_context(&mut self, title: String) -> Option<Uuid> {
@@ -6113,8 +7467,7 @@ impl FoveaApp {
             return;
         }
         self.clear_search_buffers();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.cancel_all_inline_editors();
 
         let now_local = self.now_local();
@@ -6317,8 +7670,7 @@ impl FoveaApp {
         self.clear_grace_buffer_quietly();
         self.context_menu.close();
         self.clear_search_buffers();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.cancel_all_inline_editors();
 
         let project_is_closed = self
@@ -6359,8 +7711,7 @@ impl FoveaApp {
         self.clear_grace_buffer_quietly();
         self.context_menu.close();
         self.clear_search_buffers();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.cancel_all_inline_editors();
 
         let parent_folder_id = self
@@ -6390,8 +7741,7 @@ impl FoveaApp {
         self.clear_grace_buffer_quietly();
         self.context_menu.close();
         self.clear_search_buffers();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.cancel_all_inline_editors();
         self.expand_tag_ancestors(Some(tag_id));
         self.push_view_history(BuiltInView::Tags);
@@ -6430,8 +7780,7 @@ impl FoveaApp {
 
         // Unassigned task -> navigate to Inbox and select it.
         self.clear_search_buffers();
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.cancel_all_inline_editors();
         self.relax_view_filter_for_task(task_id, now_local);
         self.push_view_history(BuiltInView::Inbox);
@@ -8265,7 +9614,7 @@ impl FoveaApp {
             }
         };
         let next_id = self.tasks[visible_indices[next_vis_idx]].task.id;
-        self.selected_task_id = Some(next_id);
+        self.set_single_task_selection(Some(next_id));
         self.forecast_model.selected_task_id = Some(next_id);
         self.review_model.selected_task_id = Some(next_id);
         self.perspective_model.selected_task_id = Some(next_id);
@@ -8281,6 +9630,7 @@ impl FoveaApp {
         quick_entry_cancelled_by_escape: bool,
         quick_open_was_open: bool,
         quick_open_closed_this_frame: bool,
+        focus_picker_closed_this_frame: bool,
         inline_edit_cancelled_by_escape: bool,
         context_menu_intercepted: bool,
     ) {
@@ -8311,7 +9661,8 @@ impl FoveaApp {
         // Global Undo / Redo (`OPT-01`) with strict text-input focus & modal isolation.
         let modal_blocks_global_undo = reference_open
             || ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY)
-            || self.quick_entry_open
+            || self.quick_entry.is_open
+            || self.focus.picker_open
             || self.perspective_editor.is_open
             || context_menu_intercepted;
         if should_route_global_undo_shortcut(
@@ -8328,12 +9679,30 @@ impl FoveaApp {
         }
         // Post-completion Clean Up (`OPT-02`, `Ctrl+K`).
         if !context_menu_intercepted
-            && !self.quick_entry_open
+            && !self.quick_entry.is_open
             && !reference_open
             && ui.action(AppCommand::CleanUp)
             && self.cleanup_grace.pending_count() > 0
         {
             self.clean_up_grace_tasks();
+            ui.request_repaint();
+        }
+        // Global Focus toggle (`OPT-14`, `Ctrl+Shift+U`).
+        if !context_menu_intercepted
+            && !reference_open
+            && !ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY)
+            && !self.perspective_editor.is_open
+            && ui.action(AppCommand::ToggleFocus)
+        {
+            if self.focus.picker_open {
+                self.close_focus_picker();
+            } else if self.focus.is_active() {
+                let _ = self.exit_focus();
+            } else if let Some(target) = self.current_focus_selection_target() {
+                let _ = self.set_focus_targets(vec![target]);
+            } else {
+                self.open_focus_picker();
+            }
             ui.request_repaint();
         }
 
@@ -8509,18 +9878,94 @@ impl FoveaApp {
         {
             return;
         }
-        if quick_entry_cancelled_by_escape {
+        if quick_entry_cancelled_by_escape || focus_picker_closed_this_frame {
             return;
         }
-        if self.quick_entry_open {
+        if self.quick_entry.is_open {
             if ui.key_pressed(Key::Escape) {
                 self.close_quick_entry_cancel();
                 ui.request_repaint();
             }
             return;
         }
+        if self.focus.picker_open {
+            return;
+        }
+
+        // Multi-selection keyboard shortcuts (`OPT-04`: `Ctrl+A`, `Shift+Up/Down`).
+        let multi_select_modal_blocks = reference_open
+            || ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY)
+            || self.preferences_open
+            || self.quick_entry.is_open
+            || self.focus.picker_open
+            || self.perspective_editor.is_open
+            || context_menu_intercepted
+            || self.inline_edit.has_open_popover();
+        let ms_key_action = detect_multi_select_key_action(
+            ui.input(),
+            self.multi_select.is_multi_select(),
+            self.has_any_focused_text_input(),
+            multi_select_modal_blocks,
+        )
+        .or_else(|| {
+            (!self.has_any_focused_text_input()
+                && !multi_select_modal_blocks
+                && ui.key_pressed(Key::SelectAll))
+            .then_some(MultiSelectKeyAction::SelectAll)
+        });
+        match ms_key_action {
+            Some(MultiSelectKeyAction::SelectAll)
+                if !self.tasks.is_empty() && !self.rail_handled_plain_nav_key =>
+            {
+                if self.flush_pending_edits() {
+                    let visible = self.visible_task_ids();
+                    self.multi_select.select_all(&visible);
+                    self.selected_task_id = self.multi_select.primary_id();
+                    self.inspector.inspect_project_override = false;
+                    self.inline_edit.cancel_active_edit();
+                    ui.request_repaint();
+                }
+                return;
+            }
+            Some(MultiSelectKeyAction::ExtendUp)
+                if !self.tasks.is_empty() && !self.rail_handled_plain_nav_key =>
+            {
+                if self.flush_pending_edits() {
+                    let visible = self.visible_task_ids();
+                    if let Some(primary) = self.multi_select.extend_up(&visible) {
+                        self.selected_task_id = Some(primary);
+                        self.pending_scroll_to_task = Some(primary);
+                        self.inspector.inspect_project_override = false;
+                        self.inline_edit.cancel_active_edit();
+                        ui.request_repaint();
+                    }
+                }
+                return;
+            }
+            Some(MultiSelectKeyAction::ExtendDown)
+                if !self.tasks.is_empty() && !self.rail_handled_plain_nav_key =>
+            {
+                if self.flush_pending_edits() {
+                    let visible = self.visible_task_ids();
+                    if let Some(primary) = self.multi_select.extend_down(&visible) {
+                        self.selected_task_id = Some(primary);
+                        self.pending_scroll_to_task = Some(primary);
+                        self.inspector.inspect_project_override = false;
+                        self.inline_edit.cancel_active_edit();
+                        ui.request_repaint();
+                    }
+                }
+                return;
+            }
+            _ => {}
+        }
+
         if plain_key_pressed(ui, Key::Delete) {
-            let _ = self.soft_delete_selected_task();
+            if self.multi_select.is_multi_select() {
+                let _ = self.batch_soft_delete_selected_tasks();
+            } else {
+                let _ = self.soft_delete_selected_task();
+            }
             ui.request_repaint();
         } else if !self.rail_handled_plain_nav_key
             && !self.preferences_open
@@ -8543,7 +9988,7 @@ impl FoveaApp {
                         .subtask_tree
                         .resolve_selection_after_collapse(&self.tasks, self.selected_task_id);
                     if next_sel != self.selected_task_id && self.flush_pending_edits() {
-                        self.selected_task_id = next_sel;
+                        self.set_single_task_selection(next_sel);
                         self.pending_scroll_to_task = next_sel;
                         self.inspector.inspect_project_override = false;
                     }
@@ -8555,7 +10000,7 @@ impl FoveaApp {
                 TreeKeyOutcome::SelectParent(target_id)
                 | TreeKeyOutcome::SelectFirstChild(target_id) => {
                     if self.flush_pending_edits() {
-                        self.selected_task_id = Some(target_id);
+                        self.set_single_task_selection(Some(target_id));
                         self.pending_scroll_to_task = Some(target_id);
                         self.inspector.inspect_project_override = false;
                         ui.request_repaint();
@@ -8564,12 +10009,14 @@ impl FoveaApp {
                 TreeKeyOutcome::NoOp => {}
             }
         } else if !self.rail_handled_plain_nav_key
+            && !ui.input().shift
             && plain_key_pressed(ui, Key::Down)
             && !self.tasks.is_empty()
         {
             self.select_adjacent_task(1);
             ui.request_repaint();
         } else if !self.rail_handled_plain_nav_key
+            && !ui.input().shift
             && plain_key_pressed(ui, Key::Up)
             && !self.tasks.is_empty()
         {
@@ -8590,6 +10037,12 @@ impl FoveaApp {
             {
                 self.cancel_all_inline_editors();
                 ui.request_repaint();
+            } else if self.multi_select.is_multi_select() && !self.has_any_focused_text_input() {
+                if self.multi_select.collapse_to_primary() {
+                    self.selected_task_id = self.multi_select.primary_id();
+                    self.batch_inspector.clear_focus_flags();
+                }
+                ui.request_repaint();
             } else if self.is_searching() {
                 self.clear_search();
                 ui.request_repaint();
@@ -8602,11 +10055,15 @@ impl FoveaApp {
             return;
         }
         self.close_preferences_panel();
+        self.close_focus_picker();
         self.drag_drop.cancel();
         self.drag_reveal_projects_outline = false;
-        self.quick_entry_open = true;
-        self.quick_entry_backdrop_pressed = false;
-        self.focus_quick_capture_requested = true;
+        if self.quick_entry.is_open {
+            self.quick_entry.focus_title_requested = true;
+        } else {
+            self.quick_entry.open();
+            self.quick_capture_draft.clear();
+        }
     }
 
     /// Project the inspector shows for the current selection: the selected task's project, else
@@ -8683,8 +10140,7 @@ impl FoveaApp {
             let title = selected.task.title.clone();
             let in_grace = self.cleanup_grace.contains(task_id);
             if self.is_main_fluid_outline_active() && !focused_in_inspector && !in_grace {
-                self.quick_entry_open = false;
-                self.quick_entry_backdrop_pressed = false;
+                self.hide_quick_entry_preserving_draft();
                 self.close_preferences_panel();
                 self.context_menu.close();
                 self.subtask_tree
@@ -8696,15 +10152,13 @@ impl FoveaApp {
                 self.pending_scroll_to_task = Some(task_id);
                 return true;
             }
-            self.quick_entry_open = false;
-            self.quick_entry_backdrop_pressed = false;
+            self.hide_quick_entry_preserving_draft();
             self.show_inspector = true;
             self.inspector.focus_request = Some(InspectorFocusRequest::Title);
             return true;
         }
         if self.inspector_context_project_id().is_some() {
-            self.quick_entry_open = false;
-            self.quick_entry_backdrop_pressed = false;
+            self.hide_quick_entry_preserving_draft();
             self.show_inspector = true;
             self.inspector.focus_request = Some(InspectorFocusRequest::Title);
             return true;
@@ -8725,8 +10179,7 @@ impl FoveaApp {
         let Some(mode) = rename else {
             return false;
         };
-        self.quick_entry_open = false;
-        self.quick_entry_backdrop_pressed = false;
+        self.hide_quick_entry_preserving_draft();
         self.show_sidebar = true;
         self.open_outline_editor(mode);
         true
@@ -8915,32 +10368,41 @@ impl FoveaApp {
                         IconName::Eye,
                         "显示",
                         44.0,
-                        self.view_filter != TaskViewFilter::Remaining,
+                        self.view_filter != TaskViewFilter::Remaining
+                            || self.builtin_sort_mode != BuiltInSortMode::Manual,
                         false,
                         &display_tip,
                     );
                     let display_popover_open = ui
                         .popover(&display_resp)
-                        .w(324)
+                        .w(340)
                         .align(Align::Start)
                         .children(|ui| {
-                            let actions = render_display_options_panel_with_palette(
+                            let actions = render_display_options_panel_full_with_palette(
                                 ui,
                                 palette,
                                 &mut self.display_options,
                             );
                             for action in actions {
                                 match action {
-                                    DisplayPanelAction::SetViewFilter(filter) => {
+                                    DisplayOptionsAction::SetViewFilter(filter) => {
                                         self.deferred_shell_actions.push(
                                             DeferredShellAction::SetViewFilter(filter.to_core()),
                                         );
                                     }
-                                    DisplayPanelAction::SetDueSoonDays(days) => {
+                                    DisplayOptionsAction::SetDueSoonDays(days) => {
                                         self.deferred_shell_actions
                                             .push(DeferredShellAction::SetDueSoonDays(days));
                                     }
-                                    DisplayPanelAction::ReportValidationError(msg) => {
+                                    DisplayOptionsAction::SetRowFieldVisibility(vis) => {
+                                        self.deferred_shell_actions
+                                            .push(DeferredShellAction::SetRowFieldVisibility(vis));
+                                    }
+                                    DisplayOptionsAction::SetBuiltInSortMode(mode) => {
+                                        self.deferred_shell_actions
+                                            .push(DeferredShellAction::SetBuiltInSortMode(mode));
+                                    }
+                                    DisplayOptionsAction::ReportValidationError(msg) => {
                                         self.deferred_shell_actions
                                             .push(DeferredShellAction::ReportError(msg));
                                     }
@@ -9037,17 +10499,42 @@ impl FoveaApp {
                     }
 
                     let quick_entry_tip = format!(
-                        "快速入口：直接收集新任务到收件箱{}",
+                        "快速入口：直接收集新任务到收件箱或指定项目{}",
                         shortcut_hint(ui, AppCommand::FocusQuickEntry)
                     );
                     if toolbar_quick_entry_button(
                         ui,
                         palette,
-                        self.quick_entry_open,
+                        self.quick_entry.is_open,
                         &quick_entry_tip,
                     ) {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::RequestFocusQuickEntry);
+                    }
+
+                    let focus_tip = if self.focus.is_active() {
+                        format!(
+                            "正在聚焦：{} · 点击更改范围或退出聚焦{}",
+                            self.focus
+                                .summary_label(&self.all_folders, &self.all_projects),
+                            shortcut_hint(ui, AppCommand::ToggleFocus)
+                        )
+                    } else {
+                        format!(
+                            "聚焦：按指定文件夹或项目临时收敛整个工作区视野{}",
+                            shortcut_hint(ui, AppCommand::ToggleFocus)
+                        )
+                    };
+                    let focus_resp = toolbar_focus_button_response(
+                        ui,
+                        palette,
+                        self.focus.is_active() || self.focus.picker_open,
+                        &focus_tip,
+                    );
+                    self.focus_button_rect = focus_resp.rect();
+                    if canvas_activated(ui, &focus_resp, false) {
+                        self.deferred_shell_actions
+                            .push(DeferredShellAction::ToggleFocusPicker);
                     }
                 });
 
@@ -9312,7 +10799,8 @@ impl FoveaApp {
                 }
             }
             BuiltInView::Perspectives => {
-                let allow_interactive = !self.preferences_open && !self.quick_entry_open;
+                let allow_interactive =
+                    !self.preferences_open && !self.quick_entry.is_open && !self.focus.picker_open;
                 let actions = render_perspective_outline_with_drag_drop(
                     ui,
                     &self.perspective_model,
@@ -9346,7 +10834,8 @@ impl FoveaApp {
         let mut row_action: Option<ProjectOutlineAction> = None;
         let mut open_folder_menu: Option<(Uuid, Point)> = None;
         let mut open_project_menu: Option<(Uuid, Point)> = None;
-        let allow_context_menu = !self.preferences_open && !self.quick_entry_open;
+        let allow_context_menu =
+            !self.preferences_open && !self.quick_entry.is_open && !self.focus.picker_open;
 
         let project_accent = BuiltInView::Projects.accent_color(palette.is_dark);
 
@@ -9616,7 +11105,10 @@ impl FoveaApp {
                                             },
                                         );
                                     }
-                                    if !self.preferences_open && !self.quick_entry_open {
+                                    if !self.preferences_open
+                                        && !self.quick_entry.is_open
+                                        && !self.focus.picker_open
+                                    {
                                         if let Some(ref c_resp) = chevron_resp {
                                             self.drag_drop.track_draggable_excluding(
                                                 ui,
@@ -9804,7 +11296,10 @@ impl FoveaApp {
                                             },
                                         );
                                     }
-                                    if !self.preferences_open && !self.quick_entry_open {
+                                    if !self.preferences_open
+                                        && !self.quick_entry.is_open
+                                        && !self.focus.picker_open
+                                    {
                                         self.drag_drop.track_draggable(ui, &resp, || {
                                             DragPayload::Project {
                                                 id: project_id,
@@ -10088,7 +11583,8 @@ impl FoveaApp {
         let mut delete_tag: Option<Uuid> = None;
         let mut row_action: Option<TagOutlineAction> = None;
         let mut open_tag_menu: Option<(Uuid, Point)> = None;
-        let allow_context_menu = !self.preferences_open && !self.quick_entry_open;
+        let allow_context_menu =
+            !self.preferences_open && !self.quick_entry.is_open && !self.focus.picker_open;
 
         let tag_accent = BuiltInView::Tags.accent_color(palette.is_dark);
         let has_selected_tag = self.selected_tag_id.is_some();
@@ -10309,7 +11805,10 @@ impl FoveaApp {
                                     },
                                 );
                             }
-                            if !self.preferences_open && !self.quick_entry_open {
+                            if !self.preferences_open
+                                && !self.quick_entry.is_open
+                                && !self.focus.picker_open
+                            {
                                 if let Some(ref c_resp) = chevron_resp {
                                     self.drag_drop.track_draggable_excluding(
                                         ui,
@@ -10829,6 +12328,20 @@ impl FoveaApp {
             let mut dismiss_error = false;
 
             ui.column().fill().bg(palette.stage_bg).children(|ui| {
+                // Global Focus mode banner (`OPT-14`)
+                if self.focus.is_active()
+                    && let Some(focus_act) = render_focus_banner_with_palette(
+                        ui,
+                        palette,
+                        &mut self.focus,
+                        &self.all_folders,
+                        &self.all_projects,
+                    )
+                {
+                    self.deferred_shell_actions
+                        .push(DeferredShellAction::Focus(focus_act));
+                }
+
                 // Non-blocking top due notification banner (`F-60`)
                 if self.due_scheduler.has_active_toasts()
                     && let Some(act) =
@@ -10864,7 +12377,9 @@ impl FoveaApp {
                         });
                 }
 
-                let ctx_menu_opt = (!self.preferences_open && !self.quick_entry_open)
+                let ctx_menu_opt = (!self.preferences_open
+                    && !self.quick_entry.is_open
+                    && !self.focus.picker_open)
                     .then_some(&self.context_menu);
                 if self.cleanup_grace.pending_count() > 0 {
                     ui.row()
@@ -10903,15 +12418,25 @@ impl FoveaApp {
                             .push(DeferredShellAction::Search(act));
                     }
                 } else if is_forecast {
-                    for act in render_forecast_stage_with_appear(
+                    let forecast_drag_allowed = !self.preferences_open
+                        && !self.quick_entry.is_open
+                        && !self.quick_open.is_open
+                        && !self.focus.picker_open;
+                    let forecast_out = render_forecast_stage_advanced(
                         ui,
                         &self.forecast_model,
                         &mut self.forecast_ui_state,
                         Some(&mut self.appear),
                         ctx_menu_opt,
-                    ) {
+                        forecast_drag_allowed.then_some(&mut self.drag_drop),
+                    );
+                    for act in forecast_out.actions {
                         self.deferred_shell_actions
                             .push(DeferredShellAction::Forecast(act));
+                    }
+                    for adv in forecast_out.advanced_actions {
+                        self.deferred_shell_actions
+                            .push(DeferredShellAction::ForecastAdvanced(adv));
                     }
                 } else if is_review {
                     for act in render_review_stage_with_appear(
@@ -10996,6 +12521,20 @@ impl FoveaApp {
         let mut rendered_stage_project_note = false;
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
+            // Global Focus mode banner (`OPT-14`)
+            if self.focus.is_active()
+                && let Some(focus_act) = render_focus_banner_with_palette(
+                    ui,
+                    palette,
+                    &mut self.focus,
+                    &self.all_folders,
+                    &self.all_projects,
+                )
+            {
+                self.deferred_shell_actions
+                    .push(DeferredShellAction::Focus(focus_act));
+            }
+
             // Non-blocking top due notification banner (`F-60`)
             if self.due_scheduler.has_active_toasts()
                 && let Some(act) =
@@ -11930,8 +13469,9 @@ impl FoveaApp {
                                     }
 
                                     let task_drag_allowed = !self.preferences_open
-                                        && !self.quick_entry_open
+                                        && !self.quick_entry.is_open
                                         && !self.quick_open.is_open
+                                        && !self.focus.picker_open
                                         && !self.inline_edit.has_active_text_editor()
                                         && !self.inline_edit.has_open_popover()
                                         && !self.is_searching()
@@ -11942,6 +13482,11 @@ impl FoveaApp {
                                                 | BuiltInView::Tags
                                                 | BuiltInView::Flagged
                                         );
+                                    let allow_intra_list_reorder =
+                                        self.builtin_sort_mode.allows_manual_reorder();
+                                    let is_cross_project_view =
+                                        is_cross_project_builtin_view(self.active_view);
+                                    let row_field_visibility = self.row_field_visibility;
                                     let mut task_sibling_indices: Vec<usize> = Vec::new();
                                     if task_drag_allowed {
                                         let mut counts: HashMap<(Option<Uuid>, Option<Uuid>), usize> =
@@ -11959,6 +13504,8 @@ impl FoveaApp {
                                         let idx = self.visible_task_indices[vis_idx];
                                         let task_id = self.tasks[idx].task.id;
                                         let selected = self.selected_task_id == Some(task_id);
+                                        let is_multi_selected = self.multi_select.is_multi_select()
+                                            && self.multi_select.is_selected(task_id);
                                         if selected {
                                             selected_row_rendered = true;
                                         }
@@ -11978,8 +13525,9 @@ impl FoveaApp {
 
                                         let grace_entry = self.cleanup_grace.get(task_id);
                                         let ctx_menu_opt = (!self.preferences_open
-                                            && !self.quick_entry_open
+                                            && !self.quick_entry.is_open
                                             && !self.quick_open.is_open
+                                            && !self.focus.picker_open
                                             && !self.inline_edit.has_open_popover())
                                         .then_some(&self.context_menu);
                                         let (action, progress, slot_resp) = ui.key(task_id, |ui| {
@@ -11994,7 +13542,11 @@ impl FoveaApp {
                                                         palette,
                                                         item,
                                                         selected,
+                                                        is_multi_selected,
                                                         is_subtask_collapsed,
+                                                        row_field_visibility,
+                                                        is_cross_project_view,
+                                                        allow_intra_list_reorder,
                                                         now_local,
                                                         self.due_soon_days,
                                                         progress,
@@ -12226,6 +13778,41 @@ impl FoveaApp {
         if !interactive {
             self.inspector.focus_request = None;
         }
+
+        // Multi-selection Batch Inspector (`OPT-04`, `F-15`): when 2 or more tasks are selected,
+        // automatically switch the right-hand inspector into grouped-card batch editing mode.
+        if self.multi_select.is_multi_select() {
+            let visible_order = self.visible_task_ids();
+            let ordered_ids = self.multi_select.selected_in_visible_order(&visible_order);
+            let task_by_id: HashMap<Uuid, &TaskItemView> =
+                self.tasks.iter().map(|item| (item.task.id, item)).collect();
+            let selected_tasks: Vec<&TaskItemView> = ordered_ids
+                .iter()
+                .filter_map(|id| task_by_id.get(id).copied())
+                .collect();
+
+            if selected_tasks.len() >= 2 {
+                self.inspector.clear_focus_flags();
+                let batch_ctx = BatchInspectorContext {
+                    selected_tasks: &selected_tasks,
+                    all_projects: &self.all_projects,
+                    all_tags: &self.tags,
+                    now_local,
+                };
+                let batch_actions =
+                    render_batch_inspector(ui, palette, &mut self.batch_inspector, &batch_ctx);
+                if !interactive {
+                    self.batch_inspector.clear_focus_flags();
+                    return;
+                }
+                if !batch_actions.is_empty() && self.apply_batch_inspector_actions(batch_actions) {
+                    ui.request_repaint();
+                }
+                return;
+            }
+        }
+        self.batch_inspector.clear_focus_flags();
+
         let context_project_id = self.inspector_context_project_id();
 
         // If the inspector is binding to `context_project_id` for the first time while a
@@ -12489,18 +14076,27 @@ impl FoveaApp {
                     TagOutlineAction::SelectTag(tid) => self.select_tag(tid),
                     TagOutlineAction::ToggleTagCollapsed(tid) => self.toggle_tag_collapsed(tid),
                 },
-                DeferredShellAction::SubmitQuickCapture => {
-                    let _ = self.submit_quick_capture();
-                }
                 DeferredShellAction::TaskRow(row_action) => match row_action {
-                    TaskRowAction::Select(id) => {
-                        if self.selected_task_id != Some(id) {
-                            if self.flush_pending_edits() {
-                                self.selected_task_id = Some(id);
+                    TaskRowAction::Select(id, mods) => {
+                        if mods == ClickModifiers::plain() {
+                            if self.selected_task_id != Some(id)
+                                || self.multi_select.is_multi_select()
+                            {
+                                if self.flush_pending_edits() {
+                                    self.set_single_task_selection(Some(id));
+                                    self.inspector.inspect_project_override = false;
+                                }
+                            } else {
                                 self.inspector.inspect_project_override = false;
                             }
-                        } else {
+                        } else if self.flush_pending_edits() {
+                            let visible_order = self.visible_task_ids();
+                            self.multi_select.handle_click(id, &visible_order, mods);
+                            self.selected_task_id = self.multi_select.primary_id();
                             self.inspector.inspect_project_override = false;
+                            if self.multi_select.is_multi_select() {
+                                self.inline_edit.cancel_active_edit();
+                            }
                         }
                     }
                     TaskRowAction::ToggleComplete(id) => {
@@ -12816,6 +14412,46 @@ impl FoveaApp {
                 DeferredShellAction::InlineEditCommits(commits) => {
                     let _ = self.apply_inline_edit_commits(commits);
                 }
+                DeferredShellAction::SetRowFieldVisibility(vis) => {
+                    let _ = self.set_row_field_visibility(vis);
+                }
+                DeferredShellAction::SetBuiltInSortMode(mode) => {
+                    let _ = self.set_builtin_sort_mode(mode);
+                }
+                DeferredShellAction::SubmitQuickEntry { payload, keep_open } => {
+                    let _ = self.submit_quick_entry_payload(payload, keep_open);
+                }
+                DeferredShellAction::ToggleFocusPicker => {
+                    self.toggle_focus_picker();
+                }
+                DeferredShellAction::Focus(focus_action) => match focus_action {
+                    FocusUiAction::SetTargets(targets) => {
+                        let _ = self.set_focus_targets(targets);
+                    }
+                    FocusUiAction::ExitFocus => {
+                        let _ = self.exit_focus();
+                    }
+                    FocusUiAction::OpenPicker => {
+                        self.open_focus_picker();
+                    }
+                    FocusUiAction::ClosePicker => {
+                        self.close_focus_picker();
+                    }
+                },
+                DeferredShellAction::ForecastAdvanced(adv) => match adv {
+                    ForecastAdvancedAction::SetForecastTag(tag_id) => {
+                        let _ = self.set_forecast_tag_id(tag_id);
+                    }
+                    ForecastAdvancedAction::SetShowFlagged(show_flagged) => {
+                        let _ = self.set_forecast_show_flagged(show_flagged);
+                    }
+                    ForecastAdvancedAction::RescheduleTaskToDate {
+                        task_id,
+                        target_date,
+                    } => {
+                        let _ = self.reschedule_task_due_to_date(task_id, target_date);
+                    }
+                },
             }
         }
         ui.request_repaint();
@@ -12996,6 +14632,7 @@ impl FoveaApp {
             title: summary.project.title,
             status: summary.project.status,
             project_type: summary.project.project_type,
+            is_focused: self.focus.contains_target(FocusTarget::Project(project_id)),
         });
         self.context_menu
             .open_at(anchor, ContextMenuTarget::Project(project_id), entries);
@@ -13031,6 +14668,7 @@ impl FoveaApp {
             folder_id,
             title: folder.title,
             status,
+            is_focused: self.focus.contains_target(FocusTarget::Folder(folder_id)),
         });
         self.context_menu
             .open_at(anchor, ContextMenuTarget::Folder(folder_id), entries);
@@ -13191,6 +14829,9 @@ impl FoveaApp {
             ContextMenuAction::MarkProjectReviewed { project_id } => {
                 let _ = self.mark_project_reviewed(project_id);
             }
+            ContextMenuAction::FocusProject { project_id } => {
+                let _ = self.focus_project(project_id);
+            }
             ContextMenuAction::DeleteProject { project_id } => {
                 let _ = self.soft_delete_project(project_id);
             }
@@ -13214,6 +14855,12 @@ impl FoveaApp {
             }
             ContextMenuAction::SetFolderStatus { folder_id, status } => {
                 let _ = self.set_folder_projects_status(folder_id, status);
+            }
+            ContextMenuAction::FocusFolder { folder_id } => {
+                let _ = self.focus_folder(folder_id);
+            }
+            ContextMenuAction::ExitFocus => {
+                let _ = self.exit_focus();
             }
             ContextMenuAction::DeleteFolder { folder_id } => {
                 let _ = self.soft_delete_folder(folder_id);
@@ -13351,7 +14998,11 @@ fn render_task_row(
     palette: &Palette,
     item: &TaskItemView,
     selected: bool,
+    is_multi_selected: bool,
     is_subtask_collapsed: bool,
+    row_field_visibility: RowFieldVisibility,
+    is_cross_project_view: bool,
+    allow_intra_list_reorder: bool,
     now_local: NaiveDateTime,
     due_soon_days: u32,
     appear_progress: f32,
@@ -13614,7 +15265,7 @@ fn render_task_row(
                 });
 
             if let Some(dd) = drag_drop {
-                if !dd.is_idle() {
+                if allow_intra_list_reorder && !dd.is_idle() {
                     dd.register_drop_zone(
                         card_resp.rect(),
                         DropZoneKind::TaskRow {
@@ -13663,7 +15314,11 @@ fn render_task_row(
                 && !chip_clicked
                 && (card_resp.clicked() || bubble_clicked)
             {
-                action = Some(TaskRowAction::Select(task.id));
+                let click_mods = ClickModifiers {
+                    ctrl_or_cmd: ui.input().command,
+                    shift: ui.input().shift,
+                };
+                action = Some(TaskRowAction::Select(task.id, click_mods));
             }
             let row_h = card_resp.rect().h;
             (action, row_h)
@@ -13671,6 +15326,12 @@ fn render_task_row(
             let grace_tint = grace_entry.map(|entry| {
                 grace_row_style_with_palette(palette, entry.closed_status, false).row_tint
             });
+            let multi_select_bg = is_multi_selected.then_some(palette.selected_card_bg);
+            let row_bg = multi_select_bg.or(grace_tint);
+            let multi_select_border =
+                palette
+                    .toolbar_active_fg
+                    .alpha(if palette.is_dark { 0.45 } else { 0.32 });
             let ((bubble_clicked, chevron_resp, circle_resp, flag_resp, grace_resp), row_resp) = ui
                 .column()
                 .w_fill()
@@ -13678,10 +15339,11 @@ fn render_task_row(
                 .pr(14)
                 .py(anim.py)
                 .rounded(8)
-                .when_some(grace_tint, |s, tint| s.bg(tint))
+                .when_some(row_bg, |s, tint| s.bg(tint))
+                .when(is_multi_selected, |s| s.border(1, multi_select_border))
                 .when(is_being_dragged, |s| s.opacity(0.45))
                 .when(anim.animating, |s| s.offset(0.0, anim.offset_y))
-                .hover(|s| s.bg(palette.row_hover))
+                .when(!is_multi_selected, |s| s.hover(|h| h.bg(palette.row_hover)))
                 .children_with_response(|ui| {
                     let mut bubble = false;
                     let (chevron_resp, circle_resp, flag_resp, grace_resp) =
@@ -13759,6 +15421,17 @@ fn render_task_row(
                                 );
                             }
 
+                            if grace_entry.is_none() {
+                                bubble |= render_unselected_row_meta_chips_with_palette(
+                                    ui,
+                                    palette,
+                                    item,
+                                    row_field_visibility,
+                                    is_cross_project_view,
+                                    now_local.year(),
+                                );
+                            }
+
                             if !is_closed && let Some(spec) = &repeat_spec {
                                 bubble |= render_repeat_chip_with_palette(ui, palette, spec, false);
                             }
@@ -13832,7 +15505,7 @@ fn render_task_row(
                 });
 
             if let Some(dd) = drag_drop {
-                if !dd.is_idle() {
+                if allow_intra_list_reorder && !dd.is_idle() {
                     dd.register_drop_zone(
                         row_resp.rect(),
                         DropZoneKind::TaskRow {
@@ -13871,7 +15544,11 @@ fn render_task_row(
                 });
             }
             if !any_drag_active && action.is_none() && (row_resp.clicked() || bubble_clicked) {
-                action = Some(TaskRowAction::Select(task.id));
+                let click_mods = ClickModifiers {
+                    ctrl_or_cmd: ui.input().command,
+                    shift: ui.input().shift,
+                };
+                action = Some(TaskRowAction::Select(task.id, click_mods));
             }
             let row_h = row_resp.rect().h;
             (action, row_h)
@@ -14050,14 +15727,6 @@ impl FoveaApp {
                     shift,
                 );
             }
-            TextFieldKey::QuickCapture => {
-                self.text_edit.apply_unconsumed_click_to_field(
-                    field,
-                    &mut self.quick_capture_draft,
-                    logical_pt,
-                    shift,
-                );
-            }
             TextFieldKey::InspectorTaskTitle(tid)
                 if self.show_inspector && self.inspector.task_drafts.task_id == Some(tid) =>
             {
@@ -14199,13 +15868,6 @@ impl FoveaApp {
                 let _ = self.text_edit.apply_unconsumed_events_to_field(
                     field,
                     &mut self.search_query,
-                    events,
-                );
-            }
-            TextFieldKey::QuickCapture => {
-                let _ = self.text_edit.apply_unconsumed_events_to_field(
-                    field,
-                    &mut self.quick_capture_draft,
                     events,
                 );
             }
@@ -14698,189 +16360,82 @@ impl FoveaApp {
         }
     }
 
-    /// Renders the on-demand centered Quick Entry (`快速入口`, `F-01` / `F-03`) modal card above a
-    /// dimmed backdrop. Returns `true` when `Key::Escape` was consumed to cancel and close the
+    /// Renders the enhanced centered Quick Entry v2 (`快速入口`, `OPT-07`, `F-01` / `F-03`) modal
+    /// card above a dimmed backdrop. Returns `true` when `Key::Escape` was consumed to dismiss the
     /// modal so `handle_commands` does not cascade `Escape` to underlying views.
     fn render_quick_entry_modal(
         &mut self,
         ui: &mut Ui<'_>,
         palette: &Palette,
-        window_w: f32,
-        window_h: f32,
-        just_opened: bool,
+        now_local: NaiveDateTime,
     ) -> bool {
-        if !self.quick_entry_open {
+        if !self.quick_entry.is_open {
             return false;
         }
-
         let other_dialog_open = ui.is_dialog_open(SHORTCUT_DIALOG_KEY)
             || ui.is_dialog_open(PERSPECTIVE_DELETE_DIALOG_KEY);
-        let scrim = if palette.is_dark {
-            Color::hex(0x000000).alpha(0.52)
-        } else {
-            Color::hex(0x0F172A).alpha(0.26)
-        };
-        let shadow_color = Color::hex(0x000000).alpha(if palette.is_dark { 0.55 } else { 0.20 });
-        let inbox_accent = BuiltInView::Inbox.accent_color(palette.is_dark);
-        let card_w = (window_w - 48.0)
-            .clamp(320.0, 560.0)
-            .min(window_w.max(320.0));
-
-        let mut submitted = false;
-        let mut cancel_clicked = false;
-        let mut escape_consumed = false;
-
-        let card_resp = ui.key("fovea-quick-entry-modal", |ui| {
-            // Full-window dimmed backdrop beneath the centered card.
-            ui.overlay(Place::At(0.0, 0.0))
-                .size(window_w.max(1.0), window_h.max(1.0))
-                .bg(scrim)
-                .children(|_| {});
-
-            let (_, resp) = ui
-                .overlay(Place::Center)
-                .w(card_w)
-                .bg(palette.inspector_card_bg)
-                .border(1, palette.inspector_border)
-                .rounded(12)
-                .shadow(28, 10, shadow_color)
-                .p(18)
-                .gap(12)
-                .children_with_response(|ui| {
-                    // Header: Inbox badge + title + close icon button.
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.row()
-                            .px(7)
-                            .py(4)
-                            .gap(5)
-                            .items_center()
-                            .bg(inbox_accent.alpha(0.14))
-                            .rounded(7)
-                            .children(|ui| {
-                                ui.icon(IconName::Inbox).size(14).text_color(inbox_accent);
-                                ui.text("快速收集到收件箱")
-                                    .text_size(13)
-                                    .font_semibold()
-                                    .text_color(inbox_accent);
-                            });
-                        ui.spacer();
-                        if outline_icon_button(
-                            ui,
-                            palette,
-                            IconName::Close,
-                            "关闭快速入口",
-                            "关闭快速入口 (Esc)",
-                            false,
-                            false,
-                            false,
-                        ) {
-                            cancel_clicked = true;
-                        }
-                    });
-
-                    // Main quick-capture title input (`TextFieldKey::QuickCapture`).
-                    let qc_out = self.text_edit.show(
-                        ui,
-                        TextFieldKey::QuickCapture,
-                        &mut self.quick_capture_draft,
-                        false,
-                        |ui, buf| {
-                            ui.text_input(buf)
-                                .icon(IconName::Inbox)
-                                .placeholder("输入任务标题，按 Enter 立即保存到收件箱…")
-                                .clearable()
-                                .aria_label("快速收集任务标题")
-                                .w_fill()
-                                .response()
-                        },
-                    );
-                    if std::mem::take(&mut self.focus_quick_capture_requested) {
-                        ui.focus(&qc_out.response);
-                    }
-                    if qc_out.submitted {
-                        submitted = true;
-                    }
-                    if !just_opened
-                        && !other_dialog_open
-                        && (ui.key_pressed_on(&qc_out.response, Key::Escape)
-                            || ui.key_pressed(Key::Escape))
-                    {
-                        escape_consumed = true;
-                    }
-
-                    // Footer: keyboard hint + Cancel / Submit actions.
-                    let can_submit = !self.quick_capture_draft.trim().is_empty();
-                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                        ui.text("按 Enter 保存到收件箱 · Esc 取消")
-                            .text_size(11)
-                            .text_color(palette.text_muted);
-                        ui.spacer();
-                        if ui
-                            .button("取消")
-                            .ghost()
-                            .small()
-                            .aria_label("取消快速收集")
-                            .clicked()
-                        {
-                            cancel_clicked = true;
-                        }
-                        if ui
-                            .button("添加到收件箱")
-                            .primary()
-                            .small()
-                            .disabled(!can_submit)
-                            .aria_label("添加到收件箱")
-                            .clicked()
-                        {
-                            submitted = true;
-                        }
-                    });
-                });
-            resp
-        });
-
-        if escape_consumed || cancel_clicked {
-            self.close_quick_entry_cancel();
-            ui.request_repaint();
-            return escape_consumed;
-        }
-
-        if submitted {
-            self.deferred_shell_actions
-                .push(DeferredShellAction::SubmitQuickCapture);
+        if other_dialog_open {
             return false;
         }
 
-        // Dismiss when clicking cleanly on the dimmed backdrop outside the centered card.
-        if !just_opened && !other_dialog_open && card_resp.rect().w > 0.0 {
-            let input = ui.input();
-            let outside_card = input
-                .pointer
-                .is_some_and(|(px, py)| !card_resp.rect().contains(px, py));
-            if input.pressed && outside_card {
-                if input.released {
-                    self.close_quick_entry_cancel();
-                    ui.request_repaint();
-                } else {
-                    self.quick_entry_backdrop_pressed = true;
-                }
-            } else if input.released && self.quick_entry_backdrop_pressed {
-                self.quick_entry_backdrop_pressed = false;
-                if outside_card {
-                    self.close_quick_entry_cancel();
-                    ui.request_repaint();
-                }
-            } else if !input.down {
-                self.quick_entry_backdrop_pressed = false;
-            }
+        let escape_in_frame = ui.input().keys.contains(&Key::Escape)
+            || ui
+                .input()
+                .shortcuts
+                .iter()
+                .any(|s| matches!(s.key, KeyCode::Named(Key::Escape)));
+        if self.quick_capture_draft != self.last_synced_quick_capture_draft {
+            self.quick_entry.title = self.quick_capture_draft.clone();
         }
+        let ctx = QuickEntryRenderContext::new(&self.all_projects, &self.tags, now_local);
+        let action =
+            render_quick_entry_modal_v2_with_palette(ui, palette, &mut self.quick_entry, &ctx);
+        self.quick_capture_draft = self.quick_entry.title.clone();
+        self.last_synced_quick_capture_draft = self.quick_capture_draft.clone();
 
-        false
+        match action {
+            Some(QuickEntryModalAction::SubmitAndClose(payload)) => {
+                self.quick_entry.close();
+                self.quick_capture_draft.clear();
+                self.last_synced_quick_capture_draft.clear();
+                self.deferred_shell_actions
+                    .push(DeferredShellAction::SubmitQuickEntry {
+                        payload,
+                        keep_open: false,
+                    });
+                ui.request_repaint();
+                false
+            }
+            Some(QuickEntryModalAction::SubmitAndContinue(payload)) => {
+                // Note: `render_quick_entry_modal_v2_with_palette` already invoked
+                // `self.quick_entry.prepare_next_capture()` before returning this action.
+                self.quick_capture_draft.clear();
+                self.last_synced_quick_capture_draft.clear();
+                self.deferred_shell_actions
+                    .push(DeferredShellAction::SubmitQuickEntry {
+                        payload,
+                        keep_open: true,
+                    });
+                ui.request_repaint();
+                false
+            }
+            Some(QuickEntryModalAction::Close) => {
+                self.close_quick_entry_cancel();
+                ui.request_repaint();
+                escape_in_frame
+            }
+            None => false,
+        }
     }
 
     /// Executes a semantic [`DropCommand`] emitted on drag release (`F-13`), flushing any pending
     /// text edits before mutating SQLite so unsaved drafts are never lost.
     pub fn execute_drop_command(&mut self, command: DropCommand) -> bool {
+        if matches!(command, DropCommand::ReorderTask { .. })
+            && !self.builtin_sort_mode.allows_manual_reorder()
+        {
+            return false;
+        }
         if !self.flush_pending_edits() {
             return false;
         }
@@ -15170,17 +16725,22 @@ impl App for FoveaApp {
         let editor_was_open = self.perspective_editor.is_open;
         if editor_was_open {
             self.close_preferences_panel();
-            self.quick_entry_open = false;
-            self.quick_entry_backdrop_pressed = false;
+            self.hide_quick_entry_preserving_draft();
+            self.close_focus_picker();
             self.quick_open.close();
             self.drag_drop.cancel();
             self.drag_reveal_projects_outline = false;
             self.context_menu.close();
-        } else if self.preferences_open || self.quick_entry_open || self.quick_open.is_open {
+        } else if self.preferences_open
+            || self.quick_entry.is_open
+            || self.quick_open.is_open
+            || self.focus.picker_open
+        {
             self.context_menu.close();
         }
-        let quick_entry_was_open = self.quick_entry_open;
+        let quick_entry_was_open = self.quick_entry.is_open;
         let quick_open_was_open = self.quick_open.is_open;
+        let focus_picker_was_open = self.focus.picker_open;
 
         ui.column().fill().bg(palette.stage_bg).children(|ui| {
             // 1. Unified OmniFocus 4 top toolbar
@@ -15270,11 +16830,31 @@ impl App for FoveaApp {
             if self.preferences_open {
                 self.render_preferences_overlay(ui, &palette, window_h);
             }
+            let mut focus_picker_closed_this_frame = false;
+            if focus_picker_was_open {
+                let current_sel = self.current_focus_selection_target();
+                let focus_ctx =
+                    FocusRenderContext::new(&self.all_folders, &self.all_projects, current_sel);
+                if let Some(focus_action) = render_focus_picker_popover_with_palette(
+                    ui,
+                    &palette,
+                    &mut self.focus,
+                    &focus_ctx,
+                    self.focus_button_rect,
+                ) {
+                    if !self.focus.picker_open {
+                        focus_picker_closed_this_frame = true;
+                    }
+                    self.deferred_shell_actions
+                        .push(DeferredShellAction::Focus(focus_action));
+                    ui.request_repaint();
+                }
+            }
             let quick_entry_cancelled_by_escape = if quick_entry_was_open {
                 // Isolate pointer clicks on the dimmed backdrop/modal from background stage,
                 // rail, toolbar, and inspector controls rendered underneath.
                 self.deferred_shell_actions.clear();
-                self.render_quick_entry_modal(ui, &palette, window_w, window_h, false)
+                self.render_quick_entry_modal(ui, &palette, now_local)
             } else {
                 false
             };
@@ -15339,13 +16919,14 @@ impl App for FoveaApp {
                 quick_entry_cancelled_by_escape,
                 quick_open_was_open,
                 quick_open_closed_this_frame,
+                focus_picker_closed_this_frame,
                 inline_edit_cancelled_by_escape,
                 context_menu_intercepted,
             );
             if self.perspective_editor.is_open {
                 self.close_preferences_panel();
-                self.quick_entry_open = false;
-                self.quick_entry_backdrop_pressed = false;
+                self.hide_quick_entry_preserving_draft();
+                self.close_focus_picker();
                 self.quick_open.close();
                 self.context_menu.close();
                 self.render_and_handle_perspective_editor_modal(ui);
@@ -15364,13 +16945,27 @@ impl App for FoveaApp {
                     &self.quick_open_items,
                 );
                 ui.request_repaint();
-            } else if !quick_entry_was_open && self.quick_entry_open {
+            } else if !quick_entry_was_open && self.quick_entry.is_open {
                 // Just opened this frame via toolbar button, Ctrl+Shift+N, or global hotkey:
                 // render the centered modal immediately and focus its input on this same frame.
                 self.context_menu.close();
-                let _ = self.render_quick_entry_modal(ui, &palette, window_w, window_h, true);
+                let _ = self.render_quick_entry_modal(ui, &palette, now_local);
                 ui.request_repaint();
-            } else if !self.quick_entry_open && !self.quick_open.is_open {
+            } else if !focus_picker_was_open && self.focus.picker_open {
+                // Just opened this frame via toolbar button, Focus banner, or shortcut.
+                self.context_menu.close();
+                let current_sel = self.current_focus_selection_target();
+                let focus_ctx =
+                    FocusRenderContext::new(&self.all_folders, &self.all_projects, current_sel);
+                let _ = render_focus_picker_popover_with_palette(
+                    ui,
+                    &palette,
+                    &mut self.focus,
+                    &focus_ctx,
+                    self.focus_button_rect,
+                );
+                ui.request_repaint();
+            } else if !self.quick_entry.is_open && !self.quick_open.is_open {
                 // Non-blocking bottom Undo/Redo feedback toast (`OPT-01`, zero idle repaint).
                 let toast_now = self.monotonic_now();
                 if let Some(toast_action) = render_undo_toast(
@@ -15408,19 +17003,30 @@ impl App for FoveaApp {
                 }
             }
         }
-        let drop_command = self.drag_drop.end_frame(ui);
+        let drop_outcome = self.drag_drop.end_frame_with_forecast(ui);
         if self.drag_drop.is_dragging()
             && !editor_was_open
             && !self.preferences_open
-            && !self.quick_entry_open
+            && !self.quick_entry.is_open
             && !self.quick_open.is_open
+            && !self.focus.picker_open
         {
             render_drop_insertion_line(ui, &self.drag_drop, palette.is_dark);
             render_drag_ghost_overlay(ui, &self.drag_drop, palette.is_dark);
         }
-        if let Some(cmd) = drop_command {
+        if let Some(outcome) = drop_outcome {
             self.drag_reveal_projects_outline = false;
-            let _ = self.execute_drop_command(cmd);
+            match outcome {
+                DropReleaseOutcome::Standard(cmd) => {
+                    let _ = self.execute_drop_command(cmd);
+                }
+                DropReleaseOutcome::Forecast(ForecastDropCommand::RescheduleTaskToDate {
+                    task_id,
+                    target_date,
+                }) => {
+                    let _ = self.reschedule_task_due_to_date(task_id, target_date);
+                }
+            }
             ui.request_repaint();
         } else if self.drag_drop.is_idle() {
             self.drag_reveal_projects_outline = false;
@@ -15484,7 +17090,16 @@ mod tests {
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
+    use crate::context_menu::Point;
+    use crate::display_popover::{
+        BuiltInSortMode, RowFieldVisibility, SETTING_BUILTIN_SORT_MODE,
+        SETTING_ROW_FIELD_VISIBILITY,
+    };
+    use crate::drag_drop::DropCommand;
+    use crate::focus_mode::FocusTarget;
     use crate::forecast_ui::ForecastFilterSelection;
+    use crate::inspector::parse_schedule_input_at;
+    use crate::multi_select::BatchInspectorAction;
     use crate::notifier::NotificationUiAction;
     use crate::review_ui::ReviewOutlineMode;
     use crate::search_ui::SearchScope;
@@ -27253,7 +28868,7 @@ mod tests {
     /// Whether the quick-capture field holds the caret, according to both the shell's text
     /// tracker and CPUI's focus.
     fn quick_capture_has_caret(ctx: &Context, app: &FoveaApp) -> bool {
-        app.text_edit.focused_field() == Some(crate::text_edit::TextFieldKey::QuickCapture)
+        app.quick_entry.is_title_focused()
             && focused_access_label(ctx).as_deref() == Some("快速收集任务标题")
     }
 
@@ -34152,6 +35767,1303 @@ mod tests {
         assert_eq!(app.selected_folder_id, Some(child_f.id));
         assert_eq!(app.selected_project_id, None);
         assert!(!app.collapsed_folder_ids.contains(&root_f.id));
+    }
+
+    // =========================================================================
+    // Wave 2 End-to-End Integration Tests (`OPT-04`, `OPT-07`, `OPT-11`, `OPT-14`, `OPT-15`)
+    // =========================================================================
+
+    fn click_bounds_with_mods(
+        ctx: &mut Context,
+        target: &mut Offscreen,
+        app: &mut FoveaApp,
+        bounds: AccessRect,
+        command: bool,
+        shift: bool,
+    ) {
+        let pt = (
+            ((bounds.x0 + bounds.x1) * 0.5) as f32,
+            ((bounds.y0 + bounds.y1) * 0.5) as f32,
+        );
+        ctx.input.pointer = Some(pt);
+        ctx.input.command = command;
+        ctx.input.shift = shift;
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(target, app).drawn);
+
+        ctx.input.pointer = Some(pt);
+        ctx.input.command = command;
+        ctx.input.shift = shift;
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(target, app).drawn);
+
+        ctx.input.pointer = None;
+        ctx.input.command = false;
+        ctx.input.shift = false;
+        assert!(ctx.frame(target, app).drawn);
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_multiselect_ctrl_shift_click_batch_project_tag_flag_and_atomic_undo() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let target_proj = storage
+            .create_project(CreateProjectInput {
+                title: "批量目标项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let tag_a = storage
+            .create_tag(CreateTagInput {
+                title: "批处理标签".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create tag");
+        let mut tasks = Vec::new();
+        for idx in 1..=4 {
+            tasks.push(
+                storage
+                    .create_task(CreateTaskInput {
+                        title: format!("多选任务 {idx}"),
+                        ..CreateTaskInput::default()
+                    })
+                    .expect("create task"),
+            );
+        }
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Plain click task 1, then Ctrl+Click task 3 -> 2 tasks selected -> Batch Inspector!
+        let row1 = find_label_bounds(&ctx, "多选任务 1").expect("row 1");
+        click_bounds(&mut ctx, &mut target, &mut app, row1);
+        assert_eq!(app.selected_task_ids(), &[tasks[0].id]);
+        assert!(!app.multi_select().is_multi_select());
+
+        let row3 = find_label_bounds(&ctx, "多选任务 3").expect("row 3");
+        click_bounds_with_mods(&mut ctx, &mut target, &mut app, row3, true, false);
+        assert!(app.multi_select().is_multi_select());
+        assert_eq!(app.multi_select().len(), 2);
+        assert!(app.multi_select().is_selected(tasks[0].id));
+        assert!(app.multi_select().is_selected(tasks[2].id));
+        assert!(
+            all_access_texts(&ctx)
+                .iter()
+                .any(|t| t == "已选中 2 项任务"),
+            "right-hand inspector must automatically switch to Batch Inspector for >= 2 tasks"
+        );
+
+        // 2. Shift+Click task 4 (anchor is task 3 from Ctrl+Click) -> selects [task 3, task 4],
+        //    then plain click task 1 + Shift+Click task 3 -> contiguous range [task 1, 2, 3].
+        let row4 = find_label_bounds(&ctx, "多选任务 4").expect("row 4");
+        click_bounds_with_mods(&mut ctx, &mut target, &mut app, row4, false, true);
+        assert_eq!(app.multi_select().len(), 2);
+        assert!(app.multi_select().is_selected(tasks[2].id));
+        assert!(app.multi_select().is_selected(tasks[3].id));
+
+        let row1 = find_label_bounds(&ctx, "多选任务 1").expect("row 1 again");
+        click_bounds(&mut ctx, &mut target, &mut app, row1);
+        let row3 = find_label_bounds(&ctx, "多选任务 3").expect("row 3 again");
+        click_bounds_with_mods(&mut ctx, &mut target, &mut app, row3, false, true);
+        assert_eq!(app.multi_select().len(), 3);
+        assert!(
+            all_access_texts(&ctx)
+                .iter()
+                .any(|t| t == "已选中 3 项任务")
+        );
+
+        // 3. Batch Flag via Batch Inspector -> single Ctrl+Z reverts all 3 atomically!
+        assert!(app.apply_batch_inspector_actions(vec![BatchInspectorAction::SetFlagged(true)]));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        for task in &tasks[0..3] {
+            assert!(app.storage().get_task(task.id).unwrap().unwrap().flagged);
+        }
+        assert!(
+            !app.storage()
+                .get_task(tasks[3].id)
+                .unwrap()
+                .unwrap()
+                .flagged
+        );
+
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        for task in &tasks[0..3] {
+            assert!(
+                !app.storage().get_task(task.id).unwrap().unwrap().flagged,
+                "single Ctrl+Z must revert batch flag across all 3 tasks"
+            );
+        }
+
+        // 4. Batch Add Tag + Batch Assign Project -> each is a single atomic UndoOperation::Batch!
+        assert!(
+            app.apply_batch_inspector_actions(vec![BatchInspectorAction::AddTag {
+                tag_id: tag_a.id,
+            }])
+        );
+        for task in &tasks[0..3] {
+            let snap = app
+                .storage()
+                .capture_task_snapshot(task.id)
+                .unwrap()
+                .unwrap();
+            assert!(snap.tag_ids.contains(&tag_a.id));
+        }
+
+        assert!(
+            app.apply_batch_inspector_actions(vec![BatchInspectorAction::AssignProject(Some(
+                target_proj.id
+            )),])
+        );
+        assert_eq!(app.counts().inbox_tasks, 1);
+        for task in &tasks[0..3] {
+            assert_eq!(
+                app.storage().get_task(task.id).unwrap().unwrap().project_id,
+                Some(target_proj.id)
+            );
+        }
+
+        // Single Ctrl+Z moves all 3 tasks back to Inbox!
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 4);
+        for task in &tasks[0..3] {
+            assert_eq!(
+                app.storage().get_task(task.id).unwrap().unwrap().project_id,
+                None
+            );
+        }
+        // Second Ctrl+Z removes the batch-added tag from all 3 tasks!
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        for task in &tasks[0..3] {
+            let snap = app
+                .storage()
+                .capture_task_snapshot(task.id)
+                .unwrap()
+                .unwrap();
+            assert!(!snap.tag_ids.contains(&tag_a.id));
+        }
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_multiselect_ctrl_a_shift_arrows_escape_and_batch_delete_atomic_undo() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut tasks = Vec::new();
+        for idx in 1..=3 {
+            tasks.push(
+                storage
+                    .create_task(CreateTaskInput {
+                        title: format!("键盘多选 {idx}"),
+                        ..CreateTaskInput::default()
+                    })
+                    .expect("create task"),
+            );
+        }
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Ctrl+A selects all 3 visible tasks -> Batch Inspector renders.
+        ctx.input.shortcuts.push(Shortcut::command('a'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.multi_select().len(), 3);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            all_access_texts(&ctx)
+                .iter()
+                .any(|t| t == "已选中 3 项任务")
+        );
+
+        // 2. Escape collapses multi-selection back to single primary task.
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.multi_select().len(), 1);
+        assert_eq!(app.selected_task_id(), Some(tasks[0].id));
+
+        // 3. Shift+ArrowDown extends selection to [task 1, task 2].
+        ctx.input.shift = true;
+        ctx.input.push_key(Key::Down);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shift = false;
+        assert_eq!(app.multi_select().len(), 2);
+        assert!(app.multi_select().is_selected(tasks[0].id));
+        assert!(app.multi_select().is_selected(tasks[1].id));
+
+        // 4. Press Delete -> soft-deletes both selected tasks in one UndoOperation::Batch.
+        ctx.input.push_key(Key::Delete);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert!(app.storage().get_task(tasks[0].id).unwrap().is_none());
+        assert!(app.storage().get_task(tasks[1].id).unwrap().is_none());
+        assert!(app.storage().get_task(tasks[2].id).unwrap().is_some());
+
+        // 5. Single Ctrl+Z atomically restores BOTH deleted tasks!
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 3);
+        assert!(app.storage().get_task(tasks[0].id).unwrap().is_some());
+        assert!(app.storage().get_task(tasks[1].id).unwrap().is_some());
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_batch_inspector_status_grace_and_schedule_offset_undo() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "排期批量 1".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-10T09:30").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create t1");
+        let t2 = storage
+            .create_task(CreateTaskInput {
+                title: "排期批量 2".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-12T18:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create t2");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        app.set_test_clock(Some(fixed_utc));
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Select both tasks via Ctrl+A.
+        ctx.input.shortcuts.push(Shortcut::command('a'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.multi_select().len(), 2);
+
+        // Offset due date by +1 day -> preserves custom HH:MM (09:30 & 18:00) on both!
+        assert!(
+            app.apply_batch_inspector_actions(vec![BatchInspectorAction::OffsetDue(
+                fovea_core::ScheduleQuickOffset::PlusDays(1),
+            )])
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(t1.id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some("2026-12-11T09:30")
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(t2.id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some("2026-12-13T18:00")
+        );
+
+        // Single Ctrl+Z reverts both shifted deadlines cleanly!
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(t1.id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some("2026-12-10T09:30")
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(t2.id)
+                .unwrap()
+                .unwrap()
+                .due_at
+                .as_ref()
+                .map(FloatingLocalDateTime::as_str),
+            Some("2026-12-12T18:00")
+        );
+
+        // Batch complete -> populates CleanUpGraceState for both, and single Ctrl+Z reopens both!
+        assert!(
+            app.apply_batch_inspector_actions(vec![BatchInspectorAction::SetStatus(
+                TaskLifecycleStatus::Completed,
+            )])
+        );
+        assert_eq!(app.cleanup_grace.pending_count(), 2);
+        assert_eq!(
+            app.storage()
+                .get_task(t1.id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(t2.id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Completed
+        );
+
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage()
+                .get_task(t1.id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Active
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(t2.id)
+                .unwrap()
+                .unwrap()
+                .lifecycle_status(),
+            TaskLifecycleStatus::Active
+        );
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_quick_entry_v2_blind_enter_and_full_metadata_submission() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "季度产品发布".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let existing_tag = storage
+            .create_tag(CreateTagInput {
+                title: "高优先级".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create tag");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Part A: 1-second blind-type capture into Inbox + Enter closes modal.
+        let qe_btn = find_node_bounds(&ctx, Role::Button, "快速入口").expect("toolbar 快速入口");
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
+        assert!(quick_capture_has_caret(&ctx, &app));
+        ctx.input.text.push_str("一秒盲打任务");
+        ctx.input.push_key(Key::Enter);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
+        assert_eq!(app.counts().inbox_tasks, 1);
+
+        // Part B: Full metadata Quick Entry (project + existing tag + on-the-fly new tag +
+        // natural-language due date + flag + multiline note) + single Ctrl+Z rolls back everything!
+        click_bounds(&mut ctx, &mut target, &mut app, qe_btn);
+        assert!(app.is_quick_entry_open());
+        let now_local = app.now_local();
+        let parsed_due = parse_schedule_input_at("明天 18:00", ScheduleKind::Due, now_local)
+            .expect("parse natural language due")
+            .expect("some due");
+        {
+            let qe = app.quick_entry_mut();
+            qe.title = "带完整元数据任务".to_string();
+            qe.project_id = Some(proj.id);
+            qe.toggle_tag(existing_tag.id);
+            qe.new_tag_names.push("临时新标签".to_string());
+            qe.due_at = Some(parsed_due.clone());
+            qe.flagged = true;
+            qe.note = "第一行说明\n第二行清单".to_string();
+        }
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let save_btn = find_node_bounds(&ctx, Role::Button, "添加任务")
+            .or_else(|| find_node_bounds(&ctx, Role::Button, "添加到收件箱"))
+            .expect("quick entry primary submit button");
+        click_bounds(&mut ctx, &mut target, &mut app, save_btn);
+        assert!(!app.is_quick_entry_open());
+
+        let proj_tasks = app
+            .storage()
+            .list_project_tasks_filtered(proj.id, TaskViewFilter::All, now_local)
+            .expect("list project tasks");
+        assert_eq!(proj_tasks.len(), 1);
+        let created = &proj_tasks[0];
+        assert_eq!(created.task.title, "带完整元数据任务");
+        assert_eq!(created.task.project_id, Some(proj.id));
+        assert_eq!(created.task.due_at, Some(parsed_due));
+        assert!(created.task.flagged);
+        assert_eq!(created.task.note.as_deref(), Some("第一行说明\n第二行清单"));
+        let tag_titles: Vec<&str> = created.tags.iter().map(|t| t.title.as_str()).collect();
+        assert!(tag_titles.contains(&"高优先级"));
+        assert!(tag_titles.contains(&"临时新标签"));
+
+        // Single Ctrl+Z atomically undoes both the created task and the on-the-fly created tag!
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.storage()
+                .list_project_tasks_filtered(proj.id, TaskViewFilter::All, now_local)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            !app.tags().iter().any(|t| t.tag.title == "临时新标签"),
+            "Ctrl+Z must also undo the on-the-fly tag created during Quick Entry"
+        );
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_quick_entry_v2_continuous_capture_ctrl_enter_and_button() {
+        let storage = Storage::open_in_memory().expect("in-memory storage");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Open Quick Entry via Ctrl+Shift+N.
+        ctx.input.shortcuts.push(Shortcut::command('n').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_quick_entry_open());
+        assert!(quick_capture_has_caret(&ctx, &app));
+
+        // 1. Type item 1 and press Ctrl+Enter -> saves item 1, keeps modal open, clears title & refocuses!
+        ctx.input.text.push_str("头脑风暴 1");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.shortcuts.push(Shortcut::command(Key::Enter));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_quick_entry_open());
+        assert_eq!(app.counts().inbox_tasks, 1);
+        assert_eq!(app.quick_entry().continued_count, 1);
+        assert!(app.quick_capture_draft().is_empty());
+        assert!(quick_capture_has_caret(&ctx, &app));
+
+        // 2. Type item 2 and click [保存并继续] -> saves item 2, stays open with continued_count == 2!
+        ctx.input.text.push_str("头脑风暴 2");
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let cont_btn = find_node_bounds(&ctx, Role::Button, "保存并继续").expect("保存并继续");
+        click_bounds(&mut ctx, &mut target, &mut app, cont_btn);
+        assert!(app.is_quick_entry_open());
+        assert_eq!(app.counts().inbox_tasks, 2);
+        assert_eq!(app.quick_entry().continued_count, 2);
+        assert!(app.quick_capture_draft().is_empty());
+
+        // 3. Escape closes cleanly; two Ctrl+Z presses undo both items.
+        ctx.input.push_key(Key::Escape);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_quick_entry_open());
+
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 1);
+
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(app.counts().inbox_tasks, 0);
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_quick_entry_v2_focus_guard_blocks_global_undo_and_delete() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let existing = storage
+            .create_task(CreateTaskInput {
+                title: "保护中的任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create task");
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_single_task_selection(Some(existing.id));
+
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Record a background undoable edit first.
+        assert!(app.set_task_flagged(existing.id, true));
+        assert!(app.undo_stack.can_undo());
+
+        // Open Quick Entry -> typing/focusing inside Quick Entry must protect background task from
+        // global Ctrl+Z, Ctrl+A, and Delete!
+        ctx.input.shortcuts.push(Shortcut::command('n').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.is_quick_entry_open());
+        assert!(app.has_any_focused_text_input());
+
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.storage()
+                .get_task(existing.id)
+                .unwrap()
+                .unwrap()
+                .flagged,
+            "Ctrl+Z while Quick Entry is focused must not undo background task mutation"
+        );
+
+        ctx.input.push_key(Key::Delete);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.storage().get_task(existing.id).unwrap().is_some(),
+            "Delete while Quick Entry is open must not delete background task"
+        );
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_focus_mode_folder_subtree_filters_all_views_and_exit_restores() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let work_folder = storage
+            .create_folder(CreateFolderInput {
+                title: "工作".to_string(),
+                parent_folder_id: None,
+                ..CreateFolderInput::default()
+            })
+            .expect("create work folder");
+        let rd_subfolder = storage
+            .create_folder(CreateFolderInput {
+                title: "研发".to_string(),
+                parent_folder_id: Some(work_folder.id),
+                ..CreateFolderInput::default()
+            })
+            .expect("create rd subfolder");
+        let personal_folder = storage
+            .create_folder(CreateFolderInput {
+                title: "个人".to_string(),
+                parent_folder_id: None,
+                ..CreateFolderInput::default()
+            })
+            .expect("create personal folder");
+
+        let proj_work = storage
+            .create_project(CreateProjectInput {
+                title: "核心引擎".to_string(),
+                folder_id: Some(rd_subfolder.id),
+                review_interval_days: Some(7),
+                ..CreateProjectInput::default()
+            })
+            .expect("create work project");
+        let proj_personal = storage
+            .create_project(CreateProjectInput {
+                title: "家装采购".to_string(),
+                folder_id: Some(personal_folder.id),
+                review_interval_days: Some(7),
+                ..CreateProjectInput::default()
+            })
+            .expect("create personal project");
+        // Mark both due for review so Review view sees both before Focus.
+        storage
+            .connection()
+            .execute(
+                "UPDATE projects SET last_reviewed_at = '2020-01-01T00:00:00.000Z'",
+                [],
+            )
+            .expect("backdate review");
+
+        let shared_tag = storage
+            .create_tag(CreateTagInput {
+                title: "重点推进".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create shared tag");
+
+        let today_str = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let work_task = storage
+            .create_task(CreateTaskInput {
+                title: "引擎性能调优".to_string(),
+                project_id: Some(proj_work.id),
+                flagged: true,
+                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create work task");
+        let personal_task = storage
+            .create_task(CreateTaskInput {
+                title: "买灯具性能款".to_string(),
+                project_id: Some(proj_personal.id),
+                flagged: true,
+                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create personal task");
+        storage.add_task_tag(work_task.id, shared_tag.id).unwrap();
+        storage
+            .add_task_tag(personal_task.id, shared_tag.id)
+            .unwrap();
+        storage.set_forecast_show_flagged(true).unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Open Focus picker via top toolbar `聚焦` button and focus folder "工作".
+        let focus_btn = find_node_bounds(&ctx, Role::Button, "聚焦").expect("toolbar 聚焦 button");
+        click_bounds(&mut ctx, &mut target, &mut app, focus_btn);
+        assert!(app.focus().picker_open);
+        let work_row = find_node_bounds(&ctx, Role::CheckBox, "聚焦文件夹：工作")
+            .expect("focus picker folder row");
+        click_bounds(&mut ctx, &mut target, &mut app, work_row);
+        // Close picker via 完成.
+        if let Some(done_btn) = find_node_bounds(&ctx, Role::Button, "完成聚焦选择") {
+            click_bounds(&mut ctx, &mut target, &mut app, done_btn);
+        }
+        assert!(app.is_focus_active());
+        assert_eq!(app.focus().focused_project_count(), 1);
+        assert!(
+            all_access_texts(&ctx)
+                .iter()
+                .any(|t| t.contains("正在聚焦：工作（共 1 个项目）")),
+            "main stage must render Focus banner with resolved project count"
+        );
+
+        // 2. Projects view: only Work + RD folders and Core Engine project visible.
+        app.set_active_view(BuiltInView::Projects);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.projects().iter().any(|p| p.project.id == proj_work.id));
+        assert!(
+            !app.projects()
+                .iter()
+                .any(|p| p.project.id == proj_personal.id)
+        );
+        assert!(!app.folders().iter().any(|f| f.id == personal_folder.id));
+
+        // 3. Tags view: only work_task visible under shared_tag.
+        app.set_active_view(BuiltInView::Tags);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.tasks().iter().any(|t| t.task.id == work_task.id));
+        assert!(!app.tasks().iter().any(|t| t.task.id == personal_task.id));
+
+        // 4. Flagged view: only work_task visible.
+        app.set_active_view(BuiltInView::Flagged);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.tasks().iter().any(|t| t.task.id == work_task.id));
+        assert!(!app.tasks().iter().any(|t| t.task.id == personal_task.id));
+
+        // 5. Forecast view: only work_task visible.
+        app.set_active_view(BuiltInView::Forecast);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.forecast_model().contains_task(work_task.id));
+        assert!(!app.forecast_model().contains_task(personal_task.id));
+
+        // 6. Review view: only proj_work visible.
+        app.set_active_view(BuiltInView::Review);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.review_model
+                .projects
+                .iter()
+                .any(|p| p.project_id == proj_work.id)
+        );
+        assert!(
+            !app.review_model
+                .projects
+                .iter()
+                .any(|p| p.project_id == proj_personal.id)
+        );
+
+        // 7. Perspectives view: only work_task visible.
+        app.set_active_view(BuiltInView::Perspectives);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.tasks().iter().any(|t| t.task.id == work_task.id));
+        assert!(!app.tasks().iter().any(|t| t.task.id == personal_task.id));
+
+        // 8. Global Search (`Everywhere`): searching "性能" only hits work_task, never personal_task!
+        app.set_search_scope(SearchScope::Everywhere);
+        app.search_query = "性能".to_string();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            app.global_search_model
+                .matched_tasks
+                .iter()
+                .any(|t| t.item.task.id == work_task.id)
+        );
+        assert!(
+            !app.global_search_model
+                .matched_tasks
+                .iter()
+                .any(|t| t.item.task.id == personal_task.id)
+        );
+
+        // 9. Click [退出聚焦] on Focus banner -> full global workspace restores immediately!
+        let exit_btn = find_node_bounds(&ctx, Role::Button, "退出聚焦").expect("banner 退出聚焦");
+        click_bounds(&mut ctx, &mut target, &mut app, exit_btn);
+        assert!(!app.is_focus_active());
+        assert!(
+            app.global_search_model
+                .matched_tasks
+                .iter()
+                .any(|t| t.item.task.id == personal_task.id),
+            "exiting Focus must immediately restore personal_task in global search"
+        );
+        app.clear_search();
+        app.set_active_view(BuiltInView::Projects);
+        assert!(
+            app.projects()
+                .iter()
+                .any(|p| p.project.id == proj_personal.id)
+        );
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_focus_mode_context_menu_and_shortcut_toggle() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let folder = storage
+            .create_folder(CreateFolderInput {
+                title: "聚焦测试目录".to_string(),
+                parent_folder_id: None,
+                ..CreateFolderInput::default()
+            })
+            .expect("create folder");
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "聚焦测试项目".to_string(),
+                folder_id: Some(folder.id),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let _other = storage
+            .create_project(CreateProjectInput {
+                title: "无关项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create other project");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_active_view(BuiltInView::Projects);
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Open project context menu -> contains "聚焦此项目" -> execute focuses that project.
+        app.open_project_context_menu(proj.id, Point::new(140.0, 180.0));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(
+            all_access_texts(&ctx).iter().any(|t| t == "聚焦此项目"),
+            "project context menu must offer 聚焦此项目"
+        );
+        let focus_item =
+            find_node_bounds(&ctx, Role::MenuItem, "聚焦此项目").expect("聚焦此项目 item");
+        click_bounds(&mut ctx, &mut target, &mut app, focus_item);
+        assert!(app.is_focus_active());
+        assert!(app.focus().contains_target(FocusTarget::Project(proj.id)));
+        assert_eq!(app.projects().len(), 1);
+
+        // 2. Re-open project context menu while already focused -> offers "退出聚焦"!
+        app.open_project_context_menu(proj.id, Point::new(140.0, 180.0));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(all_access_texts(&ctx).iter().any(|t| t == "退出聚焦"));
+        app.context_menu.close();
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 3. Ctrl+Shift+U (`AppCommand::ToggleFocus`) exits active Focus cleanly!
+        ctx.input.shortcuts.push(Shortcut::command('u').shift());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(!app.is_focus_active());
+        assert_eq!(app.projects().len(), 2);
+
+        // 4. Open folder context menu -> "聚焦此文件夹" activates folder Focus!
+        app.open_folder_context_menu(folder.id, Point::new(140.0, 140.0));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let focus_folder_item =
+            find_node_bounds(&ctx, Role::MenuItem, "聚焦此文件夹").expect("聚焦此文件夹");
+        click_bounds(&mut ctx, &mut target, &mut app, focus_folder_item);
+        assert!(app.is_focus_active());
+        assert!(app.focus().contains_target(FocusTarget::Folder(folder.id)));
+        assert_eq!(app.projects().len(), 1);
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_display_options_unselected_row_meta_chips_and_persistence() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "核心架构".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "深度工作".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create tag");
+        let first_flagged = storage
+            .create_task(CreateTaskInput {
+                title: "当前选中标旗项".to_string(),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("create first flagged");
+        let meta_task = storage
+            .create_task(CreateTaskInput {
+                title: "展示紧凑芯片的任务".to_string(),
+                project_id: Some(proj.id),
+                flagged: true,
+                estimated_minutes: Some(45),
+                defer_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-09T09:00").unwrap()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create meta task");
+        storage.add_task_tag(meta_task.id, tag.id).unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_active_view(BuiltInView::Flagged);
+        app.set_single_task_selection(Some(first_flagged.id));
+
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Default cross-project view (Flagged) renders owning project chip, tag chip, and duration chip!
+        let texts = all_access_texts(&ctx);
+        assert!(
+            texts.iter().any(|t| t == "核心架构"),
+            "cross-project unselected row must show compact project chip"
+        );
+        assert!(
+            texts.iter().any(|t| t == "深度工作"),
+            "unselected row must show compact tag chip"
+        );
+        assert!(
+            texts.iter().any(|t| t == "45m"),
+            "unselected row must show compact estimated duration chip"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("推迟 ")),
+            "defer chip is hidden by default until enabled in Display Options"
+        );
+
+        // Enable defer date & disable estimated duration -> persists to SQLite and updates row!
+        let custom_vis = RowFieldVisibility {
+            show_defer_date: true,
+            show_estimated_minutes: false,
+            ..RowFieldVisibility::default()
+        };
+        assert!(app.set_row_field_visibility(custom_vis));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        let updated_texts = all_access_texts(&ctx);
+        assert!(
+            updated_texts.iter().any(|t| t.starts_with("推迟 ")),
+            "enabling show_defer_date must reveal compact defer chip on unselected row"
+        );
+        assert!(
+            !updated_texts.iter().any(|t| t == "45m"),
+            "disabling show_estimated_minutes must hide duration chip"
+        );
+
+        // Re-initializing FoveaApp from the same SQLite database restores persisted visibility!
+        let persisted_raw = app
+            .storage()
+            .get_setting_string(SETTING_ROW_FIELD_VISIBILITY)
+            .unwrap()
+            .expect("row_field_visibility persisted");
+        assert_eq!(
+            RowFieldVisibility::from_persisted_lossy(&persisted_raw),
+            custom_vis
+        );
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_display_options_builtin_sort_modes_and_drag_reorder_guard() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "跨容器目标项目".to_string(),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let t_slow_late = storage
+            .create_task(CreateTaskInput {
+                title: "Zeta 慢任务".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-20T23:59").unwrap()),
+                estimated_minutes: Some(90),
+                ..CreateTaskInput::default()
+            })
+            .expect("create t1");
+        let t_fast_soon = storage
+            .create_task(CreateTaskInput {
+                title: "Alpha 快任务".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-10T23:59").unwrap()),
+                estimated_minutes: Some(15),
+                ..CreateTaskInput::default()
+            })
+            .expect("create t2");
+        let t_mid = storage
+            .create_task(CreateTaskInput {
+                title: "Beta 中任务".to_string(),
+                due_at: Some(FloatingLocalDateTime::parse_datetime("2026-12-15T23:59").unwrap()),
+                estimated_minutes: Some(30),
+                ..CreateTaskInput::default()
+            })
+            .expect("create t3");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let mut target = Offscreen::new(1120.0, 740.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // 1. Sort by DueDateAsc -> [t_fast_soon, t_mid, t_slow_late]
+        assert!(app.set_builtin_sort_mode(BuiltInSortMode::DueDateAsc));
+        let ids_due: Vec<Uuid> = app.tasks().iter().map(|t| t.task.id).collect();
+        assert_eq!(ids_due, vec![t_fast_soon.id, t_mid.id, t_slow_late.id]);
+
+        // 2. Sort by EstimatedDurationAsc -> [15m, 30m, 90m]
+        assert!(app.set_builtin_sort_mode(BuiltInSortMode::EstimatedDurationAsc));
+        let ids_dur: Vec<Uuid> = app.tasks().iter().map(|t| t.task.id).collect();
+        assert_eq!(ids_dur, vec![t_fast_soon.id, t_mid.id, t_slow_late.id]);
+        assert_eq!(
+            app.storage()
+                .get_setting_string(SETTING_BUILTIN_SORT_MODE)
+                .unwrap()
+                .as_deref(),
+            Some("estimated_duration_asc")
+        );
+
+        // 3. Intra-list manual reorder is disabled while non-manual sort is active, while
+        //    cross-container drop into a project remains fully allowed!
+        assert!(
+            !app.execute_drop_command(DropCommand::ReorderTask {
+                dragged_id: t_slow_late.id,
+                target_id: t_fast_soon.id,
+                place_after: false,
+            }),
+            "intra-list ReorderTask must be blocked when !sort_mode.allows_manual_reorder()"
+        );
+        assert!(
+            app.execute_drop_command(DropCommand::MoveTaskToProject {
+                task_id: t_slow_late.id,
+                project_id: Some(proj.id),
+            }),
+            "cross-container MoveTaskToProject must stay enabled under non-manual sort modes"
+        );
+        assert_eq!(
+            app.storage()
+                .get_task(t_slow_late.id)
+                .unwrap()
+                .unwrap()
+                .project_id,
+            Some(proj.id)
+        );
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_forecast_tag_and_flagged_deduplicated_and_persisted() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let focus_tag = storage
+            .create_tag(CreateTagInput {
+                title: "今日重点".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create forecast tag");
+
+        let today_str = Local::now().date_naive().format("%Y-%m-%d").to_string();
+        let due_today_and_tagged = storage
+            .create_task(CreateTaskInput {
+                title: "今日硬截止且带预测标签".to_string(),
+                due_at: Some(normalize_due_at(&today_str).unwrap()),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("create due today task");
+        let flexible_tagged = storage
+            .create_task(CreateTaskInput {
+                title: "柔性预测标签任务".to_string(),
+                ..CreateTaskInput::default()
+            })
+            .expect("create flexible tagged task");
+        let flexible_flagged = storage
+            .create_task(CreateTaskInput {
+                title: "柔性已标注任务".to_string(),
+                flagged: true,
+                ..CreateTaskInput::default()
+            })
+            .expect("create flexible flagged task");
+        storage
+            .add_task_tag(due_today_and_tagged.id, focus_tag.id)
+            .unwrap();
+        storage
+            .add_task_tag(flexible_tagged.id, focus_tag.id)
+            .unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_active_view(BuiltInView::Forecast);
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Initially neither Forecast Tag nor Flagged is enabled.
+        assert!(app.forecast_model().today_focus_tasks.is_empty());
+
+        // Configure Forecast Tag + Flagged inclusion via Forecast Advanced actions.
+        assert!(app.set_forecast_tag_id(Some(focus_tag.id)));
+        assert!(app.set_forecast_show_flagged(true));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        // Verify persistence in SQLite settings.
+        assert_eq!(
+            app.storage().get_forecast_tag_id().unwrap(),
+            Some(focus_tag.id)
+        );
+        assert!(app.storage().get_forecast_show_flagged().unwrap());
+
+        // Verify deduplication: `due_today_and_tagged` appears ONLY in scheduled_tasks, NEVER
+        // duplicated into `today_focus_tasks`, while both flexible items surface under Today!
+        let focus_ids: Vec<Uuid> = app
+            .forecast_model()
+            .today_focus_tasks
+            .iter()
+            .map(|r| r.task_id)
+            .collect();
+        assert_eq!(focus_ids.len(), 2);
+        assert!(focus_ids.contains(&flexible_tagged.id));
+        assert!(focus_ids.contains(&flexible_flagged.id));
+        assert!(!focus_ids.contains(&due_today_and_tagged.id));
+        let texts = all_access_texts(&ctx);
+        assert!(texts.iter().any(|t| t == "柔性预测标签任务"));
+        assert!(texts.iter().any(|t| t == "柔性已标注任务"));
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_forecast_drag_task_to_date_tile_reschedules_and_ctrl_z_undoes() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let fixed_utc = chrono::DateTime::parse_from_rfc3339("2026-12-08T04:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let today = fixed_utc.with_timezone(&Local).date_naive();
+        let target_date = today + TimeDelta::days(2);
+        let initial_due =
+            FloatingLocalDateTime::from_date_and_time(today, 14, 30).expect("valid initial due");
+
+        let task = storage
+            .create_task(CreateTaskInput {
+                title: "可拖拽改期任务".to_string(),
+                due_at: Some(initial_due.clone()),
+                ..CreateTaskInput::default()
+            })
+            .expect("create forecast task");
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        app.set_test_clock(Some(fixed_utc));
+        app.set_active_view(BuiltInView::Forecast);
+
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let tile_bounds = find_node_bounds(
+            &ctx,
+            Role::Button,
+            &format!("预测日期：{}", target_date.format("%Y-%m-%d")),
+        )
+        .expect("forecast future date tile");
+        // Skip any top due-soon notification banner toast and grab the Forecast timeline task row
+        // positioned below the date strip.
+        let row_bounds = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == Role::Label && node.value() == Some("可拖拽改期任务")
+            })
+            .filter_map(|(_, node)| node.bounds())
+            .find(|b| b.y0 > tile_bounds.y1)
+            .expect("forecast task row below date strip");
+
+        // 1. Press on the Forecast task row.
+        let start_pt = (
+            ((row_bounds.x0 + row_bounds.x1) * 0.5) as f32,
+            ((row_bounds.y0 + row_bounds.y1) * 0.5) as f32,
+        );
+        let end_pt = (
+            ((tile_bounds.x0 + tile_bounds.x1) * 0.5) as f32,
+            ((tile_bounds.y0 + tile_bounds.y1) * 0.5) as f32,
+        );
+        ctx.input.pointer = Some(start_pt);
+        ctx.input.pressed = true;
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.drag_drop.is_pending());
+
+        // 2. Drag onto the +2 days date tile (exceeding DRAG_THRESHOLD_PX).
+        ctx.input.pointer = Some(end_pt);
+        ctx.input.down = true;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert!(app.drag_drop.is_dragging());
+        assert_eq!(
+            app.drag_drop.hovered_forecast_date(),
+            Some(target_date),
+            "dragging over Forecast date tile must highlight target_date"
+        );
+
+        // 3. Release -> reschedules due_at to `target_date` preserving original 14:30 time!
+        ctx.input.pointer = Some(end_pt);
+        ctx.input.released = true;
+        ctx.input.down = false;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        ctx.input.pointer = None;
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+
+        let expected_rescheduled =
+            FloatingLocalDateTime::from_date_and_time(target_date, 14, 30).unwrap();
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            Some(expected_rescheduled)
+        );
+
+        // 4. Ctrl+Z atomically reverts the drag reschedule back to initial_due!
+        ctx.input.shortcuts.push(Shortcut::command('z'));
+        assert!(ctx.frame(&mut target, &mut app).drawn);
+        assert_eq!(
+            app.storage().get_task(task.id).unwrap().unwrap().due_at,
+            Some(initial_due)
+        );
+    }
+
+    #[test]
+    fn offscreen_wave2_e2e_30_frame_steady_state_zero_sql_and_zero_repaint() {
+        let mut storage = Storage::open_in_memory().expect("in-memory storage");
+        let folder = storage
+            .create_folder(CreateFolderInput {
+                title: "稳态聚焦目录".to_string(),
+                parent_folder_id: None,
+                ..CreateFolderInput::default()
+            })
+            .expect("create folder");
+        let proj = storage
+            .create_project(CreateProjectInput {
+                title: "稳态聚焦项目".to_string(),
+                folder_id: Some(folder.id),
+                ..CreateProjectInput::default()
+            })
+            .expect("create project");
+        let tag = storage
+            .create_tag(CreateTagInput {
+                title: "稳态标签".to_string(),
+                ..CreateTagInput::default()
+            })
+            .expect("create tag");
+        let t1 = storage
+            .create_task(CreateTaskInput {
+                title: "稳态任务一".to_string(),
+                project_id: Some(proj.id),
+                flagged: true,
+                estimated_minutes: Some(25),
+                ..CreateTaskInput::default()
+            })
+            .expect("create t1");
+        let t2 = storage
+            .create_task(CreateTaskInput {
+                title: "稳态任务二".to_string(),
+                project_id: Some(proj.id),
+                flagged: true,
+                estimated_minutes: Some(10),
+                ..CreateTaskInput::default()
+            })
+            .expect("create t2");
+        storage.add_task_tag(t1.id, tag.id).unwrap();
+        storage.add_task_tag(t2.id, tag.id).unwrap();
+        storage.set_forecast_tag_id(Some(tag.id)).unwrap();
+        storage.set_forecast_show_flagged(true).unwrap();
+
+        let mut app = FoveaApp::with_storage(storage).expect("init app");
+        let base_mono = Instant::now();
+        app.set_test_monotonic_now(Some(base_mono));
+
+        let mut target = Offscreen::new(1240.0, 820.0, 1.0).expect("offscreen");
+        let mut ctx = headless_context(Theme::light());
+        let mut now = base_mono;
+
+        let assert_30_steady = |label: &str,
+                                ctx: &mut Context,
+                                target: &mut Offscreen,
+                                app: &mut FoveaApp,
+                                now: &mut Instant| {
+            for _ in 0..8 {
+                *now += Duration::from_millis(16);
+                let out = frame_at(ctx, target, app, *now);
+                assert!(out.drawn);
+                if !out.repaint {
+                    break;
+                }
+            }
+            let io_baseline = app.sqlite_io_count();
+            for frame_idx in 0..30 {
+                *now += Duration::from_millis(16);
+                let out = frame_at(ctx, target, app, *now);
+                assert_eq!(
+                    app.sqlite_io_count(),
+                    io_baseline,
+                    "{label} steady frame #{frame_idx} must execute 0 SQL"
+                );
+                assert!(
+                    !out.repaint,
+                    "{label} steady frame #{frame_idx} must keep repaint == false"
+                );
+            }
+        };
+
+        // (a) Focus mode active + Flagged view + OPT-11 non-manual sort + row meta chips +
+        //     multi-selected tasks with right-hand Batch Inspector open!
+        assert!(app.focus_folder(folder.id));
+        app.set_active_view(BuiltInView::Flagged);
+        assert!(app.set_builtin_sort_mode(BuiltInSortMode::EstimatedDurationAsc));
+        ctx.input.shortcuts.push(Shortcut::command('a'));
+        now += Duration::from_millis(16);
+        assert!(frame_at(&mut ctx, &mut target, &mut app, now).drawn);
+        assert_eq!(app.multi_select().len(), 2);
+        assert_30_steady(
+            "focus+flagged+batch-inspector",
+            &mut ctx,
+            &mut target,
+            &mut app,
+            &mut now,
+        );
+
+        // (b) Enhanced Quick Entry v2 modal open -> 30 steady frames with 0 SQL & repaint == false.
+        ctx.input.shortcuts.push(Shortcut::command('n').shift());
+        now += Duration::from_millis(16);
+        assert!(frame_at(&mut ctx, &mut target, &mut app, now).drawn);
+        assert!(app.is_quick_entry_open());
+        assert_30_steady(
+            "quick-entry-v2-open",
+            &mut ctx,
+            &mut target,
+            &mut app,
+            &mut now,
+        );
+        ctx.input.push_key(Key::Escape);
+        now += Duration::from_millis(16);
+        assert!(frame_at(&mut ctx, &mut target, &mut app, now).drawn);
+        assert!(!app.is_quick_entry_open());
+
+        // (c) Forecast view with Forecast Tag + Flagged Today focus items + Focus banner -> 30 steady frames.
+        app.set_active_view(BuiltInView::Forecast);
+        assert_eq!(app.forecast_model().today_focus_tasks.len(), 2);
+        assert_30_steady(
+            "forecast-advanced-with-focus",
+            &mut ctx,
+            &mut target,
+            &mut app,
+            &mut now,
+        );
     }
 
     trait TaskTitleExt {

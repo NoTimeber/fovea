@@ -240,6 +240,8 @@ cpui::actions! {
         FocusGlobalSearch = "focus-global-search",
         /// Open or close the Quick Open command palette (`Ctrl+O` / `⌘O`).
         QuickOpen = "quick-open",
+        /// Toggle global Focus mode or open the Focus range picker (`Ctrl+Shift+U` / `⇧⌘U`).
+        ToggleFocus = "toggle-focus",
         /// Toggle left narrow icon rail visibility (`Ctrl+B` / `⌘B`).
         ToggleSidebar = "toggle-sidebar",
         /// Toggle right inspector panel visibility (`Ctrl+I` / `⌘I`).
@@ -670,6 +672,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ),
     ShortcutSpec::command(
         ShortcutGroup::Window,
+        AppCommand::ToggleFocus,
+        &["mod-shift-u"],
+        "开启或关闭全局聚焦范围选择器（已聚焦时可快速调整或退出）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Window,
         AppCommand::Refresh,
         &["f5", "mod-r"],
         "刷新工作区",
@@ -884,6 +892,10 @@ mod tests {
                 vec![Shortcut::command('f').shift()],
             ),
             (AppCommand::QuickOpen, vec![Shortcut::command('o')]),
+            (
+                AppCommand::ToggleFocus,
+                vec![Shortcut::command('u').shift()],
+            ),
             (AppCommand::ToggleSidebar, vec![Shortcut::command('b')]),
             (AppCommand::ToggleInspector, vec![Shortcut::command('i')]),
             (

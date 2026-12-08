@@ -29,7 +29,6 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TextFieldKey {
     Search,
-    QuickCapture,
     OutlineEditor,
     StageProjectTitle(Uuid),
     StageProjectNote(Uuid),
@@ -58,11 +57,6 @@ impl TextFieldKey {
         match self {
             Self::Search => TextFieldSpec {
                 small: true,
-                grouped: true,
-                multiline_rows: None,
-            },
-            Self::QuickCapture => TextFieldSpec {
-                small: false,
                 grouped: true,
                 multiline_rows: None,
             },
