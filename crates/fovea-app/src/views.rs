@@ -238,6 +238,8 @@ cpui::actions! {
         FocusSearch = "focus-search",
         /// Focus the top toolbar search input in global Everywhere scope (`Ctrl+Shift+F` / `⇧⌘F`).
         FocusGlobalSearch = "focus-global-search",
+        /// Open or close the Quick Open command palette (`Ctrl+O` / `⌘O`).
+        QuickOpen = "quick-open",
         /// Toggle left narrow icon rail visibility (`Ctrl+B` / `⌘B`).
         ToggleSidebar = "toggle-sidebar",
         /// Toggle right inspector panel visibility (`Ctrl+I` / `⌘I`).
@@ -506,6 +508,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         &["mod-shift-f"],
         "聚焦搜索框并搜索全部内容",
     ),
+    ShortcutSpec::command(
+        ShortcutGroup::Navigation,
+        AppCommand::QuickOpen,
+        &["mod-o"],
+        "打开快速跳转面板（项目 / 标签 / 文件夹 / 透视）",
+    ),
     // 新建与收集
     ShortcutSpec::command(
         ShortcutGroup::Create,
@@ -555,6 +563,11 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         &["up", "down"],
         "选择上一条 / 下一条任务",
     ),
+    ShortcutSpec::fixed(
+        ShortcutGroup::Task,
+        &["left", "right"],
+        "折叠 / 展开子任务组或在父子任务间跳转",
+    ),
     ShortcutSpec::command(
         ShortcutGroup::Task,
         AppCommand::ToggleTaskComplete,
@@ -590,7 +603,7 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         ShortcutGroup::Task,
         AppCommand::EditTitle,
         &["f2"],
-        "编辑标题：任务与项目在检查器中，文件夹与标签在大纲中重命名",
+        "原地编辑任务标题（项目在检查器中，文件夹与标签在大纲中重命名）",
     ),
     ShortcutSpec::command(
         ShortcutGroup::Task,
@@ -870,6 +883,7 @@ mod tests {
                 AppCommand::FocusGlobalSearch,
                 vec![Shortcut::command('f').shift()],
             ),
+            (AppCommand::QuickOpen, vec![Shortcut::command('o')]),
             (AppCommand::ToggleSidebar, vec![Shortcut::command('b')]),
             (AppCommand::ToggleInspector, vec![Shortcut::command('i')]),
             (

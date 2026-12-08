@@ -4160,8 +4160,12 @@ mod tests {
         ctx.input.pressed = false;
         ctx.input.released = false;
         ctx.input.down = false;
-        for _ in 0..3 {
-            assert!(ctx.frame(target, app).drawn);
+        for _ in 0..8 {
+            let out = ctx.frame(target, app);
+            assert!(out.drawn);
+            if !out.repaint {
+                break;
+            }
         }
     }
 

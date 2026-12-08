@@ -46,7 +46,7 @@ use fovea_core::{
 };
 use uuid::Uuid;
 
-use crate::inspector::{date_from_calendar, parse_schedule_input, to_cpui_date};
+use crate::inspector::{date_from_calendar, parse_schedule_input_at, to_cpui_date};
 use crate::theme::{
     COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule,
     format_inspector_schedule, tag_status_label, task_urgency,
@@ -109,14 +109,14 @@ pub type ScheduleParserFn =
 
 /// Default schedule parser used when [`InlineEditContext::schedule_parser`] is `None`.
 ///
-/// Delegates to [`crate::inspector::parse_schedule_input`] (`""` -> `None`, `YYYY-MM-DD`, or
-/// `YYYY-MM-DD HH:MM` / `YYYY-MM-DDTHH:MM`).
+/// Delegates to [`crate::inspector::parse_schedule_input_at`] (supporting `""` -> `None`,
+/// strict/relaxed dates, and `OPT-06` natural-language shorthands relative to `now_local`).
 pub fn default_schedule_parser(
     raw: &str,
     kind: ScheduleKind,
-    _now_local: NaiveDateTime,
+    now_local: NaiveDateTime,
 ) -> Result<Option<FloatingLocalDateTime>, String> {
-    parse_schedule_input(raw, kind)
+    parse_schedule_input_at(raw, kind, now_local)
 }
 
 // ---------------------------------------------------------------------------

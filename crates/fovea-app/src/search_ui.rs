@@ -23,9 +23,9 @@ use crate::theme::{
 };
 use crate::views::BuiltInView;
 use crate::widgets::{
-    canvas_activated, completion_circle_button, due_soon_schedule_chip, flag_button,
-    focusable_button_canvas, inherited_flag_chip, meta_inline_item, mini_solid_flag_indicator,
-    outline_icon_button,
+    StatusCircleSpec, canvas_activated, completion_circle_button_with_spec, due_soon_schedule_chip,
+    flag_button, focusable_button_canvas, inherited_flag_chip, meta_inline_item,
+    mini_solid_flag_indicator, outline_icon_button,
 };
 
 /// Extra virtual rows rendered above and below the scroll viewport for smooth scrolling.
@@ -1394,13 +1394,16 @@ fn render_task_hit_row(
 
             // Row 1: completion circle + title + availability/next/urgency badges + context jump + flag
             ui.row().w_fill().gap(8).items_center().children(|ui| {
-                if completion_circle_button(
+                let circle_spec = StatusCircleSpec::from_task_item(item, hit.urgency);
+                if completion_circle_button_with_spec(
                     ui,
+                    task.id,
+                    &task.title,
+                    circle_spec,
                     palette,
-                    task,
-                    item.effective.effective_flagged,
-                    hit.urgency,
-                ) {
+                )
+                .0
+                {
                     action = Some(SearchUiAction::ToggleTaskComplete(task.id));
                 }
 

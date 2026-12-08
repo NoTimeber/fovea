@@ -834,6 +834,7 @@ pub fn completion_circle_button_with_spec(
 }
 
 /// Clickable completion circle (`○` active / solid check completed / minus dropped) on task rows.
+#[cfg(test)]
 pub fn completion_circle_button(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -846,6 +847,7 @@ pub fn completion_circle_button(
 
 /// Same as [`completion_circle_button`], also returning the underlying [`Response`] so drag-drop
 /// hit exclusion can avoid intercepting completion-circle clicks.
+#[cfg(test)]
 pub fn completion_circle_button_with_response(
     ui: &mut Ui<'_>,
     palette: &Palette,
