@@ -231,6 +231,7 @@ pub struct PerspectiveTaskRow {
     pub project_path: Option<String>,
     pub tag_titles: Vec<String>,
     pub effective_due_at: Option<FloatingLocalDateTime>,
+    pub effective_planned_at: Option<FloatingLocalDateTime>,
     pub effective_defer_at: Option<FloatingLocalDateTime>,
     pub estimated_minutes: Option<u32>,
     pub repeat_rule: Option<RepeatRule>,
@@ -262,6 +263,7 @@ impl PerspectiveTaskRow {
             project_path: resolved_project_path,
             tag_titles: item.tags.iter().map(|tag| tag.title.clone()).collect(),
             effective_due_at: item.effective.effective_due_at.clone(),
+            effective_planned_at: item.effective.effective_planned_at.clone(),
             effective_defer_at: item.effective.effective_defer_at.clone(),
             estimated_minutes: item.task.estimated_minutes,
             repeat_rule: item.task.repeat_rule.clone(),
@@ -841,6 +843,7 @@ pub fn perspective_group_id(key: &PerspectiveGroupKey) -> String {
         PerspectiveGroupKey::Tag(id) => format!("tag:{id}"),
         PerspectiveGroupKey::Untagged => "untagged".to_string(),
         PerspectiveGroupKey::Due(bucket) => format!("due:{}", bucket.as_str()),
+        PerspectiveGroupKey::Planned(bucket) => format!("planned:{}", bucket.as_str()),
         PerspectiveGroupKey::Defer(bucket) => format!("defer:{}", bucket.as_str()),
         PerspectiveGroupKey::Flagged(true) => "flagged:true".to_string(),
         PerspectiveGroupKey::Flagged(false) => "flagged:false".to_string(),
@@ -2498,6 +2501,13 @@ fn group_accent_color(
     match key {
         PerspectiveGroupKey::Due(DateBucket::Past) => palette.overdue,
         PerspectiveGroupKey::Due(DateBucket::Today) => default_accent,
+        PerspectiveGroupKey::Planned(_) => {
+            if palette.is_dark {
+                Color::hex(0x38BDF8)
+            } else {
+                Color::hex(0x0284C7)
+            }
+        }
         PerspectiveGroupKey::Flagged(true) => palette.flag_active,
         PerspectiveGroupKey::Status(TaskAvailability::Blocked) => palette.text_muted,
         PerspectiveGroupKey::Status(TaskAvailability::Completed) => palette.status_completed,
@@ -2703,6 +2713,25 @@ fn render_perspective_task_row(
                                     );
                                 }
 
+                                if let Some(planned) = &row.effective_planned_at {
+                                    let label = format!(
+                                        "计划 {}",
+                                        format_compact_schedule(planned, "00:00", ref_year)
+                                    );
+                                    let planned_color = if palette.is_dark {
+                                        Color::hex(0x38BDF8)
+                                    } else {
+                                        Color::hex(0x0284C7)
+                                    };
+                                    bubble |= meta_inline_item(
+                                        ui,
+                                        IconName::Calendar,
+                                        &label,
+                                        planned_color,
+                                        false,
+                                    );
+                                }
+
                                 if let Some(due) = &row.effective_due_at {
                                     let compact = format_compact_schedule(due, "23:59", ref_year);
                                     if !is_closed && row.urgency == TaskUrgency::DueSoon {
@@ -2878,6 +2907,20 @@ fn render_perspective_task_row(
                                         ))
                                         .text_size(11)
                                         .text_color(palette.text_muted);
+                                    }
+
+                                    if let Some(planned) = &row.effective_planned_at {
+                                        let planned_color = if palette.is_dark {
+                                            Color::hex(0x38BDF8)
+                                        } else {
+                                            Color::hex(0x0284C7)
+                                        };
+                                        ui.text(format!(
+                                            "计划 {}",
+                                            format_compact_schedule(planned, "00:00", ref_year)
+                                        ))
+                                        .text_size(11)
+                                        .text_color(planned_color);
                                     }
 
                                     if let Some(due) = &row.effective_due_at {
@@ -3298,6 +3341,7 @@ mod tests {
             project_path: Some("研发 / Fovea v0.3".to_string()),
             tag_titles: vec!["办公室".to_string(), "专注".to_string()],
             effective_due_at: Some(normalize_due_at("2026-12-05T18:00").unwrap()),
+            effective_planned_at: None,
             effective_defer_at: Some(normalize_defer_at("2026-12-05T09:00").unwrap()),
             estimated_minutes: Some(15),
             repeat_rule: None,
@@ -4096,6 +4140,7 @@ mod tests {
                     project_path: Some(group_title.clone()),
                     tag_titles: vec!["常规".to_string()],
                     effective_due_at: Some(normalize_due_at("2026-12-10").unwrap()),
+                    effective_planned_at: None,
                     effective_defer_at: None,
                     estimated_minutes: Some(15),
                     repeat_rule: None,

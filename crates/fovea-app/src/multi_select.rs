@@ -924,6 +924,12 @@ pub enum BatchInspectorAction {
     SetDue(Option<FloatingLocalDateTime>),
     /// Shift every selected task's `due_at` using `ScheduleQuickOffset`.
     OffsetDue(ScheduleQuickOffset),
+    /// Export selected tasks to clipboard as a Markdown Checklist (`OPT-21`).
+    CopySelectedAsMarkdown,
+    /// Export selected tasks to clipboard as OmniFocus TaskPaper (`OPT-21`).
+    CopySelectedAsTaskPaper,
+    /// Open the structured outline batch-import modal targeting the current container (`OPT-21`).
+    OpenOutlineImport,
     /// Soft-delete all selected tasks as a single undoable `UndoOperation::Batch`.
     DeleteSelected,
     /// Non-blocking Chinese validation error surfaced in the stage alert banner.
@@ -1120,6 +1126,9 @@ pub fn render_batch_inspector(
 
                     // 5. Batch schedule card (推迟至 / 截止于 with smart input, calendar & quick bar)
                     render_schedule_card(ui, palette, state, &summary, ctx.now_local, &mut actions);
+
+                    // 5b. Outline clipboard export/import card (`OPT-21`)
+                    render_outline_clipboard_card(ui, palette, &mut actions);
 
                     // 6. Bottom danger action card ([批量删除这 N 项任务])
                     render_danger_card(ui, palette, summary.count, &mut actions);
@@ -2403,6 +2412,53 @@ fn batch_quick_date_offset_bar(
             {
                 emit_batch_schedule_set(kind, None, actions);
             }
+        });
+}
+
+/// Card 5b: Structured Outline clipboard export & batch import (`OPT-21`).
+fn render_outline_clipboard_card(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    actions: &mut Vec<BatchInspectorAction>,
+) {
+    ui.column()
+        .w_fill()
+        .p(10)
+        .gap(6)
+        .bg(palette.inspector_card_bg)
+        .border(1, palette.inspector_border)
+        .rounded(8)
+        .children(|ui| {
+            batch_section_heading(ui, palette, "大纲剪贴板");
+            ui.flow().w_fill().gap(6).children(|ui| {
+                if ui
+                    .button("复制为 Markdown 清单")
+                    .outline()
+                    .small()
+                    .aria_label("批量复制为 Markdown 清单")
+                    .clicked()
+                {
+                    actions.push(BatchInspectorAction::CopySelectedAsMarkdown);
+                }
+                if ui
+                    .button("复制为 TaskPaper")
+                    .outline()
+                    .small()
+                    .aria_label("批量复制为 TaskPaper")
+                    .clicked()
+                {
+                    actions.push(BatchInspectorAction::CopySelectedAsTaskPaper);
+                }
+                if ui
+                    .button("粘贴导入大纲清单…")
+                    .ghost()
+                    .small()
+                    .aria_label("粘贴导入大纲清单")
+                    .clicked()
+                {
+                    actions.push(BatchInspectorAction::OpenOutlineImport);
+                }
+            });
         });
 }
 

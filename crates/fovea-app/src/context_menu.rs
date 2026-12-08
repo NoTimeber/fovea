@@ -46,7 +46,7 @@ pub const CONTEXT_MENU_MAX_WIDTH: f32 = 288.0;
 pub const CONTEXT_MENU_SUBMENU_WIDTH: f32 = 224.0;
 
 /// Maximum logical height of a menu panel before internal scrolling takes over.
-pub const CONTEXT_MENU_MAX_HEIGHT: f32 = 420.0;
+pub const CONTEXT_MENU_MAX_HEIGHT: f32 = 640.0;
 
 /// Height of each clickable item or submenu trigger row in logical pixels.
 pub const CONTEXT_MENU_ITEM_HEIGHT: f32 = 30.0;
@@ -354,6 +354,26 @@ pub enum ContextMenuAction {
         task_id: Uuid,
         title: String,
     },
+    /// Deep-clone this task (and any descendant subtasks) immediately below it (`OPT-18`).
+    DuplicateTask {
+        task_id: Uuid,
+    },
+    /// Promote this task / action group into a top-level project (`OPT-19`).
+    ConvertTaskToProject {
+        task_id: Uuid,
+    },
+    /// Export this task (or current multi-selection) as a Markdown Checklist to clipboard (`OPT-21`).
+    CopyTaskAsMarkdown {
+        task_id: Uuid,
+    },
+    /// Export this task (or current multi-selection) as OmniFocus TaskPaper to clipboard (`OPT-21`).
+    CopyTaskAsTaskPaper {
+        task_id: Uuid,
+    },
+    /// Open the structured outline batch-import modal targeting this task's container (`OPT-21`).
+    ImportOutlineToTaskContainer {
+        task_id: Uuid,
+    },
     EditTaskInInspector {
         task_id: Uuid,
     },
@@ -370,6 +390,26 @@ pub enum ContextMenuAction {
         project_id: Uuid,
     },
     EditProjectInInspector {
+        project_id: Uuid,
+    },
+    /// Deep-clone this project (or instantiate an `OnHold` template as `Active`, `OPT-18`).
+    DuplicateProject {
+        project_id: Uuid,
+    },
+    /// Demote this project into an action-group task inside Inbox (`OPT-19`).
+    ConvertProjectToActionGroup {
+        project_id: Uuid,
+    },
+    /// Export this project and its task hierarchy as a Markdown Checklist to clipboard (`OPT-21`).
+    CopyProjectAsMarkdown {
+        project_id: Uuid,
+    },
+    /// Export this project and its task hierarchy as OmniFocus TaskPaper to clipboard (`OPT-21`).
+    CopyProjectAsTaskPaper {
+        project_id: Uuid,
+    },
+    /// Open the structured outline batch-import modal targeting this project (`OPT-21`).
+    ImportOutlineToProject {
         project_id: Uuid,
     },
     SetProjectStatus {
@@ -417,6 +457,10 @@ pub enum ContextMenuAction {
         tag_id: Uuid,
     },
     CreateChildTag {
+        tag_id: Uuid,
+    },
+    /// Open the right-hand Tag Inspector focused on `tag_id` (`OPT-20`).
+    EditTagInInspector {
         tag_id: Uuid,
     },
     RenameTag {
@@ -937,7 +981,56 @@ pub fn build_task_context_menu(input: &TaskContextMenuInput) -> Vec<ContextMenuE
             .icon(IconName::Folders),
     ));
 
-    // 4. Utilities & destructive cleanup
+    // 4. Duplicate, Convert & Clipboard Outline (`OPT-18`, `OPT-19`, `OPT-21`)
+    entries.push(ContextMenuEntry::Separator);
+
+    entries.push(ContextMenuEntry::Item(
+        ContextMenuItem::new(
+            "task.duplicate",
+            "创建副本",
+            ContextMenuAction::DuplicateTask { task_id },
+        )
+        .icon(IconName::Copy)
+        .shortcut("Ctrl+D"),
+    ));
+    entries.push(ContextMenuEntry::Item(
+        ContextMenuItem::new(
+            "task.convert_to_project",
+            "转为项目",
+            ContextMenuAction::ConvertTaskToProject { task_id },
+        )
+        .icon(IconName::Folders),
+    ));
+
+    entries.push(ContextMenuEntry::Separator);
+
+    entries.push(ContextMenuEntry::Item(
+        ContextMenuItem::new(
+            "task.copy_markdown",
+            "复制为 Markdown 清单",
+            ContextMenuAction::CopyTaskAsMarkdown { task_id },
+        )
+        .icon(IconName::FileText),
+    ));
+    entries.push(ContextMenuEntry::Item(
+        ContextMenuItem::new(
+            "task.copy_taskpaper",
+            "复制为 TaskPaper",
+            ContextMenuAction::CopyTaskAsTaskPaper { task_id },
+        )
+        .icon(IconName::FileText),
+    ));
+    entries.push(ContextMenuEntry::Item(
+        ContextMenuItem::new(
+            "task.import_outline",
+            "粘贴导入大纲清单…",
+            ContextMenuAction::ImportOutlineToTaskContainer { task_id },
+        )
+        .icon(IconName::Plus)
+        .shortcut("Ctrl+Shift+V"),
+    ));
+
+    // 5. Utilities & destructive cleanup
     entries.push(ContextMenuEntry::Separator);
 
     entries.push(ContextMenuEntry::Item(
@@ -1063,6 +1156,12 @@ pub fn build_project_context_menu(input: &ProjectContextMenuInput) -> Vec<Contex
         .icon(IconName::Eye)
     };
 
+    let duplicate_label = if input.status == ProjectStatus::OnHold {
+        "从模板新建活跃项目"
+    } else {
+        "复制项目"
+    };
+
     vec![
         ContextMenuEntry::Item(
             ContextMenuItem::new(
@@ -1081,6 +1180,50 @@ pub fn build_project_context_menu(input: &ProjectContextMenuInput) -> Vec<Contex
             .icon(IconName::Edit),
         ),
         ContextMenuEntry::Item(focus_item),
+        ContextMenuEntry::Separator,
+        ContextMenuEntry::Item(
+            ContextMenuItem::new(
+                "project.duplicate",
+                duplicate_label,
+                ContextMenuAction::DuplicateProject { project_id },
+            )
+            .icon(IconName::Copy)
+            .shortcut("Ctrl+D"),
+        ),
+        ContextMenuEntry::Item(
+            ContextMenuItem::new(
+                "project.convert_to_action_group",
+                "转为行动组（移入收件箱）",
+                ContextMenuAction::ConvertProjectToActionGroup { project_id },
+            )
+            .icon(IconName::ListTree),
+        ),
+        ContextMenuEntry::Separator,
+        ContextMenuEntry::Item(
+            ContextMenuItem::new(
+                "project.copy_markdown",
+                "复制为 Markdown 清单",
+                ContextMenuAction::CopyProjectAsMarkdown { project_id },
+            )
+            .icon(IconName::FileText),
+        ),
+        ContextMenuEntry::Item(
+            ContextMenuItem::new(
+                "project.copy_taskpaper",
+                "复制为 TaskPaper",
+                ContextMenuAction::CopyProjectAsTaskPaper { project_id },
+            )
+            .icon(IconName::FileText),
+        ),
+        ContextMenuEntry::Item(
+            ContextMenuItem::new(
+                "project.import_outline",
+                "粘贴导入大纲清单…",
+                ContextMenuAction::ImportOutlineToProject { project_id },
+            )
+            .icon(IconName::Plus)
+            .shortcut("Ctrl+Shift+V"),
+        ),
         ContextMenuEntry::Separator,
         ContextMenuEntry::Submenu(
             ContextMenuSubmenu::new("project.status", "切换项目状态", status_children)
@@ -1257,6 +1400,14 @@ pub fn build_tag_context_menu(input: &TagContextMenuInput) -> Vec<ContextMenuEnt
                 ContextMenuAction::CreateChildTag { tag_id },
             )
             .icon(IconName::Tag),
+        ),
+        ContextMenuEntry::Item(
+            ContextMenuItem::new(
+                "tag.edit_inspector",
+                "在检查器中编辑",
+                ContextMenuAction::EditTagInInspector { tag_id },
+            )
+            .icon(IconName::Edit),
         ),
         ContextMenuEntry::Item(
             ContextMenuItem::new(

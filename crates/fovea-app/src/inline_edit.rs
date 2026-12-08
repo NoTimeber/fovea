@@ -2146,15 +2146,24 @@ fn render_tags_popover_body(
                             let tag = &summary.tag;
                             let attached = item.tags.iter().any(|t| t.id == tag.id);
                             let aria = format!("切换标签：{}", tag.title);
-                            let badge = (tag.status == TagStatus::OnHold)
-                                .then(|| tag_status_label(tag.status));
+                            let exclusive_badge = crate::tag_inspector::tag_summary_exclusive_badge(
+                                tag, ctx.tags, attached,
+                            );
+                            let badge = match (tag.status == TagStatus::OnHold, exclusive_badge) {
+                                (true, Some(radio)) => {
+                                    Some(format!("{radio} {}", tag_status_label(tag.status)))
+                                }
+                                (true, None) => Some(tag_status_label(tag.status).to_string()),
+                                (false, Some(radio)) => Some(format!("{radio} 单选")),
+                                (false, None) => None,
+                            };
                             let clicked = ui.key(("inline_tag_opt", tag.id), |ui| {
                                 inline_selectable_option_row(
                                     ui,
                                     palette,
                                     &tag.title,
                                     &aria,
-                                    badge,
+                                    badge.as_deref(),
                                     IconName::Tag,
                                     COLOR_TAGS,
                                     attached,

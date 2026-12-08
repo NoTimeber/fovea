@@ -1491,7 +1491,7 @@ fn group_and_sort_names_round_trip_through_strings_columns_and_serde() {
             .map(|g| g.as_str())
             .collect::<Vec<_>>(),
         [
-            "none", "project", "tag", "due", "defer", "flagged", "status"
+            "none", "project", "tag", "due", "planned", "defer", "flagged", "status"
         ]
     );
     assert_eq!(
@@ -1502,6 +1502,7 @@ fn group_and_sort_names_round_trip_through_strings_columns_and_serde() {
         [
             "manual",
             "due",
+            "planned",
             "defer",
             "title",
             "created",

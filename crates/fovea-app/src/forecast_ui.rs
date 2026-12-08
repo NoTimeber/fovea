@@ -49,6 +49,19 @@ const COLOR_DEFERRED_DARK: Color = Color::hex(0x9BA9F8);
 const COLOR_FORECAST_TAG_LIGHT: Color = Color::hex(0x7F56D9);
 const COLOR_FORECAST_TAG_DARK: Color = Color::hex(0xB692F6);
 
+/// Soft cyan-blue accent used for Planned Date (`计划日期`, `OPT-17`) capsules and section headers
+/// so planned commitments stay calm and distinct from red/amber deadline urgency.
+const COLOR_PLANNED_LIGHT: Color = Color::hex(0x0284C7);
+const COLOR_PLANNED_DARK: Color = Color::hex(0x38BDF8);
+
+const fn planned_accent(dark: bool) -> Color {
+    if dark {
+        COLOR_PLANNED_DARK
+    } else {
+        COLOR_PLANNED_LIGHT
+    }
+}
+
 /// Default number of individual day tiles displayed in the Forecast date strip (today + next 8 days).
 pub const DEFAULT_DATE_STRIP_DAYS: usize = 9;
 /// Default number of future days grouped individually before folding into the `未来` section.
@@ -80,6 +93,11 @@ pub enum ForecastEntryKind {
     DeferredOnDate,
     /// Task that both becomes available (defer) and is due on the same calendar date.
     BothDueAndDeferred,
+    /// Task planned for a past calendar date (`effective_planned_at < today`, `OPT-17`); shown softly
+    /// without red overdue warning.
+    PastPlanned,
+    /// Task planned for the bucket's calendar date (`effective_planned_at`, `OPT-17`).
+    PlannedOnDate,
     /// Flexible task surfaced under Today via Forecast Tag and/or Flagged (`OPT-15`).
     TodayFocus,
 }
@@ -98,6 +116,11 @@ impl ForecastEntryKind {
         matches!(self, Self::DeferredOnDate | Self::BothDueAndDeferred)
     }
 
+    /// Returns `true` when this entry represents a standalone planned-date item (`OPT-17`).
+    pub const fn is_planned_related(self) -> bool {
+        matches!(self, Self::PastPlanned | Self::PlannedOnDate)
+    }
+
     /// Returns `true` when this entry belongs to Today's Forecast Tag / Flagged focus sub-list.
     pub const fn is_today_focus(self) -> bool {
         matches!(self, Self::TodayFocus)
@@ -111,8 +134,8 @@ pub struct ForecastTagOption {
     pub title: String,
 }
 
-/// Configuration driving the Forecast Options popover and Today focus sub-section (`OPT-15`).
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// Configuration driving the Forecast Options popover and Today focus sub-section (`OPT-15`, `OPT-17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForecastOptionsConfig {
     /// Currently selected Forecast Tag UUID (`settings.forecast_tag_id`).
     pub forecast_tag_id: Option<Uuid>,
@@ -120,8 +143,22 @@ pub struct ForecastOptionsConfig {
     pub forecast_tag_title: Option<String>,
     /// Whether effectively flagged tasks are surfaced under Today (`settings.forecast_show_flagged`).
     pub show_flagged: bool,
+    /// Whether tasks with an effective planned date are shown in Forecast (`settings.forecast_show_planned`, default `true`).
+    pub show_planned: bool,
     /// Active non-on-hold tags available to pick as the Forecast Tag.
     pub available_tags: Vec<ForecastTagOption>,
+}
+
+impl Default for ForecastOptionsConfig {
+    fn default() -> Self {
+        Self {
+            forecast_tag_id: None,
+            forecast_tag_title: None,
+            show_flagged: false,
+            show_planned: true,
+            available_tags: Vec::new(),
+        }
+    }
 }
 
 impl ForecastOptionsConfig {
@@ -179,6 +216,8 @@ pub struct ForecastDaySummary {
     pub due_count: usize,
     /// Number of purely deferred-on-date entries in this bucket.
     pub deferred_count: usize,
+    /// Number of standalone planned-on-date entries in this bucket (`OPT-17`).
+    pub planned_count: usize,
     /// Number of overdue entries in this bucket.
     pub overdue_count: usize,
     /// Number of flexible Today focus items (Forecast Tag / Flagged) surfaced in Today (`OPT-15`).
@@ -194,6 +233,7 @@ impl ForecastDaySummary {
             bucket,
             due_count: 0,
             deferred_count: 0,
+            planned_count: 0,
             overdue_count: 0,
             focus_count: 0,
             has_due_soon: false,
@@ -203,9 +243,13 @@ impl ForecastDaySummary {
     /// Returns the total badge count shown on this tile given the current `show_deferred` toggle.
     pub const fn visible_count(&self, show_deferred: bool) -> usize {
         if show_deferred {
-            self.overdue_count + self.due_count + self.deferred_count + self.focus_count
+            self.overdue_count
+                + self.due_count
+                + self.deferred_count
+                + self.planned_count
+                + self.focus_count
         } else {
-            self.overdue_count + self.due_count + self.focus_count
+            self.overdue_count + self.due_count + self.planned_count + self.focus_count
         }
     }
 }
@@ -221,9 +265,13 @@ pub struct ForecastTaskRow {
     pub project_title: Option<String>,
     pub tag_titles: Vec<String>,
     pub effective_due_at: Option<FloatingLocalDateTime>,
+    pub effective_planned_at: Option<FloatingLocalDateTime>,
     pub effective_defer_at: Option<FloatingLocalDateTime>,
     pub estimated_minutes: Option<u32>,
     pub entry_kind: ForecastEntryKind,
+    /// Whether this Forecast entry carries an effective planned date badge (`OPT-17`), including
+    /// coalesced due+planned or past-due+past-planned items.
+    pub has_planned: bool,
     /// Calendar date under which this entry is bucketed (for overdue tasks, the due date).
     pub schedule_date: NaiveDate,
     pub lifecycle_status: TaskLifecycleStatus,
@@ -280,9 +328,11 @@ impl ForecastTaskRow {
             project_title: item.project_title.clone(),
             tag_titles: item.tags.iter().map(|tag| tag.title.clone()).collect(),
             effective_due_at: item.effective.effective_due_at.clone(),
+            effective_planned_at: item.effective.effective_planned_at.clone(),
             effective_defer_at: item.effective.effective_defer_at.clone(),
             estimated_minutes: item.task.estimated_minutes,
             entry_kind,
+            has_planned: entry_kind.is_planned_related(),
             schedule_date,
             lifecycle_status: item.task.lifecycle_status(),
             flagged: item.task.flagged,
@@ -349,6 +399,9 @@ pub struct ForecastUiModel {
     pub day_summaries: Vec<ForecastDaySummary>,
     pub future_summary: ForecastDaySummary,
     pub overdue_tasks: Vec<ForecastTaskRow>,
+    /// Open tasks whose `effective_planned_at` is in the past (`OPT-17`); kept distinct from
+    /// `overdue_tasks` so they are rendered softly without red overdue alerts.
+    pub past_planned_tasks: Vec<ForecastTaskRow>,
     pub scheduled_tasks: Vec<ForecastTaskRow>,
     /// Forecast Tag & Flagged popover options (`OPT-15`).
     pub options: ForecastOptionsConfig,
@@ -393,14 +446,28 @@ impl ForecastUiModel {
     ) -> Self {
         let mut rows = Vec::new();
         for item in &snapshot.view.past_overdue {
-            rows.push(ForecastTaskRow::from_task_item_with_forecast_tag(
+            let mut row = ForecastTaskRow::from_task_item_with_forecast_tag(
                 &item.task,
                 ForecastEntryKind::Overdue,
                 item.bucket_time.date(),
                 now_local,
                 due_soon_days,
                 snapshot.forecast_tag_id,
-            ));
+            );
+            row.has_planned = item.has_planned;
+            rows.push(row);
+        }
+        for item in &snapshot.view.past_planned {
+            let mut row = ForecastTaskRow::from_task_item_with_forecast_tag(
+                &item.task,
+                ForecastEntryKind::PastPlanned,
+                item.bucket_time.date(),
+                now_local,
+                due_soon_days,
+                snapshot.forecast_tag_id,
+            );
+            row.has_planned = true;
+            rows.push(row);
         }
         for bucket in &snapshot.view.days {
             for item in &bucket.items {
@@ -409,14 +476,28 @@ impl ForecastUiModel {
                     CoreForecastEntryKind::DeferredAvailable => ForecastEntryKind::DeferredOnDate,
                     CoreForecastEntryKind::DeferredAndDue => ForecastEntryKind::BothDueAndDeferred,
                 };
-                rows.push(ForecastTaskRow::from_task_item_with_forecast_tag(
+                let mut row = ForecastTaskRow::from_task_item_with_forecast_tag(
                     &item.task,
                     kind,
                     bucket.date,
                     now_local,
                     due_soon_days,
                     snapshot.forecast_tag_id,
-                ));
+                );
+                row.has_planned = item.has_planned;
+                rows.push(row);
+            }
+            for item in &bucket.planned_items {
+                let mut row = ForecastTaskRow::from_task_item_with_forecast_tag(
+                    &item.task,
+                    ForecastEntryKind::PlannedOnDate,
+                    bucket.date,
+                    now_local,
+                    due_soon_days,
+                    snapshot.forecast_tag_id,
+                );
+                row.has_planned = true;
+                rows.push(row);
             }
         }
         for item in &snapshot.view.future {
@@ -425,14 +506,28 @@ impl ForecastUiModel {
                 CoreForecastEntryKind::DeferredAvailable => ForecastEntryKind::DeferredOnDate,
                 CoreForecastEntryKind::DeferredAndDue => ForecastEntryKind::BothDueAndDeferred,
             };
-            rows.push(ForecastTaskRow::from_task_item_with_forecast_tag(
+            let mut row = ForecastTaskRow::from_task_item_with_forecast_tag(
                 &item.task,
                 kind,
                 item.bucket_time.date(),
                 now_local,
                 due_soon_days,
                 snapshot.forecast_tag_id,
-            ));
+            );
+            row.has_planned = item.has_planned;
+            rows.push(row);
+        }
+        for item in &snapshot.view.future_planned {
+            let mut row = ForecastTaskRow::from_task_item_with_forecast_tag(
+                &item.task,
+                ForecastEntryKind::PlannedOnDate,
+                item.bucket_time.date(),
+                now_local,
+                due_soon_days,
+                snapshot.forecast_tag_id,
+            );
+            row.has_planned = true;
+            rows.push(row);
         }
 
         let focus_rows: Vec<ForecastTaskRow> = snapshot
@@ -459,6 +554,7 @@ impl ForecastUiModel {
             forecast_tag_id: snapshot.forecast_tag_id,
             forecast_tag_title,
             show_flagged: snapshot.include_flagged,
+            show_planned: snapshot.include_planned,
             available_tags,
         };
 
@@ -489,6 +585,7 @@ impl ForecastUiModel {
             for row in self
                 .overdue_tasks
                 .iter_mut()
+                .chain(self.past_planned_tasks.iter_mut())
                 .chain(self.scheduled_tasks.iter_mut())
             {
                 if row.tag_titles.iter().any(|t| t == tag_title) {
@@ -497,8 +594,12 @@ impl ForecastUiModel {
             }
         }
 
-        let mut existing_today_or_overdue: HashSet<Uuid> =
-            self.overdue_tasks.iter().map(|row| row.task_id).collect();
+        let mut existing_today_or_overdue: HashSet<Uuid> = self
+            .overdue_tasks
+            .iter()
+            .chain(self.past_planned_tasks.iter())
+            .map(|row| row.task_id)
+            .collect();
         for row in &self.scheduled_tasks {
             if row.schedule_date == self.today {
                 existing_today_or_overdue.insert(row.task_id);
@@ -550,6 +651,7 @@ impl ForecastUiModel {
         let mut future_summary = ForecastDaySummary::empty(ForecastFilterSelection::Future);
 
         let mut overdue_tasks = Vec::new();
+        let mut past_planned_tasks = Vec::new();
         let mut scheduled_tasks = Vec::new();
         let mut today_focus_tasks = Vec::new();
 
@@ -557,6 +659,11 @@ impl ForecastUiModel {
             if row.entry_kind == ForecastEntryKind::Overdue {
                 past_summary.overdue_count += 1;
                 overdue_tasks.push(row);
+                continue;
+            }
+            if row.entry_kind == ForecastEntryKind::PastPlanned {
+                past_summary.planned_count += 1;
+                past_planned_tasks.push(row);
                 continue;
             }
             if row.entry_kind == ForecastEntryKind::TodayFocus {
@@ -591,6 +698,7 @@ impl ForecastUiModel {
             day_summaries,
             future_summary,
             overdue_tasks,
+            past_planned_tasks,
             scheduled_tasks,
             options: ForecastOptionsConfig::default(),
             today_focus_tasks,
@@ -605,6 +713,11 @@ impl ForecastUiModel {
     /// Returns the number of purely deferred-available items starting today.
     pub fn today_deferred_count(&self) -> usize {
         self.day_summaries.first().map_or(0, |s| s.deferred_count)
+    }
+
+    /// Returns the number of standalone planned items scheduled for today (`OPT-17`).
+    pub fn today_planned_count(&self) -> usize {
+        self.day_summaries.first().map_or(0, |s| s.planned_count)
     }
 
     /// Returns the number of flexible Today focus items (Forecast Tag / Flagged) (`OPT-15`).
@@ -622,10 +735,11 @@ impl ForecastUiModel {
         }
     }
 
-    /// Returns `true` if `task_id` exists anywhere in this Forecast model (overdue, scheduled, or
-    /// Today focus), regardless of the active date-strip filter.
+    /// Returns `true` if `task_id` exists anywhere in this Forecast model (overdue, past planned,
+    /// scheduled, or Today focus), regardless of the active date-strip filter.
     pub fn contains_task(&self, task_id: Uuid) -> bool {
         self.overdue_tasks.iter().any(|r| r.task_id == task_id)
+            || self.past_planned_tasks.iter().any(|r| r.task_id == task_id)
             || self.scheduled_tasks.iter().any(|r| r.task_id == task_id)
             || self.today_focus_tasks.iter().any(|r| r.task_id == task_id)
     }
@@ -640,7 +754,11 @@ impl ForecastUiModel {
             self.filter,
             ForecastFilterSelection::All | ForecastFilterSelection::PastOverdue
         );
-        if include_overdue && self.overdue_tasks.iter().any(|r| r.task_id == task_id) {
+        if include_overdue
+            && (self.overdue_tasks.iter().any(|r| r.task_id == task_id)
+                || (self.options.show_planned
+                    && self.past_planned_tasks.iter().any(|r| r.task_id == task_id)))
+        {
             return true;
         }
         if self.filter == ForecastFilterSelection::PastOverdue {
@@ -658,6 +776,9 @@ impl ForecastUiModel {
             if !self.show_deferred && row.entry_kind == ForecastEntryKind::DeferredOnDate {
                 return false;
             }
+            if !self.options.show_planned && row.entry_kind == ForecastEntryKind::PlannedOnDate {
+                return false;
+            }
             match self.filter {
                 ForecastFilterSelection::All => true,
                 ForecastFilterSelection::PastOverdue => false,
@@ -670,7 +791,10 @@ impl ForecastUiModel {
     /// Returns the first chronological date-strip bucket (`PastOverdue`, `Day(date)`, or `Future`)
     /// containing `task_id`, or `None` if `task_id` is not present in this Forecast model.
     pub fn first_date_for_task(&self, task_id: Uuid) -> Option<ForecastFilterSelection> {
-        if self.overdue_tasks.iter().any(|r| r.task_id == task_id) {
+        if self.overdue_tasks.iter().any(|r| r.task_id == task_id)
+            || (self.options.show_planned
+                && self.past_planned_tasks.iter().any(|r| r.task_id == task_id))
+        {
             return Some(ForecastFilterSelection::PastOverdue);
         }
         if self.today_focus_tasks.iter().any(|r| r.task_id == task_id) {
@@ -728,15 +852,19 @@ impl ForecastUiModel {
     pub fn header_subtitle(&self) -> String {
         let overdue = self.past_summary.overdue_count;
         let today_due = self.today_due_count();
+        let today_planned = self.today_planned_count();
         let today_def = self.today_deferred_count();
         let today_focus = self.today_focus_count();
 
-        let mut parts = Vec::with_capacity(4);
+        let mut parts = Vec::with_capacity(5);
         if overdue > 0 {
             parts.push(format!("{overdue} 项已逾期"));
         }
         if today_due > 0 {
             parts.push(format!("今天 {today_due} 项截止"));
+        }
+        if self.options.show_planned && today_planned > 0 {
+            parts.push(format!("{today_planned} 项今日计划"));
         }
         if self.show_deferred && today_def > 0 {
             parts.push(format!("{today_def} 项今日生效"));
@@ -765,6 +893,9 @@ fn record_entry_into_summary(summary: &mut ForecastDaySummary, row: &ForecastTas
         }
         ForecastEntryKind::DeferredOnDate => {
             summary.deferred_count += 1;
+        }
+        ForecastEntryKind::PastPlanned | ForecastEntryKind::PlannedOnDate => {
+            summary.planned_count += 1;
         }
         ForecastEntryKind::TodayFocus => {
             summary.focus_count += 1;
@@ -807,6 +938,8 @@ pub enum ForecastAdvancedAction {
     SetForecastTag(Option<Uuid>),
     /// Toggle surfacing effectively flagged tasks under Today (`settings.forecast_show_flagged`).
     SetShowFlagged(bool),
+    /// Toggle displaying tasks with an effective planned date (`settings.forecast_show_planned`, `OPT-17`).
+    SetShowPlanned(bool),
     /// Reschedule a task's due date after dropping it onto a Forecast date tile (`OPT-15`).
     RescheduleTaskToDate {
         task_id: Uuid,
@@ -879,6 +1012,7 @@ impl ForecastUiState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ForecastSectionKey {
     Overdue,
+    PastPlanned,
     Day(NaiveDate),
     TodayFocus,
     Future,
@@ -1449,6 +1583,98 @@ fn render_forecast_options_popover_body(
                 .text_size(11)
                 .text_color(palette.text_muted);
         });
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // Section 3: Include planned date items (`OPT-17`, default enabled)
+        ui.column().w_fill().min_w(0).gap(4).children(|ui| {
+            let show_planned = options.show_planned;
+            let plan_accent = planned_accent(palette.is_dark);
+            let planned_resp = focusable_button_canvas(ui, 260.0, 32.0, &[Key::Space, Key::Enter])
+                .aria_role(Role::CheckBox)
+                .aria_label("显示计划日期项")
+                .aria_value(if show_planned {
+                    "已开启"
+                } else {
+                    "已关闭"
+                })
+                .rounded(7)
+                .paint(|p| {
+                    let (w, h) = p.size();
+                    let hovered = p.response().hovered();
+                    let bg = if show_planned {
+                        plan_accent.alpha(if palette.is_dark { 0.20 } else { 0.10 })
+                    } else if hovered {
+                        palette.row_hover
+                    } else {
+                        palette.inspector_card_bg
+                    };
+                    let border = if show_planned {
+                        plan_accent.alpha(0.48)
+                    } else {
+                        palette.inspector_border
+                    };
+                    p.rounded(Rect::new(0.0, 0.0, w, h), 7.0, border);
+                    p.rounded(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 6.0, bg);
+
+                    p.icon(
+                        IconName::Calendar,
+                        Rect::new(8.0, (h - 13.0) * 0.5, 13.0, 13.0),
+                        if show_planned {
+                            plan_accent
+                        } else {
+                            palette.text_muted
+                        },
+                    );
+                    let font = if show_planned {
+                        Font::ui(12.0).weight(FontWeight::SEMIBOLD)
+                    } else {
+                        Font::ui(12.0)
+                    };
+                    p.text(
+                        font,
+                        (26.0, (h - 14.0) * 0.5),
+                        "显示计划日期项",
+                        if show_planned {
+                            plan_accent
+                        } else {
+                            palette.text_primary
+                        },
+                    );
+
+                    let box_x = w - 22.0;
+                    let box_y = (h - 14.0) * 0.5;
+                    if show_planned {
+                        p.rounded(Rect::new(box_x, box_y, 14.0, 14.0), 4.0, plan_accent);
+                        p.icon(
+                            IconName::Check,
+                            Rect::new(box_x + 1.5, box_y + 1.5, 11.0, 11.0),
+                            Color::hex(0xFFFFFF),
+                        );
+                    } else {
+                        p.rounded(
+                            Rect::new(box_x, box_y, 14.0, 14.0),
+                            4.0,
+                            palette.inspector_border,
+                        );
+                        p.rounded(
+                            Rect::new(box_x + 1.2, box_y + 1.2, 11.6, 11.6),
+                            3.0,
+                            palette.stage_bg,
+                        );
+                    }
+                });
+            if planned_resp.hovered() {
+                ui.set_cursor(CursorIcon::Pointer);
+            }
+            if canvas_activated(ui, &planned_resp, false) {
+                advanced_actions.push(ForecastAdvancedAction::SetShowPlanned(!show_planned));
+            }
+            ui.text("按计划日期在对应日历格呈现；过去计划项仅柔和提醒，绝不标红逾期。")
+                .w_fill()
+                .text_size(11)
+                .text_color(palette.text_muted);
+        });
     });
 }
 
@@ -1590,7 +1816,14 @@ fn render_forecast_date_strip(
         .gap_y(6)
         .items_center()
         .children(|ui| {
-            // Tile 1: Past (Overdue) — intentionally NOT a single-day drop target
+            // Tile 1: Past (Overdue + soft Past Planned) — intentionally NOT a single-day drop target
+            let past_planned_visible = if model.options.show_planned {
+                model.past_summary.planned_count
+            } else {
+                0
+            };
+            let past_count = model.past_summary.overdue_count + past_planned_visible;
+            let past_has_overdue = model.past_summary.overdue_count > 0;
             let (past_clicked, _past_resp) = render_date_strip_tile(
                 ui,
                 palette,
@@ -1598,21 +1831,34 @@ fn render_forecast_date_strip(
                 DateStripTileSpec {
                     aria_label: "预测日期：过去".to_string(),
                     top_label: "过去".to_string(),
-                    main_label: "逾期".to_string(),
-                    count: model.past_summary.overdue_count,
-                    dot_color: if model.past_summary.overdue_count > 0 {
+                    main_label: if past_has_overdue || past_planned_visible == 0 {
+                        "逾期".to_string()
+                    } else {
+                        "计划".to_string()
+                    },
+                    count: past_count,
+                    dot_color: if past_has_overdue {
                         Some(palette.overdue)
+                    } else if past_planned_visible > 0 {
+                        Some(planned_accent(palette.is_dark))
                     } else {
                         None
                     },
                     is_today: false,
-                    is_overdue_tile: true,
+                    is_overdue_tile: past_has_overdue,
                     selected: model.filter == ForecastFilterSelection::PastOverdue,
                     drop_hovered: false,
-                    tooltip: format!(
-                        "过去（已逾期）：{} 项逾期任务",
-                        model.past_summary.overdue_count
-                    ),
+                    tooltip: if past_planned_visible > 0 {
+                        format!(
+                            "过去：{} 项逾期 · {} 项过去计划（不标红逾期）",
+                            model.past_summary.overdue_count, past_planned_visible
+                        )
+                    } else {
+                        format!(
+                            "过去（已逾期）：{} 项逾期任务",
+                            model.past_summary.overdue_count
+                        )
+                    },
                 },
             );
             if past_clicked && !drag_active {
@@ -1627,13 +1873,21 @@ fn render_forecast_date_strip(
                 let summary = model.day_summaries.get(offset).cloned().unwrap_or_else(|| {
                     ForecastDaySummary::empty(ForecastFilterSelection::Day(date))
                 });
-                let visible_count = summary.visible_count(model.show_deferred);
+                let visible_count = if model.options.show_planned {
+                    summary.visible_count(model.show_deferred)
+                } else {
+                    summary
+                        .visible_count(model.show_deferred)
+                        .saturating_sub(summary.planned_count)
+                };
                 let dot_color = if summary.overdue_count > 0 {
                     Some(palette.overdue)
                 } else if summary.due_count > 0 && (is_today || summary.has_due_soon) {
                     Some(palette.due_soon)
                 } else if summary.due_count > 0 {
                     Some(accent)
+                } else if model.options.show_planned && summary.planned_count > 0 {
+                    Some(planned_accent(palette.is_dark))
                 } else if model.show_deferred && summary.deferred_count > 0 {
                     Some(deferred_accent(palette.is_dark))
                 } else if summary.focus_count > 0 {
@@ -1706,9 +1960,18 @@ fn render_forecast_date_strip(
             }
 
             // Final tile: Future beyond strip — intentionally NOT a single-day drop target
-            let future_count = model.future_summary.visible_count(model.show_deferred);
+            let future_count = if model.options.show_planned {
+                model.future_summary.visible_count(model.show_deferred)
+            } else {
+                model
+                    .future_summary
+                    .visible_count(model.show_deferred)
+                    .saturating_sub(model.future_summary.planned_count)
+            };
             let future_dot = if model.future_summary.due_count > 0 {
                 Some(palette.text_muted)
+            } else if model.options.show_planned && model.future_summary.planned_count > 0 {
+                Some(planned_accent(palette.is_dark))
             } else if model.show_deferred && model.future_summary.deferred_count > 0 {
                 Some(deferred_accent(palette.is_dark))
             } else {
@@ -2004,12 +2267,29 @@ fn build_flat_timeline<'a>(
         );
     }
 
+    // 1b. Past planned section (`OPT-17`): soft cyan-blue, NEVER red overdue!
+    if include_overdue && model.options.show_planned && !model.past_planned_tasks.is_empty() {
+        push_section(
+            &mut items,
+            ForecastSectionKey::PastPlanned,
+            "过去计划".to_string(),
+            planned_accent(palette.is_dark),
+            false,
+            None,
+            &model.past_planned_tasks,
+            model.selected_task_id,
+        );
+    }
+
     // 2. Day-grouped & Future sections
     let mut by_day: BTreeMap<NaiveDate, Vec<&'a ForecastTaskRow>> = BTreeMap::new();
     let mut future_rows: Vec<&'a ForecastTaskRow> = Vec::new();
 
     for row in &model.scheduled_tasks {
         if !model.show_deferred && row.entry_kind == ForecastEntryKind::DeferredOnDate {
+            continue;
+        }
+        if !model.options.show_planned && row.entry_kind == ForecastEntryKind::PlannedOnDate {
             continue;
         }
         match model.filter {
@@ -3047,6 +3327,36 @@ fn render_entry_schedule_pills(
         );
     }
 
+    if row.entry_kind.is_planned_related() || row.has_planned {
+        let planned_text = if row.entry_kind == ForecastEntryKind::PastPlanned {
+            match &row.effective_planned_at {
+                Some(dt) => format!("计划 {}", format_compact_schedule(dt, "00:00", ref_year)),
+                None => "过去计划".to_string(),
+            }
+        } else {
+            match &row.effective_planned_at {
+                Some(dt) if dt.time_part() != "00:00" => format!("计划 {}", dt.time_part()),
+                _ => "计划".to_string(),
+            }
+        };
+        let color = planned_accent(palette.is_dark);
+        let bg = color.alpha(if selected {
+            0.18
+        } else if palette.is_dark {
+            0.20
+        } else {
+            0.10
+        });
+        clicked |= schedule_capsule_pill(
+            ui,
+            IconName::Calendar,
+            &planned_text,
+            color,
+            bg,
+            color.alpha(0.38),
+        );
+    }
+
     if row.entry_kind.is_due_related() {
         let (label, fg, bg, border) = match row.entry_kind {
             ForecastEntryKind::Overdue => {
@@ -3093,7 +3403,10 @@ fn render_entry_schedule_pills(
                     ),
                 }
             }
-            ForecastEntryKind::DeferredOnDate | ForecastEntryKind::TodayFocus => unreachable!(),
+            ForecastEntryKind::DeferredOnDate
+            | ForecastEntryKind::PastPlanned
+            | ForecastEntryKind::PlannedOnDate
+            | ForecastEntryKind::TodayFocus => unreachable!(),
         };
 
         clicked |= schedule_capsule_pill(ui, IconName::Calendar, &label, fg, bg, border);
@@ -3411,9 +3724,11 @@ mod tests {
             project_title: Some("Q4 冲刺".to_string()),
             tag_titles: vec!["办公室".to_string()],
             effective_due_at: due.map(|s| normalize_due_at(s).unwrap()),
+            effective_planned_at: None,
             effective_defer_at: defer.map(|s| normalize_defer_at(s).unwrap()),
             estimated_minutes: Some(30),
             entry_kind,
+            has_planned: entry_kind.is_planned_related(),
             schedule_date,
             lifecycle_status: TaskLifecycleStatus::Active,
             flagged: false,
@@ -3929,9 +4244,11 @@ mod tests {
             project_title: Some("日常核查".to_string()),
             tag_titles: vec!["紧急".to_string()],
             effective_due_at: Some(normalize_due_at("2026-12-04T00:01").unwrap()),
+            effective_planned_at: None,
             effective_defer_at: Some(normalize_defer_at("2026-12-04T00:00").unwrap()),
             estimated_minutes: Some(15),
             entry_kind: ForecastEntryKind::Overdue,
+            has_planned: false,
             schedule_date: today,
             lifecycle_status: TaskLifecycleStatus::Active,
             flagged: false,
@@ -4287,6 +4604,7 @@ mod tests {
             forecast_tag_id: None,
             forecast_tag_title: None,
             show_flagged: false,
+            show_planned: true,
             available_tags: vec![
                 super::ForecastTagOption {
                     id: tag_focus_id,
@@ -4406,6 +4724,7 @@ mod tests {
             forecast_tag_id: Some(focus_tag_id),
             forecast_tag_title: Some("今日重点".to_string()),
             show_flagged: true,
+            show_planned: true,
             available_tags: vec![super::ForecastTagOption {
                 id: focus_tag_id,
                 title: "今日重点".to_string(),
@@ -4656,6 +4975,7 @@ mod tests {
             forecast_tag_id: Some(tag_id),
             forecast_tag_title: Some("今日重点".to_string()),
             show_flagged: true,
+            show_planned: true,
             available_tags: vec![super::ForecastTagOption {
                 id: tag_id,
                 title: "今日重点".to_string(),

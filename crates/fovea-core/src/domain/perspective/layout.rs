@@ -29,6 +29,8 @@ snake_case_enum! {
         Tag => "tag", "按标签";
         /// Calendar buckets of the effective due date.
         Due => "due", "按截止日期";
+        /// Calendar buckets of the effective planned date (`OPT-17`).
+        Planned => "planned", "按计划日期";
         /// Calendar buckets of the effective defer date.
         Defer => "defer", "按推迟日期";
         /// Effectively flagged first, then unflagged.
@@ -48,6 +50,8 @@ snake_case_enum! {
         Manual => "manual", "手动顺序";
         /// Effective due date-time.
         Due => "due", "截止日期";
+        /// Effective planned date-time (`OPT-17`).
+        Planned => "planned", "计划日期";
         /// Effective defer date-time.
         Defer => "defer", "推迟日期";
         /// Title, case-insensitive, Unicode code-point order.
@@ -168,6 +172,7 @@ pub enum PerspectiveGroupKey {
     /// Tasks with no tags (tag grouping).
     Untagged,
     Due(DateBucket),
+    Planned(DateBucket),
     Defer(DateBucket),
     Flagged(bool),
     Status(TaskAvailability),
@@ -197,6 +202,9 @@ pub(super) fn sort_matches(
         PerspectiveSortBy::Manual => {}
         PerspectiveSortBy::Due => sort_by_key(indices, order, |i| {
             tasks[i].effective.effective_due_at.as_ref()
+        }),
+        PerspectiveSortBy::Planned => sort_by_key(indices, order, |i| {
+            tasks[i].effective.effective_planned_at.as_ref()
         }),
         PerspectiveSortBy::Defer => sort_by_key(indices, order, |i| {
             tasks[i].effective.effective_defer_at.as_ref()
@@ -342,6 +350,15 @@ pub(super) fn group_matches(
                 let key = PerspectiveGroupKey::Due(DateBucket::classify(date, today));
                 collector.add(key, view, None, index);
             }
+            PerspectiveGroupBy::Planned => {
+                let date = view
+                    .effective
+                    .effective_planned_at
+                    .as_ref()
+                    .map(floating_date);
+                let key = PerspectiveGroupKey::Planned(DateBucket::classify(date, today));
+                collector.add(key, view, None, index);
+            }
             PerspectiveGroupBy::Defer => {
                 let date = view
                     .effective
@@ -395,7 +412,9 @@ fn group_rank(key: &PerspectiveGroupKey, tag: Option<&Tag>, index: usize) -> Gro
             rank.id = Some(*id);
         }
         PerspectiveGroupKey::Untagged => rank.tier = 1,
-        PerspectiveGroupKey::Due(bucket) | PerspectiveGroupKey::Defer(bucket) => {
+        PerspectiveGroupKey::Due(bucket)
+        | PerspectiveGroupKey::Planned(bucket)
+        | PerspectiveGroupKey::Defer(bucket) => {
             rank.tier = *bucket as u8;
         }
         PerspectiveGroupKey::Flagged(flagged) => rank.tier = u8::from(!flagged),
@@ -426,8 +445,11 @@ fn group_title(key: &PerspectiveGroupKey, view: &TaskItemView, tag: Option<&Tag>
         }
         PerspectiveGroupKey::Untagged => "无标签",
         PerspectiveGroupKey::Due(DateBucket::NoDate) => "无截止日期",
+        PerspectiveGroupKey::Planned(DateBucket::NoDate) => "无计划日期",
         PerspectiveGroupKey::Defer(DateBucket::NoDate) => "无推迟日期",
-        PerspectiveGroupKey::Due(bucket) | PerspectiveGroupKey::Defer(bucket) => bucket.label_zh(),
+        PerspectiveGroupKey::Due(bucket)
+        | PerspectiveGroupKey::Planned(bucket)
+        | PerspectiveGroupKey::Defer(bucket) => bucket.label_zh(),
         PerspectiveGroupKey::Flagged(true) => "已标注",
         PerspectiveGroupKey::Flagged(false) => "未标注",
         PerspectiveGroupKey::Status(availability) => availability_label_zh(*availability),

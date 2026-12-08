@@ -2814,12 +2814,20 @@ fn render_tag_picker_popover(
                 let tag = &summary.tag;
                 let attached = item.tags.iter().any(|t| t.id == tag.id);
                 let is_on_hold = tag.status == fovea_core::TagStatus::OnHold;
+                let exclusive_badge =
+                    crate::tag_inspector::tag_summary_exclusive_badge(tag, all_tags, attached);
                 let row_aria = format!("选择标签：{}", tag.title);
+                let aria_val = match (attached, exclusive_badge) {
+                    (true, Some(_)) => "已贴上（互斥单选）",
+                    (false, Some(_)) => "未贴上（互斥单选）",
+                    (true, None) => "已贴上",
+                    (false, None) => "未贴上",
+                };
                 let resp = ui.key(("tag_pick", tag.id), |ui| {
                     focusable_button_canvas(ui, Sizing::FILL, 26, &[Key::Space, Key::Enter])
                         .aria_role(Role::Button)
                         .aria_label(&row_aria)
-                        .aria_value(if attached { "已贴上" } else { "未贴上" })
+                        .aria_value(aria_val)
                         .rounded(5)
                         .paint(|p| {
                             let (raw_w, raw_h) = p.size();
@@ -2876,15 +2884,30 @@ fn render_tag_picker_popover(
                                 palette.text_primary,
                             );
 
+                            let mut right_edge = w - 8.0;
                             if is_on_hold {
                                 let hold_label = tag_status_label(tag.status);
                                 let hold_font = Font::ui(10.0);
                                 let hw = p.measure(hold_font, hold_label);
+                                right_edge = (right_edge - hw).max(120.0);
                                 p.text(
                                     hold_font,
-                                    ((w - hw - 8.0).max(120.0), (h - 12.0) / 2.0),
+                                    (right_edge, (h - 12.0) / 2.0),
                                     hold_label,
                                     palette.status_on_hold,
+                                );
+                                right_edge -= 6.0;
+                            }
+                            if let Some(radio) = exclusive_badge {
+                                let ex_label = format!("{radio} 单选");
+                                let ex_font = Font::ui(10.0);
+                                let ew = p.measure(ex_font, &ex_label);
+                                let ex_x = (right_edge - ew).max(110.0);
+                                p.text(
+                                    ex_font,
+                                    (ex_x, (h - 12.0) / 2.0),
+                                    &ex_label,
+                                    crate::theme::COLOR_TAGS,
                                 );
                             }
                         })

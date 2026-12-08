@@ -267,6 +267,8 @@ cpui::actions! {
         Undo = "undo",
         /// Redo the most recently undone workspace mutation (`Ctrl+Y` / `Ctrl+Shift+Z` / `⇧⌘Z`).
         Redo = "redo",
+        /// Duplicate the selected task(s) or focused project / template (`Ctrl+D` / `⌘D`, `OPT-18`).
+        Duplicate = "duplicate",
         /// Immediately clean up recently completed/dropped grace-buffered items (`Ctrl+K` / `⌘K`).
         CleanUp = "clean-up",
         /// Toggle completion of the selected task (`Ctrl+Shift+K` / `⇧⌘K`).
@@ -297,6 +299,8 @@ cpui::actions! {
         ExportData = "export-data",
         /// Ask which JSON export to import and merge (`Ctrl+Shift+I` / `⇧⌘I`).
         ImportData = "import-data",
+        /// Open the structured Markdown / TaskPaper outline batch import modal (`Ctrl+Shift+V` / `⇧⌘V`, `OPT-21`).
+        ImportStructuredOutline = "import-structured-outline",
         /// Show or hide the keyboard shortcut reference (`F1` / `Ctrl+/` / `⌘/`).
         ShowShortcuts = "show-shortcuts",
         /// Open or close the topbar Preferences panel (`Ctrl+,` / `⌘,`).
@@ -594,6 +598,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
     ),
     ShortcutSpec::command(
         ShortcutGroup::Task,
+        AppCommand::Duplicate,
+        &["mod-d"],
+        "复制选中的任务或项目副本（搁置模板自动实例化为活跃项目）",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Task,
         AppCommand::CleanUp,
         &["mod-k"],
         "立即清理已完成/已放弃的缓冲项",
@@ -724,6 +734,12 @@ pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
         AppCommand::ImportData,
         &["mod-shift-i"],
         "从 JSON 文件导入并合并…",
+    ),
+    ShortcutSpec::command(
+        ShortcutGroup::Data,
+        AppCommand::ImportStructuredOutline,
+        &["mod-shift-v"],
+        "批量粘贴导入大纲清单（Markdown / TaskPaper）…",
     ),
     // 通用按键
     ShortcutSpec::fixed(
@@ -974,6 +990,11 @@ mod tests {
             ),
             (AppCommand::ExportData, vec![Shortcut::command('e').shift()]),
             (AppCommand::ImportData, vec![Shortcut::command('i').shift()]),
+            (
+                AppCommand::ImportStructuredOutline,
+                vec![Shortcut::command('v').shift()],
+            ),
+            (AppCommand::Duplicate, vec![Shortcut::command('d')]),
             (
                 AppCommand::ShowShortcuts,
                 vec![Shortcut::new(Key::F1), Shortcut::command('/')],
