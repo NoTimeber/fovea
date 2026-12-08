@@ -11,6 +11,7 @@ pub mod forecast;
 mod helpers;
 pub mod migrations;
 pub mod notifications;
+mod outline_import;
 pub mod perspectives;
 pub mod projects;
 pub mod search;
@@ -45,6 +46,7 @@ pub use clone_convert::{
 pub use folders::{CreateFolderInput, UpdateFolderInput};
 pub use helpers::MAX_HIERARCHY_DEPTH;
 pub use notifications::{SETTING_NOTIFIED_DUE_FINGERPRINTS, SETTING_SNOOZED_DUE_NOTIFICATIONS};
+pub use outline_import::*;
 pub use perspectives::{CreatePerspectiveInput, MAX_PERSPECTIVE_KEY_CHARS, UpdatePerspectiveInput};
 pub use projects::{
     CreateProjectInput, DEFAULT_REVIEW_INTERVAL_DAYS, MAX_REVIEW_INTERVAL_DAYS,
