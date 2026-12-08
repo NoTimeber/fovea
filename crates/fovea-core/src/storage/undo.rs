@@ -226,6 +226,69 @@ impl SortOrderSnapshot {
     }
 }
 
+/// Complete lossless undo/redo snapshot for duplicating a task or action-group subtree (`OPT-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateTaskUndoSnapshot {
+    /// Original source task ID that was duplicated (used as focus target on Undo).
+    pub source_task_id: Uuid,
+    /// Full snapshot of the newly duplicated root task, all cloned descendants, and their `task_tags`.
+    pub duplicated_subtree: TaskSubtreeSnapshot,
+    /// Optional sibling order captured before duplication (populated only if fractional key
+    /// tie-rebalancing ran).
+    #[serde(default)]
+    pub sibling_order_before: Option<SortOrderSnapshot>,
+    /// Optional sibling order captured after duplication (populated only if fractional key
+    /// tie-rebalancing ran).
+    #[serde(default)]
+    pub sibling_order_after: Option<SortOrderSnapshot>,
+}
+
+/// Complete lossless undo/redo snapshot for duplicating a project or instantiating a template
+/// project (`OPT-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DuplicateProjectUndoSnapshot {
+    /// Original source project ID that was duplicated (used as focus target on Undo).
+    pub source_project_id: Uuid,
+    /// Full snapshot of the newly created project and every cloned task + `task_tags`.
+    pub duplicated_project: ProjectSubtreeSnapshot,
+    /// Optional sibling project order captured before duplication (only if tie-rebalancing ran).
+    #[serde(default)]
+    pub sibling_order_before: Option<SortOrderSnapshot>,
+    /// Optional sibling project order captured after duplication (only if tie-rebalancing ran).
+    #[serde(default)]
+    pub sibling_order_after: Option<SortOrderSnapshot>,
+}
+
+/// Complete lossless undo/redo snapshot for converting a task / action group into a project
+/// (`OPT-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertTaskToProjectUndoSnapshot {
+    /// Complete pre-conversion source task subtree (source root task + all descendants + exact
+    /// original `task_tags` and `sort_key`s).
+    pub before_task_subtree: TaskSubtreeSnapshot,
+    /// Newly created project promoted from the source task.
+    pub created_project: Project,
+    /// Post-conversion snapshots of all migrated descendant tasks in topological parent-before-child
+    /// order.
+    #[serde(default)]
+    pub after_migrated_tasks: Vec<TaskUndoSnapshot>,
+}
+
+/// Complete lossless undo/redo snapshot for converting a project into an action-group task
+/// (`OPT-19`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConvertProjectToTaskUndoSnapshot {
+    /// Complete pre-conversion source project and all of its tasks + `task_tags`.
+    pub before_project_subtree: ProjectSubtreeSnapshot,
+    /// Complete post-conversion action-group task subtree (newly created parent wrapper task + all
+    /// migrated tasks in topological order).
+    pub after_action_group_subtree: TaskSubtreeSnapshot,
+}
+
 // ---------------------------------------------------------------------------
 // Storage implementation
 // ---------------------------------------------------------------------------
@@ -1185,234 +1248,267 @@ impl Storage {
             return Ok(0);
         }
         let tx = self.conn.transaction()?;
-        let mut updated = 0usize;
-
-        match snapshot {
-            SortOrderSnapshot::Tasks(entries) => {
-                let mut moved_task_ids = Vec::new();
-                for entry in entries {
-                    if entry.parent_task_id == Some(entry.id) {
-                        return Err(CoreError::Validation(
-                            "task cannot be its own parent".to_string(),
-                        ));
-                    }
-                    let current: Option<(Option<String>, Option<String>, String, String)> = tx
-                        .query_row(
-                            "SELECT project_id, parent_task_id, sort_key, modified_at
-                             FROM tasks
-                             WHERE id = ?1 AND deleted_at IS NULL",
-                            [entry.id.to_string()],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-                        )
-                        .optional()?;
-                    let Some((cur_proj_s, cur_parent_s, cur_key, cur_mod_s)) = current else {
-                        continue;
-                    };
-                    let cur_proj = parse_opt_uuid_col(cur_proj_s, "tasks.project_id")?;
-                    let cur_parent = parse_opt_uuid_col(cur_parent_s, "tasks.parent_task_id")?;
-                    if cur_proj == entry.project_id
-                        && cur_parent == entry.parent_task_id
-                        && cur_key == entry.sort_key
-                    {
-                        continue;
-                    }
-                    if let Some(pid) = entry.project_id
-                        && !query_active_entity_exists(&tx, "projects", pid)?
-                    {
-                        return Err(CoreError::NotFound(format!("project '{pid}'")));
-                    }
-                    if let Some(parent_id) = entry.parent_task_id
-                        && !query_active_entity_exists(&tx, "tasks", parent_id)?
-                    {
-                        return Err(CoreError::NotFound(format!("task '{parent_id}'")));
-                    }
-                    let next_ts =
-                        parse_utc_col(cur_mod_s, "tasks.modified_at")?.advance_monotonically();
-                    let proj_str = entry.project_id.map(|id| id.to_string());
-                    let parent_str = entry.parent_task_id.map(|id| id.to_string());
-                    tx.execute(
-                        "UPDATE tasks
-                         SET project_id = ?1, parent_task_id = ?2, sort_key = ?3, modified_at = ?4
-                         WHERE id = ?5",
-                        (
-                            proj_str.as_deref(),
-                            parent_str.as_deref(),
-                            &entry.sort_key,
-                            next_ts.as_str(),
-                            entry.id.to_string(),
-                        ),
-                    )?;
-                    if cur_proj != entry.project_id || cur_parent != entry.parent_task_id {
-                        moved_task_ids.push(entry.id);
-                    }
-                    updated += 1;
-                }
-                if !moved_task_ids.is_empty() {
-                    clear_task_notification_state(&tx, &moved_task_ids)?;
-                }
-            }
-            SortOrderSnapshot::Projects(entries) => {
-                for entry in entries {
-                    let current: Option<(Option<String>, String, String)> = tx
-                        .query_row(
-                            "SELECT folder_id, sort_key, modified_at
-                             FROM projects
-                             WHERE id = ?1 AND deleted_at IS NULL",
-                            [entry.id.to_string()],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?;
-                    let Some((cur_folder_s, cur_key, cur_mod_s)) = current else {
-                        continue;
-                    };
-                    let cur_folder = parse_opt_uuid_col(cur_folder_s, "projects.folder_id")?;
-                    if cur_folder == entry.folder_id && cur_key == entry.sort_key {
-                        continue;
-                    }
-                    if let Some(fid) = entry.folder_id
-                        && !query_active_entity_exists(&tx, "folders", fid)?
-                    {
-                        return Err(CoreError::NotFound(format!("folder '{fid}'")));
-                    }
-                    let next_ts =
-                        parse_utc_col(cur_mod_s, "projects.modified_at")?.advance_monotonically();
-                    let folder_str = entry.folder_id.map(|id| id.to_string());
-                    tx.execute(
-                        "UPDATE projects
-                         SET folder_id = ?1, sort_key = ?2, modified_at = ?3
-                         WHERE id = ?4",
-                        (
-                            folder_str.as_deref(),
-                            &entry.sort_key,
-                            next_ts.as_str(),
-                            entry.id.to_string(),
-                        ),
-                    )?;
-                    updated += 1;
-                }
-            }
-            SortOrderSnapshot::Folders(entries) => {
-                for entry in entries {
-                    if entry.parent_folder_id == Some(entry.id) {
-                        return Err(CoreError::Validation(
-                            "folder cannot be its own parent".to_string(),
-                        ));
-                    }
-                    let current: Option<(Option<String>, String, String)> = tx
-                        .query_row(
-                            "SELECT parent_folder_id, sort_key, modified_at
-                             FROM folders
-                             WHERE id = ?1 AND deleted_at IS NULL",
-                            [entry.id.to_string()],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?;
-                    let Some((cur_parent_s, cur_key, cur_mod_s)) = current else {
-                        continue;
-                    };
-                    let cur_parent = parse_opt_uuid_col(cur_parent_s, "folders.parent_folder_id")?;
-                    if cur_parent == entry.parent_folder_id && cur_key == entry.sort_key {
-                        continue;
-                    }
-                    if let Some(pid) = entry.parent_folder_id
-                        && !query_active_entity_exists(&tx, "folders", pid)?
-                    {
-                        return Err(CoreError::NotFound(format!("folder '{pid}'")));
-                    }
-                    let next_ts =
-                        parse_utc_col(cur_mod_s, "folders.modified_at")?.advance_monotonically();
-                    let parent_str = entry.parent_folder_id.map(|id| id.to_string());
-                    tx.execute(
-                        "UPDATE folders
-                         SET parent_folder_id = ?1, sort_key = ?2, modified_at = ?3
-                         WHERE id = ?4",
-                        (
-                            parent_str.as_deref(),
-                            &entry.sort_key,
-                            next_ts.as_str(),
-                            entry.id.to_string(),
-                        ),
-                    )?;
-                    updated += 1;
-                }
-            }
-            SortOrderSnapshot::Tags(entries) => {
-                for entry in entries {
-                    if entry.parent_tag_id == Some(entry.id) {
-                        return Err(CoreError::Validation(
-                            "tag cannot be its own parent".to_string(),
-                        ));
-                    }
-                    let current: Option<(Option<String>, String, String)> = tx
-                        .query_row(
-                            "SELECT parent_tag_id, sort_key, modified_at
-                             FROM tags
-                             WHERE id = ?1 AND deleted_at IS NULL",
-                            [entry.id.to_string()],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                        )
-                        .optional()?;
-                    let Some((cur_parent_s, cur_key, cur_mod_s)) = current else {
-                        continue;
-                    };
-                    let cur_parent = parse_opt_uuid_col(cur_parent_s, "tags.parent_tag_id")?;
-                    if cur_parent == entry.parent_tag_id && cur_key == entry.sort_key {
-                        continue;
-                    }
-                    if let Some(pid) = entry.parent_tag_id
-                        && !query_active_entity_exists(&tx, "tags", pid)?
-                    {
-                        return Err(CoreError::NotFound(format!("tag '{pid}'")));
-                    }
-                    let next_ts =
-                        parse_utc_col(cur_mod_s, "tags.modified_at")?.advance_monotonically();
-                    let parent_str = entry.parent_tag_id.map(|id| id.to_string());
-                    tx.execute(
-                        "UPDATE tags
-                         SET parent_tag_id = ?1, sort_key = ?2, modified_at = ?3
-                         WHERE id = ?4",
-                        (
-                            parent_str.as_deref(),
-                            &entry.sort_key,
-                            next_ts.as_str(),
-                            entry.id.to_string(),
-                        ),
-                    )?;
-                    updated += 1;
-                }
-            }
-            SortOrderSnapshot::Perspectives(entries) => {
-                for entry in entries {
-                    let current: Option<(String, String)> = tx
-                        .query_row(
-                            "SELECT sort_key, modified_at
-                             FROM perspectives
-                             WHERE id = ?1 AND deleted_at IS NULL",
-                            [entry.id.to_string()],
-                            |row| Ok((row.get(0)?, row.get(1)?)),
-                        )
-                        .optional()?;
-                    let Some((cur_key, cur_mod_s)) = current else {
-                        continue;
-                    };
-                    if cur_key == entry.sort_key {
-                        continue;
-                    }
-                    let next_ts = parse_utc_col(cur_mod_s, "perspectives.modified_at")?
-                        .advance_monotonically();
-                    tx.execute(
-                        "UPDATE perspectives
-                         SET sort_key = ?1, modified_at = ?2
-                         WHERE id = ?3",
-                        (&entry.sort_key, next_ts.as_str(), entry.id.to_string()),
-                    )?;
-                    updated += 1;
-                }
-            }
-        }
-
+        let updated = restore_sort_order_snapshot_in_tx(&tx, snapshot)?;
         tx.commit()?;
         Ok(updated)
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. Duplicate & Convert atomic Undo / Redo (`OPT-18`, `OPT-19`)
+    // -----------------------------------------------------------------------
+
+    /// Transactionally and idempotently undoes [`Storage::duplicate_task_subtree`] by
+    /// soft-deleting the entire duplicated subtree (and its `task_tags`) and restoring any
+    /// tie-rebalanced sibling `sort_key`s.
+    pub fn undo_duplicate_task(&mut self, snapshot: &DuplicateTaskUndoSnapshot) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        let ids: Vec<Uuid> = snapshot
+            .duplicated_subtree
+            .tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        soft_delete_tasks_by_ids_in_tx(&tx, &ids)?;
+        if let Some(before_order) = &snapshot.sibling_order_before {
+            let _ = restore_sort_order_snapshot_in_tx(&tx, before_order)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Transactionally and idempotently redoes [`Storage::duplicate_task_subtree`] by
+    /// resurrecting the duplicated subtree (preserving original duplicate UUIDs, `sort_key`s, and
+    /// `task_tags`) and reapplying any tie-rebalanced sibling `sort_key`s.
+    pub fn redo_duplicate_task(
+        &mut self,
+        snapshot: &DuplicateTaskUndoSnapshot,
+    ) -> CoreResult<Task> {
+        if snapshot.duplicated_subtree.tasks.is_empty() {
+            return Err(CoreError::Validation(
+                "duplicate task snapshot must contain at least one task".to_string(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        if let Some(after_order) = &snapshot.sibling_order_after {
+            let _ = restore_sort_order_snapshot_in_tx(&tx, after_order)?;
+        }
+        let restoring_ids: HashSet<Uuid> = snapshot
+            .duplicated_subtree
+            .tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        let mut root_task: Option<Task> = None;
+        let mut affected_ids = Vec::with_capacity(snapshot.duplicated_subtree.tasks.len());
+        for item in &snapshot.duplicated_subtree.tasks {
+            let restored = restore_task_snapshot_in_tx(&tx, item, &restoring_ids, None)?;
+            affected_ids.push(restored.id);
+            if restored.id == snapshot.duplicated_subtree.root_task_id {
+                root_task = Some(restored);
+            }
+        }
+        clear_task_notification_state(&tx, &affected_ids)?;
+        tx.commit()?;
+        root_task.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "duplicate task snapshot missing root task '{}'",
+                snapshot.duplicated_subtree.root_task_id
+            ))
+        })
+    }
+
+    /// Transactionally and idempotently undoes [`Storage::duplicate_project`] by soft-deleting
+    /// the duplicated project, all cloned tasks (and their `task_tags`), and restoring any
+    /// tie-rebalanced sibling project `sort_key`s.
+    pub fn undo_duplicate_project(
+        &mut self,
+        snapshot: &DuplicateProjectUndoSnapshot,
+    ) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        let task_ids: Vec<Uuid> = snapshot
+            .duplicated_project
+            .tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        soft_delete_project_and_tasks_in_tx(
+            &tx,
+            snapshot.duplicated_project.project.id,
+            &task_ids,
+        )?;
+        if let Some(before_order) = &snapshot.sibling_order_before {
+            let _ = restore_sort_order_snapshot_in_tx(&tx, before_order)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Transactionally and idempotently redoes [`Storage::duplicate_project`] by resurrecting the
+    /// duplicated project and all of its cloned tasks + `task_tags` with their exact original IDs.
+    pub fn redo_duplicate_project(
+        &mut self,
+        snapshot: &DuplicateProjectUndoSnapshot,
+    ) -> CoreResult<Project> {
+        let tx = self.conn.transaction()?;
+        if let Some(after_order) = &snapshot.sibling_order_after {
+            let _ = restore_sort_order_snapshot_in_tx(&tx, after_order)?;
+        }
+        let restored_project =
+            restore_project_row_in_tx(&tx, &snapshot.duplicated_project.project, &HashSet::new())?;
+        let restoring_task_ids: HashSet<Uuid> = snapshot
+            .duplicated_project
+            .tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        let mut affected_ids = Vec::with_capacity(snapshot.duplicated_project.tasks.len());
+        for task_snap in &snapshot.duplicated_project.tasks {
+            let restored = restore_task_snapshot_in_tx(&tx, task_snap, &restoring_task_ids, None)?;
+            affected_ids.push(restored.id);
+        }
+        clear_task_notification_state(&tx, &affected_ids)?;
+        tx.commit()?;
+        Ok(restored_project)
+    }
+
+    /// Transactionally and idempotently undoes [`Storage::convert_task_to_project`]: resurrects
+    /// the original source task (with its exact original ID, tags, and `sort_key`), restores all
+    /// migrated descendants back to their pre-conversion `project_id`, `parent_task_id`, and
+    /// `sort_key`, and soft-deletes the created project.
+    pub fn undo_convert_task_to_project(
+        &mut self,
+        snapshot: &ConvertTaskToProjectUndoSnapshot,
+    ) -> CoreResult<Task> {
+        if snapshot.before_task_subtree.tasks.is_empty() {
+            return Err(CoreError::Validation(
+                "convert task-to-project snapshot missing source task".to_string(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        let restoring_ids: HashSet<Uuid> = snapshot
+            .before_task_subtree
+            .tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        let mut root_task: Option<Task> = None;
+        let mut affected_ids = Vec::with_capacity(snapshot.before_task_subtree.tasks.len());
+        for item in &snapshot.before_task_subtree.tasks {
+            let restored = restore_task_snapshot_in_tx(&tx, item, &restoring_ids, None)?;
+            affected_ids.push(restored.id);
+            if restored.id == snapshot.before_task_subtree.root_task_id {
+                root_task = Some(restored);
+            }
+        }
+        soft_delete_project_row_only_in_tx(&tx, snapshot.created_project.id)?;
+        clear_task_notification_state(&tx, &affected_ids)?;
+        tx.commit()?;
+        root_task.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "convert task-to-project snapshot missing root task '{}'",
+                snapshot.before_task_subtree.root_task_id
+            ))
+        })
+    }
+
+    /// Transactionally and idempotently redoes [`Storage::convert_task_to_project`]: resurrects
+    /// the created project, re-migrates all descendant tasks into it (promoting direct children to
+    /// top-level), and soft-deletes the source task and its own `task_tags`.
+    pub fn redo_convert_task_to_project(
+        &mut self,
+        snapshot: &ConvertTaskToProjectUndoSnapshot,
+    ) -> CoreResult<Project> {
+        let tx = self.conn.transaction()?;
+        // Resurrect the target project first so `restore_task_snapshot_in_tx` sees it as active.
+        let restored_project =
+            restore_project_row_in_tx(&tx, &snapshot.created_project, &HashSet::new())?;
+        let restoring_task_ids: HashSet<Uuid> = snapshot
+            .after_migrated_tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        let mut affected_ids = Vec::with_capacity(1 + snapshot.after_migrated_tasks.len());
+        affected_ids.push(snapshot.before_task_subtree.root_task_id);
+        for task_snap in &snapshot.after_migrated_tasks {
+            let restored = restore_task_snapshot_in_tx(&tx, task_snap, &restoring_task_ids, None)?;
+            affected_ids.push(restored.id);
+        }
+        soft_delete_tasks_by_ids_in_tx(&tx, &[snapshot.before_task_subtree.root_task_id])?;
+        clear_task_notification_state(&tx, &affected_ids)?;
+        tx.commit()?;
+        Ok(restored_project)
+    }
+
+    /// Transactionally and idempotently undoes [`Storage::convert_project_to_action_group`]:
+    /// resurrects the original source project (with exact ID, folder, `sort_key`, `auto_complete`,
+    /// review settings, and type), restores every task back into the project with its original
+    /// `parent_task_id`, `sort_key`, and tags, and soft-deletes the created wrapper task.
+    pub fn undo_convert_project_to_action_group(
+        &mut self,
+        snapshot: &ConvertProjectToTaskUndoSnapshot,
+    ) -> CoreResult<Project> {
+        let tx = self.conn.transaction()?;
+        // Resurrect the source project first so restored tasks retain `project_id = Some(source)`.
+        let restored_project = restore_project_row_in_tx(
+            &tx,
+            &snapshot.before_project_subtree.project,
+            &HashSet::new(),
+        )?;
+        let restoring_task_ids: HashSet<Uuid> = snapshot
+            .before_project_subtree
+            .tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        let mut affected_ids = Vec::with_capacity(1 + snapshot.before_project_subtree.tasks.len());
+        affected_ids.push(snapshot.after_action_group_subtree.root_task_id);
+        for task_snap in &snapshot.before_project_subtree.tasks {
+            let restored = restore_task_snapshot_in_tx(&tx, task_snap, &restoring_task_ids, None)?;
+            affected_ids.push(restored.id);
+        }
+        soft_delete_tasks_by_ids_in_tx(&tx, &[snapshot.after_action_group_subtree.root_task_id])?;
+        clear_task_notification_state(&tx, &affected_ids)?;
+        tx.commit()?;
+        Ok(restored_project)
+    }
+
+    /// Transactionally and idempotently redoes [`Storage::convert_project_to_action_group`]:
+    /// resurrects the wrapper action-group task and moves all migrated tasks back under it in the
+    /// target project (or Inbox), then soft-deletes the source project row.
+    pub fn redo_convert_project_to_action_group(
+        &mut self,
+        snapshot: &ConvertProjectToTaskUndoSnapshot,
+    ) -> CoreResult<Task> {
+        if snapshot.after_action_group_subtree.tasks.is_empty() {
+            return Err(CoreError::Validation(
+                "convert project-to-task snapshot missing action group task".to_string(),
+            ));
+        }
+        let tx = self.conn.transaction()?;
+        let restoring_ids: HashSet<Uuid> = snapshot
+            .after_action_group_subtree
+            .tasks
+            .iter()
+            .map(|t| t.task.id)
+            .collect();
+        let mut root_task: Option<Task> = None;
+        let mut affected_ids = Vec::with_capacity(snapshot.after_action_group_subtree.tasks.len());
+        for item in &snapshot.after_action_group_subtree.tasks {
+            let restored = restore_task_snapshot_in_tx(&tx, item, &restoring_ids, None)?;
+            affected_ids.push(restored.id);
+            if restored.id == snapshot.after_action_group_subtree.root_task_id {
+                root_task = Some(restored);
+            }
+        }
+        soft_delete_project_row_only_in_tx(&tx, snapshot.before_project_subtree.project.id)?;
+        clear_task_notification_state(&tx, &affected_ids)?;
+        tx.commit()?;
+        root_task.ok_or_else(|| {
+            CoreError::Validation(format!(
+                "convert project-to-task snapshot missing action group root task '{}'",
+                snapshot.after_action_group_subtree.root_task_id
+            ))
+        })
     }
 }
 
@@ -1420,7 +1516,286 @@ impl Storage {
 // Internal transactional helpers
 // ---------------------------------------------------------------------------
 
-fn load_task_undo_snapshot(conn: &Connection, id: Uuid) -> CoreResult<Option<TaskUndoSnapshot>> {
+fn restore_sort_order_snapshot_in_tx(
+    tx: &Transaction<'_>,
+    snapshot: &SortOrderSnapshot,
+) -> CoreResult<usize> {
+    if snapshot.is_empty() {
+        return Ok(0);
+    }
+    let mut updated = 0usize;
+
+    match snapshot {
+        SortOrderSnapshot::Tasks(entries) => {
+            let mut moved_task_ids = Vec::new();
+            for entry in entries {
+                if entry.parent_task_id == Some(entry.id) {
+                    return Err(CoreError::Validation(
+                        "task cannot be its own parent".to_string(),
+                    ));
+                }
+                let current: Option<(Option<String>, Option<String>, String, String)> = tx
+                    .query_row(
+                        "SELECT project_id, parent_task_id, sort_key, modified_at
+                         FROM tasks
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        [entry.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    )
+                    .optional()?;
+                let Some((cur_proj_s, cur_parent_s, cur_key, cur_mod_s)) = current else {
+                    continue;
+                };
+                let cur_proj = parse_opt_uuid_col(cur_proj_s, "tasks.project_id")?;
+                let cur_parent = parse_opt_uuid_col(cur_parent_s, "tasks.parent_task_id")?;
+                if cur_proj == entry.project_id
+                    && cur_parent == entry.parent_task_id
+                    && cur_key == entry.sort_key
+                {
+                    continue;
+                }
+                if let Some(pid) = entry.project_id
+                    && !query_active_entity_exists(tx, "projects", pid)?
+                {
+                    return Err(CoreError::NotFound(format!("project '{pid}'")));
+                }
+                if let Some(parent_id) = entry.parent_task_id
+                    && !query_active_entity_exists(tx, "tasks", parent_id)?
+                {
+                    return Err(CoreError::NotFound(format!("task '{parent_id}'")));
+                }
+                let next_ts =
+                    parse_utc_col(cur_mod_s, "tasks.modified_at")?.advance_monotonically();
+                let proj_str = entry.project_id.map(|id| id.to_string());
+                let parent_str = entry.parent_task_id.map(|id| id.to_string());
+                tx.execute(
+                    "UPDATE tasks
+                     SET project_id = ?1, parent_task_id = ?2, sort_key = ?3, modified_at = ?4
+                     WHERE id = ?5",
+                    (
+                        proj_str.as_deref(),
+                        parent_str.as_deref(),
+                        &entry.sort_key,
+                        next_ts.as_str(),
+                        entry.id.to_string(),
+                    ),
+                )?;
+                if cur_proj != entry.project_id || cur_parent != entry.parent_task_id {
+                    moved_task_ids.push(entry.id);
+                }
+                updated += 1;
+            }
+            if !moved_task_ids.is_empty() {
+                clear_task_notification_state(tx, &moved_task_ids)?;
+            }
+        }
+        SortOrderSnapshot::Projects(entries) => {
+            for entry in entries {
+                let current: Option<(Option<String>, String, String)> = tx
+                    .query_row(
+                        "SELECT folder_id, sort_key, modified_at
+                         FROM projects
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        [entry.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((cur_folder_s, cur_key, cur_mod_s)) = current else {
+                    continue;
+                };
+                let cur_folder = parse_opt_uuid_col(cur_folder_s, "projects.folder_id")?;
+                if cur_folder == entry.folder_id && cur_key == entry.sort_key {
+                    continue;
+                }
+                if let Some(fid) = entry.folder_id
+                    && !query_active_entity_exists(tx, "folders", fid)?
+                {
+                    return Err(CoreError::NotFound(format!("folder '{fid}'")));
+                }
+                let next_ts =
+                    parse_utc_col(cur_mod_s, "projects.modified_at")?.advance_monotonically();
+                let folder_str = entry.folder_id.map(|id| id.to_string());
+                tx.execute(
+                    "UPDATE projects
+                     SET folder_id = ?1, sort_key = ?2, modified_at = ?3
+                     WHERE id = ?4",
+                    (
+                        folder_str.as_deref(),
+                        &entry.sort_key,
+                        next_ts.as_str(),
+                        entry.id.to_string(),
+                    ),
+                )?;
+                updated += 1;
+            }
+        }
+        SortOrderSnapshot::Folders(entries) => {
+            for entry in entries {
+                if entry.parent_folder_id == Some(entry.id) {
+                    return Err(CoreError::Validation(
+                        "folder cannot be its own parent".to_string(),
+                    ));
+                }
+                let current: Option<(Option<String>, String, String)> = tx
+                    .query_row(
+                        "SELECT parent_folder_id, sort_key, modified_at
+                         FROM folders
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        [entry.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((cur_parent_s, cur_key, cur_mod_s)) = current else {
+                    continue;
+                };
+                let cur_parent = parse_opt_uuid_col(cur_parent_s, "folders.parent_folder_id")?;
+                if cur_parent == entry.parent_folder_id && cur_key == entry.sort_key {
+                    continue;
+                }
+                if let Some(pid) = entry.parent_folder_id
+                    && !query_active_entity_exists(tx, "folders", pid)?
+                {
+                    return Err(CoreError::NotFound(format!("folder '{pid}'")));
+                }
+                let next_ts =
+                    parse_utc_col(cur_mod_s, "folders.modified_at")?.advance_monotonically();
+                let parent_str = entry.parent_folder_id.map(|id| id.to_string());
+                tx.execute(
+                    "UPDATE folders
+                     SET parent_folder_id = ?1, sort_key = ?2, modified_at = ?3
+                     WHERE id = ?4",
+                    (
+                        parent_str.as_deref(),
+                        &entry.sort_key,
+                        next_ts.as_str(),
+                        entry.id.to_string(),
+                    ),
+                )?;
+                updated += 1;
+            }
+        }
+        SortOrderSnapshot::Tags(entries) => {
+            for entry in entries {
+                if entry.parent_tag_id == Some(entry.id) {
+                    return Err(CoreError::Validation(
+                        "tag cannot be its own parent".to_string(),
+                    ));
+                }
+                let current: Option<(Option<String>, String, String)> = tx
+                    .query_row(
+                        "SELECT parent_tag_id, sort_key, modified_at
+                         FROM tags
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        [entry.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((cur_parent_s, cur_key, cur_mod_s)) = current else {
+                    continue;
+                };
+                let cur_parent = parse_opt_uuid_col(cur_parent_s, "tags.parent_tag_id")?;
+                if cur_parent == entry.parent_tag_id && cur_key == entry.sort_key {
+                    continue;
+                }
+                if let Some(pid) = entry.parent_tag_id
+                    && !query_active_entity_exists(tx, "tags", pid)?
+                {
+                    return Err(CoreError::NotFound(format!("tag '{pid}'")));
+                }
+                let next_ts = parse_utc_col(cur_mod_s, "tags.modified_at")?.advance_monotonically();
+                let parent_str = entry.parent_tag_id.map(|id| id.to_string());
+                tx.execute(
+                    "UPDATE tags
+                     SET parent_tag_id = ?1, sort_key = ?2, modified_at = ?3
+                     WHERE id = ?4",
+                    (
+                        parent_str.as_deref(),
+                        &entry.sort_key,
+                        next_ts.as_str(),
+                        entry.id.to_string(),
+                    ),
+                )?;
+                updated += 1;
+            }
+        }
+        SortOrderSnapshot::Perspectives(entries) => {
+            for entry in entries {
+                let current: Option<(String, String)> = tx
+                    .query_row(
+                        "SELECT sort_key, modified_at
+                         FROM perspectives
+                         WHERE id = ?1 AND deleted_at IS NULL",
+                        [entry.id.to_string()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                let Some((cur_key, cur_mod_s)) = current else {
+                    continue;
+                };
+                if cur_key == entry.sort_key {
+                    continue;
+                }
+                let next_ts =
+                    parse_utc_col(cur_mod_s, "perspectives.modified_at")?.advance_monotonically();
+                tx.execute(
+                    "UPDATE perspectives
+                     SET sort_key = ?1, modified_at = ?2
+                     WHERE id = ?3",
+                    (&entry.sort_key, next_ts.as_str(), entry.id.to_string()),
+                )?;
+                updated += 1;
+            }
+        }
+    }
+
+    Ok(updated)
+}
+
+fn soft_delete_project_row_only_in_tx(tx: &Transaction<'_>, project_id: Uuid) -> CoreResult<()> {
+    let existing: Option<String> = tx
+        .query_row(
+            "SELECT modified_at FROM projects WHERE id = ?1 AND deleted_at IS NULL",
+            [project_id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(mod_str) = existing else {
+        return Ok(());
+    };
+    let commit_ts = parse_utc_col(mod_str, "projects.modified_at")?.advance_monotonically();
+    tx.execute(
+        "UPDATE projects SET deleted_at = ?1, modified_at = ?1 WHERE id = ?2",
+        (commit_ts.as_str(), project_id.to_string()),
+    )?;
+    Ok(())
+}
+
+fn soft_delete_project_and_tasks_in_tx(
+    tx: &Transaction<'_>,
+    project_id: Uuid,
+    extra_task_ids: &[Uuid],
+) -> CoreResult<()> {
+    let mut task_id_set: HashSet<Uuid> = extra_task_ids.iter().copied().collect();
+    {
+        let mut stmt =
+            tx.prepare("SELECT id FROM tasks WHERE project_id = ?1 AND deleted_at IS NULL")?;
+        let raw: Vec<String> = stmt
+            .query_map([project_id.to_string()], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for raw_id in raw {
+            task_id_set.insert(parse_uuid_col(raw_id, "tasks.id")?);
+        }
+    }
+    let all_task_ids: Vec<Uuid> = task_id_set.into_iter().collect();
+    soft_delete_tasks_by_ids_in_tx(tx, &all_task_ids)?;
+    soft_delete_project_row_only_in_tx(tx, project_id)?;
+    Ok(())
+}
+
+pub(crate) fn load_task_undo_snapshot(
+    conn: &Connection,
+    id: Uuid,
+) -> CoreResult<Option<TaskUndoSnapshot>> {
     let sql = format!(
         "SELECT {TASK_SELECT_COLUMNS}, t.spawned_next_task_id
          FROM tasks t
@@ -2306,7 +2681,7 @@ fn restore_tag_row_in_tx(
 }
 
 /// Orders tasks in topological parent-before-child order (preserving deterministic sibling order).
-fn topological_task_ids(tasks: &[Task]) -> Vec<Uuid> {
+pub(crate) fn topological_task_ids(tasks: &[Task]) -> Vec<Uuid> {
     let id_set: HashSet<Uuid> = tasks.iter().map(|t| t.id).collect();
     let mut children_by_parent: HashMap<Option<Uuid>, Vec<Uuid>> = HashMap::new();
     for t in tasks {
