@@ -498,7 +498,7 @@ pub struct ContextMenuItem {
     pub label: String,
     /// Optional leading stroke icon.
     pub icon: Option<IconName>,
-    /// Optional right-aligned keyboard shortcut hint (e.g. `"Tab"`, `"Del"`).
+    /// Optional right-aligned keyboard shortcut hint (e.g. `"Ctrl+D"`, `"Del"`).
     pub shortcut: Option<String>,
     /// Whether the item can be hovered, focused by keyboard, and activated.
     pub enabled: bool,
@@ -932,7 +932,7 @@ pub fn build_task_context_menu(input: &TaskContextMenuInput) -> Vec<ContextMenuE
             ContextMenuAction::IndentTask { task_id },
         )
         .icon(IconName::Indent)
-        .shortcut("Tab")
+        .shortcut("Ctrl+]")
         .enabled(input.can_indent),
     ));
     entries.push(ContextMenuEntry::Item(
@@ -942,7 +942,7 @@ pub fn build_task_context_menu(input: &TaskContextMenuInput) -> Vec<ContextMenuE
             ContextMenuAction::OutdentTask { task_id },
         )
         .icon(IconName::Outdent)
-        .shortcut("Shift+Tab")
+        .shortcut("Ctrl+[")
         .enabled(input.can_outdent),
     ));
 
@@ -2855,11 +2855,13 @@ mod tests {
 
         let indent = find_item(&entries, "task.indent").expect("indent item");
         assert!(!indent.enabled);
-        assert_eq!(indent.shortcut.as_deref(), Some("Tab"));
+        // The hints name the keymap keys of `IndentTask` / `OutdentTask`; `Tab` moves between
+        // inline fields instead.
+        assert_eq!(indent.shortcut.as_deref(), Some("Ctrl+]"));
 
         let outdent = find_item(&entries, "task.outdent").expect("outdent item");
         assert!(!outdent.enabled);
-        assert_eq!(outdent.shortcut.as_deref(), Some("Shift+Tab"));
+        assert_eq!(outdent.shortcut.as_deref(), Some("Ctrl+["));
 
         let due_sub = find_submenu(&entries, "task.quick_due").expect("quick due submenu");
         let clear_due = find_item(&due_sub.children, "task.due.clear").expect("clear due");

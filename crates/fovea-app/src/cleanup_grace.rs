@@ -5,8 +5,8 @@
 //! accidental clicks frustrating to recover from. This module provides:
 //!
 //! 1. [`CleanUpMode`] persistence semantics (`SETTING_CLEANUP_MODE`, default
-//!    [`CleanUpMode::GraceWindow`] with [`DEFAULT_GRACE_DURATION`] = 3 s, plus
-//!    [`CleanUpMode::ManualCleanUp`] and [`CleanUpMode::Immediate`]);
+//!    [`CleanUpMode::ManualCleanUp`] as in OmniFocus, plus [`CleanUpMode::Immediate`] and the
+//!    opt-in [`CleanUpMode::GraceWindow`] timer with [`DEFAULT_GRACE_DURATION`] = 3 s);
 //! 2. [`CleanUpGraceState`] + [`GraceEntry`] state machine with slot-preserving
 //!    [`merge_grace_tasks_into_visible`] merging and on-demand [`CleanUpGraceState::next_expiry_deadline`]
 //!    scheduling (zero steady-state `request_repaint()` polling);
@@ -60,22 +60,28 @@ pub const fn filter_uses_cleanup_grace(filter: VisibilityFilter) -> bool {
 
 /// Controls how completed or dropped tasks leave filtered views (`NextOnly`, `AvailableOnly`,
 /// `Remaining`).
+///
+/// OmniFocus offers exactly two behaviors: resolved items leave either immediately, or when the
+/// user changes perspective or runs Clean Up. It has no timer, so a database without a persisted
+/// [`SETTING_CLEANUP_MODE`] starts in [`CleanUpMode::ManualCleanUp`]; [`CleanUpMode::GraceWindow`]
+/// stays available as an opt-in Fovea extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum CleanUpMode {
-    /// Default: keep closed rows dimmed in-place for [`DEFAULT_GRACE_DURATION`] (3 s), or clean
-    /// them immediately via `Ctrl+K`, the Clean Up pill, or switching views.
-    #[default]
+    /// Opt-in timer: keep closed rows dimmed in-place for [`DEFAULT_GRACE_DURATION`] (3 s), or
+    /// clean them immediately via `Ctrl+K`, the Clean Up pill, or switching views.
     GraceWindow,
-    /// Classic OmniFocus behavior: keep closed rows dimmed in-place indefinitely until the user
+    /// Default, as in OmniFocus: keep closed rows dimmed in-place indefinitely until the user
     /// invokes Clean Up (`Ctrl+K` / Clean Up pill) or switches views.
+    #[default]
     ManualCleanUp,
     /// Traditional instant hide: immediately remove closed rows according to the active view filter.
     Immediate,
 }
 
 impl CleanUpMode {
-    /// All modes in Preferences display order.
-    pub const ALL: [Self; 3] = [Self::GraceWindow, Self::ManualCleanUp, Self::Immediate];
+    /// All modes in Preferences display order: the default first, then the other OmniFocus
+    /// behavior, then the timer OmniFocus does not have.
+    pub const ALL: [Self; 3] = [Self::ManualCleanUp, Self::Immediate, Self::GraceWindow];
 
     /// Canonical wire string persisted under [`SETTING_CLEANUP_MODE`].
     pub const fn as_str(self) -> &'static str {
@@ -98,8 +104,8 @@ impl CleanUpMode {
         }
     }
 
-    /// Lossless parser for persisted settings that gracefully falls back to
-    /// [`CleanUpMode::GraceWindow`] on empty or unrecognized strings.
+    /// Lossless parser for persisted settings that gracefully falls back to the default
+    /// [`CleanUpMode::ManualCleanUp`] on empty or unrecognized strings.
     pub fn from_persisted_lossy(raw: &str) -> Self {
         Self::from_str_loose(raw).unwrap_or_default()
     }
@@ -117,10 +123,10 @@ impl CleanUpMode {
     pub const fn description(self) -> &'static str {
         match self {
             Self::GraceWindow => {
-                "勾选完成或放弃后原地保留淡化态 3 秒，可随时点击撤回、按 Ctrl+K 立即清理或切换视图收起。"
+                "勾选完成或放弃后原地保留淡化态 3 秒再自动收起，期间可点击撤回、按 Ctrl+K 立即清理或切换视图收起。"
             }
             Self::ManualCleanUp => {
-                "经典 OmniFocus 模式：勾选后始终原地保留已勾选淡化态，直到按 Ctrl+K、点击「清理」或切换视图才隐藏。"
+                "默认，与 OmniFocus 一致：勾选后始终原地保留已勾选淡化态，直到按 Ctrl+K、点击「清理」或切换视图才隐藏。"
             }
             Self::Immediate => "勾选完成或放弃后立即按当前过滤视图规则隐藏，不保留原地缓冲。",
         }
@@ -1626,7 +1632,15 @@ mod tests {
     fn cleanup_mode_round_trip_and_lossy_fallback() {
         assert_eq!(SETTING_CLEANUP_MODE, "cleanup_mode");
         assert_eq!(DEFAULT_GRACE_DURATION, Duration::from_millis(3000));
-        assert_eq!(CleanUpMode::default(), CleanUpMode::GraceWindow);
+        // OmniFocus has no timer: the default keeps resolved rows until Clean Up or a view switch.
+        assert_eq!(CleanUpMode::default(), CleanUpMode::ManualCleanUp);
+        assert_eq!(
+            CleanUpGraceState::default().mode(),
+            CleanUpMode::ManualCleanUp
+        );
+        assert_eq!(CleanUpMode::ALL[0], CleanUpMode::default());
+        assert!(CleanUpMode::ALL.contains(&CleanUpMode::GraceWindow));
+        assert!(CleanUpMode::ALL.contains(&CleanUpMode::Immediate));
 
         for mode in CleanUpMode::ALL {
             let wire = mode.as_str();
@@ -1640,7 +1654,7 @@ mod tests {
             assert!(!mode.description().is_empty());
         }
 
-        // Common aliases & lossy fallback to default GraceWindow
+        // Common aliases & lossy fallback to default ManualCleanUp
         assert_eq!(
             CleanUpMode::from_persisted_lossy("manual"),
             CleanUpMode::ManualCleanUp
@@ -1649,13 +1663,18 @@ mod tests {
             CleanUpMode::from_persisted_lossy("instant"),
             CleanUpMode::Immediate
         );
+        // A persisted timer choice survives the default change.
         assert_eq!(
-            CleanUpMode::from_persisted_lossy(""),
+            CleanUpMode::from_persisted_lossy("grace_window"),
             CleanUpMode::GraceWindow
         );
         assert_eq!(
+            CleanUpMode::from_persisted_lossy(""),
+            CleanUpMode::ManualCleanUp
+        );
+        assert_eq!(
             CleanUpMode::from_persisted_lossy("corrupted_value"),
-            CleanUpMode::GraceWindow
+            CleanUpMode::ManualCleanUp
         );
 
         assert!(CleanUpMode::GraceWindow.uses_grace_buffer());

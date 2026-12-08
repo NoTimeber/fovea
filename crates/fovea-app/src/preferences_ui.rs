@@ -15,6 +15,7 @@ use cpui::accesskit::Role;
 use cpui::{
     Appearance, Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Sizing, Style, Ui,
 };
+use fovea_core::domain::time::{DefaultTimes, ScheduleKind, TimeOfDay};
 use fovea_core::{
     DEFAULT_REVIEW_INTERVAL_DAYS, GlobalReminderPrefs, STANDARD_REMINDER_LEAD_MINUTES,
     format_reminder_lead_short, format_reminder_lead_zh,
@@ -75,12 +76,12 @@ pub const GLOBAL_HOTKEY_PRESETS: [HotkeyPreset; 5] = [
     HotkeyPreset {
         combo: Some("Ctrl+Alt+N"),
         label: "Ctrl+Alt+N",
-        description: "新建语义组合，接近窗口内快捷键 Ctrl+Shift+N",
+        description: "新建语义组合，与窗口内快速入口快捷键 Ctrl+Alt+N 相同",
     },
     HotkeyPreset {
         combo: None,
         label: "停用",
-        description: "停用系统级全局热键，窗口内仍可按 Ctrl+Shift+N 快速收集",
+        description: "停用系统级全局热键，窗口内仍可按 Ctrl+Alt+N 快速收集",
     },
 ];
 
@@ -248,6 +249,16 @@ pub struct PreferencesPanelState {
     pub reminder_prefs: GlobalReminderPrefs,
     /// Deferred reminder preference actions drained via [`Self::take_reminder_actions`] (`OPT-28`).
     pub pending_reminder_actions: Vec<PreferencesReminderAction>,
+    /// Saved default times added to date-only defer / planned / due input.
+    pub default_times: DefaultTimes,
+    /// Editable `HH:MM` text buffers for the default times, in [`ScheduleKind::ALL`] order.
+    pub default_time_inputs: [String; 3],
+    /// Whether each default-time text input held focus on the previous pass.
+    pub default_time_was_focused: [bool; 3],
+    /// Inline Simplified Chinese validation error per default-time input, if any.
+    pub default_time_errors: [Option<String>; 3],
+    /// Deferred default-time actions drained via [`Self::take_date_time_actions`].
+    pub pending_date_time_actions: Vec<PreferencesDateTimeAction>,
 }
 
 impl Default for PreferencesPanelState {
@@ -296,6 +307,12 @@ impl PreferencesPanelState {
             cleanup_mode: CleanUpMode::default(),
             reminder_prefs: GlobalReminderPrefs::default(),
             pending_reminder_actions: Vec::new(),
+            default_times: DefaultTimes::FACTORY,
+            default_time_inputs: ScheduleKind::ALL
+                .map(|kind| DefaultTimes::FACTORY.for_kind(kind).to_string()),
+            default_time_was_focused: [false; 3],
+            default_time_errors: [None, None, None],
+            pending_date_time_actions: Vec::new(),
         }
     }
 
@@ -325,6 +342,69 @@ impl PreferencesPanelState {
     /// (`OPT-28`).
     pub fn take_reminder_actions(&mut self) -> Vec<PreferencesReminderAction> {
         std::mem::take(&mut self.pending_reminder_actions)
+    }
+
+    /// Sets the initial default times for date-only defer / planned / due input.
+    pub fn with_default_times(mut self, default_times: DefaultTimes) -> Self {
+        self.sync_default_times(default_times);
+        self
+    }
+
+    /// Synchronizes the default times from host-persisted settings without clobbering a text
+    /// input that is being edited or still shows a rejected draft.
+    pub fn sync_default_times(&mut self, default_times: DefaultTimes) {
+        self.default_times = default_times;
+        for kind in ScheduleKind::ALL {
+            let slot = default_time_slot(kind);
+            if !self.default_time_was_focused[slot] && self.default_time_errors[slot].is_none() {
+                self.default_time_inputs[slot] = default_times.for_kind(kind).to_string();
+            }
+        }
+    }
+
+    /// Returns `true` when one of the default-time text inputs held focus on the previous pass,
+    /// so the host keeps global single-key shortcuts away from the digits being typed.
+    pub fn has_focused_default_time_input(&self) -> bool {
+        self.default_time_was_focused.contains(&true)
+    }
+
+    /// Drains all pending default-time updates emitted by the "日期与时间" section.
+    pub fn take_date_time_actions(&mut self) -> Vec<PreferencesDateTimeAction> {
+        std::mem::take(&mut self.pending_date_time_actions)
+    }
+
+    /// Commits the `kind` default-time text buffer: a valid `HH:MM` is normalized and, when it
+    /// differs from the saved value, queued as a [`PreferencesDateTimeAction`]; an invalid one
+    /// records an inline error and, with `revert_invalid`, restores the saved value.
+    fn commit_default_time_input(&mut self, kind: ScheduleKind, revert_invalid: bool) {
+        let slot = default_time_slot(kind);
+        match parse_default_time_input(&self.default_time_inputs[slot]) {
+            Ok(time) => {
+                self.default_time_inputs[slot] = time.to_string();
+                self.default_time_errors[slot] = None;
+                if self.default_times.for_kind(kind) != time {
+                    self.default_times = self.default_times.with_kind(kind, time);
+                    self.pending_date_time_actions
+                        .push(PreferencesDateTimeAction::SetDefaultTime { kind, time });
+                }
+            }
+            Err(msg) => {
+                if revert_invalid {
+                    self.default_time_inputs[slot] = self.default_times.for_kind(kind).to_string();
+                    self.default_time_errors[slot] = None;
+                } else {
+                    self.default_time_errors[slot] = Some(msg);
+                }
+            }
+        }
+    }
+
+    /// Commits every default-time draft when the hosting popover closes, so a time typed just
+    /// before dismissing the panel is not lost; invalid drafts fall back to the saved value.
+    pub fn commit_default_time_inputs(&mut self) {
+        for kind in ScheduleKind::ALL {
+            self.commit_default_time_input(kind, true);
+        }
     }
 
     /// Synchronizes state from host-persisted settings without clobbering any actively focused
@@ -373,6 +453,7 @@ impl PreferencesPanelState {
     pub fn clear_focus_flags(&mut self) {
         self.review_days_was_focused = false;
         self.hotkey_was_focused = false;
+        self.default_time_was_focused = [false; 3];
     }
 }
 
@@ -400,6 +481,17 @@ pub enum PreferencesAction {
 pub enum PreferencesReminderAction {
     /// Persist updated workspace-wide fine-grained reminder defaults.
     SetGlobalReminderPrefs(GlobalReminderPrefs),
+}
+
+/// Typed deferred action emitted by the "日期与时间" card.
+///
+/// Queued on [`PreferencesPanelState::pending_date_time_actions`] and drained via
+/// [`PreferencesPanelState::take_date_time_actions`], mirroring [`PreferencesReminderAction`] so
+/// existing [`PreferencesAction`] matches stay untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferencesDateTimeAction {
+    /// Persist `time` as the default time added to date-only `kind` input.
+    SetDefaultTime { kind: ScheduleKind, time: TimeOfDay },
 }
 
 // ---------------------------------------------------------------------------
@@ -433,6 +525,31 @@ pub fn parse_default_review_days_input(raw: &str) -> Result<u32, String> {
         ));
     }
     Ok(parsed)
+}
+
+/// Index of `kind` in the per-kind default-time arrays of [`PreferencesPanelState`]
+/// ([`ScheduleKind::ALL`] order: defer, planned, due).
+const fn default_time_slot(kind: ScheduleKind) -> usize {
+    match kind {
+        ScheduleKind::Defer => 0,
+        ScheduleKind::Planned => 1,
+        ScheduleKind::Due => 2,
+    }
+}
+
+/// Row label (also the text input's accessible name) of the default-time input for `kind`.
+pub const fn default_time_label(kind: ScheduleKind) -> &'static str {
+    match kind {
+        ScheduleKind::Defer => "推迟日期默认时刻",
+        ScheduleKind::Planned => "计划日期默认时刻",
+        ScheduleKind::Due => "截止日期默认时刻",
+    }
+}
+
+/// Parses and validates a default time of day typed as 24-hour `HH:MM`.
+pub fn parse_default_time_input(raw: &str) -> Result<TimeOfDay, String> {
+    TimeOfDay::parse(raw)
+        .map_err(|_| "默认时刻格式无效，请输入 24 小时制的 HH:MM（如 09:30、17:00）。".to_string())
 }
 
 /// Parses and validates a custom global quick-entry hotkey string using [`HotkeyCombo`], requiring
@@ -538,6 +655,13 @@ pub(crate) fn render_preferences_panel_with_palette(
         // Section 5: OPT-28 Fine-Grained Local Notifications & Reminders
         // -------------------------------------------------------------------
         render_reminders_section(ui, palette, accent, state);
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // -------------------------------------------------------------------
+        // Section 6: Default Times for Date-Only Input ("日期与时间")
+        // -------------------------------------------------------------------
+        render_default_times_section(ui, palette, accent, state);
     });
 
     actions
@@ -828,13 +952,19 @@ fn render_cleanup_mode_section(
 
         ui.flow().w_fill().min_w(0).gap(5).children(|ui| {
             for &mode in &CleanUpMode::ALL {
-                let label = mode.label();
+                // The mode a database without a saved choice starts in is marked like the
+                // default hotkey preset.
+                let label = if mode == CleanUpMode::default() {
+                    format!("{}（默认）", mode.label())
+                } else {
+                    mode.label().to_string()
+                };
                 let aria = format!("完成后清理方式：{label}");
                 let selected = state.cleanup_mode == mode;
                 if preset_pill_button(
                     ui,
                     palette,
-                    label,
+                    &label,
                     &aria,
                     mode.description(),
                     selected,
@@ -1191,6 +1321,88 @@ fn render_reminders_section(
     });
 }
 
+fn render_default_times_section(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    accent: Color,
+    state: &mut PreferencesPanelState,
+) {
+    ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+        // Section header
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .gap(5)
+            .items_center()
+            .children(|ui| {
+                ui.icon(IconName::Clock).size(13).text_color(accent);
+                ui.text("日期与时间")
+                    .w_fill()
+                    .text_size(12)
+                    .font_semibold()
+                    .text_color(palette.text_primary)
+                    .truncate();
+            });
+
+        ui.text("只输入日期（如 明天、12/20、+3d）时，自动补上这里设定的默认时刻。")
+            .w_fill()
+            .text_size(11)
+            .text_color(palette.text_secondary);
+
+        // One `HH:MM` input per schedule kind, committed on Enter or when focus leaves it.
+        for kind in ScheduleKind::ALL {
+            let slot = default_time_slot(kind);
+            let label = default_time_label(kind);
+            let input_resp = ui.key(("preferences_default_time", slot), |ui| {
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .justify_between()
+                    .items_center()
+                    .gap(6)
+                    .children(|ui| {
+                        ui.text(label)
+                            .w_fill()
+                            .text_size(11)
+                            .text_color(palette.text_secondary)
+                            .truncate();
+                        ui.row().items_center().layout_priority(1.0).children(|ui| {
+                            ui.text_input(&mut state.default_time_inputs[slot])
+                                .small()
+                                .w(64)
+                                .placeholder("HH:MM")
+                                .aria_label(label)
+                                .response()
+                        })
+                    })
+            });
+
+            let focused = input_resp.focused();
+            let blurred = state.default_time_was_focused[slot] && !focused;
+            state.default_time_was_focused[slot] = focused;
+            if input_resp.changed() {
+                state.default_time_errors[slot] = None;
+            }
+            if input_resp.submitted() {
+                state.commit_default_time_input(kind, false);
+            } else if blurred {
+                state.commit_default_time_input(kind, true);
+            }
+        }
+
+        // Inline validation error
+        if let Some(err) = state.default_time_errors.iter().flatten().next() {
+            inline_error_banner(ui, palette, err);
+        }
+
+        // Scope clarification
+        ui.text("写明的时刻始终优先；已保存的日期时间不会因此改变。")
+            .w_fill()
+            .text_size(11)
+            .text_color(palette.text_muted);
+    });
+}
+
 // ---------------------------------------------------------------------------
 // 6. Internal Sub-Widgets
 // ---------------------------------------------------------------------------
@@ -1454,7 +1666,7 @@ fn hotkey_status_banner(
                 .border(1, palette.inspector_border)
                 .rounded(6)
                 .children(|ui| {
-                    ui.text("已停用全局快速录入热键，窗口内仍可使用 Ctrl+Shift+N。")
+                    ui.text("已停用全局快速录入热键，窗口内仍可使用 Ctrl+Alt+N。")
                         .w_fill()
                         .text_size(11)
                         .text_color(palette.text_secondary);
@@ -2207,6 +2419,206 @@ mod tests {
             find_node_value(&ctx, Role::Button, "增加默认回顾天数").as_deref(),
             Some("禁用")
         );
+    }
+
+    #[test]
+    fn default_time_input_validation_sync_and_close_commit() {
+        use fovea_core::domain::time::{DefaultTimes, ScheduleKind, TimeOfDay};
+
+        use super::{PreferencesDateTimeAction, default_time_label, parse_default_time_input};
+
+        assert_eq!(
+            parse_default_time_input(" 9:05 ").unwrap().to_string(),
+            "09:05"
+        );
+        assert_eq!(
+            parse_default_time_input("17:00").unwrap().to_string(),
+            "17:00"
+        );
+        for invalid in ["", "17", "24:00", "12:60", "5pm", "17:00:00", "明天"] {
+            let err = parse_default_time_input(invalid).expect_err("invalid default time");
+            assert!(err.contains("HH:MM"), "error for {invalid:?} was {err}");
+        }
+        assert_eq!(default_time_label(ScheduleKind::Defer), "推迟日期默认时刻");
+        assert_eq!(
+            default_time_label(ScheduleKind::Planned),
+            "计划日期默认时刻"
+        );
+        assert_eq!(default_time_label(ScheduleKind::Due), "截止日期默认时刻");
+
+        // A fresh panel shows the factory defaults; host sync replaces all three buffers.
+        let mut state = PreferencesPanelState::default();
+        assert_eq!(state.default_times, DefaultTimes::FACTORY);
+        assert_eq!(state.default_time_inputs, ["00:00", "00:00", "17:00"]);
+        let custom = DefaultTimes {
+            defer: TimeOfDay::new(8, 0).unwrap(),
+            planned: TimeOfDay::new(9, 30).unwrap(),
+            due: TimeOfDay::new(18, 45).unwrap(),
+        };
+        state.sync_default_times(custom);
+        assert_eq!(state.default_times, custom);
+        assert_eq!(state.default_time_inputs, ["08:00", "09:30", "18:45"]);
+        assert_eq!(
+            PreferencesPanelState::default()
+                .with_default_times(custom)
+                .default_time_inputs,
+            ["08:00", "09:30", "18:45"]
+        );
+
+        // Host sync never clobbers a buffer that is being edited.
+        state.default_time_was_focused[2] = true;
+        state.default_time_inputs[2] = "2".to_string();
+        state.sync_default_times(DefaultTimes::FACTORY);
+        assert_eq!(state.default_time_inputs, ["00:00", "00:00", "2"]);
+        state.clear_focus_flags();
+        assert_eq!(state.default_time_was_focused, [false; 3]);
+
+        // Closing the panel commits valid drafts and reverts invalid ones to the saved value.
+        state.default_time_inputs = [
+            "7:30".to_string(),
+            "not a time".to_string(),
+            "21:15".to_string(),
+        ];
+        state.commit_default_time_inputs();
+        assert_eq!(state.default_time_inputs, ["07:30", "00:00", "21:15"]);
+        assert_eq!(state.default_time_errors, [None, None, None]);
+        assert_eq!(
+            state.take_date_time_actions(),
+            vec![
+                PreferencesDateTimeAction::SetDefaultTime {
+                    kind: ScheduleKind::Defer,
+                    time: TimeOfDay::new(7, 30).unwrap(),
+                },
+                PreferencesDateTimeAction::SetDefaultTime {
+                    kind: ScheduleKind::Due,
+                    time: TimeOfDay::new(21, 15).unwrap(),
+                },
+            ]
+        );
+        // Nothing changed since: committing again is a no-op.
+        state.commit_default_time_inputs();
+        assert!(state.take_date_time_actions().is_empty());
+    }
+
+    #[test]
+    fn offscreen_default_times_section_commits_on_enter_and_blur_and_rejects_invalid_times() {
+        use fovea_core::domain::time::{ScheduleKind, TimeOfDay};
+
+        use super::PreferencesDateTimeAction;
+
+        let mut ctx = new_headless_context(Theme::light());
+        let mut target = Offscreen::new(400.0, 1400.0, 1.0).expect("offscreen init");
+        let mut app =
+            PreferencesHarness::new(PREFERENCES_PANEL_WIDTH, PreferencesPanelState::default());
+        settle_frames(&mut ctx, &mut target, &mut app);
+
+        assert!(has_label_text(&ctx, "日期与时间"));
+        for (label, value) in [
+            ("推迟日期默认时刻", "00:00"),
+            ("计划日期默认时刻", "00:00"),
+            ("截止日期默认时刻", "17:00"),
+        ] {
+            assert_eq!(
+                find_node_value(&ctx, Role::TextInput, label).as_deref(),
+                Some(value),
+                "default time input {label} should show its saved value"
+            );
+        }
+
+        // 1. Enter commits a valid time and emits exactly one typed action.
+        replace_text_input(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "截止日期默认时刻",
+            "09:30",
+            true,
+        );
+        assert_eq!(app.state.default_times.due.to_string(), "09:30");
+        assert_eq!(
+            app.state.take_date_time_actions(),
+            vec![PreferencesDateTimeAction::SetDefaultTime {
+                kind: ScheduleKind::Due,
+                time: TimeOfDay::new(9, 30).unwrap(),
+            }]
+        );
+        assert!(
+            app.actions.is_empty(),
+            "default times must not reuse PreferencesAction"
+        );
+
+        // 2. A single-digit hour is accepted and normalized to HH:MM.
+        replace_text_input(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "推迟日期默认时刻",
+            "8:05",
+            true,
+        );
+        assert_eq!(app.state.default_time_inputs[0], "08:05");
+        assert_eq!(
+            app.state.take_date_time_actions(),
+            vec![PreferencesDateTimeAction::SetDefaultTime {
+                kind: ScheduleKind::Defer,
+                time: TimeOfDay::new(8, 5).unwrap(),
+            }]
+        );
+
+        // 3. An invalid time shows the inline error, keeps the draft, and emits nothing.
+        replace_text_input(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "计划日期默认时刻",
+            "25:00",
+            true,
+        );
+        assert!(has_label_containing(&ctx, "默认时刻格式无效"));
+        assert_eq!(app.state.default_time_inputs[1], "25:00");
+        assert_eq!(app.state.default_times.planned.to_string(), "00:00");
+        assert!(app.state.take_date_time_actions().is_empty());
+
+        // 4. Typing a valid time and moving focus to another field commits on blur.
+        replace_text_input(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "计划日期默认时刻",
+            "10:15",
+            false,
+        );
+        assert!(
+            !has_label_containing(&ctx, "默认时刻格式无效"),
+            "editing the field clears its previous error"
+        );
+        assert!(app.state.take_date_time_actions().is_empty());
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::TextInput,
+            "截止日期默认时刻",
+        );
+        assert_eq!(app.state.default_times.planned.to_string(), "10:15");
+        assert_eq!(
+            app.state.take_date_time_actions(),
+            vec![PreferencesDateTimeAction::SetDefaultTime {
+                kind: ScheduleKind::Planned,
+                time: TimeOfDay::new(10, 15).unwrap(),
+            }]
+        );
+
+        // 5. Re-submitting the saved value emits no duplicate action.
+        replace_text_input(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            "截止日期默认时刻",
+            "09:30",
+            true,
+        );
+        assert!(app.state.take_date_time_actions().is_empty());
     }
 
     #[test]

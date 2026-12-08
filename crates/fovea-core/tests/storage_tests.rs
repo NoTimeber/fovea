@@ -475,7 +475,7 @@ fn online_backup_from_wal_database_is_self_contained_and_complete() {
 
     let now = UtcTimestamp::parse("2026-12-03T07:15:00.000Z").unwrap();
     let defer_at = normalize_defer_at("2026-12-04").unwrap();
-    let due_at = normalize_due_at("2026-12-05").unwrap();
+    let due_at = normalize_due_at("2026-12-05T23:59").unwrap();
 
     let folder_id = Uuid::new_v4().to_string();
     let project_id = Uuid::new_v4().to_string();

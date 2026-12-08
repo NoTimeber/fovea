@@ -942,7 +942,7 @@ fn rich_view_queries_inheritance_flagged_and_cjk_search() {
         .create_project(CreateProjectInput {
             title: "重点发布".to_string(),
             defer_at: Some(normalize_defer_at("2026-12-10").unwrap()),
-            due_at: Some(normalize_due_at("2026-12-15").unwrap()),
+            due_at: Some(normalize_due_at("2026-12-15T23:59").unwrap()),
             flagged: true,
             ..Default::default()
         })
@@ -1364,7 +1364,7 @@ fn batch_hydration_scales_across_sql_in_chunk_boundaries() {
         .create_project(CreateProjectInput {
             title: "大批量项目".to_string(),
             flagged: true,
-            due_at: Some(normalize_due_at("2026-12-31").unwrap()),
+            due_at: Some(normalize_due_at("2026-12-31T23:59").unwrap()),
             ..Default::default()
         })
         .unwrap();

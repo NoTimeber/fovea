@@ -101,8 +101,9 @@
 //! local 00:00 up to (not including) the next local 00:00.
 //!
 //! **Calendar-day conditions** compare only the calendar date; the time of day is ignored.
-//! Because a date-only due is stored as 23:59 and a date-only defer as 00:00, a date-only value
-//! and a timed value on the same day always behave identically here.
+//! Because a date-only input is stored with a concrete time on that same day (the default time
+//! for its kind, see [`DefaultTimes`](crate::domain::time::DefaultTimes)), a date-only value and
+//! a timed value on the same day always behave identically here.
 //!
 //! | Condition | Matches when (`d` = the field's local date) |
 //! | --- | --- |
@@ -128,8 +129,9 @@
 //! | `overdue` | not effectively closed and `effective_due_at < now_local` |
 //! | `due_soon` | not effectively closed and `now_local <= effective_due_at <= now_local + due_soon_days days`; `due_soon_days = 0` disables it |
 //!
-//! So a date-only due today (23:59) is `today` but not yet `overdue`, while a 09:00 due becomes
-//! `overdue` as soon as `now_local` passes 09:00. Completed or dropped tasks, and tasks in a
+//! So a due date entered without a time (stored at the default time for due dates, 17:00 unless
+//! changed in Preferences) is `today` all day but becomes `overdue` once `now_local` passes that
+//! time, just as a 09:00 due does after 09:00. Completed or dropped tasks, and tasks in a
 //! closed project or under a closed ancestor, are never overdue (已放弃任务不判逾期).
 //!
 //! # 7. Sorting

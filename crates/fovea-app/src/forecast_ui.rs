@@ -20,10 +20,11 @@ use fovea_core::storage::forecast::{
     mini_calendar_grid_dates,
 };
 use fovea_core::{
-    EffectiveTaskAttributes, FloatingLocalDateTime, ForecastEntryKind as CoreForecastEntryKind,
-    ForecastFocusItem, ForecastFocusReason, ForecastSnapshot, InheritanceSource, OrderMode,
-    ProjectSummary, Tag, TagStatus, TagSummary, Task, TaskAvailability, TaskItemView,
-    TaskLifecycleStatus, TaskUrgency, UtcTimestamp,
+    DefaultTimes, EffectiveTaskAttributes, FloatingLocalDateTime,
+    ForecastEntryKind as CoreForecastEntryKind, ForecastFocusItem, ForecastFocusReason,
+    ForecastSnapshot, InheritanceSource, OrderMode, ProjectSummary, ScheduleKind, Tag, TagStatus,
+    TagSummary, Task, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
+    UtcTimestamp,
 };
 use uuid::Uuid;
 
@@ -34,15 +35,17 @@ use crate::cleanup_grace::{
     render_grace_row_controls_with_palette, render_grace_title_with_palette,
 };
 use crate::context_menu::{ContextMenuState, Point, context_menu_trigger_point};
-use crate::display_popover::{RowFieldVisibility, render_unselected_row_meta_chips_with_palette};
+use crate::display_popover::{
+    RowFieldVisibility, render_unselected_row_meta_chips_with_palette_and_defaults,
+};
 use crate::drag_drop::{
-    ContainerTargetId, DragDropState, DragPayload, DropZoneKind, drop_container_highlight_colors,
+    ContainerTargetId, DragDropState, DragPayload, DropZoneKind, ForecastDateKind,
+    drop_container_highlight_colors,
 };
 use crate::inline_edit::{
     InlineEditCommit, InlineEditContext, InlineOutlineState, InlinePlannedCommit,
     render_inline_meta_chips, render_inline_note_slot, render_inline_title_slot,
 };
-use crate::inspector::parse_schedule_input_at;
 use crate::multi_select::ClickModifiers;
 use crate::note_links::{
     DEFAULT_EXPANDED_NOTE_INDENT, ExpandedNoteCardAction, ExpandedNotesState, extract_note_urls,
@@ -50,7 +53,8 @@ use crate::note_links::{
     render_note_link_pills_with_palette,
 };
 use crate::theme::{
-    Palette, first_note_line, format_compact_schedule, format_duration_short, task_urgency,
+    Palette, first_note_line, format_compact_schedule_for_kind, format_duration_short,
+    schedule_matches_default_time, task_urgency,
 };
 use crate::widgets::{
     StatusCircleSpec, canvas_activated, clickable_meta_inline_item,
@@ -86,6 +90,10 @@ const fn planned_accent(dark: bool) -> Color {
         COLOR_PLANNED_LIGHT
     }
 }
+
+/// SQLite `settings` key persisting the Forecast "添加或拖拽时设置" choice: the date field
+/// ([`ForecastDateKind`]) assigned when a task is added from or dropped onto a Forecast day.
+pub const SETTING_FORECAST_ASSIGN_DATE_KIND: &str = "forecast_assign_date_kind";
 
 /// Default number of individual day tiles displayed in the Forecast date strip (today + next 8 days).
 pub const DEFAULT_DATE_STRIP_DAYS: usize = 9;
@@ -170,6 +178,9 @@ pub struct ForecastOptionsConfig {
     pub show_flagged: bool,
     /// Whether tasks with an effective planned date are shown in Forecast (`settings.forecast_show_planned`, default `true`).
     pub show_planned: bool,
+    /// Date field assigned when adding a task from, or dropping one onto, a Forecast day
+    /// (`settings.forecast_assign_date_kind`, default due).
+    pub assign_date_kind: ForecastDateKind,
     /// Active non-on-hold tags available to pick as the Forecast Tag.
     pub available_tags: Vec<ForecastTagOption>,
 }
@@ -181,6 +192,7 @@ impl Default for ForecastOptionsConfig {
             forecast_tag_title: None,
             show_flagged: false,
             show_planned: true,
+            assign_date_kind: ForecastDateKind::default(),
             available_tags: Vec::new(),
         }
     }
@@ -676,6 +688,8 @@ impl ForecastUiModel {
             forecast_tag_title,
             show_flagged: snapshot.include_flagged,
             show_planned: snapshot.include_planned,
+            // Not part of the core snapshot; the shell applies it via `with_assign_date_kind`.
+            assign_date_kind: ForecastDateKind::default(),
             available_tags,
         };
 
@@ -743,6 +757,13 @@ impl ForecastUiModel {
         }
         self.options = options;
         self.today_focus_tasks = deduped_focus;
+        self
+    }
+
+    /// Sets the date field that Forecast "add" controls and day drops assign
+    /// ([`SETTING_FORECAST_ASSIGN_DATE_KIND`]).
+    pub const fn with_assign_date_kind(mut self, kind: ForecastDateKind) -> Self {
+        self.options.assign_date_kind = kind;
         self
     }
 
@@ -846,7 +867,7 @@ impl ForecastUiModel {
         self.today_focus_tasks.len()
     }
 
-    /// Returns the target date used when clicking `+ 新建当日截止`.
+    /// Returns the target date used when clicking the header `+ 新建当日…` quick-add button.
     pub fn quick_add_target_date(&self) -> NaiveDate {
         match self.filter {
             ForecastFilterSelection::Day(date) => date,
@@ -1417,8 +1438,11 @@ pub enum ForecastUiAction {
     ToggleComplete(Uuid),
     /// Toggle flag status of a task.
     ToggleFlag(Uuid),
-    /// Create a new task due on the given local date.
-    CreateTaskDueOn(NaiveDate),
+    /// Create a new task whose `kind` date field is set to the given local date.
+    CreateTaskOnDate {
+        date: NaiveDate,
+        kind: ForecastDateKind,
+    },
     /// Open the right-hand inspector and focus a specific field for `task_id`.
     OpenInspectorField {
         task_id: Uuid,
@@ -1432,7 +1456,7 @@ pub enum ForecastUiAction {
 ///
 /// Kept as a companion enum to [`ForecastUiAction`] so existing callers matching
 /// [`ForecastUiAction`] remain source-compatible while integration shells handle Forecast Tag,
-/// Flagged inclusion, and drag-to-date-tile rescheduling cleanly.
+/// Flagged inclusion, and drag-to-date-tile date assignment cleanly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForecastAdvancedAction {
     /// Select or clear the persistent Forecast Tag (`settings.forecast_tag_id`).
@@ -1441,10 +1465,15 @@ pub enum ForecastAdvancedAction {
     SetShowFlagged(bool),
     /// Toggle displaying tasks with an effective planned date (`settings.forecast_show_planned`, `OPT-17`).
     SetShowPlanned(bool),
-    /// Reschedule a task's due date after dropping it onto a Forecast date tile (`OPT-15`).
-    RescheduleTaskToDate {
+    /// Choose the date field that adding or dropping a task on a Forecast day assigns
+    /// (`settings.forecast_assign_date_kind`).
+    SetAssignDateKind(ForecastDateKind),
+    /// Move a task's `kind` date field to `target_date` after dropping it onto a Forecast date
+    /// tile (`OPT-15`).
+    AssignTaskDate {
         task_id: Uuid,
         target_date: NaiveDate,
+        kind: ForecastDateKind,
     },
 }
 
@@ -1485,6 +1514,8 @@ pub struct ForecastParityContext<'a> {
     pub expanded_notes: Option<&'a ExpandedNotesState>,
     /// Unselected task row metadata field visibility configuration (`OPT-24` / `OPT-11`).
     pub row_field_visibility: RowFieldVisibility,
+    /// User-configured default wall-clock times folded in compact schedule chips.
+    pub default_times: DefaultTimes,
 }
 
 impl<'a> ForecastParityContext<'a> {
@@ -1502,6 +1533,7 @@ impl<'a> ForecastParityContext<'a> {
             due_soon_days: 2,
             expanded_notes: None,
             row_field_visibility: RowFieldVisibility::default(),
+            default_times: DefaultTimes::FACTORY,
         }
     }
 
@@ -1555,6 +1587,12 @@ impl<'a> ForecastParityContext<'a> {
     /// Sets the active unselected row metadata [`RowFieldVisibility`] (`OPT-24`).
     pub const fn with_row_field_visibility(mut self, visibility: RowFieldVisibility) -> Self {
         self.row_field_visibility = visibility;
+        self
+    }
+
+    /// Sets the active user [`DefaultTimes`] folded in compact schedule chips.
+    pub const fn with_default_times(mut self, default_times: DefaultTimes) -> Self {
+        self.default_times = default_times;
         self
     }
 }
@@ -2039,7 +2077,10 @@ pub fn render_forecast_mini_calendar_sidebar(
                     if let Some(dd) = drag_drop.as_deref_mut() {
                         dd.register_drop_zone(
                             today_resp.rect(),
-                            DropZoneKind::ForecastDateTile(model.today),
+                            DropZoneKind::ForecastDateTile {
+                                date: model.today,
+                                assign: model.options.assign_date_kind,
+                            },
                         );
                     }
                     if today_clicked && !drag_active {
@@ -2237,7 +2278,10 @@ pub fn render_forecast_mini_calendar_sidebar(
                             if let Some(dd) = drag_drop.as_deref_mut() {
                                 dd.register_drop_zone(
                                     cell_resp.rect(),
-                                    DropZoneKind::ForecastDateTile(date),
+                                    DropZoneKind::ForecastDateTile {
+                                        date,
+                                        assign: model.options.assign_date_kind,
+                                    },
                                 );
                             }
 
@@ -2858,10 +2902,16 @@ fn render_forecast_header(
 ) {
     let subtitle = model.header_subtitle();
     let quick_date = model.quick_add_target_date();
+    let quick_kind = model.options.assign_date_kind;
     let quick_add_label = if quick_date == model.today {
-        "新建今日截止".to_string()
+        format!("新建今日{}", quick_kind.short_label())
     } else {
-        format!("新建 {}/{} 截止", quick_date.month(), quick_date.day())
+        format!(
+            "新建 {}/{} {}",
+            quick_date.month(),
+            quick_date.day(),
+            quick_kind.short_label()
+        )
     };
 
     ui.row()
@@ -2907,8 +2957,11 @@ fn render_forecast_header(
                     actions.push(ForecastUiAction::ToggleShowDeferred);
                 }
 
-                if render_quick_due_button(ui, palette, accent, &quick_add_label) {
-                    actions.push(ForecastUiAction::CreateTaskDueOn(quick_date));
+                if render_quick_add_button(ui, palette, accent, &quick_add_label, quick_kind) {
+                    actions.push(ForecastUiAction::CreateTaskOnDate {
+                        date: quick_date,
+                        kind: quick_kind,
+                    });
                 }
             });
         });
@@ -3007,7 +3060,7 @@ fn render_forecast_options_control(
     }
     ui.tooltip(
         &trigger_resp,
-        "预测选项：配置「预测专属标签」并在今日并入已标注（旗标）任务",
+        "预测选项：配置「预测专属标签」、在今日并入已标注（旗标）任务，以及添加或拖拽时设置的日期",
     );
 
     ui.popover(&trigger_resp)
@@ -3376,6 +3429,92 @@ fn render_forecast_options_popover_body(
                 .text_size(11)
                 .text_color(palette.text_muted);
         });
+
+        ui.container(Style::default().w_fill().h(1).bg(palette.inspector_divider));
+
+        // Section 4: Date field assigned by Forecast add controls and day drops
+        ui.column().w_fill().min_w(0).gap(6).children(|ui| {
+            ui.text("添加或拖拽时设置")
+                .text_size(12)
+                .font_semibold()
+                .text_color(palette.text_primary);
+            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                for kind in ForecastDateKind::ALL {
+                    let is_selected = options.assign_date_kind == kind;
+                    let kind_accent = match kind {
+                        ForecastDateKind::Due => forecast_accent(palette.is_dark),
+                        ForecastDateKind::Defer => deferred_accent(palette.is_dark),
+                        ForecastDateKind::Planned => planned_accent(palette.is_dark),
+                    };
+                    let aria_label = format!("添加或拖拽时设置：{}", kind.label());
+                    let cell_resp = ui.key(("forecast_opt_assign_kind", kind.as_str()), |ui| {
+                        // Three cells plus two 4px gaps fit the popover's 232px content width.
+                        let resp =
+                            focusable_button_canvas(ui, 74.0, 28.0, &[Key::Space, Key::Enter])
+                                .aria_role(Role::Button)
+                                .aria_label(&aria_label)
+                                .aria_value(if is_selected {
+                                    "已选中"
+                                } else {
+                                    "未选中"
+                                })
+                                .rounded(6)
+                                .paint(|p| {
+                                    let (w, h) = p.size();
+                                    let hovered = p.response().hovered();
+                                    // Opaque fills: the inner fill is painted over the border
+                                    // rect, so a translucent tint would show the border through.
+                                    let bg = if is_selected {
+                                        palette.inspector_card_bg.mix(
+                                            kind_accent,
+                                            if palette.is_dark { 0.24 } else { 0.12 },
+                                        )
+                                    } else if hovered {
+                                        palette.row_hover
+                                    } else {
+                                        palette.inspector_card_bg
+                                    };
+                                    let border = if is_selected {
+                                        palette.inspector_card_bg.mix(kind_accent, 0.55)
+                                    } else {
+                                        palette.row_divider
+                                    };
+                                    p.rounded(Rect::new(0.0, 0.0, w, h), 6.0, border);
+                                    p.rounded(Rect::new(1.0, 1.0, w - 2.0, h - 2.0), 5.0, bg);
+                                    let font = if is_selected {
+                                        Font::ui(12.0).weight(FontWeight::SEMIBOLD)
+                                    } else {
+                                        Font::ui(12.0)
+                                    };
+                                    let text_w = p.measure(font, kind.label());
+                                    p.text(
+                                        font,
+                                        (((w - text_w) * 0.5).max(4.0), (h - 14.0) * 0.5),
+                                        kind.label(),
+                                        if is_selected {
+                                            kind_accent
+                                        } else {
+                                            palette.text_primary
+                                        },
+                                    );
+                                });
+                        if resp.hovered() {
+                            ui.set_cursor(CursorIcon::Pointer);
+                        }
+                        resp
+                    });
+                    if canvas_activated(ui, &cell_resp, false) && !is_selected {
+                        advanced_actions.push(ForecastAdvancedAction::SetAssignDateKind(kind));
+                    }
+                }
+            });
+            ui.text(
+                "新建或把任务拖到某一天时写入这一日期；拖拽时按住 Ctrl 改设截止、Alt 改设推迟、Shift 改设计划。",
+            )
+            .w_fill()
+            .text_size(11)
+            .text_color(palette.text_muted);
+        });
     });
 }
 
@@ -3451,10 +3590,18 @@ fn render_deferred_toggle_pill(ui: &mut Ui<'_>, palette: &Palette, active: bool)
     icon_clicked || resp.clicked()
 }
 
-fn render_quick_due_button(ui: &mut Ui<'_>, palette: &Palette, accent: Color, label: &str) -> bool {
+/// Header quick-add button creating a task whose `kind` date field is the selected day.
+fn render_quick_add_button(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    accent: Color,
+    label: &str,
+    kind: ForecastDateKind,
+) -> bool {
+    let aria_label = format!("新建当日{}动作", kind.short_label());
     let resp = focusable_button_canvas(ui, 114.0, 28.0, &[Key::Space, Key::Enter])
         .aria_role(Role::Button)
-        .aria_label("新建当日截止动作")
+        .aria_label(&aria_label)
         .rounded(7)
         .paint(|p| {
             let (w, h) = p.size();
@@ -3494,7 +3641,12 @@ fn render_quick_due_button(ui: &mut Ui<'_>, palette: &Palette, accent: Color, la
     if resp.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    ui.tooltip(&resp, "创建一条截止于当前选定日期的新动作");
+    let tooltip = match kind {
+        ForecastDateKind::Due => "创建一条截止于当前选定日期的新动作",
+        ForecastDateKind::Defer => "创建一条推迟至当前选定日期的新动作",
+        ForecastDateKind::Planned => "创建一条计划于当前选定日期的新动作",
+    };
+    ui.tooltip(&resp, tooltip);
     canvas_activated(ui, &resp, false)
 }
 
@@ -3652,7 +3804,13 @@ fn render_forecast_date_strip(
                     },
                 );
                 if let Some(dd) = drag_drop.as_deref_mut() {
-                    dd.register_drop_zone(tile_resp.rect(), DropZoneKind::ForecastDateTile(date));
+                    dd.register_drop_zone(
+                        tile_resp.rect(),
+                        DropZoneKind::ForecastDateTile {
+                            date,
+                            assign: model.options.assign_date_kind,
+                        },
+                    );
                 }
                 if tile_clicked && !drag_active {
                     let next = toggle_filter(model.filter, bucket);
@@ -4356,7 +4514,9 @@ fn render_forecast_timeline(
                                                     *count,
                                                     *sec_accent,
                                                     *is_overdue,
-                                                    *action_date,
+                                                    action_date.map(|date| {
+                                                        (date, model.options.assign_date_kind)
+                                                    }),
                                                     actions,
                                                 )
                                             });
@@ -4608,7 +4768,7 @@ fn render_section_header(
     count: usize,
     accent: Color,
     is_overdue: bool,
-    action_date: Option<NaiveDate>,
+    add_action: Option<(NaiveDate, ForecastDateKind)>,
     actions: &mut Vec<ForecastUiAction>,
 ) -> Response {
     let (_, resp) = ui
@@ -4650,8 +4810,12 @@ fn render_section_header(
 
             ui.spacer();
 
-            if let Some(date) = action_date {
-                let aria = format!("在 {} 新建截止任务", date.format("%Y-%m-%d"));
+            if let Some((date, kind)) = add_action {
+                let aria = format!(
+                    "在 {} 新建{}任务",
+                    date.format("%Y-%m-%d"),
+                    kind.short_label()
+                );
                 if ui
                     .button("+ 添加")
                     .ghost()
@@ -4659,7 +4823,7 @@ fn render_section_header(
                     .aria_label(&aria)
                     .clicked()
                 {
-                    actions.push(ForecastUiAction::CreateTaskDueOn(date));
+                    actions.push(ForecastUiAction::CreateTaskOnDate { date, kind });
                 }
             }
         });
@@ -4711,6 +4875,9 @@ fn render_forecast_task_row(
         .as_deref()
         .and_then(|p| p.cleanup_grace)
         .and_then(|g| g.get(row.task_id));
+    let default_times = parity
+        .as_deref()
+        .map_or(DefaultTimes::FACTORY, |p| p.default_times);
     let effective_status = grace_entry.map_or(row.lifecycle_status, |e| e.closed_status);
     let is_closed = effective_status.is_closed();
     let has_note = first_note_line(row.note.as_deref()).is_some();
@@ -4753,8 +4920,7 @@ fn render_forecast_task_row(
                 now_local,
                 pctx.due_soon_days,
             )
-            .with_drag_active(drag_active)
-            .with_schedule_parser(&parse_schedule_input_at);
+            .with_drag_active(drag_active);
 
             let (
                 (
@@ -5007,6 +5173,7 @@ fn render_forecast_task_row(
                                             true,
                                             now_local,
                                             active_forecast_tag_title,
+                                            default_times,
                                         )
                                     })
                                 {
@@ -5369,6 +5536,7 @@ fn render_forecast_task_row(
                                             true,
                                             now_local,
                                             active_forecast_tag_title,
+                                            default_times,
                                         )
                                     }) {
                                         row_action = Some(ForecastUiAction::OpenInspectorField {
@@ -5526,13 +5694,14 @@ fn render_forecast_task_row(
                         // Configurable unselected row metadata chips (`OPT-11` / `OPT-24`):
                         // project, tags, estimated duration (`15m`), optional defer chip.
                         if grace_entry.is_none() {
-                            bubble |= render_unselected_row_meta_chips_with_palette(
+                            bubble |= render_unselected_row_meta_chips_with_palette_and_defaults(
                                 ui,
                                 palette,
                                 &task_view,
                                 pctx.row_field_visibility,
                                 true,
                                 now_local.year(),
+                                default_times,
                             );
                         }
 
@@ -5555,6 +5724,7 @@ fn render_forecast_task_row(
                                     false,
                                     now_local,
                                     active_forecast_tag_title,
+                                    default_times,
                                 )
                             });
                         }
@@ -5764,6 +5934,7 @@ fn render_forecast_task_row(
                                     false,
                                     now_local,
                                     active_forecast_tag_title,
+                                    default_times,
                                 )
                             });
 
@@ -5834,7 +6005,8 @@ fn render_forecast_task_row(
     }
 }
 
-/// Renders crisp capsule pills distinguishing `截止 HH:MM` / `逾期`, `推迟生效`, and Forecast Tag badges.
+/// Renders crisp capsule pills distinguishing `截止` / `逾期`, `计划`, `推迟生效`, and Forecast Tag badges.
+#[allow(clippy::too_many_arguments)]
 fn render_entry_schedule_pills(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -5843,6 +6015,7 @@ fn render_entry_schedule_pills(
     selected: bool,
     now_local: NaiveDateTime,
     active_forecast_tag_title: Option<&str>,
+    default_times: DefaultTimes,
 ) -> bool {
     let mut clicked = false;
     let ref_year = now_local.year();
@@ -5888,7 +6061,9 @@ fn render_entry_schedule_pills(
 
     if row.entry_kind.is_deferred_related() {
         let defer_text = match &row.effective_defer_at {
-            Some(dt) if dt.time_part() != "00:00" => format!("推迟生效 {}", dt.time_part()),
+            Some(dt) if !schedule_matches_default_time(dt, default_times.defer) => {
+                format!("推迟生效 {}", dt.time_part())
+            }
             _ => "推迟生效".to_string(),
         };
         let color = deferred_accent(palette.is_dark);
@@ -5912,12 +6087,22 @@ fn render_entry_schedule_pills(
     if row.entry_kind.is_planned_related() || row.has_planned {
         let planned_text = if row.entry_kind == ForecastEntryKind::PastPlanned {
             match &row.effective_planned_at {
-                Some(dt) => format!("计划 {}", format_compact_schedule(dt, "00:00", ref_year)),
+                Some(dt) => format!(
+                    "计划 {}",
+                    format_compact_schedule_for_kind(
+                        dt,
+                        ScheduleKind::Planned,
+                        default_times,
+                        ref_year
+                    )
+                ),
                 None => "过去计划".to_string(),
             }
         } else {
             match &row.effective_planned_at {
-                Some(dt) if dt.time_part() != "00:00" => format!("计划 {}", dt.time_part()),
+                Some(dt) if !schedule_matches_default_time(dt, default_times.planned) => {
+                    format!("计划 {}", dt.time_part())
+                }
                 _ => "计划".to_string(),
             }
         };
@@ -5943,7 +6128,15 @@ fn render_entry_schedule_pills(
         let (label, fg, bg, border) = match row.entry_kind {
             ForecastEntryKind::Overdue => {
                 let text = match &row.effective_due_at {
-                    Some(dt) => format!("逾期 {}", format_compact_schedule(dt, "23:59", ref_year)),
+                    Some(dt) => format!(
+                        "逾期 {}",
+                        format_compact_schedule_for_kind(
+                            dt,
+                            ScheduleKind::Due,
+                            default_times,
+                            ref_year
+                        )
+                    ),
                     None => "已逾期".to_string(),
                 };
                 (
@@ -5957,8 +6150,10 @@ fn render_entry_schedule_pills(
             }
             ForecastEntryKind::DueOnDate | ForecastEntryKind::BothDueAndDeferred => {
                 let text = match &row.effective_due_at {
-                    Some(dt) => format!("截止 {}", dt.time_part()),
-                    None => "截止 23:59".to_string(),
+                    Some(dt) if !schedule_matches_default_time(dt, default_times.due) => {
+                        format!("截止 {}", dt.time_part())
+                    }
+                    _ => "截止".to_string(),
                 };
                 match row.urgency {
                     TaskUrgency::Overdue => (
@@ -6100,6 +6295,7 @@ fn render_forecast_empty_state(
     model: &ForecastUiModel,
     actions: &mut Vec<ForecastUiAction>,
 ) {
+    let add_kind = model.options.assign_date_kind;
     let (title, description, cta_date) = match model.filter {
         ForecastFilterSelection::PastOverdue => (
             "暂无已逾期任务".to_string(),
@@ -6108,7 +6304,10 @@ fn render_forecast_empty_state(
         ),
         ForecastFilterSelection::Day(date) => (
             format!("{} 暂无安排", format_day_heading(date, model.today)),
-            "点击下方按钮为此日快速规划截止动作，或点击上方日期格切换查看其他日期。".to_string(),
+            format!(
+                "点击下方按钮为此日快速规划{}动作，或点击上方日期格切换查看其他日期。",
+                add_kind.short_label()
+            ),
             Some(date),
         ),
         ForecastFilterSelection::Future => (
@@ -6131,13 +6330,16 @@ fn render_forecast_empty_state(
             ui.flow().gap(8).items_center().children(|ui| {
                 if let Some(date) = cta_date
                     && ui
-                        .button("新建截止动作")
+                        .button(format!("新建{}动作", add_kind.short_label()))
                         .primary()
                         .small()
-                        .aria_label("空态新建截止动作")
+                        .aria_label(format!("空态新建{}动作", add_kind.short_label()))
                         .clicked()
                 {
-                    actions.push(ForecastUiAction::CreateTaskDueOn(date));
+                    actions.push(ForecastUiAction::CreateTaskOnDate {
+                        date,
+                        kind: add_kind,
+                    });
                 }
                 if model.filter != ForecastFilterSelection::All
                     && ui
@@ -6211,15 +6413,15 @@ pub fn format_day_heading(date: NaiveDate, today: NaiveDate) -> String {
 
 #[cfg(test)]
 mod tests {
-    use chrono::{Duration, NaiveDate};
+    use chrono::{Datelike, Duration, NaiveDate};
     use cpui::accesskit::{Rect as AccessRect, Role};
     use cpui::{App, Context, Locale, Offscreen, Theme, Ui};
     use fovea_core::{TaskLifecycleStatus, TaskUrgency, normalize_defer_at, normalize_due_at};
     use uuid::Uuid;
 
     use super::{
-        ForecastEntryKind, ForecastFilterSelection, ForecastInspectorField, ForecastTaskRow,
-        ForecastUiAction, ForecastUiModel, ForecastUiState, format_day_heading,
+        ForecastDateKind, ForecastEntryKind, ForecastFilterSelection, ForecastInspectorField,
+        ForecastTaskRow, ForecastUiAction, ForecastUiModel, ForecastUiState, format_day_heading,
         render_forecast_stage,
     };
 
@@ -6616,15 +6818,93 @@ mod tests {
         assert!(!has_text(&ctx, "推迟到今日的可选调研"));
         assert!(has_text(&ctx, "暂无安排"));
 
-        // Click header quick add -> emits CreateTaskDueOn(target_day)
+        // Click header quick add -> emits CreateTaskOnDate for target_day and the default due field
         let add_bounds =
             find_node_bounds(&ctx, Role::Button, "新建当日截止动作").expect("quick add button");
         click_bounds(&mut ctx, &mut target, &mut harness, add_bounds);
         assert!(
             harness
                 .actions
-                .contains(&ForecastUiAction::CreateTaskDueOn(target_day))
+                .contains(&ForecastUiAction::CreateTaskOnDate {
+                    date: target_day,
+                    kind: ForecastDateKind::Due,
+                })
         );
+    }
+
+    #[test]
+    fn headless_add_controls_follow_assign_date_kind_in_label_and_action() {
+        let today = sample_today();
+        let now = today.and_hms_opt(9, 0, 0).unwrap();
+        let target_day = today + Duration::days(3);
+        let rows = vec![sample_row(
+            "今日已有安排",
+            ForecastEntryKind::DueOnDate,
+            today,
+            Some("2026-12-04T18:00"),
+            None,
+            TaskUrgency::DueSoon,
+        )];
+
+        for (kind, short) in [
+            (ForecastDateKind::Due, "截止"),
+            (ForecastDateKind::Defer, "推迟"),
+            (ForecastDateKind::Planned, "计划"),
+        ] {
+            let mut harness = ForecastHarness {
+                model: ForecastUiModel::from_rows(
+                    today,
+                    now,
+                    rows.clone(),
+                    ForecastFilterSelection::All,
+                    true,
+                    None,
+                )
+                .with_assign_date_kind(kind),
+                state: ForecastUiState::default(),
+                actions: Vec::new(),
+            };
+            let mut ctx = headless_context();
+            let mut target = Offscreen::new(900.0, 620.0, 1.0).unwrap();
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+            // Header quick add names the field and creates on today's date with that field.
+            let quick_label = format!("新建当日{short}动作");
+            let quick_bounds = find_node_bounds(&ctx, Role::Button, &quick_label)
+                .unwrap_or_else(|| panic!("quick add button `{quick_label}`"));
+            click_bounds(&mut ctx, &mut target, &mut harness, quick_bounds);
+            assert_eq!(
+                harness.actions,
+                vec![ForecastUiAction::CreateTaskOnDate { date: today, kind }]
+            );
+
+            // Day section header `+ 添加` follows the same field.
+            harness.actions.clear();
+            let section_label = format!("在 {} 新建{short}任务", today.format("%Y-%m-%d"));
+            let section_bounds = find_node_bounds(&ctx, Role::Button, &section_label)
+                .unwrap_or_else(|| panic!("section add button `{section_label}`"));
+            click_bounds(&mut ctx, &mut target, &mut harness, section_bounds);
+            assert_eq!(
+                harness.actions,
+                vec![ForecastUiAction::CreateTaskOnDate { date: today, kind }]
+            );
+
+            // Empty-state call to action on a day without entries follows it too.
+            harness.model.filter = ForecastFilterSelection::Day(target_day);
+            harness.actions.clear();
+            assert!(ctx.frame(&mut target, &mut harness).drawn);
+            let empty_label = format!("空态新建{short}动作");
+            let empty_bounds = find_node_bounds(&ctx, Role::Button, &empty_label)
+                .unwrap_or_else(|| panic!("empty-state add button `{empty_label}`"));
+            click_bounds(&mut ctx, &mut target, &mut harness, empty_bounds);
+            assert_eq!(
+                harness.actions,
+                vec![ForecastUiAction::CreateTaskOnDate {
+                    date: target_day,
+                    kind,
+                }]
+            );
+        }
     }
 
     #[test]
@@ -7187,6 +7467,7 @@ mod tests {
             forecast_tag_title: None,
             show_flagged: false,
             show_planned: true,
+            assign_date_kind: ForecastDateKind::Due,
             available_tags: vec![
                 super::ForecastTagOption {
                     id: tag_focus_id,
@@ -7262,6 +7543,92 @@ mod tests {
     }
 
     #[test]
+    fn offscreen_options_popover_picks_add_or_drag_assign_date_kind() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let model = ForecastUiModel::from_rows(
+            today,
+            now,
+            Vec::new(),
+            ForecastFilterSelection::All,
+            true,
+            None,
+        );
+        assert_eq!(model.options.assign_date_kind, ForecastDateKind::Due);
+
+        let mut harness = AdvancedForecastHarness::new(model);
+        let mut ctx = headless_context();
+        let mut target = Offscreen::new(980.0, 760.0, 1.0).unwrap();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+        let opts_btn =
+            find_node_bounds(&ctx, Role::Button, "预测选项").expect("forecast options button");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, opts_btn);
+        assert!(has_text(&ctx, "添加或拖拽时设置"));
+
+        let selected_value = |ctx: &Context, kind: ForecastDateKind| {
+            let label = format!("添加或拖拽时设置：{}", kind.label());
+            ctx.accessibility()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.role() == Role::Button && node.label() == Some(&label))
+                .and_then(|(_, node)| node.value().map(str::to_string))
+        };
+        // Default: 截止日期 is the selected option of the three.
+        assert_eq!(
+            selected_value(&ctx, ForecastDateKind::Due).as_deref(),
+            Some("已选中")
+        );
+        assert_eq!(
+            selected_value(&ctx, ForecastDateKind::Defer).as_deref(),
+            Some("未选中")
+        );
+        assert_eq!(
+            selected_value(&ctx, ForecastDateKind::Planned).as_deref(),
+            Some("未选中")
+        );
+
+        // Clicking the already-selected option emits nothing.
+        let due_btn =
+            find_node_bounds(&ctx, Role::Button, "添加或拖拽时设置：截止日期").expect("due option");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, due_btn);
+        assert!(harness.advanced_actions.is_empty());
+
+        // Clicking 计划日期 emits the setting change; the popover stays open and, once the shell
+        // applies it, shows the new selection.
+        let planned_btn = find_node_bounds(&ctx, Role::Button, "添加或拖拽时设置：计划日期")
+            .expect("planned option");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, planned_btn);
+        assert_eq!(
+            harness.advanced_actions,
+            vec![super::ForecastAdvancedAction::SetAssignDateKind(
+                ForecastDateKind::Planned
+            )]
+        );
+        harness.model.options.assign_date_kind = ForecastDateKind::Planned;
+        harness.advanced_actions.clear();
+        assert!(ctx.frame(&mut target, &mut harness).drawn);
+        assert_eq!(
+            selected_value(&ctx, ForecastDateKind::Planned).as_deref(),
+            Some("已选中")
+        );
+        assert_eq!(
+            selected_value(&ctx, ForecastDateKind::Due).as_deref(),
+            Some("未选中")
+        );
+
+        let defer_btn = find_node_bounds(&ctx, Role::Button, "添加或拖拽时设置：推迟日期")
+            .expect("defer option");
+        click_bounds_advanced(&mut ctx, &mut target, &mut harness, defer_btn);
+        assert_eq!(
+            harness.advanced_actions,
+            vec![super::ForecastAdvancedAction::SetAssignDateKind(
+                ForecastDateKind::Defer
+            )]
+        );
+    }
+
+    #[test]
     fn opt15_offscreen_renders_today_focus_subsection_without_duplicating_hard_due_tasks() {
         let today = sample_today();
         let now = today.and_hms_opt(10, 0, 0).unwrap();
@@ -7307,6 +7674,7 @@ mod tests {
             forecast_tag_title: Some("今日重点".to_string()),
             show_flagged: true,
             show_planned: true,
+            assign_date_kind: ForecastDateKind::Due,
             available_tags: vec![super::ForecastTagOption {
                 id: focus_tag_id,
                 title: "今日重点".to_string(),
@@ -7436,7 +7804,8 @@ mod tests {
         ));
         assert_eq!(harness.drag_drop.hovered_forecast_date(), Some(tomorrow));
 
-        // Release over tomorrow tile -> emits RescheduleTaskToDate and does NOT trigger SetFilter
+        // Release over tomorrow tile -> emits AssignTaskDate (default due field) and does NOT
+        // trigger SetFilter
         harness.actions.clear();
         ctx.input.pointer = Some(tomorrow_center);
         ctx.input.released = true;
@@ -7446,9 +7815,10 @@ mod tests {
         assert_eq!(
             harness.drop_outcomes,
             vec![crate::drag_drop::DropReleaseOutcome::Forecast(
-                crate::drag_drop::ForecastDropCommand::RescheduleTaskToDate {
+                crate::drag_drop::ForecastDropCommand::AssignTaskDate {
                     task_id,
                     target_date: tomorrow,
+                    kind: ForecastDateKind::Due,
                 }
             )]
         );
@@ -7558,6 +7928,7 @@ mod tests {
             forecast_tag_title: Some("今日重点".to_string()),
             show_flagged: true,
             show_planned: true,
+            assign_date_kind: ForecastDateKind::Due,
             available_tags: vec![super::ForecastTagOption {
                 id: tag_id,
                 title: "今日重点".to_string(),
@@ -7986,7 +8357,7 @@ mod tests {
             crate::drag_drop::ContainerTargetId::ForecastDateTile(target_date)
         ));
 
-        // Release -> emits ForecastDropCommand::RescheduleTaskToDate
+        // Release -> emits ForecastDropCommand::AssignTaskDate for the default due field
         ctx.input.released = true;
         ctx.input.down = false;
         assert!(ctx.frame(&mut target, &mut harness).drawn);
@@ -7994,12 +8365,113 @@ mod tests {
         assert_eq!(
             harness.drop_outcomes,
             vec![crate::drag_drop::DropReleaseOutcome::Forecast(
-                crate::drag_drop::ForecastDropCommand::RescheduleTaskToDate {
+                crate::drag_drop::ForecastDropCommand::AssignTaskDate {
                     task_id,
                     target_date,
+                    kind: ForecastDateKind::Due,
                 }
             )]
         );
+    }
+
+    #[test]
+    fn offscreen_every_forecast_day_target_registers_the_configured_assign_date_kind() {
+        let today = sample_today();
+        let now = today.and_hms_opt(10, 0, 0).unwrap();
+        let strip_day = today + Duration::days(2);
+        let calendar_day = NaiveDate::from_ymd_opt(2026, 12, 20).unwrap();
+
+        // (drop target accessibility label, date it stands for)
+        let targets = [
+            (
+                format!("预测日期：{}", strip_day.format("%Y-%m-%d")),
+                strip_day,
+            ),
+            (
+                format!("迷你月历日期：{}", calendar_day.format("%Y-%m-%d")),
+                calendar_day,
+            ),
+            ("迷你月历快捷：今天".to_string(), today),
+        ];
+
+        for kind in ForecastDateKind::ALL {
+            for (label, date) in &targets {
+                let row = sample_row(
+                    "按设置改期的任务",
+                    ForecastEntryKind::DueOnDate,
+                    today,
+                    Some("2026-12-04T18:00"),
+                    None,
+                    TaskUrgency::DueSoon,
+                );
+                let task_id = row.task_id;
+                let model = ForecastUiModel::from_rows(
+                    today,
+                    now,
+                    vec![row],
+                    ForecastFilterSelection::All,
+                    true,
+                    None,
+                )
+                .with_assign_date_kind(kind);
+                let mut harness = ParityForecastHarness::new(model);
+                harness.show_mini_calendar = true;
+
+                let mut ctx = headless_context();
+                let mut target = Offscreen::new(1180.0, 760.0, 1.0).unwrap();
+                assert!(ctx.frame(&mut target, &mut harness).drawn);
+                assert!(ctx.frame(&mut target, &mut harness).drawn);
+
+                let row_bounds = find_text_bounds(&ctx, "按设置改期的任务").expect("task row");
+                let dest_bounds = find_node_bounds(&ctx, Role::Button, label)
+                    .unwrap_or_else(|| panic!("drop target `{label}`"));
+                let start = (
+                    ((row_bounds.x0 + row_bounds.x1) / 2.0) as f32,
+                    ((row_bounds.y0 + row_bounds.y1) / 2.0) as f32,
+                );
+                let dest = (
+                    ((dest_bounds.x0 + dest_bounds.x1) / 2.0) as f32,
+                    ((dest_bounds.y0 + dest_bounds.y1) / 2.0) as f32,
+                );
+
+                ctx.input.pointer = Some(start);
+                ctx.input.pressed = true;
+                ctx.input.down = true;
+                assert!(ctx.frame(&mut target, &mut harness).drawn);
+                ctx.input.pressed = false;
+                ctx.input.pointer = Some(dest);
+                assert!(ctx.frame(&mut target, &mut harness).drawn);
+                assert_eq!(
+                    harness.drag_drop.hovered_forecast_date_kind(),
+                    Some(kind),
+                    "hover over `{label}` with setting {kind:?}"
+                );
+                assert_eq!(
+                    harness.drag_drop.action_hint(),
+                    Some(format!(
+                        "{} → {}月{}日",
+                        kind.short_label(),
+                        date.month(),
+                        date.day()
+                    ))
+                );
+
+                ctx.input.released = true;
+                ctx.input.down = false;
+                assert!(ctx.frame(&mut target, &mut harness).drawn);
+                assert_eq!(
+                    harness.drop_outcomes,
+                    vec![crate::drag_drop::DropReleaseOutcome::Forecast(
+                        crate::drag_drop::ForecastDropCommand::AssignTaskDate {
+                            task_id,
+                            target_date: *date,
+                            kind,
+                        }
+                    )],
+                    "drop on `{label}` with setting {kind:?}"
+                );
+            }
+        }
     }
 
     #[test]

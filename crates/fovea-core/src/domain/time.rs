@@ -5,9 +5,10 @@
 //!    millisecond precision (`YYYY-MM-DDTHH:MM:SS.sssZ`), used for `created_at`,
 //!    `modified_at`, `completed_at`, `dropped_at`, `deleted_at`, and `last_reviewed_at`.
 //! 2. **Floating local schedule times** ([`FloatingLocalDateTime`]): timezone-less local
-//!    wall-clock timestamps (`YYYY-MM-DDTHH:MM`), used for `defer_at` and `due_at`.
-//!    Date-only inputs (`YYYY-MM-DD`) normalize to `00:00` for defer dates and `23:59`
-//!    for due dates.
+//!    wall-clock timestamps (`YYYY-MM-DDTHH:MM`), used for `defer_at`, `planned_at`, and
+//!    `due_at`. Date-only inputs (`YYYY-MM-DD`) receive a default wall-clock time per
+//!    [`ScheduleKind`]: the user's [`DefaultTimes`] preference where one is at hand, otherwise
+//!    the factory defaults (`00:00` defer, `00:00` planned, `17:00` due).
 
 use std::fmt;
 use std::str::FromStr;
@@ -167,19 +168,173 @@ impl<'de> Deserialize<'de> for UtcTimestamp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleKind {
-    /// Defer date (`defer_at`): date-only input defaults to `00:00`.
+    /// Defer date (`defer_at`): date-only input defaults to `00:00` out of the box.
     Defer,
-    /// Due date (`due_at`): date-only input defaults to `23:59`.
+    /// Planned date (`planned_at`): date-only input defaults to `00:00` out of the box.
+    Planned,
+    /// Due date (`due_at`): date-only input defaults to `17:00` out of the box.
     Due,
 }
 
 impl ScheduleKind {
-    /// Returns the default `(hour, minute)` wall-clock time for date-only schedules.
+    /// All schedule kinds in display order (`推迟` / `计划` / `截止`).
+    pub const ALL: [Self; 3] = [Self::Defer, Self::Planned, Self::Due];
+
+    /// Returns the factory default `(hour, minute)` wall-clock time for date-only schedules.
+    ///
+    /// This is [`DefaultTimes::FACTORY`] for `self`; code that has the user's preference at hand
+    /// should resolve through [`DefaultTimes::for_kind`] instead.
     pub const fn default_time(self) -> (u32, u32) {
-        match self {
-            Self::Defer => (0, 0),
-            Self::Due => (23, 59),
+        DefaultTimes::FACTORY.for_kind(self).hour_minute()
+    }
+}
+
+/// Wall-clock time of day with minute precision (`HH:MM`), independent of any calendar date.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimeOfDay {
+    hour: u8,
+    minute: u8,
+}
+
+impl TimeOfDay {
+    /// Start of day (`00:00`).
+    pub const MIDNIGHT: Self = Self { hour: 0, minute: 0 };
+
+    /// Creates a time of day, returning `None` unless `hour < 24` and `minute < 60`.
+    pub const fn new(hour: u32, minute: u32) -> Option<Self> {
+        if hour < 24 && minute < 60 {
+            Some(Self {
+                hour: hour as u8,
+                minute: minute as u8,
+            })
+        } else {
+            None
         }
+    }
+
+    /// Parses a strict 24-hour `HH:MM` (or `H:MM`) time of day; a full-width colon is accepted.
+    pub fn parse(input: &str) -> CoreResult<Self> {
+        let trimmed = input.trim();
+        let invalid = || {
+            CoreError::Validation(format!(
+                "invalid time of day '{trimmed}': expected 24-hour HH:MM"
+            ))
+        };
+        let (h_str, m_str) = trimmed.split_once([':', '：']).ok_or_else(invalid)?;
+        if !(1..=2).contains(&h_str.len())
+            || m_str.len() != 2
+            || !h_str.bytes().all(|b| b.is_ascii_digit())
+            || !m_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(invalid());
+        }
+        let hour: u32 = h_str.parse().map_err(|_| invalid())?;
+        let minute: u32 = m_str.parse().map_err(|_| invalid())?;
+        Self::new(hour, minute).ok_or_else(invalid)
+    }
+
+    /// Hour of day (`0..=23`).
+    pub const fn hour(self) -> u32 {
+        self.hour as u32
+    }
+
+    /// Minute of hour (`0..=59`).
+    pub const fn minute(self) -> u32 {
+        self.minute as u32
+    }
+
+    /// Returns `(hour, minute)`.
+    pub const fn hour_minute(self) -> (u32, u32) {
+        (self.hour as u32, self.minute as u32)
+    }
+}
+
+impl fmt::Display for TimeOfDay {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:02}:{:02}", self.hour, self.minute)
+    }
+}
+
+impl FromStr for TimeOfDay {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl Serialize for TimeOfDay {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for TimeOfDay {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
+/// Default wall-clock times added when only a date is entered, one per [`ScheduleKind`]
+/// (OmniFocus "Default Time for Defer / Planned / Due Dates").
+///
+/// An explicit time typed by the user always wins; these apply only to date-only input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DefaultTimes {
+    /// Default time for date-only defer dates.
+    pub defer: TimeOfDay,
+    /// Default time for date-only planned dates.
+    pub planned: TimeOfDay,
+    /// Default time for date-only due dates.
+    pub due: TimeOfDay,
+}
+
+impl DefaultTimes {
+    /// Factory defaults: defer `00:00`, planned `00:00`, due `17:00`.
+    pub const FACTORY: Self = Self {
+        defer: TimeOfDay::MIDNIGHT,
+        planned: TimeOfDay::MIDNIGHT,
+        due: TimeOfDay {
+            hour: 17,
+            minute: 0,
+        },
+    };
+
+    /// Returns the default time for `kind`.
+    pub const fn for_kind(&self, kind: ScheduleKind) -> TimeOfDay {
+        match kind {
+            ScheduleKind::Defer => self.defer,
+            ScheduleKind::Planned => self.planned,
+            ScheduleKind::Due => self.due,
+        }
+    }
+
+    /// Returns a copy with the default time for `kind` replaced by `time`.
+    pub const fn with_kind(mut self, kind: ScheduleKind, time: TimeOfDay) -> Self {
+        match kind {
+            ScheduleKind::Defer => self.defer = time,
+            ScheduleKind::Planned => self.planned = time,
+            ScheduleKind::Due => self.due = time,
+        }
+        self
+    }
+
+    /// Returns the [`DefaultClockPolicy`] that fills date-only `kind` input with this preference.
+    pub const fn clock_policy(&self, kind: ScheduleKind) -> DefaultClockPolicy {
+        DefaultClockPolicy::Fixed(self.for_kind(kind))
+    }
+}
+
+impl Default for DefaultTimes {
+    fn default() -> Self {
+        Self::FACTORY
     }
 }
 
@@ -223,10 +378,16 @@ impl FloatingLocalDateTime {
         Ok(Self(dt.format("%Y-%m-%dT%H:%M").to_string()))
     }
 
+    /// Constructs a canonical floating local date-time from a calendar date and a [`TimeOfDay`].
+    pub fn from_date_and_time_of_day(date: NaiveDate, time: TimeOfDay) -> CoreResult<Self> {
+        Self::from_date_and_time(date, time.hour(), time.minute())
+    }
+
     /// Parses a floating local date-time string.
     ///
     /// Supported formats:
-    /// - `YYYY-MM-DD` (requires `default_kind`: `Defer` -> `00:00`, `Due` -> `23:59`)
+    /// - `YYYY-MM-DD` (requires `default_kind`, which supplies its factory
+    ///   [`ScheduleKind::default_time`])
     /// - `YYYY-MM-DDTHH:MM` or `YYYY-MM-DD HH:MM`
     /// - `YYYY-MM-DDTHH:MM:SS` or `YYYY-MM-DD HH:MM:SS` (validated and normalized to minute precision `YYYY-MM-DDTHH:MM`)
     ///
@@ -243,11 +404,10 @@ impl FloatingLocalDateTime {
         if trimmed.len() == 10 {
             let date = parse_strict_date(trimmed)?;
             let (hour, minute) = match default_kind {
-                Some(ScheduleKind::Defer) => (0, 0),
-                Some(ScheduleKind::Due) => (23, 59),
+                Some(kind) => kind.default_time(),
                 None => {
                     return Err(CoreError::Validation(format!(
-                        "date-only value '{trimmed}' requires ScheduleKind (Defer or Due) to fill default time"
+                        "date-only value '{trimmed}' requires a ScheduleKind to fill default time"
                     )));
                 }
             };
@@ -323,7 +483,9 @@ impl FloatingLocalDateTime {
 /// Semantics:
 /// - **Time of day**: if `current` is present, its existing `HH:MM` wall-clock time is preserved
 ///   (so custom times such as `09:30` are not overwritten by clicking `+1 天` or `今天`);
-///   if `current` is `None`, the default time for `kind` is used (`00:00` for `Defer`, `23:59` for `Due`).
+///   if `current` is `None`, the factory default time for `kind` is used
+///   ([`ScheduleKind::default_time`]). Use [`apply_quick_offset_with_default`] to apply the
+///   user's [`DefaultTimes`] preference instead.
 /// - **Base date**:
 ///   - [`ScheduleQuickOffset::Today`] always targets `today`.
 ///   - Relative offsets (`PlusDays`, `PlusWeeks`, `PlusMonths`) start from `current.date()`
@@ -337,12 +499,24 @@ pub fn apply_quick_offset(
     offset: ScheduleQuickOffset,
     kind: ScheduleKind,
 ) -> CoreResult<FloatingLocalDateTime> {
+    apply_quick_offset_with_default(current, today, offset, DefaultTimes::FACTORY.for_kind(kind))
+}
+
+/// Applies an inspector quick schedule adjustment exactly like [`apply_quick_offset`], except
+/// that an empty field (`current == None`) receives `default_time` (typically
+/// [`DefaultTimes::for_kind`] of the user's preference) rather than the factory default.
+pub fn apply_quick_offset_with_default(
+    current: Option<&FloatingLocalDateTime>,
+    today: NaiveDate,
+    offset: ScheduleQuickOffset,
+    default_time: TimeOfDay,
+) -> CoreResult<FloatingLocalDateTime> {
     let (hour, minute) = match current {
         Some(dt) => {
             let t = dt.time();
             (t.hour(), t.minute())
         }
-        None => kind.default_time(),
+        None => default_time.hour_minute(),
     };
 
     let base_date = match current {
@@ -386,14 +560,14 @@ pub fn apply_quick_offset(
 
 /// Normalizes a user-supplied defer schedule string to canonical `YYYY-MM-DDTHH:MM`.
 ///
-/// A date-only input (`YYYY-MM-DD`) defaults to `00:00` local time.
+/// A date-only input (`YYYY-MM-DD`) defaults to the factory `00:00` local time.
 pub fn normalize_defer_at(input: &str) -> CoreResult<FloatingLocalDateTime> {
     FloatingLocalDateTime::parse(input, Some(ScheduleKind::Defer))
 }
 
 /// Normalizes a user-supplied due schedule string to canonical `YYYY-MM-DDTHH:MM`.
 ///
-/// A date-only input (`YYYY-MM-DD`) defaults to `23:59` local time.
+/// A date-only input (`YYYY-MM-DD`) defaults to the factory `17:00` local time.
 pub fn normalize_due_at(input: &str) -> CoreResult<FloatingLocalDateTime> {
     FloatingLocalDateTime::parse(input, Some(ScheduleKind::Due))
 }
@@ -411,21 +585,23 @@ pub fn normalize_schedule_time(
 /// hour offset such as `+4h` or `3小时后`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DefaultClockPolicy {
-    /// Defer date default wall-clock time (`00:00`).
+    /// Start of day (`00:00`), regardless of any configured default time.
     DeferStartOfDay,
-    /// Due date default wall-clock time (`23:59`).
+    /// End of day (`23:59`), regardless of any configured default time.
     DueEndOfDay,
     /// Preserve an existing wall-clock time (normalized to minute precision).
     PreserveTime(NaiveTime),
+    /// A fixed default time, typically one entry of the user's [`DefaultTimes`] preference
+    /// (see [`DefaultTimes::clock_policy`]).
+    Fixed(TimeOfDay),
 }
 
 impl DefaultClockPolicy {
-    /// Returns the default clock policy for a [`ScheduleKind`] with no existing timestamp.
+    /// Returns the factory default clock policy for a [`ScheduleKind`] with no existing
+    /// timestamp. Code that has the user's preference at hand should use
+    /// [`DefaultTimes::clock_policy`] instead.
     pub const fn for_kind(kind: ScheduleKind) -> Self {
-        match kind {
-            ScheduleKind::Defer => Self::DeferStartOfDay,
-            ScheduleKind::Due => Self::DueEndOfDay,
-        }
+        DefaultTimes::FACTORY.clock_policy(kind)
     }
 
     /// Resolves the `(hour, minute)` wall-clock time implied by this policy.
@@ -434,6 +610,7 @@ impl DefaultClockPolicy {
             Self::DeferStartOfDay => (0, 0),
             Self::DueEndOfDay => (23, 59),
             Self::PreserveTime(time) => (time.hour(), time.minute()),
+            Self::Fixed(time) => time.hour_minute(),
         }
     }
 }
@@ -1292,19 +1469,194 @@ mod tests {
     use super::*;
 
     #[test]
-    fn date_only_defer_defaults_to_midnight_and_due_defaults_to_23_59() {
+    fn date_only_input_uses_the_factory_default_time_of_each_kind() {
         let defer = normalize_defer_at("2026-12-03").expect("valid defer date");
+        let planned = normalize_schedule_time("2026-12-03", ScheduleKind::Planned)
+            .expect("valid planned date");
         let due = normalize_due_at("2026-12-03").expect("valid due date");
 
         assert_eq!(defer.as_str(), "2026-12-03T00:00");
         assert_eq!(defer.date_part(), "2026-12-03");
         assert_eq!(defer.time_part(), "00:00");
 
-        assert_eq!(due.as_str(), "2026-12-03T23:59");
+        assert_eq!(planned.as_str(), "2026-12-03T00:00");
+
+        assert_eq!(due.as_str(), "2026-12-03T17:00");
         assert_eq!(due.date_part(), "2026-12-03");
-        assert_eq!(due.time_part(), "23:59");
+        assert_eq!(due.time_part(), "17:00");
 
         assert!(defer < due);
+
+        assert_eq!(ScheduleKind::Defer.default_time(), (0, 0));
+        assert_eq!(ScheduleKind::Planned.default_time(), (0, 0));
+        assert_eq!(ScheduleKind::Due.default_time(), (17, 0));
+        assert!(matches!(
+            FloatingLocalDateTime::parse("2026-12-03", None),
+            Err(CoreError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn time_of_day_validates_parses_orders_and_round_trips_through_serde() {
+        assert_eq!(TimeOfDay::new(0, 0), Some(TimeOfDay::MIDNIGHT));
+        assert_eq!(TimeOfDay::new(23, 59).unwrap().hour_minute(), (23, 59));
+        assert_eq!(TimeOfDay::new(24, 0), None);
+        assert_eq!(TimeOfDay::new(12, 60), None);
+
+        let nine_thirty = TimeOfDay::parse(" 9:30 ").expect("single-digit hour");
+        assert_eq!((nine_thirty.hour(), nine_thirty.minute()), (9, 30));
+        assert_eq!(nine_thirty.to_string(), "09:30");
+        assert_eq!("17:00".parse::<TimeOfDay>().unwrap().to_string(), "17:00");
+        assert_eq!(TimeOfDay::parse("18：05").unwrap().to_string(), "18:05");
+        assert!(TimeOfDay::parse("08:00").unwrap() < TimeOfDay::parse("17:00").unwrap());
+
+        for invalid in [
+            "", "17", "1700", "24:00", "12:60", "7:5", "007:00", "-1:00", "+7:00", "17:00:00",
+            "5pm", "ab:cd", "17:0x", "17 :00",
+        ] {
+            assert!(
+                matches!(TimeOfDay::parse(invalid), Err(CoreError::Validation(_))),
+                "time of day must be rejected: {invalid:?}"
+            );
+        }
+
+        let json = serde_json::to_string(&nine_thirty).unwrap();
+        assert_eq!(json, "\"09:30\"");
+        assert_eq!(
+            serde_json::from_str::<TimeOfDay>(&json).unwrap(),
+            nine_thirty
+        );
+        assert!(serde_json::from_str::<TimeOfDay>("\"25:00\"").is_err());
+        assert!(serde_json::from_str::<TimeOfDay>("930").is_err());
+    }
+
+    #[test]
+    fn default_times_factory_values_per_kind_lookup_and_serde_shape() {
+        let factory = DefaultTimes::default();
+        assert_eq!(factory, DefaultTimes::FACTORY);
+        assert_eq!(factory.defer.to_string(), "00:00");
+        assert_eq!(factory.planned.to_string(), "00:00");
+        assert_eq!(factory.due.to_string(), "17:00");
+        for kind in ScheduleKind::ALL {
+            assert_eq!(factory.for_kind(kind).hour_minute(), kind.default_time());
+            assert_eq!(
+                DefaultClockPolicy::for_kind(kind).resolve_hour_minute(),
+                kind.default_time()
+            );
+        }
+
+        let custom = factory
+            .with_kind(ScheduleKind::Defer, TimeOfDay::new(8, 0).unwrap())
+            .with_kind(ScheduleKind::Planned, TimeOfDay::new(9, 30).unwrap())
+            .with_kind(ScheduleKind::Due, TimeOfDay::new(18, 45).unwrap());
+        assert_eq!(custom.for_kind(ScheduleKind::Defer).to_string(), "08:00");
+        assert_eq!(custom.for_kind(ScheduleKind::Planned).to_string(), "09:30");
+        assert_eq!(custom.for_kind(ScheduleKind::Due).to_string(), "18:45");
+        assert_eq!(factory, DefaultTimes::FACTORY, "with_kind must not mutate");
+
+        let json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(json, r#"{"defer":"08:00","planned":"09:30","due":"18:45"}"#);
+        assert_eq!(serde_json::from_str::<DefaultTimes>(&json).unwrap(), custom);
+    }
+
+    #[test]
+    fn configured_default_times_fill_date_only_input_for_each_kind() {
+        let now = NaiveDate::from_ymd_opt(2026, 12, 8)
+            .unwrap()
+            .and_hms_opt(10, 0, 0)
+            .unwrap();
+        let times = DefaultTimes {
+            defer: TimeOfDay::new(8, 0).unwrap(),
+            planned: TimeOfDay::new(9, 30).unwrap(),
+            due: TimeOfDay::new(18, 45).unwrap(),
+        };
+        let expectations = [
+            (ScheduleKind::Defer, "08:00"),
+            (ScheduleKind::Planned, "09:30"),
+            (ScheduleKind::Due, "18:45"),
+        ];
+
+        for (kind, time) in expectations {
+            let policy = times.clock_policy(kind);
+            // Natural-language, relaxed numeric, relative, and canonical date-only input.
+            for (expr, date) in [
+                ("明天", "2026-12-09"),
+                ("12/20", "2026-12-20"),
+                ("+3d", "2026-12-11"),
+                ("2026-12-20", "2026-12-20"),
+                ("下周一", "2026-12-14"),
+                ("eom", "2026-12-31"),
+            ] {
+                assert_eq!(
+                    parse_smart_datetime(expr, now, policy).unwrap().as_str(),
+                    format!("{date}T{time}"),
+                    "{kind:?} date-only input {expr:?} must use the configured default"
+                );
+            }
+
+            // An explicit time always wins over the configured default.
+            for (expr, expected) in [
+                ("明天 07:15", "2026-12-09T07:15"),
+                ("12/20 9am", "2026-12-20T09:00"),
+                ("2026-12-20T23:59", "2026-12-20T23:59"),
+                ("2026-12-20 00:00", "2026-12-20T00:00"),
+                ("21:10", "2026-12-08T21:10"),
+                ("+4h", "2026-12-08T14:00"),
+            ] {
+                assert_eq!(
+                    parse_smart_datetime(expr, now, policy).unwrap().as_str(),
+                    expected,
+                    "{kind:?} explicit time in {expr:?} must be preserved"
+                );
+            }
+
+            // Quick-shift buttons on an empty field use the configured default...
+            let today = now.date();
+            assert_eq!(
+                apply_quick_offset_with_default(
+                    None,
+                    today,
+                    ScheduleQuickOffset::PlusDays(1),
+                    times.for_kind(kind),
+                )
+                .unwrap()
+                .as_str(),
+                format!("2026-12-09T{time}")
+            );
+            // ...while an existing value keeps its own time.
+            let existing = FloatingLocalDateTime::parse_datetime("2026-12-10T06:05").unwrap();
+            assert_eq!(
+                apply_quick_offset_with_default(
+                    Some(&existing),
+                    today,
+                    ScheduleQuickOffset::PlusWeeks(1),
+                    times.for_kind(kind),
+                )
+                .unwrap()
+                .as_str(),
+                "2026-12-17T06:05"
+            );
+            assert_eq!(
+                FloatingLocalDateTime::from_date_and_time_of_day(today, times.for_kind(kind))
+                    .unwrap()
+                    .as_str(),
+                format!("2026-12-08T{time}")
+            );
+        }
+
+        // The named start/end-of-day policies stay independent of any configured default.
+        assert_eq!(
+            parse_smart_datetime("明天", now, DefaultClockPolicy::DueEndOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T23:59"
+        );
+        assert_eq!(
+            parse_smart_datetime("明天", now, DefaultClockPolicy::DeferStartOfDay)
+                .unwrap()
+                .as_str(),
+            "2026-12-09T00:00"
+        );
     }
 
     #[test]
@@ -1467,7 +1819,16 @@ mod tests {
 
         let due_today =
             apply_quick_offset(None, today, ScheduleQuickOffset::Today, ScheduleKind::Due).unwrap();
-        assert_eq!(due_today.as_str(), "2026-12-03T23:59");
+        assert_eq!(due_today.as_str(), "2026-12-03T17:00");
+
+        let planned_today = apply_quick_offset(
+            None,
+            today,
+            ScheduleQuickOffset::Today,
+            ScheduleKind::Planned,
+        )
+        .unwrap();
+        assert_eq!(planned_today.as_str(), "2026-12-03T00:00");
 
         // Preserves explicit non-default custom time when rescheduling to Today.
         let custom = normalize_due_at("2026-12-10T14:30").unwrap();
@@ -1493,7 +1854,7 @@ mod tests {
             ScheduleKind::Due,
         )
         .unwrap();
-        assert_eq!(tomorrow_due.as_str(), "2026-12-04T23:59");
+        assert_eq!(tomorrow_due.as_str(), "2026-12-04T17:00");
 
         let next_week_defer = apply_quick_offset(
             None,
@@ -1547,7 +1908,7 @@ mod tests {
             ScheduleKind::Due,
         )
         .unwrap();
-        assert_eq!(feb_common.as_str(), "2026-02-28T23:59");
+        assert_eq!(feb_common.as_str(), "2026-02-28T17:00");
 
         // Leap year: Jan 31 + 1 month -> Feb 29
         let jan31_2028 = NaiveDate::from_ymd_opt(2028, 1, 31).unwrap();
@@ -1580,7 +1941,7 @@ mod tests {
             ScheduleKind::Due,
         )
         .unwrap();
-        assert_eq!(apr30.as_str(), "2026-04-30T23:59");
+        assert_eq!(apr30.as_str(), "2026-04-30T17:00");
     }
 
     #[test]

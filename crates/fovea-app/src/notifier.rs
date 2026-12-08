@@ -15,10 +15,13 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, TimeDelta, Timelike, Utc};
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Style, Ui};
-use fovea_core::{ReminderNotification, ReminderTriggerKind, TaskItemView, TaskUrgency};
+use fovea_core::{
+    DefaultTimes, ReminderNotification, ReminderTriggerKind, ScheduleKind, TaskItemView,
+    TaskUrgency,
+};
 use uuid::Uuid;
 
-use crate::theme::{Palette, format_compact_schedule};
+use crate::theme::{Palette, format_compact_schedule_for_kind};
 use crate::widgets::{canvas_activated, focusable_button_canvas};
 
 /// Default minimum interval between background due-task scans (`30` seconds).
@@ -66,11 +69,28 @@ pub struct ActiveDueToast {
 
 impl ActiveDueToast {
     /// Constructs an [`ActiveDueToast`] from a hydrated [`TaskItemView`] when its orthogonal
-    /// urgency relative to `now_local` is [`TaskUrgency::Overdue`] or [`TaskUrgency::DueSoon`].
+    /// urgency relative to `now_local` is [`TaskUrgency::Overdue`] or [`TaskUrgency::DueSoon`],
+    /// folding [`DefaultTimes::FACTORY`].
     pub fn from_task_view(
         item: &TaskItemView,
         now_local: NaiveDateTime,
         due_soon_days: u32,
+    ) -> Option<Self> {
+        Self::from_task_view_with_default_times(
+            item,
+            now_local,
+            due_soon_days,
+            DefaultTimes::FACTORY,
+        )
+    }
+
+    /// Constructs an [`ActiveDueToast`] from a hydrated [`TaskItemView`], folding the user's
+    /// configured [`DefaultTimes`] in `due_label`.
+    pub fn from_task_view_with_default_times(
+        item: &TaskItemView,
+        now_local: NaiveDateTime,
+        due_soon_days: u32,
+        default_times: DefaultTimes,
     ) -> Option<Self> {
         let urgency = item.urgency_with_threshold(now_local, due_soon_days);
         let kind = match urgency {
@@ -79,7 +99,12 @@ impl ActiveDueToast {
             TaskUrgency::None => return None,
         };
         let due = item.effective.effective_due_at.as_ref()?;
-        let due_label = format_compact_schedule(due, "23:59", now_local.year());
+        let due_label = format_compact_schedule_for_kind(
+            due,
+            ScheduleKind::Due,
+            default_times,
+            now_local.year(),
+        );
         let due_key = due.as_str().to_string();
         Some(Self {
             task_id: item.task.id,
@@ -960,20 +985,42 @@ impl SystemNotifier for SafeDesktopNotifier {
     }
 }
 
+fn reminder_schedule_kind(trigger_kind: ReminderTriggerKind) -> ScheduleKind {
+    match trigger_kind {
+        ReminderTriggerKind::DueOrOverdue | ReminderTriggerKind::BeforeDue { .. } => {
+            ScheduleKind::Due
+        }
+        ReminderTriggerKind::DeferAvailable => ScheduleKind::Defer,
+        ReminderTriggerKind::PlannedArrived => ScheduleKind::Planned,
+    }
+}
+
 /// Formats a fine-grained [`ReminderNotification`] into a rich Simplified Chinese
-/// [`DesktopNotification`] (`OPT-28`), e.g.:
-/// - `"⏰ 15 分钟后截止：提交周报"`
-/// - `"🟢 已达推迟时间，现在可做：联系客户"`
-/// - `"📅 今日计划事项：整理需求"`
+/// [`DesktopNotification`] (`OPT-28`), folding [`DefaultTimes::FACTORY`].
 pub fn format_reminder_desktop_notification(
     reminder: &ReminderNotification,
     reference_year: i32,
 ) -> DesktopNotification {
-    let default_time = match reminder.trigger_kind {
-        ReminderTriggerKind::DueOrOverdue | ReminderTriggerKind::BeforeDue { .. } => "23:59",
-        ReminderTriggerKind::DeferAvailable | ReminderTriggerKind::PlannedArrived => "00:00",
-    };
-    let time_label = format_compact_schedule(&reminder.trigger_time, default_time, reference_year);
+    format_reminder_desktop_notification_with_default_times(
+        reminder,
+        reference_year,
+        DefaultTimes::FACTORY,
+    )
+}
+
+/// Formats a fine-grained [`ReminderNotification`] into a rich Simplified Chinese
+/// [`DesktopNotification`] (`OPT-28`), folding the user's active [`DefaultTimes`].
+pub fn format_reminder_desktop_notification_with_default_times(
+    reminder: &ReminderNotification,
+    reference_year: i32,
+    default_times: DefaultTimes,
+) -> DesktopNotification {
+    let time_label = format_compact_schedule_for_kind(
+        &reminder.trigger_time,
+        reminder_schedule_kind(reminder.trigger_kind),
+        default_times,
+        reference_year,
+    );
     let scope = reminder.project_title.as_deref().unwrap_or("收件箱");
     let phase = match reminder.trigger_kind {
         ReminderTriggerKind::DueOrOverdue | ReminderTriggerKind::BeforeDue { .. } => "截止",
@@ -996,16 +1043,27 @@ pub fn format_reminder_desktop_notification(
 }
 
 /// Converts a fine-grained [`ReminderNotification`] into a backwards-compatible [`ActiveDueToast`]
-/// suitable for the non-blocking top banner (`OPT-28`).
+/// suitable for the non-blocking top banner (`OPT-28`), folding [`DefaultTimes::FACTORY`].
 pub fn active_toast_from_reminder(
     reminder: &ReminderNotification,
     reference_year: i32,
 ) -> ActiveDueToast {
-    let default_time = match reminder.trigger_kind {
-        ReminderTriggerKind::DueOrOverdue | ReminderTriggerKind::BeforeDue { .. } => "23:59",
-        ReminderTriggerKind::DeferAvailable | ReminderTriggerKind::PlannedArrived => "00:00",
-    };
-    let time_label = format_compact_schedule(&reminder.trigger_time, default_time, reference_year);
+    active_toast_from_reminder_with_default_times(reminder, reference_year, DefaultTimes::FACTORY)
+}
+
+/// Converts a fine-grained [`ReminderNotification`] into an [`ActiveDueToast`], folding the
+/// user's active [`DefaultTimes`].
+pub fn active_toast_from_reminder_with_default_times(
+    reminder: &ReminderNotification,
+    reference_year: i32,
+    default_times: DefaultTimes,
+) -> ActiveDueToast {
+    let time_label = format_compact_schedule_for_kind(
+        &reminder.trigger_time,
+        reminder_schedule_kind(reminder.trigger_kind),
+        default_times,
+        reference_year,
+    );
     let kind = match reminder.trigger_kind {
         ReminderTriggerKind::DueOrOverdue => DueAlertKind::Overdue,
         ReminderTriggerKind::BeforeDue { .. }
@@ -1033,20 +1091,37 @@ pub fn active_toast_from_reminder(
 
 /// Dispatches fine-grained [`ReminderNotification`]s to `notifier` with anti-storm batching
 /// (up to [`MAX_INDIVIDUAL_TOASTS`] individual rich cards; larger batches collapse into a calm
-/// summary card, `OPT-28`).
+/// summary card, `OPT-28`), folding [`DefaultTimes::FACTORY`].
 pub fn dispatch_reminder_notifications(
     notifier: &dyn SystemNotifier,
     reminders: &[ReminderNotification],
     reference_year: i32,
+) {
+    dispatch_reminder_notifications_with_default_times(
+        notifier,
+        reminders,
+        reference_year,
+        DefaultTimes::FACTORY,
+    );
+}
+
+/// Dispatches fine-grained [`ReminderNotification`]s to `notifier` with anti-storm batching,
+/// folding the user's active [`DefaultTimes`].
+pub fn dispatch_reminder_notifications_with_default_times(
+    notifier: &dyn SystemNotifier,
+    reminders: &[ReminderNotification],
+    reference_year: i32,
+    default_times: DefaultTimes,
 ) {
     if reminders.is_empty() || !notifier.is_enabled() {
         return;
     }
     if reminders.len() <= MAX_INDIVIDUAL_TOASTS {
         for reminder in reminders {
-            notifier.notify(&format_reminder_desktop_notification(
+            notifier.notify(&format_reminder_desktop_notification_with_default_times(
                 reminder,
                 reference_year,
+                default_times,
             ));
         }
         return;

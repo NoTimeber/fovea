@@ -22,7 +22,9 @@ use uuid::Uuid;
 use crate::domain::models::{
     OrderMode, Project, ProjectStatus, ProjectType, TaskItemView, TaskLifecycleStatus,
 };
-use crate::domain::time::{DefaultClockPolicy, FloatingLocalDateTime, parse_smart_datetime};
+use crate::domain::time::{
+    DefaultClockPolicy, DefaultTimes, FloatingLocalDateTime, ScheduleKind, parse_smart_datetime,
+};
 
 /// Maximum permitted task nesting depth (1-based: root task is level 1, deepest task is level 32),
 /// matching `fovea_core::storage::MAX_HIERARCHY_DEPTH`.
@@ -661,7 +663,21 @@ struct ParsedMetadata {
 ///   `@tags(...)` / `#tag`, `@estimate(...)`, `@flagged`, `@parallel(true|false)`,
 ///   `@autodone(true|false)`, `@done(...)`, `@dropped`, and `@onhold`.
 /// - Preserves multi-line indented notes attached to both projects and tasks.
+///
+/// Date-only `@due(...)` / `@defer(...)` / `@planned(...)` values receive the factory
+/// [`DefaultTimes`]; use [`parse_structured_outline_with_defaults`] to apply the user's preference.
 pub fn parse_structured_outline(text: &str, now: NaiveDateTime) -> ParsedOutlineDocument {
+    parse_structured_outline_with_defaults(text, now, DefaultTimes::FACTORY)
+}
+
+/// Parses structured outline text exactly like [`parse_structured_outline`], filling date-only
+/// `@due(...)` / `@defer(...)` / `@planned(...)` values with `default_times`. A directive that
+/// spells out a time (e.g. `@due(2026-12-20 09:30)`) always keeps it.
+pub fn parse_structured_outline_with_defaults(
+    text: &str,
+    now: NaiveDateTime,
+    default_times: DefaultTimes,
+) -> ParsedOutlineDocument {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let raw_lines: Vec<&str> = normalized.split('\n').collect();
 
@@ -690,7 +706,7 @@ pub fn parse_structured_outline(text: &str, now: NaiveDateTime) -> ParsedOutline
         if indent == 0
             && let Some(heading_body) = strip_markdown_heading(trimmed)
         {
-            let (title, meta) = extract_inline_metadata(heading_body, now, false);
+            let (title, meta) = extract_inline_metadata(heading_body, now, default_times, false);
             if !title.is_empty() {
                 let project = build_project_node(title, meta);
                 doc.projects.push(project);
@@ -710,7 +726,7 @@ pub fn parse_structured_outline(text: &str, now: NaiveDateTime) -> ParsedOutline
         // 3. Check for TaskPaper `Project:` header at indent 0 (only when NOT a bullet task).
         if explicit_marker.is_none()
             && indent == 0
-            && let Some(project) = try_parse_taskpaper_project_header(trimmed, now)
+            && let Some(project) = try_parse_taskpaper_project_header(trimmed, now, default_times)
         {
             doc.projects.push(project);
             active_project_idx = Some(doc.projects.len() - 1);
@@ -764,7 +780,7 @@ pub fn parse_structured_outline(text: &str, now: NaiveDateTime) -> ParsedOutline
             TaskPrefixKind::PlainLine => TaskLifecycleStatus::Active,
         };
 
-        let (title, meta) = extract_inline_metadata(body, now, true);
+        let (title, meta) = extract_inline_metadata(body, now, default_times, true);
         if title.is_empty() {
             pending_blank_line = false;
             continue;
@@ -973,8 +989,9 @@ fn strip_checkbox_prefix(rest: &str) -> Option<(TaskLifecycleStatus, &str)> {
 fn try_parse_taskpaper_project_header(
     trimmed: &str,
     now: NaiveDateTime,
+    default_times: DefaultTimes,
 ) -> Option<OutlineProjectNode> {
-    let (cleaned, meta) = extract_inline_metadata(trimmed, now, false);
+    let (cleaned, meta) = extract_inline_metadata(trimmed, now, default_times, false);
     let title = cleaned.strip_suffix(':')?.trim();
     if title.is_empty() || title.ends_with("://") {
         return None;
@@ -1044,6 +1061,7 @@ fn build_task_node(
 fn extract_inline_metadata(
     input: &str,
     now: NaiveDateTime,
+    default_times: DefaultTimes,
     allow_hash_tags: bool,
 ) -> (String, ParsedMetadata) {
     let mut meta = ParsedMetadata::default();
@@ -1056,7 +1074,7 @@ fn extract_inline_metadata(
         let ch = rest.chars().next().expect("idx < input.len()");
 
         if at_boundary && ch == '@' {
-            if let Some(consumed) = try_consume_at_directive(rest, now, &mut meta) {
+            if let Some(consumed) = try_consume_at_directive(rest, now, default_times, &mut meta) {
                 idx += consumed;
                 at_boundary = false;
                 continue;
@@ -1084,6 +1102,7 @@ fn extract_inline_metadata(
 fn try_consume_at_directive(
     rest: &str,
     now: NaiveDateTime,
+    default_times: DefaultTimes,
     meta: &mut ParsedMetadata,
 ) -> Option<usize> {
     let after_at = rest.strip_prefix('@')?;
@@ -1119,7 +1138,7 @@ fn try_consume_at_directive(
         (None, consumed)
     };
 
-    let applied = apply_directive(&key, arg_opt, now, meta);
+    let applied = apply_directive(&key, arg_opt, now, default_times, meta);
     applied.then_some(total_consumed)
 }
 
@@ -1144,6 +1163,7 @@ fn apply_directive(
     key: &str,
     arg: Option<&str>,
     now: NaiveDateTime,
+    default_times: DefaultTimes,
     meta: &mut ParsedMetadata,
 ) -> bool {
     match key {
@@ -1151,7 +1171,8 @@ fn apply_directive(
             let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
             };
-            let Ok(dt) = parse_smart_datetime(raw, now, DefaultClockPolicy::DueEndOfDay) else {
+            let policy = default_times.clock_policy(ScheduleKind::Due);
+            let Ok(dt) = parse_smart_datetime(raw, now, policy) else {
                 return false;
             };
             meta.due_at = Some(dt);
@@ -1161,7 +1182,8 @@ fn apply_directive(
             let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
             };
-            let Ok(dt) = parse_smart_datetime(raw, now, DefaultClockPolicy::DeferStartOfDay) else {
+            let policy = default_times.clock_policy(ScheduleKind::Defer);
+            let Ok(dt) = parse_smart_datetime(raw, now, policy) else {
                 return false;
             };
             meta.defer_at = Some(dt);
@@ -1171,7 +1193,8 @@ fn apply_directive(
             let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) else {
                 return false;
             };
-            let Ok(dt) = parse_smart_datetime(raw, now, DefaultClockPolicy::DeferStartOfDay) else {
+            let policy = default_times.clock_policy(ScheduleKind::Planned);
+            let Ok(dt) = parse_smart_datetime(raw, now, policy) else {
                 return false;
             };
             meta.planned_at = Some(dt);
@@ -1593,6 +1616,107 @@ mod tests {
             "核对 https://example.com/docs#intro 链接"
         );
         assert_eq!(third.children[0].tags, vec!["文档"]);
+    }
+
+    #[test]
+    fn date_only_directives_use_default_times_while_explicit_times_win() {
+        use super::parse_structured_outline_with_defaults;
+        use crate::domain::time::{DefaultTimes, TimeOfDay};
+
+        let now = sample_now(); // Tuesday 2026-12-08 10:00
+        let input = "\
+# 年终项目 @due(2026-12-31) @defer(12/10) @planned(2026-12-15)
+- [ ] 只有日期 @due(2026-12-20) @defer(明天) @planned(+3d)
+- [ ] 写明时刻 @due(2026-12-20 09:30) @defer(明天 07:00) @planned(+3d 23:59)
+- [x] 已完成 @done(2026-12-08)
+";
+        let as_strs = |dt: &Option<crate::domain::FloatingLocalDateTime>| {
+            dt.as_ref().map(|d| d.as_str().to_string())
+        };
+
+        // Factory defaults: defer 00:00, planned 00:00, due 17:00.
+        let factory = parse_structured_outline(input, now);
+        let project = &factory.projects[0];
+        assert_eq!(
+            as_strs(&project.due_at).as_deref(),
+            Some("2026-12-31T17:00")
+        );
+        assert_eq!(
+            as_strs(&project.defer_at).as_deref(),
+            Some("2026-12-10T00:00")
+        );
+        assert_eq!(
+            as_strs(&project.planned_at).as_deref(),
+            Some("2026-12-15T00:00")
+        );
+        let date_only = &project.tasks[0];
+        assert_eq!(
+            as_strs(&date_only.due_at).as_deref(),
+            Some("2026-12-20T17:00")
+        );
+        assert_eq!(
+            as_strs(&date_only.defer_at).as_deref(),
+            Some("2026-12-09T00:00")
+        );
+        assert_eq!(
+            as_strs(&date_only.planned_at).as_deref(),
+            Some("2026-12-11T00:00")
+        );
+
+        // Configured defaults apply per kind to date-only directives only.
+        let times = DefaultTimes {
+            defer: TimeOfDay::new(8, 0).unwrap(),
+            planned: TimeOfDay::new(9, 30).unwrap(),
+            due: TimeOfDay::new(18, 45).unwrap(),
+        };
+        let custom = parse_structured_outline_with_defaults(input, now, times);
+        let project = &custom.projects[0];
+        assert_eq!(
+            as_strs(&project.due_at).as_deref(),
+            Some("2026-12-31T18:45")
+        );
+        assert_eq!(
+            as_strs(&project.defer_at).as_deref(),
+            Some("2026-12-10T08:00")
+        );
+        assert_eq!(
+            as_strs(&project.planned_at).as_deref(),
+            Some("2026-12-15T09:30")
+        );
+        let date_only = &project.tasks[0];
+        assert_eq!(
+            as_strs(&date_only.due_at).as_deref(),
+            Some("2026-12-20T18:45")
+        );
+        assert_eq!(
+            as_strs(&date_only.defer_at).as_deref(),
+            Some("2026-12-09T08:00")
+        );
+        assert_eq!(
+            as_strs(&date_only.planned_at).as_deref(),
+            Some("2026-12-11T09:30")
+        );
+
+        for doc in [&factory, &custom] {
+            let explicit = &doc.projects[0].tasks[1];
+            assert_eq!(
+                as_strs(&explicit.due_at).as_deref(),
+                Some("2026-12-20T09:30")
+            );
+            assert_eq!(
+                as_strs(&explicit.defer_at).as_deref(),
+                Some("2026-12-09T07:00")
+            );
+            assert_eq!(
+                as_strs(&explicit.planned_at).as_deref(),
+                Some("2026-12-11T23:59")
+            );
+            // Completion dates are not schedule defaults and stay at start of day.
+            assert_eq!(
+                as_strs(&doc.projects[0].tasks[2].done_at).as_deref(),
+                Some("2026-12-08T00:00")
+            );
+        }
     }
 
     #[test]

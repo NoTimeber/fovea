@@ -22,8 +22,8 @@
 //!    - **Due / Defer Dates** (`InlineChipKind::DueDate` / `InlineChipKind::DeferDate`): combines
 //!      a date text input (with pluggable [`ScheduleParserFn`] callback for seamless `OPT-06`
 //!      natural-language date parsing), 5-segment quick offset bar (`今天 | +1 天 | +1 周 | +1 个月 | 清除`),
-//!      `ui.calendar`, and 4 time-of-day preset capsules (`09:00 | 12:00 | 18:00 | 23:59` for due;
-//!      `00:00 | 09:00 | 14:00 | 18:00` for defer).
+//!      `ui.calendar`, and 4 time-of-day preset capsules (the configured default time for the
+//!      field plus `09:00 | 12:00 | 18:00` for due or `09:00 | 14:00 | 18:00` for defer).
 //! 4. **Zero-loss Focus & Repaint Guarantees**:
 //!    - [`InlineOutlineState::has_active_text_editor`] reports when any inline text field (title,
 //!      note, or popover filter/date input) is actively editing so global `Ctrl+Z` and single-key
@@ -32,6 +32,16 @@
 //!      selection changes, view switches, drag starts, Undo/Redo, or window close.
 //!    - Zero unconditional `request_repaint()` calls: both idle static rows and open resting
 //!      editors/popovers maintain `repaint == false` across 30+ steady-state frames.
+//! 5. **Keyboard Entry Flow (OmniFocus `Return` / `Tab`)**:
+//!    - [`InlineNewRow`] tracks a row created with `Return`, `Shift+Return` or `Ctrl+N` until it
+//!      is named: its title session starts empty, `Enter` on the empty title or `Escape` asks the
+//!      owner to remove the row ([`InlineOutlineState::new_row_abandoned`]), and the undo step of
+//!      its creation waits so that creating and naming it is one step.
+//!    - [`InlineField`] names the row's fields in visual order.
+//!      [`InlineOutlineState::leave_active_field`] and [`InlineOutlineState::enter_field`] move
+//!      keyboard input between them for `Tab` / `Shift+Tab`; the `时长` / `重复` chips, whose
+//!      popovers the row renderer hosts, join through [`InlineOutlineState::sync_card_chip`] and
+//!      [`render_card_chip_overlay`].
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use cpui::accesskit::Role;
@@ -40,20 +50,22 @@ use cpui::{
     Rect, Response, Side, Sizing, Style, Ui,
 };
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, ProjectSummary, ScheduleKind, ScheduleQuickOffset,
-    TagStatus, TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
-    apply_quick_offset,
+    DefaultTimes, FloatingLocalDateTime, ProjectStatus, ProjectSummary, ScheduleKind,
+    ScheduleQuickOffset, TagStatus, TagSummary, TaskAvailability, TaskItemView,
+    TaskLifecycleStatus, TaskUrgency, TimeOfDay, apply_quick_offset_with_default,
 };
 use uuid::Uuid;
 
 use crate::inspector::{
     apply_planned_quick_offset, date_from_calendar, parse_planned_schedule_input_at,
-    parse_schedule_input_at, planned_date_from_calendar, to_cpui_date,
+    parse_schedule_input_at, parse_schedule_input_with_defaults, planned_date_from_calendar,
+    time_presets_with_default, to_cpui_date,
 };
 use crate::theme::{
-    COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule,
+    COLOR_PROJECTS, COLOR_TAGS, Palette, first_note_line, format_compact_schedule_for_kind,
     format_inspector_schedule, tag_status_label, task_urgency,
 };
+use crate::undo::UndoEntry;
 use crate::widgets::{canvas_activated, focusable_button_canvas};
 
 // ---------------------------------------------------------------------------
@@ -81,29 +93,17 @@ const INLINE_CHIP_HEIGHT: f32 = 22.0;
 /// Maximum logical width of a single metadata chip before ellipsis truncation.
 const INLINE_CHIP_MAX_WIDTH: f32 = 186.0;
 
-/// Time-of-day quick preset capsules for Due Date popovers (`09:00 | 12:00 | 18:00 | 23:59`).
-pub const DUE_TIME_PRESETS: [(u32, u32, &str); 4] = [
-    (9, 0, "09:00"),
-    (12, 0, "12:00"),
-    (18, 0, "18:00"),
-    (23, 59, "23:59"),
-];
+/// Common time-of-day quick preset capsules `(hour, minute)` for Due Date popovers, shown next
+/// to the configured default time for due dates.
+pub const DUE_TIME_PRESETS: [(u32, u32); 3] = [(9, 0), (12, 0), (18, 0)];
 
-/// Time-of-day quick preset capsules for Defer Date popovers (`00:00 | 09:00 | 14:00 | 18:00`).
-pub const DEFER_TIME_PRESETS: [(u32, u32, &str); 4] = [
-    (0, 0, "00:00"),
-    (9, 0, "09:00"),
-    (14, 0, "14:00"),
-    (18, 0, "18:00"),
-];
+/// Common time-of-day quick preset capsules `(hour, minute)` for Defer Date popovers, shown next
+/// to the configured default time for defer dates.
+pub const DEFER_TIME_PRESETS: [(u32, u32); 3] = [(9, 0), (14, 0), (18, 0)];
 
-/// Time-of-day quick preset capsules for Planned Date popovers (`00:00 | 09:00 | 14:00 | 18:00`, `OPT-17`).
-pub const PLANNED_TIME_PRESETS: [(u32, u32, &str); 4] = [
-    (0, 0, "00:00"),
-    (9, 0, "09:00"),
-    (14, 0, "14:00"),
-    (18, 0, "18:00"),
-];
+/// Common time-of-day quick preset capsules `(hour, minute)` for Planned Date popovers
+/// (`OPT-17`), shown next to the configured default time for planned dates.
+pub const PLANNED_TIME_PRESETS: [(u32, u32); 3] = [(9, 0), (14, 0), (18, 0)];
 
 const COLOR_TRANSPARENT: Color = Color::hex(0x000000).alpha(0.0);
 const COLOR_WHITE: Color = Color::hex(0xFFFFFF);
@@ -118,10 +118,12 @@ const COLOR_WHITE: Color = Color::hex(0xFFFFFF);
 pub type ScheduleParserFn =
     dyn Fn(&str, ScheduleKind, NaiveDateTime) -> Result<Option<FloatingLocalDateTime>, String>;
 
-/// Default schedule parser used when [`InlineEditContext::schedule_parser`] is `None`.
+/// Factory-default schedule parser matching the [`ScheduleParserFn`] callback signature.
 ///
 /// Delegates to [`crate::inspector::parse_schedule_input_at`] (supporting `""` -> `None`,
 /// strict/relaxed dates, and `OPT-06` natural-language shorthands relative to `now_local`).
+/// When [`InlineEditContext::schedule_parser`] is `None` the popovers use the same parser with
+/// the configured default times of [`InlineOutlineState`] instead.
 pub fn default_schedule_parser(
     raw: &str,
     kind: ScheduleKind,
@@ -170,8 +172,9 @@ impl InlineChipKind {
         }
     }
 
-    /// Time-of-day quick preset capsules for schedule chip variants.
-    pub const fn time_presets(self) -> &'static [(u32, u32, &'static str)] {
+    /// Common time-of-day quick preset capsules for schedule chip variants (the configured
+    /// default time for the field is added when the capsules are rendered).
+    pub const fn time_presets(self) -> &'static [(u32, u32)] {
         match self {
             Self::DueDate => &DUE_TIME_PRESETS,
             Self::PlannedDate => &PLANNED_TIME_PRESETS,
@@ -179,6 +182,135 @@ impl InlineChipKind {
             Self::Project | Self::Tags => &[],
         }
     }
+}
+
+/// Inline fields of a selected task row, named in the order `Tab` walks them: the row's visual
+/// order (title, the Row 2 chips left to right, then the note).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InlineField {
+    /// Row 1 in-place title editor.
+    Title,
+    /// `项目` chip popover.
+    Project,
+    /// `标签` chip popover.
+    Tags,
+    /// `截止` chip popover.
+    DueDate,
+    /// `推迟` chip popover.
+    DeferDate,
+    /// `计划` chip popover.
+    PlannedDate,
+    /// `时长` chip, hosted by the row renderer outside this module.
+    Estimate,
+    /// `重复` chip, hosted by the row renderer outside this module.
+    Repeat,
+    /// Row 3 in-place multiline note editor.
+    Note,
+}
+
+impl InlineField {
+    /// Every inline field of a main outline row in `Tab` order.
+    pub const TAB_ORDER: [Self; 9] = [
+        Self::Title,
+        Self::Project,
+        Self::Tags,
+        Self::DueDate,
+        Self::DeferDate,
+        Self::PlannedDate,
+        Self::Estimate,
+        Self::Repeat,
+        Self::Note,
+    ];
+
+    /// `Tab` order of rows that render no interactive `时长` / `重复` chips (Forecast, Review and
+    /// Perspectives).
+    pub const TAB_ORDER_WITHOUT_CARD_CHIPS: [Self; 7] = [
+        Self::Title,
+        Self::Project,
+        Self::Tags,
+        Self::DueDate,
+        Self::DeferDate,
+        Self::PlannedDate,
+        Self::Note,
+    ];
+
+    /// The Row 2 chip popover editing this field, if it is one of [`InlineChipKind`].
+    pub const fn chip_kind(self) -> Option<InlineChipKind> {
+        match self {
+            Self::Project => Some(InlineChipKind::Project),
+            Self::Tags => Some(InlineChipKind::Tags),
+            Self::DueDate => Some(InlineChipKind::DueDate),
+            Self::DeferDate => Some(InlineChipKind::DeferDate),
+            Self::PlannedDate => Some(InlineChipKind::PlannedDate),
+            Self::Title | Self::Estimate | Self::Repeat | Self::Note => None,
+        }
+    }
+
+    /// The field a Row 2 chip popover edits.
+    pub const fn from_chip(kind: InlineChipKind) -> Self {
+        match kind {
+            InlineChipKind::Project => Self::Project,
+            InlineChipKind::Tags => Self::Tags,
+            InlineChipKind::DueDate => Self::DueDate,
+            InlineChipKind::PlannedDate => Self::PlannedDate,
+            InlineChipKind::DeferDate => Self::DeferDate,
+        }
+    }
+
+    /// Whether the field is a chip whose popover the row renderer hosts itself (`时长`, `重复`).
+    pub const fn is_card_chip(self) -> bool {
+        matches!(self, Self::Estimate | Self::Repeat)
+    }
+
+    /// The field before (`backwards`) or after this one among `fields`; `None` past either end
+    /// or when `fields` does not hold this field.
+    pub fn neighbour(self, fields: &[Self], backwards: bool) -> Option<Self> {
+        let idx = fields.iter().position(|field| *field == self)?;
+        if backwards {
+            idx.checked_sub(1).map(|prev| fields[prev])
+        } else {
+            fields.get(idx + 1).copied()
+        }
+    }
+}
+
+/// A row created from the keyboard (`Return`, `Shift+Return`, `Ctrl+N`) that has not been named
+/// yet. SQLite holds it under a placeholder title while its in-place title editor starts empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineNewRow {
+    /// Identifier of the never-named task.
+    pub task_id: Uuid,
+    /// Task to select again when the row is removed by an empty commit or `Escape`.
+    pub restore_selection: Option<Uuid>,
+    /// Undo step of the bare creation. It is recorded only once the row is kept, so creating and
+    /// naming a row is a single step and removing an unnamed row leaves the undo stack alone.
+    pub created: Option<UndoEntry>,
+}
+
+/// What `Tab` / `Shift+Tab` did to the field that held keyboard input, reported by
+/// [`InlineOutlineState::leave_active_field`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InlineFieldLeave {
+    /// The field closed; persist `commits` (and any queued planned commits) before entering its
+    /// neighbour.
+    Left { commits: Vec<InlineEditCommit> },
+    /// The field's draft does not parse; it stays open showing its hint.
+    Blocked,
+    /// The empty title of a never-named new row was committed: the row is to be removed.
+    AbandonedNewRow,
+}
+
+/// Keyboard state of a `时长` / `重复` chip, whose popover the row renderer hosts itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct InlineCardChipSession {
+    task_id: Uuid,
+    field: InlineField,
+    /// Requests keyboard focus on the chip the next time it is rendered.
+    focus_requested: bool,
+    /// `Space` / `Enter` on the focused chip opened its popover as an anchored overlay.
+    expanded: bool,
+    /// Guards against outside-click dismissal on the pass the overlay opens.
+    just_expanded: bool,
 }
 
 /// Typed planned-date commit emitted by the inline `计划` chip popover (`OPT-17`).
@@ -409,12 +541,77 @@ pub struct InlineOutlineState {
     close_native_popover_requested: bool,
     /// Pending inline planned-date commits (`OPT-17`), drained via [`Self::take_planned_commits`].
     pub pending_planned_commits: Vec<InlinePlannedCommit>,
+    /// Never-named row created from the keyboard, until it is named, kept or removed.
+    new_row: Option<InlineNewRow>,
+    /// The never-named row's empty title was committed with `Enter` / `Tab`, or cancelled with
+    /// `Escape`: the owner removes the row.
+    new_row_abandoned: bool,
+    /// Keyboard state of the `时长` / `重复` chip that `Tab` stopped on.
+    card_chip: Option<InlineCardChipSession>,
+    /// A `时长` / `重复` popover opened with the pointer is showing.
+    card_popover_open: bool,
+    /// `Tab` stepped past either end of the row: the static title drops keyboard focus so plain
+    /// keys reach the selected row again.
+    release_focus_requested: bool,
+    /// Default times added to date-only input in the schedule chip popovers (factory defaults
+    /// until the host calls [`Self::set_default_times`]).
+    default_times: DefaultTimes,
 }
 
 impl InlineOutlineState {
     /// Creates an idle [`InlineOutlineState`] with no active editors or popovers.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Starts naming `row`, a task just created from the keyboard: its title opens in place with
+    /// an empty draft, after flushing any other active text draft and closing any chip popover.
+    pub fn begin_new_row_title_edit(&mut self, row: InlineNewRow) -> Vec<InlineEditCommit> {
+        let commits = self.flush_pending_edits();
+        self.card_chip = None;
+        self.new_row_abandoned = false;
+        self.title_session = Some(InlineTitleSession::new(row.task_id, String::new()));
+        self.new_row = Some(row);
+        commits
+    }
+
+    /// Borrows the never-named new row, if one is waiting for its title.
+    pub fn new_row(&self) -> Option<&InlineNewRow> {
+        self.new_row.as_ref()
+    }
+
+    /// Returns `true` while `task_id` is the never-named new row.
+    pub fn is_new_row(&self, task_id: Uuid) -> bool {
+        self.new_row.as_ref().is_some_and(|r| r.task_id == task_id)
+    }
+
+    /// Returns `true` once the never-named row's empty title was committed or cancelled, which
+    /// asks the owner to remove the row.
+    pub fn new_row_abandoned(&self) -> bool {
+        self.new_row.is_some() && self.new_row_abandoned
+    }
+
+    /// Stops tracking the never-named new row because it was named, kept or removed.
+    pub fn take_new_row(&mut self) -> Option<InlineNewRow> {
+        self.new_row_abandoned = false;
+        self.new_row.take()
+    }
+
+    fn mark_new_row_abandoned(&mut self, task_id: Uuid) {
+        if self.is_new_row(task_id) {
+            self.new_row_abandoned = true;
+        }
+    }
+
+    /// Sets the default times that the due / planned / defer chip popovers add to date-only
+    /// input (typed dates, calendar picks, and quick offsets on an empty field).
+    pub fn set_default_times(&mut self, default_times: DefaultTimes) {
+        self.default_times = default_times;
+    }
+
+    /// Returns the default times currently applied to date-only input in chip popovers.
+    pub const fn default_times(&self) -> DefaultTimes {
+        self.default_times
     }
 
     /// Drains all pending inline planned-date commits queued during [`render_inline_meta_chips`]
@@ -441,7 +638,14 @@ impl InlineOutlineState {
             return Vec::new();
         }
         let commits = self.flush_pending_edits();
-        self.title_session = Some(InlineTitleSession::new(task_id, current_title));
+        self.card_chip = None;
+        // A never-named new row keeps its placeholder out of the editor.
+        let initial = if self.is_new_row(task_id) {
+            String::new()
+        } else {
+            current_title.into()
+        };
+        self.title_session = Some(InlineTitleSession::new(task_id, initial));
         commits
     }
 
@@ -470,6 +674,7 @@ impl InlineOutlineState {
             return Vec::new();
         }
         let commits = self.flush_pending_edits();
+        self.card_chip = None;
         self.note_session = Some(InlineNoteSession::new(task_id, current_note));
         commits
     }
@@ -493,6 +698,7 @@ impl InlineOutlineState {
         if self.popover.is_some() {
             self.close_native_popover_requested = true;
         }
+        self.card_chip = None;
         self.popover = Some(InlineChipPopoverSession::new(
             task_id,
             kind,
@@ -524,11 +730,18 @@ impl InlineOutlineState {
     /// Cancels whichever inline editor or popover is currently active (popover first, then title,
     /// then note). Returns `true` if anything was cancelled.
     pub fn cancel_active_edit(&mut self) -> bool {
+        if self.card_chip.as_ref().is_some_and(|chip| chip.expanded) {
+            self.card_chip = None;
+            return true;
+        }
         if self.popover.is_some() {
             self.close_chip_popover();
             return true;
         }
-        if self.cancel_title_edit() {
+        if let Some(task_id) = self.title_session.as_ref().map(|s| s.task_id) {
+            self.cancel_title_edit();
+            // Cancelling the title of a never-named new row gives the row up.
+            self.mark_new_row_abandoned(task_id);
             return true;
         }
         self.cancel_note_edit()
@@ -606,14 +819,271 @@ impl InlineOutlineState {
                 .is_some_and(InlineChipPopoverSession::has_focused_text_input)
     }
 
-    /// Returns `true` when any metadata chip popover is currently open.
+    /// Returns `true` when any metadata chip popover is currently open, including a `时长` /
+    /// `重复` popover opened from the keyboard.
     pub fn has_open_popover(&self) -> bool {
-        self.popover.is_some()
+        self.popover.is_some() || self.card_chip.as_ref().is_some_and(|chip| chip.expanded)
     }
 
     /// Returns `true` when any inline title editor, note editor, or chip popover is active.
     pub fn is_active(&self) -> bool {
-        self.title_session.is_some() || self.note_session.is_some() || self.popover.is_some()
+        self.title_session.is_some() || self.note_session.is_some() || self.has_open_popover()
+    }
+
+    /// Returns `true` while a `时长` / `重复` popover of the selected row shows, however it was
+    /// opened. The row renderer reports pointer-opened ones with [`Self::set_card_popover_open`].
+    pub fn card_popover_open(&self) -> bool {
+        self.card_popover_open || self.card_chip.as_ref().is_some_and(|chip| chip.expanded)
+    }
+
+    /// Records whether a pointer-opened `时长` / `重复` popover of the selected row is showing.
+    pub fn set_card_popover_open(&mut self, open: bool) {
+        self.card_popover_open = open;
+    }
+
+    /// Returns the task whose `时长` / `重复` chip holds keyboard state, if any.
+    pub fn card_chip_task(&self) -> Option<Uuid> {
+        self.card_chip.as_ref().map(|chip| chip.task_id)
+    }
+
+    /// Returns `true` while `Tab` rests on the `field` chip of `task_id` or the keyboard has its
+    /// popover open, so the row renderer can outline the chip: CPUI shows no focus ring for
+    /// focus that was moved programmatically.
+    pub fn holds_card_chip(&self, task_id: Uuid, field: InlineField) -> bool {
+        self.card_chip
+            .as_ref()
+            .is_some_and(|chip| chip.task_id == task_id && chip.field == field)
+    }
+
+    /// Drops the keyboard state of a `时长` / `重复` chip (its row lost the selection).
+    pub fn close_card_chip(&mut self) {
+        self.card_chip = None;
+    }
+
+    /// The inline field of `task_id` that takes keyboard input right now, which `Tab` steps away
+    /// from. A `时长` / `重复` chip counts while it is focused, not while its popover is open:
+    /// that popover is a form of its own, in which `Tab` moves between its controls.
+    pub fn active_field(&self, task_id: Uuid) -> Option<InlineField> {
+        if self.is_editing_title(task_id) {
+            return Some(InlineField::Title);
+        }
+        if self.is_editing_note(task_id) {
+            return Some(InlineField::Note);
+        }
+        if let Some(kind) = self.active_chip(task_id) {
+            return Some(InlineField::from_chip(kind));
+        }
+        self.card_chip
+            .as_ref()
+            .filter(|chip| chip.task_id == task_id && !chip.expanded)
+            .map(|chip| chip.field)
+    }
+
+    /// Commits the field of `item` that holds keyboard input and closes it, for `Tab` /
+    /// `Shift+Tab`. Returns `None` when no inline field of `item` is active.
+    ///
+    /// A title or note commits like `Enter` / `Ctrl+Enter`. A date popover commits its text when
+    /// it was edited, and stays open showing its hint when the text does not parse. Project and
+    /// tag popovers apply every choice at once, so they just close.
+    pub fn leave_active_field(
+        &mut self,
+        item: &TaskItemView,
+        ctx: &InlineEditContext<'_>,
+    ) -> Option<InlineFieldLeave> {
+        let task_id = item.task.id;
+        let field = self.active_field(task_id)?;
+        let mut commits = Vec::new();
+        match field {
+            InlineField::Title => match self.commit_title_edit() {
+                Some(commit) => commits.push(commit),
+                None if self.is_new_row(task_id) => {
+                    self.new_row_abandoned = true;
+                    return Some(InlineFieldLeave::AbandonedNewRow);
+                }
+                None => {}
+            },
+            InlineField::Note => commits.extend(self.commit_note_edit()),
+            InlineField::Project | InlineField::Tags => self.close_popover_session(),
+            InlineField::DueDate | InlineField::DeferDate | InlineField::PlannedDate => {
+                let current = match field {
+                    InlineField::DueDate => item.task.due_at.as_ref(),
+                    InlineField::DeferDate => item.task.defer_at.as_ref(),
+                    _ => item.task.planned_at.as_ref(),
+                };
+                let opened_text = current.map(format_inspector_schedule).unwrap_or_default();
+                let default_times = self.default_times;
+                let session = self.popover.as_mut()?;
+                if session.schedule_text.trim() != opened_text.trim() {
+                    let parsed = match field {
+                        InlineField::DueDate => ctx.parse_schedule(
+                            &session.schedule_text,
+                            ScheduleKind::Due,
+                            default_times,
+                        ),
+                        InlineField::DeferDate => ctx.parse_schedule(
+                            &session.schedule_text,
+                            ScheduleKind::Defer,
+                            default_times,
+                        ),
+                        _ => parse_planned_schedule_input_at(
+                            &session.schedule_text,
+                            ctx.now_local,
+                            default_times,
+                        ),
+                    };
+                    let value = match parsed {
+                        Ok(value) => value,
+                        Err(msg) => {
+                            session.schedule_error = Some(msg);
+                            session.focus_requested = true;
+                            return Some(InlineFieldLeave::Blocked);
+                        }
+                    };
+                    if value.as_ref() != current {
+                        match field {
+                            InlineField::DueDate => commits.push(InlineEditCommit::DueAt {
+                                task_id,
+                                due_at: value,
+                            }),
+                            InlineField::DeferDate => commits.push(InlineEditCommit::DeferAt {
+                                task_id,
+                                defer_at: value,
+                            }),
+                            _ => self.pending_planned_commits.push(InlinePlannedCommit {
+                                task_id,
+                                planned_at: value,
+                            }),
+                        }
+                    }
+                }
+                self.close_popover_session();
+            }
+            InlineField::Estimate | InlineField::Repeat => self.card_chip = None,
+        }
+        Some(InlineFieldLeave::Left { commits })
+    }
+
+    /// Moves keyboard input to `field` of `item` (`Tab` / `Shift+Tab`): the title or note opens
+    /// in place, a Row 2 chip opens its popover with the text input focused, and a `时长` /
+    /// `重复` chip takes keyboard focus. Call after persisting what
+    /// [`Self::leave_active_field`] returned, since saving flushes clean text sessions.
+    pub fn enter_field(&mut self, item: &TaskItemView, field: InlineField) {
+        let task_id = item.task.id;
+        self.card_chip = None;
+        match field {
+            InlineField::Title => {
+                let _ = self.begin_title_edit(task_id, item.task.title.clone());
+            }
+            InlineField::Note => {
+                let _ = self.begin_note_edit(task_id, item.task.note.as_deref());
+            }
+            InlineField::Estimate | InlineField::Repeat => {
+                self.card_chip = Some(InlineCardChipSession {
+                    task_id,
+                    field,
+                    focus_requested: true,
+                    expanded: false,
+                    just_expanded: false,
+                });
+            }
+            InlineField::Project
+            | InlineField::Tags
+            | InlineField::DueDate
+            | InlineField::DeferDate
+            | InlineField::PlannedDate => {
+                let Some(kind) = field.chip_kind() else {
+                    return;
+                };
+                let current = match kind {
+                    InlineChipKind::DueDate => item.task.due_at.as_ref(),
+                    InlineChipKind::DeferDate => item.task.defer_at.as_ref(),
+                    InlineChipKind::PlannedDate => item.task.planned_at.as_ref(),
+                    InlineChipKind::Project | InlineChipKind::Tags => None,
+                };
+                self.popover = Some(InlineChipPopoverSession::new(task_id, kind, current, true));
+            }
+        }
+    }
+
+    /// Asks the selected row's static title to drop keyboard focus on the next pass, after `Tab`
+    /// stepped past either end of the row. CPUI moved focus to whatever widget follows in its own
+    /// order; a button there would swallow `Space` / `Return` meant for the row.
+    pub fn request_focus_release(&mut self) {
+        self.release_focus_requested = true;
+    }
+
+    /// Drops a focus release the row did not consume (it was not rendered), so it cannot take
+    /// focus away later. Call once per pass before handling `Tab`.
+    pub fn expire_focus_release(&mut self) {
+        self.release_focus_requested = false;
+    }
+
+    /// Takes a pending focus release for a selected row that shows no in-place title slot (a row
+    /// lingering in the clean-up grace buffer); the caller focuses the row card instead.
+    pub fn take_focus_release(&mut self) -> bool {
+        std::mem::take(&mut self.release_focus_requested)
+    }
+
+    /// Closes the chip popover, asking a native popover to close only when one is showing.
+    fn close_popover_session(&mut self) {
+        if let Some(session) = self.popover.take()
+            && !session.opened_programmatically
+        {
+            self.close_native_popover_requested = true;
+        }
+    }
+
+    /// Keeps the keyboard state of a `时长` / `重复` chip in step with its `trigger`, for the row
+    /// renderer that hosts the chip's popover. `native_open` tells whether the pointer-opened
+    /// popover of the chip is showing.
+    ///
+    /// - A chip `Tab` stopped on takes keyboard focus here.
+    /// - `Space` / `Enter` on the focused chip toggle its popover as an anchored overlay, which
+    ///   [`render_card_chip_overlay`] draws while this returns `true`.
+    /// - The state ends once focus leaves a chip whose overlay is closed, or once the pointer
+    ///   opens the chip's own popover, in which CPUI's focus traversal applies as before.
+    pub fn sync_card_chip(
+        &mut self,
+        ui: &mut Ui<'_>,
+        trigger: &Response,
+        task_id: Uuid,
+        field: InlineField,
+        native_open: bool,
+    ) -> bool {
+        let activated = !native_open
+            && (ui.key_pressed_on(trigger, Key::Space) || ui.key_pressed_on(trigger, Key::Enter));
+        let tracked = self
+            .card_chip
+            .as_ref()
+            .is_some_and(|chip| chip.task_id == task_id && chip.field == field);
+        if !tracked {
+            if !activated {
+                return false;
+            }
+            // The chip was reached with CPUI's own focus traversal and then activated.
+            self.card_chip = Some(InlineCardChipSession {
+                task_id,
+                field,
+                focus_requested: false,
+                expanded: true,
+                just_expanded: true,
+            });
+            return true;
+        }
+        let Some(chip) = self.card_chip.as_mut() else {
+            return false;
+        };
+        if std::mem::take(&mut chip.focus_requested) {
+            ui.focus(trigger);
+        } else if activated {
+            chip.expanded = !chip.expanded;
+            chip.just_expanded = chip.expanded;
+        } else if native_open || (!chip.expanded && !trigger.focused()) {
+            // The pointer opened the chip's own popover, or focus moved elsewhere.
+            self.card_chip = None;
+            return false;
+        }
+        chip.expanded
     }
 
     /// Returns `true` if `task_id` is currently in in-place title edit mode.
@@ -680,13 +1150,18 @@ impl InlineOutlineState {
         if let Some(pop) = &mut self.popover {
             pop.input_was_focused = false;
         }
+        self.card_popover_open = false;
     }
 
-    /// Resets all inline editing state without emitting commits.
+    /// Resets all inline editing state without emitting commits. A never-named new row stays
+    /// tracked until its owner names, keeps or removes it.
     pub fn reset(&mut self) {
         self.title_session = None;
         self.note_session = None;
         self.close_chip_popover();
+        self.card_chip = None;
+        self.card_popover_open = false;
+        self.release_focus_requested = false;
     }
 
     fn sync_native_popover_open(
@@ -835,7 +1310,8 @@ pub struct InlineEditContext<'a> {
     /// Whether a list drag-and-drop operation is currently active (suppresses accidental clicks).
     pub drag_active: bool,
     /// Optional custom date parser callback (e.g. `OPT-06` natural-language parser).
-    /// When `None`, [`default_schedule_parser`] is used.
+    /// When `None`, the built-in parser fills date-only input with the configured default
+    /// times of [`InlineOutlineState`].
     pub schedule_parser: Option<&'a ScheduleParserFn>,
 }
 
@@ -873,10 +1349,11 @@ impl<'a> InlineEditContext<'a> {
         &self,
         raw: &str,
         kind: ScheduleKind,
+        default_times: DefaultTimes,
     ) -> Result<Option<FloatingLocalDateTime>, String> {
         match self.schedule_parser {
             Some(parser) => parser(raw, kind, self.now_local),
-            None => default_schedule_parser(raw, kind, self.now_local),
+            None => parse_schedule_input_with_defaults(raw, kind, self.now_local, default_times),
         }
     }
 }
@@ -957,6 +1434,7 @@ pub fn render_inline_title_slot(
     if state.is_editing_title(task.id) {
         if is_escape_pressed(ui) {
             state.cancel_title_edit();
+            state.mark_new_row_abandoned(task.id);
             let resp = render_static_title(ui, palette, &task.title, is_closed, is_blocked);
             return InlineTitleRenderResult {
                 commits,
@@ -967,7 +1445,7 @@ pub fn render_inline_title_slot(
             };
         }
 
-        let (resp, should_commit) = ui.key(("inline_title", task.id), |ui| {
+        let (resp, submitted, blurred) = ui.key(("inline_title", task.id), |ui| {
             let session = state
                 .title_session
                 .as_mut()
@@ -989,13 +1467,16 @@ pub fn render_inline_title_slot(
             let focused_now = resp.focused() || just_focused;
             let blurred = session.was_focused && !focused_now;
             session.was_focused = focused_now;
-            let commit_now = resp.submitted() || blurred;
-            (resp, commit_now)
+            (resp, resp.submitted(), blurred)
         });
 
-        if should_commit {
-            if let Some(commit) = state.commit_title_edit() {
-                commits.push(commit);
+        if submitted || blurred {
+            match state.commit_title_edit() {
+                Some(commit) => commits.push(commit),
+                // `Enter` on the empty title of a never-named new row gives the row up. Losing
+                // focus alone does not: the row stays until the selection moves on.
+                None if submitted => state.mark_new_row_abandoned(task.id),
+                None => {}
             }
             return InlineTitleRenderResult {
                 commits,
@@ -1016,6 +1497,10 @@ pub fn render_inline_title_slot(
     }
 
     let resp = render_static_title(ui, palette, &task.title, is_closed, is_blocked);
+    if std::mem::take(&mut state.release_focus_requested) {
+        // The static title cannot take keys, so focusing it leaves no widget holding them.
+        ui.focus(&resp);
+    }
     let double_clicked = resp.double_clicked();
     let clicked = resp.clicked();
     if double_clicked {
@@ -1077,6 +1562,7 @@ pub fn render_inline_meta_chips(
     let mut responses = Vec::with_capacity(5);
     let mut any_clicked = false;
     let ref_year = ctx.now_local.year();
+    let default_times = state.default_times;
 
     // 1. Project chip + anchored Project popover
     let (proj_label, proj_color, proj_value) = match item.project_title.as_deref() {
@@ -1178,47 +1664,50 @@ pub fn render_inline_meta_chips(
     responses.push(tags_resp);
 
     // 3. Due Date chip + anchored Due Date popover
-    let (due_label, due_fg, due_bg, due_border, due_bold, due_value) =
-        match &item.effective.effective_due_at {
-            Some(due) => {
-                let compact = format_compact_schedule(due, "23:59", ref_year);
-                let full = format_inspector_schedule(due);
-                match urgency {
-                    TaskUrgency::Overdue => (
-                        format!("截止 {compact}"),
-                        palette.overdue,
-                        Some(palette.overdue.alpha(0.12)),
-                        Some(palette.overdue.alpha(0.45)),
-                        true,
-                        full,
-                    ),
-                    TaskUrgency::DueSoon => (
-                        format!("即将到期 {compact}"),
-                        palette.due_soon,
-                        Some(palette.due_soon_selected_bg),
-                        Some(palette.due_soon_border),
-                        true,
-                        full,
-                    ),
-                    TaskUrgency::None => (
-                        format!("截止 {compact}"),
-                        palette.selected_meta_fg,
-                        None,
-                        None,
-                        false,
-                        full,
-                    ),
-                }
+    let (due_label, due_fg, due_bg, due_border, due_bold, due_value) = match &item
+        .effective
+        .effective_due_at
+    {
+        Some(due) => {
+            let compact =
+                format_compact_schedule_for_kind(due, ScheduleKind::Due, default_times, ref_year);
+            let full = format_inspector_schedule(due);
+            match urgency {
+                TaskUrgency::Overdue => (
+                    format!("截止 {compact}"),
+                    palette.overdue,
+                    Some(palette.overdue.alpha(0.12)),
+                    Some(palette.overdue.alpha(0.45)),
+                    true,
+                    full,
+                ),
+                TaskUrgency::DueSoon => (
+                    format!("即将到期 {compact}"),
+                    palette.due_soon,
+                    Some(palette.due_soon_selected_bg),
+                    Some(palette.due_soon_border),
+                    true,
+                    full,
+                ),
+                TaskUrgency::None => (
+                    format!("截止 {compact}"),
+                    palette.selected_meta_fg,
+                    None,
+                    None,
+                    false,
+                    full,
+                ),
             }
-            None => (
-                "截止".to_string(),
-                palette.selected_placeholder_fg,
-                None,
-                None,
-                false,
-                "未设置".to_string(),
-            ),
-        };
+        }
+        None => (
+            "截止".to_string(),
+            palette.selected_placeholder_fg,
+            None,
+            None,
+            false,
+            "未设置".to_string(),
+        ),
+    };
     let due_active = state.active_chip(task.id) == Some(InlineChipKind::DueDate);
     let due_resp = ui.key(("inline_chip_due", task.id), |ui| {
         inline_meta_chip_button(
@@ -1258,6 +1747,7 @@ pub fn render_inline_meta_chips(
                 item,
                 ctx,
                 InlineChipKind::DueDate,
+                default_times,
                 commits,
             )
         },
@@ -1267,7 +1757,12 @@ pub fn render_inline_meta_chips(
     // 4. Defer Date chip + anchored Defer Date popover
     let (defer_label, defer_fg, defer_value) = match &item.effective.effective_defer_at {
         Some(defer) => {
-            let compact = format_compact_schedule(defer, "00:00", ref_year);
+            let compact = format_compact_schedule_for_kind(
+                defer,
+                ScheduleKind::Defer,
+                default_times,
+                ref_year,
+            );
             (
                 format!("推迟 {compact}"),
                 palette.selected_meta_fg,
@@ -1319,6 +1814,7 @@ pub fn render_inline_meta_chips(
                 item,
                 ctx,
                 InlineChipKind::DeferDate,
+                default_times,
                 commits,
             )
         },
@@ -1328,7 +1824,12 @@ pub fn render_inline_meta_chips(
     // 5. Planned Date chip + anchored Planned Date popover (`OPT-17`)
     let (planned_label, planned_fg, planned_value) = match &item.effective.effective_planned_at {
         Some(planned) => {
-            let compact = format_compact_schedule(planned, "00:00", ref_year);
+            let compact = format_compact_schedule_for_kind(
+                planned,
+                ScheduleKind::Planned,
+                default_times,
+                ref_year,
+            );
             (
                 format!("计划 {compact}"),
                 palette.selected_meta_fg,
@@ -1374,7 +1875,15 @@ pub fn render_inline_meta_chips(
         INLINE_SCHEDULE_POPOVER_WIDTH,
         &mut commits,
         |ui, palette, session, _commits| {
-            render_planned_popover_body(ui, palette, session, item, ctx, &mut planned_commits)
+            render_planned_popover_body(
+                ui,
+                palette,
+                session,
+                item,
+                ctx,
+                default_times,
+                &mut planned_commits,
+            )
         },
     );
     state.pending_planned_commits.extend(planned_commits);
@@ -1922,6 +2431,64 @@ fn render_chip_popover_host<F>(
     }
 }
 
+/// Draws the popover of a `时长` / `重复` chip that the keyboard opened, as an overlay anchored
+/// below `trigger`. Call while [`InlineOutlineState::sync_card_chip`] returns `true`.
+///
+/// `Escape` closes the overlay and returns keyboard focus to the chip, so `Tab` carries on along
+/// the row; a press outside the overlay and the chip closes it.
+#[allow(clippy::too_many_arguments)]
+pub fn render_card_chip_overlay(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    state: &mut InlineOutlineState,
+    trigger: &Response,
+    task_id: Uuid,
+    field: InlineField,
+    width: f32,
+    body: impl FnOnce(&mut Ui<'_>),
+) {
+    if is_escape_pressed(ui) {
+        if let Some(chip) = state.card_chip.as_mut() {
+            chip.expanded = false;
+            chip.focus_requested = true;
+        }
+        return;
+    }
+    let shadow_color = Color::hex(0x000000).alpha(if palette.is_dark { 0.45 } else { 0.16 });
+    let anchor = trigger.rect();
+    let (_, panel_resp) = ui.key(("inline_card_chip_overlay", task_id, field), |ui| {
+        ui.overlay(Place::Anchored {
+            anchor,
+            side: Side::Bottom,
+            align: Align::Start,
+        })
+        .w(width)
+        .p(10)
+        .gap(8)
+        .bg(palette.inspector_card_bg)
+        .border(1, palette.inspector_border)
+        .rounded(10)
+        .shadow(16, 4, shadow_color)
+        .children_with_response(body)
+    });
+
+    let just_expanded = state
+        .card_chip
+        .as_mut()
+        .map(|chip| std::mem::take(&mut chip.just_expanded))
+        .unwrap_or(false);
+    let input = ui.input();
+    if !just_expanded
+        && input.pressed
+        && panel_resp.rect().w > 0.0
+        && let Some((px, py)) = input.pointer
+        && !panel_resp.rect().contains(px, py)
+        && !anchor.contains(px, py)
+    {
+        state.card_chip = None;
+    }
+}
+
 /// Project selector popover body: filter input + `收件箱（无所属项目）` + active projects (`✓`).
 /// Returns `true` when the popover should close immediately.
 fn render_project_popover_body(
@@ -2208,6 +2775,7 @@ fn render_tags_popover_body(
 /// 5-segment quick offset bar (`今天 | +1 天 | +1 周 | +1 个月 | 清除`), `ui.calendar`, and
 /// 4 time-of-day preset capsules.
 /// Returns `true` when a schedule commit closed the popover.
+#[allow(clippy::too_many_arguments)]
 fn render_schedule_popover_body(
     ui: &mut Ui<'_>,
     palette: &Palette,
@@ -2215,6 +2783,7 @@ fn render_schedule_popover_body(
     item: &TaskItemView,
     ctx: &InlineEditContext<'_>,
     kind: InlineChipKind,
+    default_times: DefaultTimes,
     commits: &mut Vec<InlineEditCommit>,
 ) -> bool {
     let task_id = item.task.id;
@@ -2223,10 +2792,12 @@ fn render_schedule_popover_body(
         .expect("schedule popover must use DueDate or DeferDate");
     let current = match schedule_kind {
         ScheduleKind::Due => item.task.due_at.as_ref(),
+        ScheduleKind::Planned => item.task.planned_at.as_ref(),
         ScheduleKind::Defer => item.task.defer_at.as_ref(),
     };
     let effective = match schedule_kind {
         ScheduleKind::Due => item.effective.effective_due_at.as_ref(),
+        ScheduleKind::Planned => item.effective.effective_planned_at.as_ref(),
         ScheduleKind::Defer => item.effective.effective_defer_at.as_ref(),
     };
     let today = ctx.now_local.date();
@@ -2243,6 +2814,9 @@ fn render_schedule_popover_body(
                 task_id,
                 defer_at: value,
             }),
+            // Planned dates are edited by `render_planned_popover_body`, which queues
+            // `InlinePlannedCommit`s; `InlineChipKind::schedule_kind` never yields `Planned`.
+            ScheduleKind::Planned => {}
         }
     };
 
@@ -2282,6 +2856,7 @@ fn render_schedule_popover_body(
         // Date text input supporting custom parser callback (OPT-06 natural language ready)
         let input_aria = match schedule_kind {
             ScheduleKind::Due => "行内截止日期输入",
+            ScheduleKind::Planned => "行内计划日期输入",
             ScheduleKind::Defer => "行内推迟日期输入",
         };
         let mut date_el = ui
@@ -2304,7 +2879,7 @@ fn render_schedule_popover_body(
         }
 
         if date_resp.submitted() {
-            match ctx.parse_schedule(&session.schedule_text, schedule_kind) {
+            match ctx.parse_schedule(&session.schedule_text, schedule_kind, default_times) {
                 Ok(parsed) => {
                     session.schedule_error = None;
                     emit_schedule(commits, parsed);
@@ -2324,7 +2899,8 @@ fn render_schedule_popover_body(
                 .text_color(palette.overdue)
                 .truncate();
         } else if !session.schedule_text.trim().is_empty()
-            && let Ok(Some(preview_dt)) = ctx.parse_schedule(&session.schedule_text, schedule_kind)
+            && let Ok(Some(preview_dt)) =
+                ctx.parse_schedule(&session.schedule_text, schedule_kind, default_times)
         {
             ui.text(format!("→ {}", format_inspector_schedule(&preview_dt)))
                 .text_size(11)
@@ -2333,7 +2909,8 @@ fn render_schedule_popover_body(
         }
 
         // 5-segment quick offset capsule bar: `今天 | +1 天 | +1 周 | +1 个月 | 清除`
-        if let Some(quick_val) = inline_quick_offset_bar(ui, palette, current, today, schedule_kind)
+        if let Some(quick_val) =
+            inline_quick_offset_bar(ui, palette, current, today, schedule_kind, default_times)
         {
             emit_schedule(commits, quick_val);
             should_close = true;
@@ -2346,7 +2923,7 @@ fn render_schedule_popover_body(
             if ui.calendar(&mut picked).changed()
                 && let Some(date) = picked
             {
-                match date_from_calendar(date, current, schedule_kind) {
+                match date_from_calendar(date, current, schedule_kind, default_times) {
                     Ok(dt) => {
                         emit_schedule(commits, Some(dt));
                         should_close = true;
@@ -2367,7 +2944,14 @@ fn render_schedule_popover_body(
                 .text_size(11)
                 .font_medium()
                 .text_color(palette.text_secondary);
-            if let Some(preset_dt) = inline_time_preset_bar(ui, palette, current, today, kind) {
+            if let Some(preset_dt) = inline_time_preset_bar(
+                ui,
+                palette,
+                current,
+                today,
+                kind,
+                default_times.for_kind(schedule_kind),
+            ) {
                 emit_schedule(commits, Some(preset_dt));
                 should_close = true;
             }
@@ -2377,15 +2961,17 @@ fn render_schedule_popover_body(
     should_close
 }
 
-/// Planned schedule popover body (`OPT-17`): text input (`OPT-06` natural-language parser with soft
-/// start-of-day defaults), 5-segment quick offset bar (`今天 | +1 天 | +1 周 | +1 个月 | 清除`),
-/// `ui.calendar`, and 4 time-of-day preset capsules (`00:00 | 09:00 | 14:00 | 18:00`).
+/// Planned schedule popover body (`OPT-17`): text input (`OPT-06` natural-language parser filling
+/// date-only input with the configured default time for planned dates), 5-segment quick offset
+/// bar (`今天 | +1 天 | +1 周 | +1 个月 | 清除`), `ui.calendar`, and 4 time-of-day preset capsules
+/// (that default time plus `09:00 | 14:00 | 18:00`).
 fn render_planned_popover_body(
     ui: &mut Ui<'_>,
     palette: &Palette,
     session: &mut InlineChipPopoverSession,
     item: &TaskItemView,
     ctx: &InlineEditContext<'_>,
+    default_times: DefaultTimes,
     planned_commits: &mut Vec<InlinePlannedCommit>,
 ) -> bool {
     let task_id = item.task.id;
@@ -2447,7 +3033,11 @@ fn render_planned_popover_body(
         }
 
         if date_resp.submitted() {
-            match parse_planned_schedule_input_at(&session.schedule_text, ctx.now_local) {
+            match parse_planned_schedule_input_at(
+                &session.schedule_text,
+                ctx.now_local,
+                default_times,
+            ) {
                 Ok(parsed) => {
                     session.schedule_error = None;
                     planned_commits.push(InlinePlannedCommit {
@@ -2470,8 +3060,11 @@ fn render_planned_popover_body(
                 .text_color(palette.overdue)
                 .truncate();
         } else if !session.schedule_text.trim().is_empty()
-            && let Ok(Some(preview_dt)) =
-                parse_planned_schedule_input_at(&session.schedule_text, ctx.now_local)
+            && let Ok(Some(preview_dt)) = parse_planned_schedule_input_at(
+                &session.schedule_text,
+                ctx.now_local,
+                default_times,
+            )
         {
             ui.text(format!("→ {}", format_inspector_schedule(&preview_dt)))
                 .text_size(11)
@@ -2480,7 +3073,9 @@ fn render_planned_popover_body(
         }
 
         // 5-segment quick offset capsule bar: `今天 | +1 天 | +1 周 | +1 个月 | 清除`
-        if let Some(quick_val) = inline_planned_quick_offset_bar(ui, palette, current, today) {
+        if let Some(quick_val) =
+            inline_planned_quick_offset_bar(ui, palette, current, today, default_times)
+        {
             planned_commits.push(InlinePlannedCommit {
                 task_id,
                 planned_at: quick_val,
@@ -2495,7 +3090,7 @@ fn render_planned_popover_body(
             if ui.calendar(&mut picked).changed()
                 && let Some(date) = picked
             {
-                match planned_date_from_calendar(date, current) {
+                match planned_date_from_calendar(date, current, default_times) {
                     Ok(dt) => {
                         planned_commits.push(InlinePlannedCommit {
                             task_id,
@@ -2519,9 +3114,14 @@ fn render_planned_popover_body(
                 .text_size(11)
                 .font_medium()
                 .text_color(palette.text_secondary);
-            if let Some(preset_dt) =
-                inline_time_preset_bar(ui, palette, current, today, InlineChipKind::PlannedDate)
-            {
+            if let Some(preset_dt) = inline_time_preset_bar(
+                ui,
+                palette,
+                current,
+                today,
+                InlineChipKind::PlannedDate,
+                default_times.planned,
+            ) {
                 planned_commits.push(InlinePlannedCommit {
                     task_id,
                     planned_at: Some(preset_dt),
@@ -2539,6 +3139,7 @@ fn inline_planned_quick_offset_bar(
     palette: &Palette,
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
+    default_times: DefaultTimes,
 ) -> Option<Option<FloatingLocalDateTime>> {
     let items: [(&str, ScheduleQuickOffset, &str); 4] = [
         ("今天", ScheduleQuickOffset::Today, "设为今天"),
@@ -2567,7 +3168,8 @@ fn inline_planned_quick_offset_bar(
                 }
                 let aria = format!("行内计划：{text}");
                 if inline_segment_button(ui, palette, text, &aria, tip, false, false, 48.0, 24.0)
-                    && let Ok(dt) = apply_planned_quick_offset(current, today, offset)
+                    && let Ok(dt) =
+                        apply_planned_quick_offset(current, today, offset, default_times)
                 {
                     chosen = Some(Some(dt));
                 }
@@ -2604,9 +3206,11 @@ fn inline_quick_offset_bar(
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
     kind: ScheduleKind,
+    default_times: DefaultTimes,
 ) -> Option<Option<FloatingLocalDateTime>> {
     let prefix = match kind {
         ScheduleKind::Due => "截止",
+        ScheduleKind::Planned => "计划",
         ScheduleKind::Defer => "推迟",
     };
     let items: [(&str, ScheduleQuickOffset, &str); 4] = [
@@ -2636,7 +3240,12 @@ fn inline_quick_offset_bar(
                 }
                 let aria = format!("行内{prefix}：{text}");
                 if inline_segment_button(ui, palette, text, &aria, tip, false, false, 48.0, 24.0)
-                    && let Ok(dt) = apply_quick_offset(current, today, offset, kind)
+                    && let Ok(dt) = apply_quick_offset_with_default(
+                        current,
+                        today,
+                        offset,
+                        default_times.for_kind(kind),
+                    )
                 {
                     chosen = Some(Some(dt));
                 }
@@ -2674,8 +3283,9 @@ fn inline_time_preset_bar(
     current: Option<&FloatingLocalDateTime>,
     today: NaiveDate,
     kind: InlineChipKind,
+    default_time: TimeOfDay,
 ) -> Option<FloatingLocalDateTime> {
-    let presets = kind.time_presets();
+    let presets = time_presets_with_default(kind.time_presets(), default_time);
     let prefix = match kind {
         InlineChipKind::DueDate => "截止时刻",
         InlineChipKind::PlannedDate => "计划时刻",
@@ -2696,10 +3306,12 @@ fn inline_time_preset_bar(
         .rounded(6)
         .items_center()
         .children(|ui| {
-            for (idx, &(hour, minute, label)) in presets.iter().enumerate() {
+            for (idx, preset) in presets.iter().enumerate() {
+                let (hour, minute) = preset.hour_minute();
+                let label = preset.to_string();
                 let active = current_hm == Some((hour, minute));
                 if idx > 0 {
-                    let prev_active = current_hm == Some((presets[idx - 1].0, presets[idx - 1].1));
+                    let prev_active = current_hm == Some(presets[idx - 1].hour_minute());
                     let div_color = if prev_active || active {
                         COLOR_TRANSPARENT
                     } else {
@@ -2709,8 +3321,9 @@ fn inline_time_preset_bar(
                 }
                 let aria = format!("行内{prefix}：{label}");
                 let tip = format!("将{prefix}设为 {label}");
-                if inline_segment_button(ui, palette, label, &aria, &tip, active, false, 56.0, 24.0)
-                    && let Ok(dt) = apply_time_preset(current, today, hour, minute)
+                if inline_segment_button(
+                    ui, palette, &label, &aria, &tip, active, false, 56.0, 24.0,
+                ) && let Ok(dt) = apply_time_preset(current, today, hour, minute)
                 {
                     chosen = Some(dt);
                 }
@@ -2945,13 +3558,16 @@ mod tests {
     };
     use uuid::Uuid;
 
+    use super::InlinePlannedCommit;
     use super::{
         DEFER_TIME_PRESETS, DUE_TIME_PRESETS, InlineChipKind, InlineEditCommit, InlineEditContext,
-        InlineOutlineState, ScheduleParserFn, apply_time_preset, filter_active_projects,
-        filter_tags, inbox_project_option_matches, normalize_note_text,
+        InlineField, InlineNewRow, InlineOutlineState, ScheduleParserFn, apply_time_preset,
+        filter_active_projects, filter_tags, inbox_project_option_matches, normalize_note_text,
         render_selected_task_inline_card, should_offer_create_tag,
     };
+    use crate::inspector::time_presets_with_default;
     use crate::theme::{fovea_dark_theme, fovea_light_theme};
+    use fovea_core::domain::time::{DefaultTimes, TimeOfDay};
 
     fn sample_ts() -> UtcTimestamp {
         "2026-12-08T03:00:00.000Z"
@@ -3287,6 +3903,93 @@ mod tests {
     }
 
     #[test]
+    fn new_row_title_session_starts_empty_and_only_explicit_cancel_abandons_it_unit() {
+        let task_id = Uuid::new_v4();
+        let anchor = Uuid::new_v4();
+        let new_row = || InlineNewRow {
+            task_id,
+            restore_selection: Some(anchor),
+            created: None,
+        };
+        let mut state = InlineOutlineState::new();
+
+        // The editor of a never-named row starts empty, however it is (re)opened.
+        assert!(state.begin_new_row_title_edit(new_row()).is_empty());
+        assert!(state.is_new_row(task_id) && state.is_editing_title(task_id));
+        assert_eq!(state.title_session().unwrap().draft, "");
+        assert!(state.cancel_title_edit());
+        assert!(
+            state.is_new_row(task_id) && !state.new_row_abandoned(),
+            "a quiet close (flush, blur) keeps the row waiting"
+        );
+        let _ = state.handle_f2_shortcut(task_id, "新建动作");
+        assert_eq!(state.title_session().unwrap().draft, "");
+
+        // Any typed name commits as a title, even one equal to the placeholder.
+        state.title_session_mut().unwrap().draft = " 新建动作 ".to_string();
+        assert_eq!(
+            state.commit_title_edit(),
+            Some(InlineEditCommit::Title {
+                task_id,
+                title: "新建动作".to_string(),
+            })
+        );
+
+        // Escape (`cancel_active_edit`) abandons the row; taking it clears the request.
+        let _ = state.begin_title_edit(task_id, "新建动作");
+        assert!(state.cancel_active_edit());
+        assert!(state.new_row_abandoned());
+        assert_eq!(state.take_new_row(), Some(new_row()));
+        assert!(!state.new_row_abandoned() && state.new_row().is_none());
+
+        // Cancelling the title of an ordinary row abandons nothing.
+        let _ = state.begin_title_edit(anchor, "普通任务");
+        assert!(state.cancel_active_edit());
+        assert!(!state.new_row_abandoned());
+    }
+
+    #[test]
+    fn inline_field_tab_order_follows_the_row_and_stops_at_both_ends_unit() {
+        let all = &InlineField::TAB_ORDER;
+        assert_eq!(
+            InlineField::Title.neighbour(all, false),
+            Some(InlineField::Project)
+        );
+        assert_eq!(
+            InlineField::PlannedDate.neighbour(all, false),
+            Some(InlineField::Estimate)
+        );
+        assert_eq!(
+            InlineField::Note.neighbour(all, true),
+            Some(InlineField::Repeat)
+        );
+        assert_eq!(InlineField::Note.neighbour(all, false), None);
+        assert_eq!(InlineField::Title.neighbour(all, true), None);
+
+        // Rows without interactive duration / repeat chips skip those two stops.
+        let chips_only = &InlineField::TAB_ORDER_WITHOUT_CARD_CHIPS;
+        assert_eq!(
+            InlineField::PlannedDate.neighbour(chips_only, false),
+            Some(InlineField::Note)
+        );
+        assert_eq!(
+            InlineField::Note.neighbour(chips_only, true),
+            Some(InlineField::PlannedDate)
+        );
+        assert_eq!(InlineField::Estimate.neighbour(chips_only, false), None);
+        for field in InlineField::TAB_ORDER {
+            assert_eq!(
+                field.chip_kind().map(InlineField::from_chip),
+                field.chip_kind().map(|_| field)
+            );
+            assert_eq!(
+                field.is_card_chip(),
+                matches!(field, InlineField::Estimate | InlineField::Repeat)
+            );
+        }
+    }
+
+    #[test]
     fn note_session_multiline_flush_and_task_switch_zero_loss_unit() {
         let task_a = Uuid::new_v4();
         let task_b = Uuid::new_v4();
@@ -3386,8 +4089,31 @@ mod tests {
         assert_eq!(updated.as_str(), "2026-12-20T18:00");
         let from_none = apply_time_preset(None, today, 9, 0).unwrap();
         assert_eq!(from_none.as_str(), "2026-12-08T09:00");
-        assert_eq!(DUE_TIME_PRESETS.len(), 4);
-        assert_eq!(DEFER_TIME_PRESETS.len(), 4);
+        assert_eq!(DUE_TIME_PRESETS.len(), 3);
+        assert_eq!(DEFER_TIME_PRESETS.len(), 3);
+        let labels = |kind: InlineChipKind, default_time: TimeOfDay| -> Vec<String> {
+            time_presets_with_default(kind.time_presets(), default_time)
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        let factory = DefaultTimes::FACTORY;
+        assert_eq!(
+            labels(InlineChipKind::DueDate, factory.due),
+            ["09:00", "12:00", "17:00", "18:00"]
+        );
+        assert_eq!(
+            labels(InlineChipKind::DeferDate, factory.defer),
+            ["00:00", "09:00", "14:00", "18:00"]
+        );
+        assert_eq!(
+            labels(InlineChipKind::PlannedDate, TimeOfDay::new(9, 30).unwrap()),
+            ["09:00", "09:30", "14:00", "18:00"]
+        );
+        assert_eq!(
+            labels(InlineChipKind::DueDate, TimeOfDay::new(23, 59).unwrap()),
+            ["09:00", "12:00", "18:00", "23:59"]
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -3795,7 +4521,7 @@ mod tests {
     fn offscreen_due_date_popover_calendar_quick_offsets_and_time_presets() {
         let task_id = Uuid::new_v4();
         let mut item = make_task_item(task_id, "提交性能报告");
-        let initial_due = normalize_due_at("2026-12-10").unwrap();
+        let initial_due = normalize_due_at("2026-12-10T23:59").unwrap();
         item.task.due_at = Some(initial_due.clone());
         item.effective.effective_due_at = Some(initial_due);
 
@@ -3907,6 +4633,162 @@ mod tests {
             Some(&InlineEditCommit::DueAt {
                 task_id,
                 due_at: None,
+            })
+        );
+    }
+
+    #[test]
+    fn offscreen_schedule_popovers_apply_the_configured_default_times() {
+        let task_id = Uuid::new_v4();
+        let mut app = InlineCardHarness::new(make_task_item(task_id, "默认时刻行内任务"));
+        app.state.set_default_times(DefaultTimes {
+            defer: TimeOfDay::new(8, 15).unwrap(),
+            planned: TimeOfDay::new(10, 45).unwrap(),
+            due: TimeOfDay::new(18, 40).unwrap(),
+        });
+        assert_eq!(app.state.default_times().due.to_string(), "18:40");
+
+        let mut ctx = new_headless_context(fovea_light_theme());
+        let mut target = Offscreen::new(680.0, 640.0, 1.0).expect("offscreen init");
+        settle_frames(&mut ctx, &mut target, &mut app);
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let local = |raw: &str| FloatingLocalDateTime::parse_datetime(raw).unwrap();
+
+        // 1. Due popover: the pills offer the configured default instead of 23:59, and the
+        //    「今天」quick offset on an empty field lands on it (now = 2026-12-08).
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内编辑截止日期",
+            at(0),
+        );
+        assert!(find_node_bounds(&ctx, Role::Button, "行内截止时刻：18:40").is_some());
+        assert!(find_node_bounds(&ctx, Role::Button, "行内截止时刻：23:59").is_none());
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内截止：今天",
+            at(60),
+        );
+        assert_eq!(
+            app.commits.last(),
+            Some(&InlineEditCommit::DueAt {
+                task_id,
+                due_at: Some(local("2026-12-08T18:40")),
+            })
+        );
+
+        // 2. Typing a bare date replaces it with that date at the default due time, while a
+        //    typed time wins.
+        for (offset_ms, typed, expected) in [
+            (120, "12/20", "2026-12-20T18:40"),
+            (240, "12/21 07:05", "2026-12-21T07:05"),
+        ] {
+            click_node(
+                &mut ctx,
+                &mut target,
+                &mut app,
+                Role::Button,
+                "行内编辑截止日期",
+                at(offset_ms),
+            );
+            ctx.input.time = Some(at(offset_ms + 40));
+            let _ = ctx.frame(&mut target, &mut app);
+            ctx.input.push_key(Key::SelectAll);
+            ctx.input.time = Some(at(offset_ms + 55));
+            let _ = ctx.frame(&mut target, &mut app);
+            ctx.input.text.push_str(typed);
+            ctx.input.push_key(Key::Enter);
+            ctx.input.time = Some(at(offset_ms + 70));
+            let _ = ctx.frame(&mut target, &mut app);
+            assert_eq!(
+                app.commits.last(),
+                Some(&InlineEditCommit::DueAt {
+                    task_id,
+                    due_at: Some(local(expected)),
+                }),
+                "typed due input {typed:?}"
+            );
+        }
+
+        // 3. Defer popover: `+1 天` on an empty field uses the default defer time.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内编辑推迟日期",
+            at(360),
+        );
+        assert!(find_node_bounds(&ctx, Role::Button, "行内推迟时刻：08:15").is_some());
+        assert!(find_node_bounds(&ctx, Role::Button, "行内推迟时刻：00:00").is_none());
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内推迟：+1 天",
+            at(420),
+        );
+        assert_eq!(
+            app.commits.last(),
+            Some(&InlineEditCommit::DeferAt {
+                task_id,
+                defer_at: Some(local("2026-12-09T08:15")),
+            })
+        );
+
+        // 4. Planned popover: typed bare date and the `+1 周` quick offset both use the default
+        //    planned time.
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内编辑计划日期",
+            at(480),
+        );
+        assert!(find_node_bounds(&ctx, Role::Button, "行内计划时刻：10:45").is_some());
+        ctx.input.time = Some(at(520));
+        let _ = ctx.frame(&mut target, &mut app);
+        ctx.input.text.push_str("明天");
+        ctx.input.push_key(Key::Enter);
+        ctx.input.time = Some(at(550));
+        let _ = ctx.frame(&mut target, &mut app);
+        assert_eq!(
+            app.state.pending_planned_commits.last(),
+            Some(&InlinePlannedCommit {
+                task_id,
+                planned_at: Some(local("2026-12-09T10:45")),
+            })
+        );
+
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内编辑计划日期",
+            at(600),
+        );
+        click_node(
+            &mut ctx,
+            &mut target,
+            &mut app,
+            Role::Button,
+            "行内计划：+1 周",
+            at(660),
+        );
+        assert_eq!(
+            app.state.pending_planned_commits.last(),
+            Some(&InlinePlannedCommit {
+                task_id,
+                planned_at: Some(local("2026-12-15T10:45")),
             })
         );
     }

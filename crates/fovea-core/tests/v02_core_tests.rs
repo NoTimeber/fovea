@@ -1238,7 +1238,7 @@ fn repeat_fixed_schedule_monthly_31st_and_leap_day_do_not_drift_across_persisted
     let t_jan = storage
         .create_task(CreateTaskInput {
             title: "月末对账".into(),
-            due_at: Some(normalize_due_at("2026-01-31").unwrap()),
+            due_at: Some(normalize_due_at("2026-01-31T23:59").unwrap()),
             repeat_rule: Some(
                 RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Months, 1).unwrap(),
             ),
@@ -1282,7 +1282,7 @@ fn repeat_fixed_schedule_monthly_31st_and_leap_day_do_not_drift_across_persisted
     let t_leap_jan = storage
         .create_task(CreateTaskInput {
             title: "闰年月末检查".into(),
-            due_at: Some(normalize_due_at("2028-01-31").unwrap()),
+            due_at: Some(normalize_due_at("2028-01-31T23:59").unwrap()),
             repeat_rule: Some(
                 RepeatRule::new(RepeatAnchor::FixedSchedule, RepeatUnit::Months, 1).unwrap(),
             ),

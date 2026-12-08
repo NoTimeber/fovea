@@ -12,7 +12,7 @@
 //!    to take the foreground; a background UI thread is not), and wakes the resting CPUI window.
 //!    Dropping the guard unregisters the hotkey and joins the thread.
 //! 3. `FoveaApp::ui` consumes the request once per press and runs the same command as the
-//!    in-window `Ctrl+Shift+N`: pending drafts are saved first, then Inbox quick entry opens with
+//!    in-window `Ctrl+Alt+N`: pending drafts are saved first, then Inbox quick entry opens with
 //!    the caret in the capture field. Fovea uses its main window in quick-entry mode rather than a
 //!    separate capture window.
 //!
@@ -378,11 +378,11 @@ const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
 pub enum HotkeyRegisterError {
     /// Another program already registered the same combination.
     #[error(
-        "全局快捷键 {0} 已被其他程序占用，暂时无法从任意位置唤出快速入口；窗口内仍可按 Ctrl+Shift+N 快速收集"
+        "全局快捷键 {0} 已被其他程序占用，暂时无法从任意位置唤出快速入口；窗口内仍可按 Ctrl+Alt+N 快速收集"
     )]
     AlreadyRegistered(HotkeyCombo),
     /// Windows refused the registration for another reason.
-    #[error("全局快捷键 {combo} 注册失败（系统错误 {code}）；窗口内仍可按 Ctrl+Shift+N 快速收集")]
+    #[error("全局快捷键 {combo} 注册失败（系统错误 {code}）；窗口内仍可按 Ctrl+Alt+N 快速收集")]
     System {
         /// The combination that was refused.
         combo: HotkeyCombo,
@@ -390,7 +390,7 @@ pub enum HotkeyRegisterError {
         code: u32,
     },
     /// The listener thread could not be started.
-    #[error("全局快捷键 {0} 未能启用：无法启动后台监听线程；窗口内仍可按 Ctrl+Shift+N 快速收集")]
+    #[error("全局快捷键 {0} 未能启用：无法启动后台监听线程；窗口内仍可按 Ctrl+Alt+N 快速收集")]
     ListenerUnavailable(HotkeyCombo),
     /// This platform has no global-hotkey backend yet.
     #[error("当前平台暂不支持全局快捷键 {0}")]
@@ -1526,7 +1526,7 @@ mod tests {
         assert_eq!(taken, HotkeyRegisterError::AlreadyRegistered(combo));
         assert_eq!(
             taken.to_string(),
-            "全局快捷键 Ctrl+Alt+Space 已被其他程序占用，暂时无法从任意位置唤出快速入口；窗口内仍可按 Ctrl+Shift+N 快速收集"
+            "全局快捷键 Ctrl+Alt+Space 已被其他程序占用，暂时无法从任意位置唤出快速入口；窗口内仍可按 Ctrl+Alt+N 快速收集"
         );
         let other = HotkeyRegisterError::from_win32(combo, 87);
         assert_eq!(other, HotkeyRegisterError::System { combo, code: 87 });

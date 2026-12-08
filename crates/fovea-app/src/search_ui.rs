@@ -12,8 +12,8 @@ use chrono::{Datelike, NaiveDateTime};
 use cpui::accesskit::Role;
 use cpui::{Color, CursorIcon, Font, FontWeight, IconName, Key, Rect, Response, Style, Ui};
 use fovea_core::{
-    FloatingLocalDateTime, ProjectStatus, ProjectSummary, ProjectType, TagStatus, TagSummary,
-    TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
+    DefaultTimes, FloatingLocalDateTime, ProjectStatus, ProjectSummary, ProjectType, ScheduleKind,
+    TagStatus, TagSummary, TaskAvailability, TaskItemView, TaskLifecycleStatus, TaskUrgency,
 };
 use uuid::Uuid;
 
@@ -25,7 +25,7 @@ use crate::note_links::{
     render_note_link_pills_with_palette,
 };
 use crate::theme::{
-    Palette, format_compact_schedule, project_status_label, project_type_short_label,
+    Palette, format_compact_schedule_for_kind, project_status_label, project_type_short_label,
     tag_status_label,
 };
 use crate::views::BuiltInView;
@@ -798,7 +798,7 @@ pub fn render_global_search_stage_with_options(
 }
 
 /// Upgraded global search stage renderer reusing an already-resolved [`Palette`] (`OPT-23` +
-/// `OPT-24`).
+/// `OPT-24`), folding [`DefaultTimes::FACTORY`].
 #[allow(clippy::too_many_arguments)]
 pub fn render_global_search_stage_with_palette_and_options(
     ui: &mut Ui<'_>,
@@ -810,6 +810,35 @@ pub fn render_global_search_stage_with_palette_and_options(
     now_local: NaiveDateTime,
     scroll_state: &mut SearchStageScrollState,
     context_menu: Option<&ContextMenuState>,
+) -> Option<SearchStageAction> {
+    render_global_search_stage_with_palette_and_defaults(
+        ui,
+        palette,
+        model,
+        primary_selected_task_id,
+        selected_task_ids,
+        expanded_notes,
+        now_local,
+        scroll_state,
+        context_menu,
+        DefaultTimes::FACTORY,
+    )
+}
+
+/// Upgraded global search stage renderer reusing an already-resolved [`Palette`] and folding the
+/// user's active [`DefaultTimes`] in compact schedule chips.
+#[allow(clippy::too_many_arguments)]
+pub fn render_global_search_stage_with_palette_and_defaults(
+    ui: &mut Ui<'_>,
+    palette: &Palette,
+    model: &GlobalSearchViewModel,
+    primary_selected_task_id: Option<Uuid>,
+    selected_task_ids: &HashSet<Uuid>,
+    expanded_notes: Option<&mut ExpandedNotesState>,
+    now_local: NaiveDateTime,
+    scroll_state: &mut SearchStageScrollState,
+    context_menu: Option<&ContextMenuState>,
+    default_times: DefaultTimes,
 ) -> Option<SearchStageAction> {
     let mut action: Option<SearchStageAction> = None;
     let mut toggled_notes: Vec<Uuid> = Vec::new();
@@ -926,6 +955,7 @@ pub fn render_global_search_stage_with_palette_and_options(
                                                     hit,
                                                     &model.query,
                                                     now_local,
+                                                    default_times,
                                                 )
                                                 .map(SearchStageAction::from_legacy)
                                             })
@@ -989,6 +1019,7 @@ pub fn render_global_search_stage_with_palette_and_options(
                                                     is_note_expanded,
                                                     now_local,
                                                     context_menu,
+                                                    default_times,
                                                 );
                                                 if note_toggled {
                                                     toggled_notes.push(task_id);
@@ -1355,6 +1386,7 @@ fn render_project_hit_row(
     hit: &SearchProjectHit,
     query: &str,
     now_local: NaiveDateTime,
+    default_times: DefaultTimes,
 ) -> Option<SearchUiAction> {
     let project_accent = BuiltInView::Projects.accent_color(palette.is_dark);
     let status_color = palette.project_status_color(hit.status);
@@ -1440,7 +1472,12 @@ fn render_project_hit_row(
                     if let Some(due) = &hit.due_at {
                         let formatted = format!(
                             "截止 {}",
-                            format_compact_schedule(due, "23:59", now_local.year())
+                            format_compact_schedule_for_kind(
+                                due,
+                                ScheduleKind::Due,
+                                default_times,
+                                now_local.year()
+                            )
                         );
                         let _ = meta_inline_item(
                             ui,
@@ -1563,6 +1600,7 @@ fn render_task_hit_row(
     is_note_expanded: bool,
     now_local: NaiveDateTime,
     context_menu: Option<&ContextMenuState>,
+    default_times: DefaultTimes,
 ) -> (Option<SearchStageAction>, bool) {
     let item = &hit.item;
     let task = &item.task;
@@ -1665,7 +1703,12 @@ fn render_task_hit_row(
 
                 // Urgency badge (Overdue / DueSoon)
                 if !is_closed && let Some(due) = &item.effective.effective_due_at {
-                    let compact = format_compact_schedule(due, "23:59", now_local.year());
+                    let compact = format_compact_schedule_for_kind(
+                        due,
+                        ScheduleKind::Due,
+                        default_times,
+                        now_local.year(),
+                    );
                     match hit.urgency {
                         TaskUrgency::Overdue => {
                             let label = format!("已逾期 {compact}");
@@ -1783,8 +1826,15 @@ fn render_task_hit_row(
                     if hit.urgency == TaskUrgency::None
                         && let Some(due) = &item.effective.effective_due_at
                     {
-                        let formatted =
-                            format!("截止 {}", format_compact_schedule(due, "23:59", ref_year));
+                        let formatted = format!(
+                            "截止 {}",
+                            format_compact_schedule_for_kind(
+                                due,
+                                ScheduleKind::Due,
+                                default_times,
+                                ref_year
+                            )
+                        );
                         bubble |= meta_inline_item(
                             ui,
                             IconName::Calendar,
@@ -1794,8 +1844,15 @@ fn render_task_hit_row(
                         );
                     }
                     if let Some(defer) = &item.effective.effective_defer_at {
-                        let formatted =
-                            format!("推迟 {}", format_compact_schedule(defer, "00:00", ref_year));
+                        let formatted = format!(
+                            "推迟 {}",
+                            format_compact_schedule_for_kind(
+                                defer,
+                                ScheduleKind::Defer,
+                                default_times,
+                                ref_year
+                            )
+                        );
                         bubble |=
                             meta_inline_item(ui, IconName::Clock, &formatted, muted_color, false);
                     }
